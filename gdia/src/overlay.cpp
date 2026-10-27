@@ -1,0 +1,1176 @@
+// dxgi Present 钩子 + ImGui 面板（渲染线程）。复用 overlay/ 里已验证过的做法。
+#include "gdia.h"
+#include <imm.h>
+
+#include <d3d11.h>
+#include <dxgi1_2.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "arc.h"
+#include "arz.h"
+
+#include "imgui.h"
+#include "imgui_impl_dx11.h"
+#include "imgui_impl_win32.h"
+
+// imgui 的头文件里刻意把这条声明放进了 #if 0（避免拖入 <windows.h>），
+// 官方注释要求使用方自己复制一份声明：
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam,
+                                                             LPARAM lParam);
+
+namespace gdia {
+namespace overlay {
+
+static const UINT kIdxPresent = 8;
+static const UINT kIdxResize = 13;
+static const UINT kIdxPresent1 = 22;
+
+typedef HRESULT(WINAPI* PresentFn)(IDXGISwapChain*, UINT, UINT);
+typedef HRESULT(WINAPI* Present1Fn)(IDXGISwapChain1*, UINT, const DXGI_PRESENT_PARAMETERS*);
+typedef HRESULT(WINAPI* ResizeFn)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
+
+static PresentFn o_present = nullptr;
+static Present1Fn o_present1 = nullptr;
+static ResizeFn o_resize = nullptr;
+
+static ID3D11Device* g_device = nullptr;
+static ID3D11DeviceContext* g_context = nullptr;
+static ID3D11RenderTargetView* g_rtv = nullptr;
+static bool g_initTried = false;
+static bool g_ready = false;
+static bool g_disabled = false;          // 设备丢失后永久停手，绝不再碰 D3D
+static ID3D11Texture2D* g_bb = nullptr;  // 当前 RTV 对应的后缓冲，用于识别交换链重建
+static bool g_visible = false;      // 实际是否绘制（默认静默）
+static bool g_panelWanted = false;  // 用户意图（默认关，只有按 F8 才开）
+static bool g_cjk = false;
+static unsigned g_frame = 0;
+static HWND g_hwnd = nullptr;
+static WNDPROC g_origWndProc = nullptr;
+
+// 只在面板可见且 ImGui 想要输入时吞消息，其余全部原样转发给游戏
+// 判断某个点是否在面板矩形内（矩形是客户区坐标）
+static bool pointInPanel(int x, int y) {
+    return x >= g_panelRect.left && x < g_panelRect.right && y >= g_panelRect.top &&
+           y < g_panelRect.bottom;
+}
+
+static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (g_ready && g_visible) {
+        ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp);
+        ImGuiIO& io = ImGui::GetIO();
+
+        if (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) {
+            // 滚轮用屏幕坐标，其它用客户区坐标
+            int x = (int)(short)LOWORD(lp);
+            int y = (int)(short)HIWORD(lp);
+            if (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL) {
+                POINT pt = {x, y};
+                ScreenToClient(hwnd, &pt);
+                x = pt.x;
+                y = pt.y;
+            }
+            // 只要指针在面板上，一律不往游戏那边传（避免拖动角色/触发技能）
+            if (io.WantCaptureMouse || pointInPanel(x, y)) return 1;
+        }
+        // 面板开着时 ESC 不传给游戏
+        if (g_visible && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && wp == VK_ESCAPE) {
+            g_requestClosePanel = 1;
+            return 1;
+        }
+        if (io.WantCaptureKeyboard &&
+            (msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_CHAR || msg == WM_SYSKEYDOWN ||
+             msg == WM_SYSKEYUP))
+            return 1;
+    }
+    return CallWindowProcW(g_origWndProc, hwnd, msg, wp, lp);
+}
+
+static void loadFont(ImGuiIO& io) {
+    const char* msyh = "C:\\Windows\\Fonts\\msyh.ttc";
+    if (GetFileAttributesA(msyh) != INVALID_FILE_ATTRIBUTES) {
+        // 常用 2500 字不够：幽/缚/· 等会缺字形被画成 '?'，用完整 CJK 范围
+        g_cjk = io.Fonts->AddFontFromFileTTF(msyh, 20.0f, nullptr,
+                                             io.Fonts->GetGlyphRangesChineseFull()) != nullptr;
+    }
+    if (!g_cjk) io.Fonts->AddFontDefault();
+}
+
+static bool createRTV(IDXGISwapChain* sc) {
+    ID3D11Texture2D* backbuffer = nullptr;
+    if (FAILED(sc->GetBuffer(0, IID_ID3D11Texture2D, (void**)&backbuffer)) || !backbuffer) return false;
+    if (g_rtv) {
+        g_rtv->Release();
+        g_rtv = nullptr;
+    }
+    HRESULT hr = g_device->CreateRenderTargetView(backbuffer, nullptr, &g_rtv);
+    if (g_bb) g_bb->Release();
+    g_bb = backbuffer;   // 接管引用，用于逐帧比对
+    return SUCCEEDED(hr);
+}
+
+static void initGraphics(IDXGISwapChain* sc) {
+    g_initTried = true;
+    if (FAILED(sc->GetDevice(IID_ID3D11Device, (void**)&g_device)) || !g_device) {
+        logf("OVERLAY GetDevice 失败");
+        return;
+    }
+    g_device->GetImmediateContext(&g_context);
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.LogFilename = nullptr;
+    loadFont(io);
+    ImGui_ImplDX11_Init(g_device, g_context);
+
+    DXGI_SWAP_CHAIN_DESC desc = {};
+    sc->GetDesc(&desc);
+    g_hwnd = desc.OutputWindow;
+    if (g_hwnd) {
+        ImGui_ImplWin32_Init(g_hwnd);
+        io.MouseDrawCursor = true;          // 用 ImGui 自己的软光标，不碰游戏光标
+        io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+        g_origWndProc =
+            (WNDPROC)SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, (LONG_PTR)wndProc);
+        logf("OVERLAY 输入已接管 hwnd=%p（原 WndProc=%p）", (void*)g_hwnd, (void*)g_origWndProc);
+    } else {
+        logf("OVERLAY 拿不到窗口句柄，面板只能看不能点");
+    }
+
+    if (!createRTV(sc)) {
+        logf("OVERLAY 建 RTV 失败");
+        return;
+    }
+    g_ready = true;
+    logf("OVERLAY ready（%s 字体）", g_cjk ? "中文" : "ASCII");
+}
+
+// ---------------------------------------------------------------- 图标
+// 捕获时拿到的是游戏资源里的 SRV；这里把它复制成我们自己的纹理并读回像素存盘，
+// 这样物品在游戏里被销毁、或者下次重启游戏后，图标依然能显示。
+struct IconTex {
+    ID3D11ShaderResourceView* srv = nullptr;
+    uint32_t w = 0;
+    uint32_t h = 0;
+};
+static std::map<uint32_t, IconTex> g_icons;
+
+static void loadIconFromArc(uint32_t itemId, const std::string& texName);
+static bool g_iconsLoaded = false;
+
+#pragma pack(push, 1)
+struct IconHeader {
+    char magic[4];   // "GDII"
+    uint32_t version;
+    uint32_t format;
+    uint32_t width;
+    uint32_t height;
+    uint32_t rowPitch;
+    uint32_t dataSize;
+};
+#pragma pack(pop)
+
+static bool isBCFormat(DXGI_FORMAT f) {
+    return f >= DXGI_FORMAT_BC1_TYPELESS && f <= DXGI_FORMAT_BC7_UNORM_SRGB;
+}
+static UINT blockRows(DXGI_FORMAT f, UINT height) {
+    return isBCFormat(f) ? (height + 3) / 4 : height;
+}
+
+static void saveIconFile(uint32_t id, ID3D11Texture2D* tex) {
+    D3D11_TEXTURE2D_DESC d = {};
+    tex->GetDesc(&d);
+    D3D11_TEXTURE2D_DESC s = d;
+    s.Usage = D3D11_USAGE_STAGING;
+    s.BindFlags = 0;
+    s.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    s.MiscFlags = 0;
+    ID3D11Texture2D* stage = nullptr;
+    if (FAILED(g_device->CreateTexture2D(&s, nullptr, &stage))) return;
+    g_context->CopyResource(stage, tex);
+    D3D11_MAPPED_SUBRESOURCE m = {};
+    if (SUCCEEDED(g_context->Map(stage, 0, D3D11_MAP_READ, 0, &m))) {
+        IconHeader hdr = {};
+        memcpy(hdr.magic, "GDII", 4);
+        hdr.version = 1;
+        hdr.format = (uint32_t)d.Format;
+        hdr.width = d.Width;
+        hdr.height = d.Height;
+        hdr.rowPitch = m.RowPitch;
+        hdr.dataSize = m.RowPitch * blockRows(d.Format, d.Height);
+        FILE* f = fopen(iconPath(id).c_str(), "wb");
+        if (f) {
+            fwrite(&hdr, sizeof(hdr), 1, f);
+            fwrite(m.pData, 1, hdr.dataSize, f);
+            fclose(f);
+            logf("ICON 存盘 id=%u %ux%u fmt=%u pitch=%u", id, d.Width, d.Height, (unsigned)d.Format,
+                 m.RowPitch);
+        }
+        g_context->Unmap(stage, 0);
+    }
+    stage->Release();
+}
+
+// 自检：不需要游戏里的物品，用我们自己造的一张纹理走完整条管线
+// （SRV → CopySubresourceRegion → 读回 → 存 .icon → 重新上传），
+// 只有 icon_selftest.txt 存在时执行。
+static std::vector<PendingIcon> g_selftestPending;
+
+static void selfTestIcons() {
+    static bool done = false;
+    if (done || !g_device) return;
+    done = true;
+    std::string flag = iconDir() + "\\..\\icon_selftest.txt";
+    if (GetFileAttributesA(flag.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+
+    D3D11_TEXTURE2D_DESC d = {};
+    d.Width = 32;
+    d.Height = 32;
+    d.MipLevels = 1;
+    d.ArraySize = 1;
+    d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    d.SampleDesc.Count = 1;
+    d.Usage = D3D11_USAGE_DEFAULT;
+    d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    std::vector<uint32_t> px(32 * 32);
+    for (int y = 0; y < 32; ++y)
+        for (int x = 0; x < 32; ++x)
+            px[y * 32 + x] = (((x / 4) + (y / 4)) & 1) ? 0xFF40C040u : 0xFF202020u;
+    D3D11_SUBRESOURCE_DATA sd = {};
+    sd.pSysMem = px.data();
+    sd.SysMemPitch = 32 * 4;
+    ID3D11Texture2D* tex = nullptr;
+    if (SUCCEEDED(g_device->CreateTexture2D(&d, &sd, &tex))) {
+        ID3D11ShaderResourceView* srv = nullptr;
+        if (SUCCEEDED(g_device->CreateShaderResourceView(tex, nullptr, &srv))) {
+            PendingIcon pi;
+            pi.itemId = 1;   // 自检时挂到第 1 件物品上，方便肉眼确认显示效果
+            pi.srv = srv;
+            g_selftestPending.push_back(pi);
+            logf("ICON 自检：已造 32x32 棋盘纹理，进入复制/读回/存盘管线");
+        }
+        tex->Release();
+    }
+}
+
+static void pumpIcons() {
+    if (g_disabled || !g_device) return;
+    if (FAILED(g_device->GetDeviceRemovedReason())) return;
+    selfTestIcons();
+    std::vector<PendingIcon> pend;
+    takePendingIcons(pend);
+    if (!g_selftestPending.empty()) {
+        pend.insert(pend.end(), g_selftestPending.begin(), g_selftestPending.end());
+        g_selftestPending.clear();
+    }
+    if (pend.empty() || !g_device) return;
+    for (const auto& p : pend) {
+        if (!p.srv) {                 // 没有 SRV，但知道贴图名 → 从 Items.arc 取
+            if (p.texName[0]) loadIconFromArc(p.itemId, p.texName);
+            continue;
+        }
+        ID3D11ShaderResourceView* srv = (ID3D11ShaderResourceView*)p.srv;
+        if (!srv) continue;
+        ID3D11Resource* res = nullptr;
+        srv->GetResource(&res);   // ID3D11View::GetResource 返回 void
+        if (!res) {
+            srv->Release();
+            continue;
+        }
+        ID3D11Texture2D* src = nullptr;
+        if (FAILED(res->QueryInterface(IID_ID3D11Texture2D, (void**)&src)) || !src) {
+            res->Release();
+            srv->Release();
+            continue;
+        }
+        D3D11_TEXTURE2D_DESC d = {};
+        src->GetDesc(&d);
+        D3D11_TEXTURE2D_DESC dstDesc = d;
+        dstDesc.Usage = D3D11_USAGE_DEFAULT;
+        dstDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        dstDesc.CPUAccessFlags = 0;
+        dstDesc.MiscFlags = 0;
+        dstDesc.ArraySize = 1;
+        dstDesc.MipLevels = 1;
+        dstDesc.SampleDesc.Count = 1;
+        dstDesc.SampleDesc.Quality = 0;
+        ID3D11Texture2D* dst = nullptr;
+        if (SUCCEEDED(g_device->CreateTexture2D(&dstDesc, nullptr, &dst))) {
+            g_context->CopySubresourceRegion(dst, 0, 0, 0, 0, src, 0, nullptr);
+            ID3D11ShaderResourceView* view = nullptr;
+            if (SUCCEEDED(g_device->CreateShaderResourceView(dst, nullptr, &view))) {
+                auto it = g_icons.find(p.itemId);
+                if (it != g_icons.end()) it->second.srv->Release();
+                g_icons[p.itemId] = IconTex{view, d.Width, d.Height};
+                saveIconFile(p.itemId, dst);
+            }
+            dst->Release();
+        }
+        src->Release();
+        res->Release();
+        srv->Release();
+    }
+}
+
+static std::string findGameDir() {
+    char exe[MAX_PATH] = {};
+    if (!GetModuleFileNameA(nullptr, exe, MAX_PATH)) return std::string();
+    std::string dir(exe);
+    size_t slash = dir.find_last_of("\\/");
+    if (slash != std::string::npos) dir = dir.substr(0, slash);
+    // 游戏 exe 在 x64 子目录里，资源/数据库在上一级
+    if (dir.size() >= 3 && dir.compare(dir.size() - 3, 3, "x64") == 0) {
+        size_t up = dir.find_last_of("\\/");
+        if (up != std::string::npos) dir = dir.substr(0, up);
+    }
+    return dir;
+}
+static ID3D11ShaderResourceView* textureFromImage(const gdia::arc::TexImage& img) {
+    if (!g_device || !img.dxgiFormat || img.pixels.empty()) return nullptr;
+    D3D11_TEXTURE2D_DESC d = {};
+    d.Width = img.width;
+    d.Height = img.height;
+    d.MipLevels = 1;
+    d.ArraySize = 1;
+    d.Format = (DXGI_FORMAT)img.dxgiFormat;
+    d.SampleDesc.Count = 1;
+    d.Usage = D3D11_USAGE_IMMUTABLE;
+    d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA sd = {};
+    sd.pSysMem = img.pixels.data();
+    sd.SysMemPitch = img.rowPitch;
+    ID3D11Texture2D* tex = nullptr;
+    if (FAILED(g_device->CreateTexture2D(&d, &sd, &tex)) || !tex) return nullptr;
+    ID3D11ShaderResourceView* srv = nullptr;
+    g_device->CreateShaderResourceView(tex, nullptr, &srv);
+    tex->Release();
+    return srv;
+}
+
+static void saveIconFromImage(uint32_t itemId, const gdia::arc::TexImage& img) {
+    FILE* f = fopen(iconPath(itemId).c_str(), "wb");
+    if (!f) return;
+    IconHeader hdr = {};
+    memcpy(hdr.magic, "GDII", 4);
+    hdr.version = 1;
+    hdr.format = img.dxgiFormat;
+    hdr.width = img.width;
+    hdr.height = img.height;
+    hdr.rowPitch = img.rowPitch;
+    hdr.dataSize = (uint32_t)img.pixels.size();
+    fwrite(&hdr, sizeof(hdr), 1, f);
+    fwrite(img.pixels.data(), 1, img.pixels.size(), f);
+    fclose(f);
+}
+
+static void loadIconFromArc(uint32_t itemId, const std::string& texName) {
+    std::string real = gdia::arc::resolve(texName);
+    if (real.empty()) {
+        logf("ARC 找不到贴图: \"%s\"（游戏给的名字）", texName.c_str());
+        return;
+    }
+    if (real != texName) logf("ARC 名字解析: \"%s\" -> \"%s\"", texName.c_str(), real.c_str());
+    gdia::arc::TexImage img;
+    if (!gdia::arc::loadTex(real, img)) {
+        logf("ARC 解包失败: %s", real.c_str());
+        return;
+    }
+    ID3D11ShaderResourceView* srv = textureFromImage(img);
+    logf("ARC 取图 %s -> %ux%u fmt=%u srv=%p", real.c_str(), img.width, img.height, img.dxgiFormat,
+         (void*)srv);
+    if (!srv) return;
+    auto it = g_icons.find(itemId);
+    if (it != g_icons.end()) it->second.srv->Release();
+    g_icons[itemId] = IconTex{srv, img.width, img.height};
+    saveIconFromImage(itemId, img);   // 存盘：下次启动直接读文件
+}
+
+static void loadIconsOnce() {
+    if (g_iconsLoaded || !g_device) return;
+    g_iconsLoaded = true;
+    const std::string gameDir = findGameDir();
+    if (gdia::arc::openAll(gameDir))
+        logf("ARC 已打开（%zu 个条目，含资料片包）", gdia::arc::entryCount());
+    else
+        logf("ARC 打开失败: %s", gameDir.c_str());
+
+
+
+    if (gdia::arz::openAll(gameDir))
+        logf("ARZ 已打开（%zu 条记录，含资料片库）", gdia::arz::recordCount());
+    else
+        logf("ARZ 打开失败: %s", gameDir.c_str());
+
+    if (gdia::arc::isOpen() && gdia::arz::isOpen()) {
+        const auto items = snapshot();
+        int filled = 0, missing = 0;
+        for (const auto& it : items) {
+            if (GetFileAttributesA(iconPath(it.id).c_str()) != INVALID_FILE_ATTRIBUTES) continue;
+            const std::string bmp = gdia::arz::bitmapOf(it.baseRecord);
+            if (bmp.empty()) {
+                ++missing;
+                logf("ICON 无 bitmap 字段: id=%u %s", it.id, it.baseRecord.c_str());
+                continue;
+            }
+            loadIconFromArc(it.id, bmp);
+            ++filled;
+        }
+        logf("ICON 离线补图完成：补齐 %d 件，缺名字 %d 件", filled, missing);
+    }
+
+    // hidden.txt：面板启动即隐藏，供自动化测试"点穿"到游戏 UI
+    if (GetFileAttributesA((storeDir() + "\\hidden.txt").c_str()) != INVALID_FILE_ATTRIBUTES) {
+        g_visible = false;
+        logf("OVERLAY 检测到 hidden.txt，面板启动即隐藏（F8 可唤醒）");
+    }
+    std::string dir = iconDir();
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA((dir + "\\*.icon").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        std::string path = dir + "\\" + fd.cFileName;
+        uint32_t id = (uint32_t)atoi(fd.cFileName);
+        FILE* f = fopen(path.c_str(), "rb");
+        if (!f) continue;
+        IconHeader hdr = {};
+        std::vector<uint8_t> data;
+        if (fread(&hdr, sizeof(hdr), 1, f) == 1 && memcmp(hdr.magic, "GDII", 4) == 0) {
+            data.resize(hdr.dataSize);
+            if (fread(data.data(), 1, hdr.dataSize, f) == hdr.dataSize && hdr.width && hdr.height) {
+                D3D11_TEXTURE2D_DESC d = {};
+                d.Width = hdr.width;
+                d.Height = hdr.height;
+                d.MipLevels = 1;
+                d.ArraySize = 1;
+                d.Format = (DXGI_FORMAT)hdr.format;
+                d.SampleDesc.Count = 1;
+                d.Usage = D3D11_USAGE_IMMUTABLE;
+                d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                D3D11_SUBRESOURCE_DATA sd = {};
+                sd.pSysMem = data.data();
+                sd.SysMemPitch = hdr.rowPitch;
+                ID3D11Texture2D* tex = nullptr;
+                if (SUCCEEDED(g_device->CreateTexture2D(&d, &sd, &tex))) {
+                    ID3D11ShaderResourceView* view = nullptr;
+                    if (SUCCEEDED(g_device->CreateShaderResourceView(tex, nullptr, &view)))
+                        g_icons[id] = IconTex{view, hdr.width, hdr.height};
+                    tex->Release();
+                }
+            }
+        }
+        fclose(f);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    logf("ICON 已加载 %zu 个", g_icons.size());
+}
+
+// 取一件物品的稀有度（名称行的 textClass），没有就用普通白
+static uint32_t rarityOf(const ItemRecord& r) {
+    for (const auto& l : r.lines) {
+        if ((l.cls >= 2 && l.cls <= 6) || l.cls == 9 || l.cls == 0xD) return l.cls;
+    }
+    return 2;
+}
+
+static int g_selected = -1;   // 当前选中的物品 id
+
+// GD 的文本内嵌 ^X 颜色码（^y 魔法词缀、^g 稀有词缀、^E 物理伤害、^H 随机范围…）。
+// 大写比小写更亮；^n / ^- 是复位（^- 恢复上一段颜色）。
+static ImVec4 colorForCode(char c, const ImVec4& base) {
+    const bool bright = (c >= 'A' && c <= 'Z');
+    const char k = bright ? (char)(c - 'A' + 'a') : c;
+    ImVec4 v = base;
+    switch (k) {
+        case 'w': v = ImVec4(0.92f, 0.92f, 0.92f, 1.0f); break;  // 白
+        case 'y': v = ImVec4(0.90f, 0.80f, 0.28f, 1.0f); break;  // 黄：魔法词缀
+        case 'g': v = ImVec4(0.35f, 0.85f, 0.35f, 1.0f); break;  // 绿：稀有词缀
+        case 'c': v = ImVec4(0.40f, 0.85f, 1.00f, 1.0f); break;  // 青：闪电
+        case 'b': v = ImVec4(0.40f, 0.55f, 1.00f, 1.0f); break;  // 蓝
+        case 'r': v = ImVec4(0.90f, 0.30f, 0.30f, 1.0f); break;  // 红
+        case 'o': v = ImVec4(0.95f, 0.65f, 0.20f, 1.0f); break;  // 橙
+        case 'e': v = ImVec4(0.88f, 0.62f, 0.38f, 1.0f); break;  // 物理伤害（土黄）
+        case 'p': v = ImVec4(0.75f, 0.50f, 0.95f, 1.0f); break;  // 紫
+        case 'm': v = ImVec4(0.90f, 0.35f, 0.55f, 1.0f); break;  // 品红：流血
+        case 't': v = ImVec4(0.55f, 0.45f, 0.85f, 1.0f); break;  // 虚化
+        case 'f': v = ImVec4(0.80f, 0.30f, 0.40f, 1.0f); break;  // 活力
+        case 'l': v = ImVec4(0.60f, 0.80f, 1.00f, 1.0f); break;  // 浅蓝
+        case 's': v = ImVec4(0.70f, 0.70f, 0.70f, 1.0f); break;  // 银：每秒攻击
+        case 'h': v = ImVec4(0.55f, 0.55f, 0.55f, 1.0f); break;  // 灰：随机范围
+        case 'z': v = ImVec4(0.80f, 0.80f, 0.55f, 1.0f); break;
+        case 'n': return base;                                   // 复位
+        default: return base;
+    }
+    if (bright) {
+        v.x = std::min(1.0f, v.x * 1.18f + 0.06f);
+        v.y = std::min(1.0f, v.y * 1.18f + 0.06f);
+        v.z = std::min(1.0f, v.z * 1.18f + 0.06f);
+    }
+    return v;
+}
+
+// 逐段渲染带 ^X 颜色码的文本；没有颜色码时保持 TextWrapped 的换行行为
+static void drawGameText(const std::string& raw, const ImVec4& base) {
+    if (raw.find('^') == std::string::npos) {
+        ImGui::PushStyleColor(ImGuiCol_Text, base);
+        ImGui::TextWrapped("%s", raw.c_str());
+        ImGui::PopStyleColor();
+        return;
+    }
+
+    std::vector<ImVec4> stack;
+    ImVec4 cur = base;
+    size_t i = 0;
+    bool first = true;
+    while (i < raw.size()) {
+        if (raw[i] == '^' && i + 1 < raw.size()) {
+            const char code = raw[i + 1];
+            if (code == '-') {
+                if (!stack.empty()) {
+                    cur = stack.back();
+                    stack.pop_back();
+                }
+            } else {
+                stack.push_back(cur);
+                cur = colorForCode(code, base);
+            }
+            i += 2;
+            continue;
+        }
+        size_t j = i;
+        while (j < raw.size() && raw[j] != '^') ++j;
+        if (j > i) {
+            ImGui::PushStyleColor(ImGuiCol_Text, cur);
+            if (first)
+                ImGui::TextUnformatted(raw.c_str() + i, raw.c_str() + j);
+            else {
+                ImGui::SameLine(0.0f, 0.0f);
+                ImGui::TextUnformatted(raw.c_str() + i, raw.c_str() + j);
+            }
+            ImGui::PopStyleColor();
+            first = false;
+        }
+        i = j;
+    }
+    if (first) ImGui::TextUnformatted("");
+}
+
+// GD 的文本里内嵌自己的颜色标记（^y、^E、^- 等），面板不做逐段上色，
+// 直接剥掉：整行颜色由 textClass 决定，读起来干净。
+static std::string gdStripColorCodes(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '^' && i + 1 < s.size()) {
+            ++i;
+            continue;
+        }
+        out.push_back(s[i]);
+    }
+    // 去掉首尾空白
+    size_t b = out.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos) return std::string();
+    size_t e = out.find_last_not_of(" \t\r\n");
+    return out.substr(b, e - b + 1);
+}
+
+// GAME::GameTextClass → 颜色（对齐游戏里的稀有度配色）
+static ImVec4 colorForClass(uint32_t cls) {
+    switch (cls) {
+        case 2: return ImVec4(0.95f, 0.95f, 0.95f, 1.0f);  // 普通
+        case 3: return ImVec4(1.00f, 0.90f, 0.30f, 1.0f);  // 魔法（黄）
+        case 4: return ImVec4(0.35f, 0.95f, 0.45f, 1.0f);  // 稀有（绿）
+        case 5: return ImVec4(0.35f, 0.70f, 1.00f, 1.0f);  // 史诗（蓝）
+        case 6: return ImVec4(0.85f, 0.45f, 1.00f, 1.0f);  // 传奇（紫）
+        case 7: return ImVec4(0.60f, 0.60f, 0.60f, 1.0f);  // 破损
+        case 9: return ImVec4(1.00f, 0.65f, 0.25f, 1.0f);  // 圣物
+        case 0xB: return ImVec4(1.00f, 0.80f, 0.30f, 1.0f);
+        case 0xD: return ImVec4(1.00f, 0.70f, 0.30f, 1.0f);
+        default: return ImVec4(0.82f, 0.82f, 0.82f, 1.0f);
+    }
+}
+
+// ---------------------------------------------------------------- 搜索
+
+static char lowerAscii(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c; }
+
+static bool containsCI(const std::string& hay, const char* needle) {
+    const size_t n = strlen(needle);
+    if (n == 0) return true;
+    if (hay.size() < n) return false;
+    for (size_t i = 0; i + n <= hay.size(); ++i) {
+        size_t k = 0;
+        while (k < n && lowerAscii(hay[i + k]) == lowerAscii(needle[k])) ++k;
+        if (k == n) return true;
+    }
+    return false;
+}
+
+// 类型过滤的取值：baseRecord 里 items/ 之后的第二段目录（swords1h / melee2h / chest ...）。
+// 数据驱动，不维护"路径 → 中文名"的映射表。
+static std::string typeKeyOf(const ItemRecord& it) {
+    static const char kPrefix[] = "records/items/";
+    const std::string& p = it.baseRecord;
+    const size_t a = p.find(kPrefix);
+    if (a == std::string::npos) return std::string("其他");
+    const size_t b = a + sizeof(kPrefix) - 1;
+    const size_t s1 = p.find('/', b);
+    if (s1 == std::string::npos) return p.substr(b);
+    const size_t b2 = s1 + 1;
+    const size_t s2 = p.find('/', b2);
+    if (s2 == std::string::npos) return p.substr(b2);
+    return p.substr(b2, s2 - b2);
+}
+
+// 一行文本里的第一个整数（"69-113 物理伤害" → 69）；没有数字返回 -1
+static int firstIntIn(const std::string& s) {
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] < '0' || s[i] > '9') continue;
+        int v = 0;
+        for (size_t j = i; j < s.size() && s[j] >= '0' && s[j] <= '9'; ++j) {
+            v = v * 10 + (s[j] - '0');
+            if (v > 100000) return 100000;
+        }
+        return v;
+    }
+    return -1;
+}
+
+// ---- 搜索状态（对齐 iagd ItemSearchRequest 里我们能支撑的部分）
+static char g_search[160] = "";
+static char g_statName[80] = "";
+static int g_statMin = 0;
+static int g_typeFilter = 0;                            // 0=全部，>0 为类型表下标+1
+static bool g_rar[5] = {true, true, true, true, true};  // 普通/魔法/稀有/史诗/传奇
+static int g_levelMin = 1;
+static int g_levelMax = 100;
+static int g_sort = 0;  // 0=等级↓ 1=名称 2=最近入库
+
+// 稀有度 → g_rar 下标
+static int rarityIndex(const ItemRecord& it) {
+    switch (rarityOf(it)) {
+        case 3: return 1;
+        case 4: return 2;
+        case 5: return 3;
+        case 6: return 4;
+        default: return 0;
+    }
+}
+
+// 关键词：空格分词，全部命中才算。范围 = 显示名 + 各条记录路径 + 每一行属性文本
+static bool textMatchesAll(const ItemRecord& it) {
+    if (!g_search[0]) return true;
+    std::string hay = it.name;
+    hay += '\n';
+    hay += it.baseRecord;
+    hay += '\n';
+    hay += it.prefixRecord;
+    hay += '\n';
+    hay += it.suffixRecord;
+    hay += '\n';
+    for (const auto& l : it.lines) {
+        hay += l.text;
+        hay += '\n';
+    }
+    for (const char* s = g_search; *s;) {
+        while (*s == ' ') ++s;
+        if (!*s) break;
+        const char* e = s;
+        while (*e && *e != ' ') ++e;
+        const std::string tok(s, e - s);
+        if (!containsCI(hay, tok.c_str())) return false;
+        s = e;
+    }
+    return true;
+}
+
+// 属性数值门槛：同一行既要含关键词，数值又要 ≥ g_statMin（g_statMin<=0 时只看关键词）
+static bool statMatches(const ItemRecord& it) {
+    if (!g_statName[0]) return true;
+    for (const auto& l : it.lines) {
+        const std::string clean = gdStripColorCodes(l.text);
+        if (!containsCI(clean, g_statName)) continue;
+        if (g_statMin <= 0) return true;
+        if (firstIntIn(clean) >= g_statMin) return true;
+    }
+    return false;
+}
+// ---------------------------------------------------------------- 字符输入
+static volatile long g_exclusiveFs = 0;   // 交换链是否独占全屏（仅用于面板提示）
+static std::string g_pendingBytes;
+static uint64_t g_pendingAt = 0;
+
+// 系统 ANSI 代码页是否双字节（936/950/932…）
+static bool acpIsDbcs() {
+    static int cached = -1;
+    if (cached < 0) {
+        CPINFO info = {};
+        cached = (GetCPInfo(GetACP(), &info) && info.MaxCharSize > 1) ? 1 : 0;
+    }
+    return cached != 0;
+}
+
+// 输入法按当前代码页**逐字节**投递（GBK 一个字拆成两条消息），所以要攒够再解码。
+// 注意顺序：先看是否在等尾字节，再判断是不是新的前导字节 —— GBK 尾字节范围是 0x40–0xFE，
+// IsDBCSLeadByteEx 对尾字节也返回真，顺序反了会把每对字节当成两个前导字节。
+static void feedInputChar(HWND hwnd, unsigned int wp) {
+    ImGuiIO& io = ImGui::GetIO();
+    if (wp > 0xFF) {   // 已经是完整码位
+        io.AddInputCharacterUTF16((ImWchar16)(wp & 0xFFFF));
+        return;
+    }
+    // 组合（拼音）阶段的 ASCII 是按键回显，不是提交的文本
+    if (imeComposing() && wp >= 0x20 && wp < 0x7F) return;
+
+    const char b = (char)wp;
+    const uint64_t now = GetTickCount64();
+    if (!g_pendingBytes.empty() && now - g_pendingAt > 300) g_pendingBytes.clear();
+
+    std::string bytes;
+    if (!g_pendingBytes.empty()) {
+        bytes = g_pendingBytes;
+        bytes.push_back(b);
+        g_pendingBytes.clear();
+    } else if (acpIsDbcs() && IsDBCSLeadByteEx(GetACP(), (BYTE)b)) {
+        g_pendingBytes.assign(1, b);
+        g_pendingAt = now;
+        return;
+    } else {
+        bytes.assign(1, b);
+    }
+
+    wchar_t wbuf[8] = {};
+    int n = MultiByteToWideChar(GetACP(), 0, bytes.data(), (int)bytes.size(), wbuf, 8);
+    if (n == 0 && bytes.size() > 1) n = MultiByteToWideChar(GetACP(), 0, &b, 1, wbuf, 8);
+    for (int i = 0; i < n; ++i) io.AddInputCharacterUTF16((ImWchar16)wbuf[i]);
+}
+
+// ---------------------------------------------------------------- 面板
+static void drawPanel() {
+    const auto items = snapshot();
+
+    // 固定全屏：不要标题栏（不能拖动）、不可移动/缩放/折叠
+    ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize, ImGuiCond_Always);
+    ImGui::Begin("GD 装备助手 (GDIA)", &g_visible,
+                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
+                     ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings);
+    {
+        const ImVec2 wp = ImGui::GetWindowPos();
+        const ImVec2 ws = ImGui::GetWindowSize();
+        g_panelRect.left = (LONG)wp.x;
+        g_panelRect.top = (LONG)wp.y;
+        g_panelRect.right = (LONG)(wp.x + ws.x);
+        g_panelRect.bottom = (LONG)(wp.y + ws.y);
+    }
+
+    ImGui::TextColored(ImVec4(0.5f, 1.0f, 0.5f, 1.0f), "库存 %zu 件 · 本次取回 %ld 件 · 待回填 %zu",
+                       items.size(), g_returned, pendingInsertCount());
+    ImGui::SameLine(0.0f, 20.0f);
+    ImGui::TextDisabled("引擎%s · 收货页 = 共享仓库最后一页 · 点「取回」后关面板并打开共享仓库即写入",
+                        g_engine ? "就绪" : "等待中");
+    ImGui::Separator();
+
+    // 类型表：从库存的记录路径动态收集（无映射表）
+    std::vector<std::string> types;
+    for (const auto& it : items) {
+        std::string k = typeKeyOf(it);
+        if (std::find(types.begin(), types.end(), k) == types.end()) types.push_back(k);
+    }
+    std::sort(types.begin(), types.end());
+
+    // 第 1 行：关键词 + 等级区间 + 排序 + 清除
+    ImGui::SetNextItemWidth(380.0f);
+    ImGui::InputTextWithHint("##search", "关键词（空格分词，需全部命中：名称/词缀/属性/路径）", g_search,
+                             sizeof(g_search));
+    ImGui::SameLine();
+    ImGui::TextUnformatted("等级");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(80.0f);
+    ImGui::InputInt("##lmin", &g_levelMin, 0, 0);
+    ImGui::SameLine();
+    ImGui::TextUnformatted("~");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(80.0f);
+    ImGui::InputInt("##lmax", &g_levelMax, 0, 0);
+    ImGui::SameLine(0.0f, 20.0f);
+    ImGui::TextUnformatted("排序");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(110.0f);
+    const char* kSorts[] = {"等级↓", "名称", "最近入库"};
+    ImGui::Combo("##sort", &g_sort, kSorts, 3);
+    ImGui::SameLine(0.0f, 20.0f);
+    if (ImGui::Button("清除条件")) {
+        g_search[0] = 0;
+        g_statName[0] = 0;
+        g_statMin = 0;
+        g_typeFilter = 0;
+        g_levelMin = 1;
+        g_levelMax = 100;
+        for (bool& b : g_rar) b = true;
+    }
+
+    // 第 2 行：稀有度 + 类型
+    const char* kRarNames[] = {"普通", "魔法", "稀有", "史诗", "传奇"};
+    for (int i = 0; i < 5; ++i) {
+        if (i) ImGui::SameLine();
+        ImGui::Checkbox(kRarNames[i], &g_rar[i]);
+    }
+    ImGui::SameLine(0.0f, 24.0f);
+    ImGui::TextUnformatted("类型");
+    ImGui::SameLine();
+    std::vector<const char*> typeLabels;
+    typeLabels.reserve(types.size() + 1);
+    typeLabels.push_back("全部");
+    for (const auto& s : types) typeLabels.push_back(s.c_str());
+    ImGui::SetNextItemWidth(140.0f);
+    if (g_typeFilter >= (int)typeLabels.size()) g_typeFilter = 0;
+    ImGui::Combo("##type", &g_typeFilter, typeLabels.data(), (int)typeLabels.size());
+
+    // 第 3 行：属性数值门槛
+    ImGui::TextUnformatted("属性含");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(150.0f);
+    ImGui::InputTextWithHint("##stat", "如 物理伤害", g_statName, sizeof(g_statName));
+    ImGui::SameLine();
+    ImGui::TextUnformatted("数值 ≥");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(80.0f);
+    ImGui::InputInt("##statmin", &g_statMin, 0, 0);
+    if (g_statMin < 0) g_statMin = 0;
+
+    // 应用过滤
+    bool allRar = true;
+    for (bool b : g_rar)
+        if (!b) allRar = false;
+
+    std::vector<const ItemRecord*> view;
+    view.reserve(items.size());
+    for (const auto& it : items) {
+        if ((int)it.level < g_levelMin || (int)it.level > g_levelMax) continue;
+        if (!allRar && !g_rar[rarityIndex(it)]) continue;
+        if (g_typeFilter > 0 && typeKeyOf(it) != types[(size_t)g_typeFilter - 1]) continue;
+        if (!textMatchesAll(it)) continue;
+        if (!statMatches(it)) continue;
+        view.push_back(&it);
+    }
+    if (g_sort == 0)
+        std::sort(view.begin(), view.end(), [](const ItemRecord* a, const ItemRecord* b) {
+            if (a->level != b->level) return a->level > b->level;
+            return a->id > b->id;
+        });
+    else if (g_sort == 1)
+        std::sort(view.begin(), view.end(),
+                  [](const ItemRecord* a, const ItemRecord* b) { return a->name < b->name; });
+    else
+        std::sort(view.begin(), view.end(),
+                  [](const ItemRecord* a, const ItemRecord* b) { return a->id > b->id; });
+
+    ImGui::SameLine(0.0f, 24.0f);
+    ImGui::TextDisabled("匹配 %zu / %zu", view.size(), items.size());
+    ImGui::Separator();
+
+    const ItemRecord* sel = nullptr;
+    for (const auto* it : view)
+        if ((int)it->id == g_selected) sel = it;
+    if (!sel && !view.empty()) {
+        sel = view.front();
+        g_selected = (int)sel->id;
+    }
+
+    // 左：结果列表
+    ImGui::BeginChild("list", ImVec2(420, -34), true);
+    if (view.empty()) {
+        ImGui::TextDisabled(items.empty() ? "（空）把装备拖进共享仓库最后一页试试" : "（没有匹配的装备）");
+    } else {
+        for (const auto* it : view) {
+            ImGui::PushID((int)it->id);
+            const std::string clean = gdStripColorCodes(it->name);
+            char label[256];
+            snprintf(label, sizeof(label), "Lv%-3u %s", it->level, clean.c_str());
+            ImGui::PushStyleColor(ImGuiCol_Text, colorForClass(rarityOf(*it)));
+            if (ImGui::Selectable(label, g_selected == (int)it->id)) g_selected = (int)it->id;
+            ImGui::PopStyleColor();
+            ImGui::PopID();
+        }
+    }
+    ImGui::EndChild();
+    ImGui::SameLine();
+
+    // 右：详情
+    ImGui::BeginChild("detail", ImVec2(0, -34), true);
+    if (!sel) {
+        ImGui::TextDisabled("没有可显示的物品。");
+        ImGui::TextDisabled("把装备拖进共享仓库最后一页，它就会被收进来。");
+    } else {
+        auto iconIt = g_icons.find(sel->id);
+        if (iconIt != g_icons.end() && iconIt->second.srv) {
+            const float maxW = 72.0f, maxH = 96.0f;
+            const float w = (float)iconIt->second.w;
+            const float h = (float)iconIt->second.h;
+            float scale = 1.0f;
+            if (w > 0 && h > 0) scale = std::min(maxW / w, maxH / h);
+            ImGui::Image((ImTextureID)(intptr_t)iconIt->second.srv, ImVec2(w * scale, h * scale));
+            ImGui::SameLine();
+        } else {
+            ImVec2 p = ImGui::GetCursorScreenPos();
+            ImVec2 q(p.x + 56.0f, p.y + 56.0f);
+            ImU32 col = ImGui::ColorConvertFloat4ToU32(colorForClass(rarityOf(*sel)));
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            dl->AddRectFilled(p, q, col, 8.0f);
+            dl->AddRect(p, q, IM_COL32(0, 0, 0, 140), 8.0f);
+            ImGui::Dummy(ImVec2(56.0f, 56.0f));
+            ImGui::SameLine();
+        }
+        ImGui::BeginGroup();
+        for (const auto& l : sel->lines) {
+            if (gdStripColorCodes(l.text).empty()) {
+                ImGui::Spacing();
+                continue;
+            }
+            drawGameText(l.text, colorForClass(l.cls));   // 按 ^X 逐段上色（词缀颜色对齐游戏）
+        }
+        ImGui::EndGroup();
+    }
+    ImGui::EndChild();
+
+    if (!g_visible) g_panelWanted = false;
+
+    if (g_exclusiveFs)
+        ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.35f, 1.0f),
+                           "真全屏下输入法会被系统顶出全屏；中文请用 Ctrl+V 粘贴（在别处复制好文本）");
+    else
+        ImGui::TextDisabled("点列表选择 · 搜索支持名称/词缀/属性/路径 · 稀有度按名称行颜色判定 · F8 显隐面板");
+
+    ImGui::SameLine(0.0f, 24.0f);
+    if (ImGui::Button("取回选中物品", ImVec2(160, 0)) && sel) requestInsert(sel->id);
+    ImGui::End();
+}
+
+// ---------------------------------------------------------------- 每帧
+static void drawFrame(IDXGISwapChain* sc) {
+    if (sc) {
+        BOOL fs = FALSE;
+        if (SUCCEEDED(sc->GetFullscreenState(&fs, nullptr))) g_exclusiveFs = fs ? 1 : 0;
+    }
+    if (!g_ready || g_disabled) return;
+
+    // ESC：收起面板（游戏菜单不弹出）
+    if (g_requestClosePanel) {
+        g_requestClosePanel = 0;
+        if (g_panelWanted) {
+            g_panelWanted = false;
+            logf("ESC → 收起面板（游戏菜单不弹出）");
+        }
+    }
+
+    // F8：只有进了世界、且共享仓库没打开才允许切换
+    {
+        static bool f8Held = false;
+        const bool down = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
+        if (down && !f8Held && g_worldAlive) {
+            if (g_stashOpen) {
+                logf("F8 被忽略：共享仓库打开中（面板保持关闭）");
+            } else {
+                g_panelWanted = !g_panelWanted;
+                logf("F8 → 面板意图=%s", g_panelWanted ? "开" : "关");
+            }
+        }
+        f8Held = down;
+    }
+
+    g_visible = g_panelWanted && (g_worldAlive != 0) && (g_stashOpen == 0);
+    g_panelVisible = g_visible ? 1 : 0;
+    g_wantPause = (g_visible && g_worldAlive) ? 1 : 0;
+
+    loadIconsOnce();
+    pumpIcons();
+
+    // 指针是否在面板上 → 决定是否屏蔽游戏鼠标
+    if (g_hwnd && g_visible) {
+        POINT pt = {};
+        if (GetCursorPos(&pt)) {
+            ScreenToClient(g_hwnd, &pt);
+            const long want = pointInPanel(pt.x, pt.y) ? 1 : 0;
+            if (want != g_panelBlockInput) {
+                g_panelBlockInput = want;
+                logf("指针%s面板 → 游戏鼠标%s", want ? "在" : "离开", want ? "屏蔽" : "恢复");
+            }
+        }
+    } else {
+        g_panelBlockInput = 0;
+    }
+
+    ImGui_ImplDX11_NewFrame();
+    ImGui_ImplWin32_NewFrame();
+
+    DXGI_SWAP_CHAIN_DESC bd = {};
+    if (SUCCEEDED(sc->GetDesc(&bd)) && bd.BufferDesc.Width > 0 && bd.BufferDesc.Height > 0) {
+        ImGui::GetIO().DisplaySize = ImVec2((float)bd.BufferDesc.Width, (float)bd.BufferDesc.Height);
+    }
+
+    ImGui::NewFrame();
+    if (g_visible) drawPanel();
+    ImGui::Render();
+
+    // 后缓冲身份变化（交换链重建/切分辨率）→ 重建 RTV，否则会花屏
+    ID3D11Texture2D* bb = nullptr;
+    if (FAILED(sc->GetBuffer(0, IID_ID3D11Texture2D, (void**)&bb)) || !bb) return;
+    if (bb != g_bb) {
+        if (g_bb) g_bb->Release();
+        g_bb = bb;
+        bb->AddRef();
+        if (g_rtv) {
+            g_rtv->Release();
+            g_rtv = nullptr;
+        }
+        g_device->CreateRenderTargetView(bb, nullptr, &g_rtv);
+    }
+    bb->Release();
+    if (!g_rtv) return;
+
+    D3D11_VIEWPORT vp = {};
+    vp.Width = (float)bd.BufferDesc.Width;
+    vp.Height = (float)bd.BufferDesc.Height;
+    vp.MaxDepth = 1.0f;
+    g_context->OMSetRenderTargets(1, &g_rtv, nullptr);
+    g_context->RSSetViewports(1, &vp);
+    ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+
+    const HRESULT dr = g_device->GetDeviceRemovedReason();
+    if (dr != S_OK) {
+        logf("OVERLAY 设备丢失 0x%08lX → 永久停手", (unsigned long)dr);
+        g_disabled = true;
+        return;
+    }
+    if (++g_frame % 600 == 0) logf("OVERLAY 已绘制 %u 帧", g_frame);
+}
+
+// ---------------------------------------------------------------- 钩子
+static HRESULT WINAPI hkPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
+    if (!g_initTried) initGraphics(sc);
+    if (g_ready && !g_disabled) drawFrame(sc);
+    const HRESULT hr = o_present(sc, sync, flags);
+    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+        logf("Present 返回 0x%08lX → 永久停手", (unsigned long)hr);
+        g_disabled = true;
+    }
+    return hr;
+}
+
+static HRESULT WINAPI hkPresent1(IDXGISwapChain1* sc, UINT sync, const DXGI_PRESENT_PARAMETERS* params) {
+    if (!g_initTried) initGraphics(sc);
+    if (g_ready && !g_disabled) drawFrame(sc);
+    const HRESULT hr = o_present1(sc, sync, params);
+    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+        logf("Present1 返回 0x%08lX → 永久停手", (unsigned long)hr);
+        g_disabled = true;
+    }
+    return hr;
+}
+
+static HRESULT WINAPI hkResize(IDXGISwapChain* sc, UINT count, UINT w, UINT h, DXGI_FORMAT fmt,
+                               UINT flags) {
+    if (g_rtv) {
+        g_rtv->Release();
+        g_rtv = nullptr;
+    }
+    if (g_bb) {
+        g_bb->Release();
+        g_bb = nullptr;
+    }
+    if (g_ready) ImGui_ImplDX11_InvalidateDeviceObjects();
+    const HRESULT hr = o_resize(sc, count, w, h, fmt, flags);
+    if (g_ready) ImGui_ImplDX11_CreateDeviceObjects();
+    return hr;
+}
+
+// 改 vtable 槽位（返回原函数）
+static void* patchSlot(void** vtbl, UINT index, void* hook, const char* name) {
+    void* original = vtbl[index];
+    if (original == hook) return original;
+    DWORD oldProtect = 0;
+    if (!VirtualProtect(&vtbl[index], sizeof(void*), PAGE_READWRITE, &oldProtect)) {
+        logf("OVERLAY WARN VirtualProtect(%s) 失败 err=%lu", name, GetLastError());
+        return original;
+    }
+    vtbl[index] = hook;
+    DWORD ignored = 0;
+    VirtualProtect(&vtbl[index], sizeof(void*), oldProtect, &ignored);
+    logf("OVERLAY 已挂钩 vtable[%u] %s（原 %p）", index, name, original);
+    return original;
+}
+void feedMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (!g_ready) return;
+
+
+    // WM_CHAR 不交给后端：它会按 ANSI 窗口把 wParam 截成单字节（ASCII 正常、中文变 ?）
+    if (msg == WM_CHAR || msg == WM_IME_CHAR) {
+        // 刚由组合串提交过 → 这批字节是同一批文本，跳过以免重复
+
+        feedInputChar(hwnd, (unsigned int)wp);
+        return;
+    }
+    ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp);
+}
+
+void install() {
+    WNDCLASSA wc = {};
+    wc.lpfnWndProc = DefWindowProcA;
+    wc.hInstance = GetModuleHandleA(nullptr);
+    wc.lpszClassName = "GDIA_Dummy";
+    RegisterClassA(&wc);
+    HWND hwnd = CreateWindowExA(0, "GDIA_Dummy", "", WS_POPUP, 0, 0, 2, 2, nullptr, nullptr, wc.hInstance,
+                                nullptr);
+    if (!hwnd) {
+        logf("OVERLAY 假窗口创建失败");
+        return;
+    }
+
+    DXGI_SWAP_CHAIN_DESC sd = {};
+    sd.BufferCount = 1;
+    sd.BufferDesc.Width = 2;
+    sd.BufferDesc.Height = 2;
+    sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.OutputWindow = hwnd;
+    sd.SampleDesc.Count = 1;
+    sd.Windowed = TRUE;
+
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    IDXGISwapChain* sc = nullptr;
+    D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+    HRESULT hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+                                               D3D11_SDK_VERSION, &sd, &sc, &dev, &fl, &ctx);
+    if (FAILED(hr) || !sc) {
+        logf("OVERLAY 假 swapchain 创建失败 hr=0x%08lX", (unsigned long)hr);
+        DestroyWindow(hwnd);
+        return;
+    }
+
+    void** vtbl = *(void***)sc;
+    o_present = (PresentFn)patchSlot(vtbl, kIdxPresent, (void*)hkPresent, "Present");
+    o_resize = (ResizeFn)patchSlot(vtbl, kIdxResize, (void*)hkResize, "ResizeBuffers");
+    IDXGISwapChain1* sc1 = nullptr;
+    if (SUCCEEDED(sc->QueryInterface(IID_IDXGISwapChain1, (void**)&sc1)) && sc1) {
+        if (*(void***)sc1 == vtbl)
+            o_present1 = (Present1Fn)patchSlot(vtbl, kIdxPresent1, (void*)hkPresent1, "Present1");
+        sc1->Release();
+    }
+
+    sc->Release();
+    ctx->Release();
+    dev->Release();
+    DestroyWindow(hwnd);
+    logf("OVERLAY 钩子就绪");
+}
+
+}  // namespace overlay
+}  // namespace gdia

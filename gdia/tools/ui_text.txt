@@ -1,0 +1,6 @@
+== Text_EN.arc : 11 个文件, 候选 ['tags_ui.txt', 'tags_uimain.txt']
+   tags_ui.txt
+   tags_uimain.txt
+== Text_EN.arc : 10 个文件, 候选 ['tagsgdx3_uimain.txt', 'tagsgdx3_ui.txt']
+   tagsgdx3_uimain.txt
+   tagsgdx3_ui.txt

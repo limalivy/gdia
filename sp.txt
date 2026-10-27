@@ -1,0 +1,793 @@
+0001803f05d0  mov    rax,rsp                                       
+0001803f05d3  mov    QWORD PTR [rax+0x10],rdx                      
+0001803f05d7  mov    QWORD PTR [rax+0x8],rcx                       
+0001803f05db  push   rbp                                           
+0001803f05dc  push   rbx                                           
+0001803f05dd  push   rsi                                           
+0001803f05de  push   rdi                                           
+0001803f05df  push   r12                                           
+0001803f05e1  push   r13                                           
+0001803f05e3  push   r14                                           
+0001803f05e5  push   r15                                           
+0001803f05e7  lea    rbp,[rax-0x1d8]                               
+0001803f05ee  sub    rsp,0x298                                     
+0001803f05f5  mov    QWORD PTR [rbp-0x40],0xfffffffffffffffe       
+0001803f05fc                                                       
+0001803f05fd  movaps XMMWORD PTR [rax-0x58],xmm6                   
+0001803f0601  movaps XMMWORD PTR [rax-0x68],xmm7                   
+0001803f0605  mov    rbx,rdx                                       
+0001803f0608  mov    r13,rcx                                       
+0001803f060b  mov    BYTE PTR [rbp+0x1f0],0x1                      
+0001803f0612  mov    rax,QWORD PTR [rdx]                           
+0001803f0615  mov    rcx,rdx                                       
+0001803f0618  call   QWORD PTR [rax+0x98]                          
+0001803f061e  mov    rax,QWORD PTR [rbx]                           
+0001803f0621  mov    rcx,rbx                                       
+0001803f0624  call   QWORD PTR [rax+0x80]                          
+0001803f062a  mov    r8d,0x1e                                      
+0001803f0630  test   al,al                                         
+0001803f0632  je     0x1803f0d65                                   
+0001803f0638  mov    BYTE PTR [rbp+0x1f0],0x0                      
+0001803f063f  mov    QWORD PTR [rsp+0x40],0xf                      
+0001803f0646                                                       
+0001803f0648  xor    r12d,r12d                                     
+0001803f064b  mov    QWORD PTR [rsp+0x38],r12                      
+0001803f0650  mov    BYTE PTR [rsp+0x28],r12b                      
+0001803f0655  lea    rdx,[rip+0x2bfe84]        # 0x1806b04e0       STR:'itemPositionsSavedAsGridCoords'
+0001803f065c  lea    rcx,[rsp+0x28]                                
+0001803f0661  call   0x180016460                                   
+0001803f0666  nop                                                  
+0001803f0667  mov    rax,QWORD PTR [rbx]                           
+0001803f066a  lea    r8,[rbp+0x1f0]                                
+0001803f0671  lea    rdx,[rsp+0x28]                                
+0001803f0676  mov    rcx,rbx                                       
+0001803f0679  call   QWORD PTR [rax+0x40]                          
+0001803f067c  nop                                                  
+0001803f067d  mov    rdx,QWORD PTR [rsp+0x40]                      
+0001803f0682  cmp    rdx,0x10                                      
+0001803f0686  jb     0x1803f069a                                   
+0001803f0688  inc    rdx                                           
+0001803f068b  lea    r8d,[r12+0x1]                                 
+0001803f0690  mov    rcx,QWORD PTR [rsp+0x28]                      
+0001803f0695  call   0x180016620                                   
+0001803f069a  mov    DWORD PTR [rsp+0x4c],r12d                     
+0001803f069f  mov    QWORD PTR [rsp+0x40],0xf                      
+0001803f06a6                                                       
+0001803f06a8  mov    QWORD PTR [rsp+0x38],r12                      
+0001803f06ad  mov    BYTE PTR [rsp+0x28],0x0                       
+0001803f06b2  mov    r8d,0xd                                       
+0001803f06b8  lea    rdx,[rip+0x2bfe11]        # 0x1806b04d0       STR:'numberOfSacks'
+0001803f06bf  lea    rcx,[rsp+0x28]                                
+0001803f06c4  call   0x180016460                                   
+0001803f06c9  nop                                                  
+0001803f06ca  mov    rax,QWORD PTR [rbx]                           
+0001803f06cd  lea    r8,[rsp+0x4c]                                 
+0001803f06d2  lea    rdx,[rsp+0x28]                                
+0001803f06d7  mov    rcx,rbx                                       
+0001803f06da  call   QWORD PTR [rax+0x50]                          
+0001803f06dd  nop                                                  
+0001803f06de  mov    rdx,QWORD PTR [rsp+0x40]                      
+0001803f06e3  cmp    rdx,0x10                                      
+0001803f06e7  jb     0x1803f06fc                                   
+0001803f06e9  inc    rdx                                           
+0001803f06ec  mov    r8d,0x1                                       
+0001803f06f2  mov    rcx,QWORD PTR [rsp+0x28]                      
+0001803f06f7  call   0x180016620                                   
+0001803f06fc  mov    rax,QWORD PTR [r13+0x28]                      
+0001803f0700  sub    rax,QWORD PTR [r13+0x20]                      
+0001803f0704  sar    rax,0x3                                       
+0001803f0708  mov    ecx,DWORD PTR [rsp+0x4c]                      
+0001803f070c  sub    ecx,eax                                       
+0001803f070e  test   ecx,ecx                                       
+0001803f0710  jle    0x1803f0729                                   
+0001803f0712  mov    ebx,ecx                                       
+0001803f0714  mov    rcx,r13                                       
+0001803f0717  call   0x1803eed70                                   
+0001803f071c  sub    rbx,0x1                                       
+0001803f0720  jne    0x1803f0714                                   
+0001803f0722  mov    rbx,QWORD PTR [rbp+0x1e8]                     
+0001803f0729  mov    DWORD PTR [rbp-0x7c],r12d                     
+0001803f072d  mov    QWORD PTR [rsp+0x40],0xf                      
+0001803f0734                                                       
+0001803f0736  mov    QWORD PTR [rsp+0x38],r12                      
+0001803f073b  mov    BYTE PTR [rsp+0x28],0x0                       
+0001803f0740  mov    r8d,0x1a                                      
+0001803f0746  lea    rdx,[rip+0x2bfd4b]        # 0x1806b0498       STR:'currentlyFocusedSackNumber'
+0001803f074d  lea    rcx,[rsp+0x28]                                
+0001803f0752  call   0x180016460                                   
+0001803f0757  nop                                                  
+0001803f0758  mov    rax,QWORD PTR [rbx]                           
+0001803f075b  lea    r8,[rbp-0x7c]                                 
+0001803f075f  lea    rdx,[rsp+0x28]                                
+0001803f0764  mov    rcx,rbx                                       
+0001803f0767  call   QWORD PTR [rax+0x50]                          
+0001803f076a  nop                                                  
+0001803f076b  mov    rdx,QWORD PTR [rsp+0x40]                      
+0001803f0770  cmp    rdx,0x10                                      
+0001803f0774  jb     0x1803f0789                                   
+0001803f0776  inc    rdx                                           
+0001803f0779  mov    r8d,0x1                                       
+0001803f077f  mov    rcx,QWORD PTR [rsp+0x28]                      
+0001803f0784  call   0x180016620                                   
+0001803f0789  mov    eax,DWORD PTR [rbp-0x7c]                      
+0001803f078c  mov    DWORD PTR [r13+0x18],eax                      
+0001803f0790  mov    rcx,QWORD PTR [r13+0x28]                      
+0001803f0794  sub    rcx,QWORD PTR [r13+0x20]                      
+0001803f0798  sar    rcx,0x3                                       
+0001803f079c  cmp    rax,rcx                                       
+0001803f079f  jb     0x1803f07b3                                   
+0001803f07a1  mov    rax,QWORD PTR [r13+0x28]                      
+0001803f07a5  sub    rax,QWORD PTR [r13+0x20]                      
+0001803f07a9  sar    rax,0x3                                       
+0001803f07ad  dec    eax                                           
+0001803f07af  mov    DWORD PTR [r13+0x18],eax                      
+0001803f07b3  mov    DWORD PTR [rsp+0x50],r12d                     
+0001803f07b8  mov    QWORD PTR [rsp+0x40],0xf                      
+0001803f07bf                                                       
+0001803f07c1  mov    QWORD PTR [rsp+0x38],r12                      
+0001803f07c6  mov    BYTE PTR [rsp+0x28],0x0                       
+0001803f07cb  mov    r8d,0x1b                                      
+0001803f07d1  lea    rdx,[rip+0x2bfca0]        # 0x1806b0478       STR:'currentlySelectedSackNumber'
+0001803f07d8  lea    rcx,[rsp+0x28]                                
+0001803f07dd  call   0x180016460                                   
+0001803f07e2  nop                                                  
+0001803f07e3  mov    rax,QWORD PTR [rbx]                           
+0001803f07e6  lea    r8,[rsp+0x50]                                 
+0001803f07eb  lea    rdx,[rsp+0x28]                                
+0001803f07f0  mov    rcx,rbx                                       
+0001803f07f3  call   QWORD PTR [rax+0x50]                          
+0001803f07f6  nop                                                  
+0001803f07f7  mov    rdx,QWORD PTR [rsp+0x40]                      
+0001803f07fc  cmp    rdx,0x10                                      
+0001803f0800  jb     0x1803f0815                                   
+0001803f0802  inc    rdx                                           
+0001803f0805  mov    r8d,0x1                                       
+0001803f080b  mov    rcx,QWORD PTR [rsp+0x28]                      
+0001803f0810  call   0x180016620                                   
+0001803f0815  mov    eax,DWORD PTR [rsp+0x50]                      
+0001803f0819  mov    DWORD PTR [r13+0x1c],eax                      
+0001803f081d  mov    rcx,QWORD PTR [r13+0x28]                      
+0001803f0821  sub    rcx,QWORD PTR [r13+0x20]                      
+0001803f0825  sar    rcx,0x3                                       
+0001803f0829  cmp    rax,rcx                                       
+0001803f082c  jb     0x1803f0840                                   
+0001803f082e  mov    rax,QWORD PTR [r13+0x28]                      
+0001803f0832  sub    rax,QWORD PTR [r13+0x20]                      
+0001803f0836  sar    rax,0x3                                       
+0001803f083a  dec    eax                                           
+0001803f083c  mov    DWORD PTR [r13+0x1c],eax                      
+0001803f0840  xorps  xmm0,xmm0                                     
+0001803f0843  movdqu XMMWORD PTR [rsp+0x28],xmm0                   
+0001803f0849  mov    r15,r12                                       
+0001803f084c  mov    QWORD PTR [rsp+0x38],r12                      
+0001803f0851  mov    esi,r12d                                      
+0001803f0854  mov    DWORD PTR [rsp+0x48],r12d                     
+0001803f0859  mov    r14,QWORD PTR [rsp+0x28]                      
+0001803f085e  cmp    DWORD PTR [rsp+0x4c],r12d                     
+0001803f0863  jbe    0x1803f0d3f                                   
+0001803f0869  mov    rdi,QWORD PTR [rsp+0x30]                      
+0001803f086e  xchg   ax,ax                                         
+0001803f0870  mov    rax,QWORD PTR [rbx]                           
+0001803f0873  mov    rcx,rbx                                       
+0001803f0876  call   QWORD PTR [rax+0x98]                          
+0001803f087c  mov    QWORD PTR [rsp+0x78],0xf                      
+0001803f0883                                                       
+0001803f0885  mov    QWORD PTR [rsp+0x70],r12                      
+0001803f088a  mov    BYTE PTR [rsp+0x60],0x0                       
+0001803f088f  mov    r8d,0x8                                       
+0001803f0895  lea    rdx,[rip+0x2bfc24]        # 0x1806b04c0       STR:'tempBool'
+0001803f089c  lea    rcx,[rsp+0x60]                                
+0001803f08a1  call   0x180016460                                   
+0001803f08a6  nop                                                  
+0001803f08a7  mov    rax,QWORD PTR [rbx]                           
+0001803f08aa  lea    r8,[rbp+0x1f8]                                
+0001803f08b1  lea    rdx,[rsp+0x60]                                
+0001803f08b6  mov    rcx,rbx                                       
+0001803f08b9  call   QWORD PTR [rax+0x40]                          
+0001803f08bc  nop                                                  
+0001803f08bd  mov    rdx,QWORD PTR [rsp+0x78]                      
+0001803f08c2  cmp    rdx,0x10                                      
+0001803f08c6  jb     0x1803f08db                                   
+0001803f08c8  inc    rdx                                           
+0001803f08cb  mov    r8d,0x1                                       
+0001803f08d1  mov    rcx,QWORD PTR [rsp+0x60]                      
+0001803f08d6  call   0x180016620                                   
+0001803f08db  mov    ecx,esi                                       
+0001803f08dd  mov    rax,QWORD PTR [r13+0x20]                      
+0001803f08e1  mov    rcx,QWORD PTR [rax+rcx*8]                     
+0001803f08e5  movzx  eax,BYTE PTR [rbp+0x1f8]                      
+0001803f08ec  mov    BYTE PTR [rcx+0x8],al                         
+0001803f08ef  mov    DWORD PTR [rbp-0x80],r12d                     
+0001803f08f3  mov    QWORD PTR [rsp+0x78],0xf                      
+0001803f08fa                                                       
+0001803f08fc  mov    QWORD PTR [rsp+0x70],r12                      
+0001803f0901  mov    BYTE PTR [rsp+0x60],0x0                       
+0001803f0906  mov    r8d,0x4                                       
+0001803f090c  lea    rdx,[rip+0x2bfba1]        # 0x1806b04b4       STR:'size'
+0001803f0913  lea    rcx,[rsp+0x60]                                
+0001803f0918  call   0x180016460                                   
+0001803f091d  nop                                                  
+0001803f091e  mov    rax,QWORD PTR [rbx]                           
+0001803f0921  lea    r8,[rbp-0x80]                                 
+0001803f0925  lea    rdx,[rsp+0x60]                                
+0001803f092a  mov    rcx,rbx                                       
+0001803f092d  call   QWORD PTR [rax+0x50]                          
+0001803f0930  nop                                                  
+0001803f0931  mov    rdx,QWORD PTR [rsp+0x78]                      
+0001803f0936  cmp    rdx,0x10                                      
+0001803f093a  jb     0x1803f094f                                   
+0001803f093c  inc    rdx                                           
+0001803f093f  mov    r8d,0x1                                       
+0001803f0945  mov    rcx,QWORD PTR [rsp+0x60]                      
+0001803f094a  call   0x180016620                                   
+0001803f094f  mov    DWORD PTR [rsp+0x54],r12d                     
+0001803f0954  mov    QWORD PTR [rbp-0x58],0xf                      
+0001803f095b                                                       
+0001803f095c  mov    QWORD PTR [rbp-0x60],r12                      
+0001803f0960  mov    BYTE PTR [rbp-0x70],0x0                       
+0001803f0964  mov    DWORD PTR [rsp+0x58],r12d                     
+0001803f0969  cmp    DWORD PTR [rbp-0x80],0x0                      
+0001803f096d  jbe    0x1803f0c4c                                   
+0001803f0973  lea    rcx,[rbp-0x30]                                
+0001803f0977  call   0x1800410e0                                   
+0001803f097c  nop                                                  
+0001803f097d  mov    rdx,rbx                                       
+0001803f0980  lea    rcx,[rbp-0x30]                                
+0001803f0984  call   0x1803ee8f0                                   
+0001803f0989  mov    DWORD PTR [rbp-0x30],r12d                     
+0001803f098d  lea    rcx,[rbp-0x30]                                
+0001803f0991  call   0x180324120                                   
+0001803f0996  mov    rsi,rax                                       
+0001803f0999  test   rax,rax                                       
+0001803f099c  je     0x1803f0c30                                   
+0001803f09a2  mov    rbx,QWORD PTR [r13+0x8]                       
+0001803f09a6  mov    rcx,rax                                       
+0001803f09a9  call   QWORD PTR [rip+0x218779]        # 0x180609128 IAT:Engine.dll!?GetObjectId@Object@GAME@@QEBAIXZ
+0001803f09af  mov    edx,eax                                       
+0001803f09b1  mov    r8b,0x1                                       
+0001803f09b4  lea    rcx,[rbx+0xd80]                               
+0001803f09bb  call   0x18031ea80                                   
+0001803f09c0  mov    ecx,DWORD PTR [rbp+0x160]                     
+0001803f09c6  cmp    ecx,0xffffffff                                
+0001803f09c9  je     0x1803f0b04                                   
+0001803f09cf  mov    eax,DWORD PTR [rbp+0x164]                     
+0001803f09d5  cmp    eax,0xffffffff                                
+0001803f09d8  je     0x1803f0b04                                   
+0001803f09de  movd   xmm1,eax                                      
+0001803f09e2  movd   xmm0,ecx                                      
+0001803f09e6  mov    ebx,DWORD PTR [rsp+0x48]                      
+0001803f09ea  mov    r9b,0x1                                       
+0001803f09ed  mov    r8,rsi                                        
+0001803f09f0  cvtdq2ps xmm1,xmm1                                   
+0001803f09f3  cvtdq2ps xmm0,xmm0                                   
+0001803f09f6  cmp    BYTE PTR [rbp+0x1f0],0x0                      
+0001803f09fd  je     0x1803f0a21                                   
+0001803f09ff  mov    rax,QWORD PTR [r13+0x20]                      
+0001803f0a03  mov    rcx,QWORD PTR [rax+rbx*8]                     
+0001803f0a07  mulss  xmm0,DWORD PTR [rcx+0xc]                      
+0001803f0a0c  movss  DWORD PTR [rbp-0x48],xmm0                     
+0001803f0a11  mulss  xmm1,DWORD PTR [rcx+0x10]                     
+0001803f0a16  movss  DWORD PTR [rbp-0x44],xmm1                     
+0001803f0a1b  lea    rdx,[rbp-0x48]                                
+0001803f0a1f  jmp    0x1803f0a37                                   
+0001803f0a21  movss  DWORD PTR [rbp-0x50],xmm0                     
+0001803f0a26  movss  DWORD PTR [rbp-0x4c],xmm1                     
+0001803f0a2b  mov    rcx,QWORD PTR [r13+0x20]                      
+0001803f0a2f  lea    rdx,[rbp-0x50]                                
+0001803f0a33  mov    rcx,QWORD PTR [rcx+rbx*8]                     
+0001803f0a37  call   0x18031fed0                                   
+0001803f0a3c  mov    rcx,rsi                                       
+0001803f0a3f  call   QWORD PTR [rip+0x2186e3]        # 0x180609128 IAT:Engine.dll!?GetObjectId@Object@GAME@@QEBAIXZ
+0001803f0a45  mov    DWORD PTR [rsp+0x54],eax                      
+0001803f0a49  mov    rcx,rsi                                       
+0001803f0a4c  call   QWORD PTR [rip+0x218ace]        # 0x180609520 IAT:Engine.dll!?GetObjectName@Object@GAME@@QEBAPEBDXZ
+0001803f0a52  cmp    BYTE PTR [rax],0x0                            
+0001803f0a55  jne    0x1803f0a5c                                   
+0001803f0a57  mov    r8,r12                                        
+0001803f0a5a  jmp    0x1803f0a6a                                   
+0001803f0a5c  or     r8,0xffffffffffffffff                         
+0001803f0a60  inc    r8                                            
+0001803f0a63  cmp    BYTE PTR [rax+r8*1],0x0                       
+0001803f0a68  jne    0x1803f0a60                                   
+0001803f0a6a  mov    rdx,rax                                       
+0001803f0a6d  lea    rcx,[rbp-0x70]                                
+0001803f0a71  call   0x180016460                                   
+0001803f0a76  mov    rcx,rsi                                       
+0001803f0a79  call   0x1803f53a0                                   
+0001803f0a7e  test   rax,rax                                       
+0001803f0a81  je     0x1803f0c29                                   
+0001803f0a87  mov    rcx,rsi                                       
+0001803f0a8a  call   QWORD PTR [rip+0x218a90]        # 0x180609520 IAT:Engine.dll!?GetObjectName@Object@GAME@@QEBAPEBDXZ
+0001803f0a90  mov    QWORD PTR [rsp+0x78],0xf                      
+0001803f0a97                                                       
+0001803f0a99  mov    QWORD PTR [rsp+0x70],r12                      
+0001803f0a9e  mov    BYTE PTR [rsp+0x60],0x0                       
+0001803f0aa3  cmp    BYTE PTR [rax],0x0                            
+0001803f0aa6  jne    0x1803f0aad                                   
+0001803f0aa8  mov    r8,r12                                        
+0001803f0aab  jmp    0x1803f0abb                                   
+0001803f0aad  or     r8,0xffffffffffffffff                         
+0001803f0ab1  inc    r8                                            
+0001803f0ab4  cmp    BYTE PTR [rax+r8*1],0x0                       
+0001803f0ab9  jne    0x1803f0ab1                                   
+0001803f0abb  mov    rdx,rax                                       
+0001803f0abe  lea    rcx,[rsp+0x60]                                
+0001803f0ac3  call   0x180016460                                   
+0001803f0ac8  nop                                                  
+0001803f0ac9  mov    r9d,ebx                                       
+0001803f0acc  mov    r8,rsi                                        
+0001803f0acf  lea    rdx,[rsp+0x60]                                
+0001803f0ad4  mov    rcx,r13                                       
+0001803f0ad7  call   0x1803f2940                                   
+0001803f0adc  nop                                                  
+0001803f0add  mov    rdx,QWORD PTR [rsp+0x78]                      
+0001803f0ae2  cmp    rdx,0x10                                      
+0001803f0ae6  jb     0x1803f0c29                                   
+0001803f0aec  inc    rdx                                           
+0001803f0aef  mov    r8d,0x1                                       
+0001803f0af5  mov    rcx,QWORD PTR [rsp+0x60]                      
+0001803f0afa  call   0x180016620                                   
+0001803f0aff  jmp    0x1803f0c29                                   
+0001803f0b04  call   QWORD PTR [rip+0x21858e]        # 0x180609098 IAT:Engine.dll!?Get@?$Singleton@VObjectManager@GAME@@@GAME@@SAPEAVObjectManager@2@XZ
+0001803f0b0a  mov    edx,DWORD PTR [rsp+0x54]                      
+0001803f0b0e  mov    rcx,rax                                       
+0001803f0b11  call   0x180019d40                                   
+0001803f0b16  mov    rbx,rax                                       
+0001803f0b19  test   rax,rax                                       
+0001803f0b1c  je     0x1803f0b97                                   
+0001803f0b1e  mov    rdx,QWORD PTR [rax]                           
+0001803f0b21  mov    rcx,rax                                       
+0001803f0b24  call   QWORD PTR [rdx]                               
+0001803f0b26  lea    rdx,[rip+0x66bd73]        # 0x180a5c8a0       EXP:?classInfo@Item@GAME@@1VRTTI_ClassInfo@2@B
+0001803f0b2d  cmp    rax,rdx                                       
+0001803f0b30  je     0x1803f0b49                                   
+0001803f0b32  mov    rcx,QWORD PTR [rax+0x10]                      
+0001803f0b36  test   rcx,rcx                                       
+0001803f0b39  je     0x1803f0b97                                   
+0001803f0b3b  cmp    rcx,rdx                                       
+0001803f0b3e  je     0x1803f0b49                                   
+0001803f0b40  call   0x180591480                                   
+0001803f0b45  test   al,al                                         
+0001803f0b47  je     0x1803f0b97                                   
+0001803f0b49  mov    rax,QWORD PTR [rbx]                           
+0001803f0b4c  mov    rcx,rbx                                       
+0001803f0b4f  call   QWORD PTR [rax+0x608]                         
+0001803f0b55  test   al,al                                         
+0001803f0b57  jne    0x1803f0b97                                   
+0001803f0b59  mov    rax,QWORD PTR [rbx]                           
+0001803f0b5c  lea    r8,[rbp-0x74]                                 
+0001803f0b60  mov    edx,0x1                                       
+0001803f0b65  mov    rcx,rbx                                       
+0001803f0b68  call   QWORD PTR [rax+0x5f8]                         
+0001803f0b6e  mov    edx,DWORD PTR [rbp-0x74]                      
+0001803f0b71  mov    rcx,rsi                                       
+0001803f0b74  test   edx,edx                                       
+0001803f0b76  jne    0x1803f0b8e                                   
+0001803f0b78  call   QWORD PTR [rip+0x2185aa]        # 0x180609128 IAT:Engine.dll!?GetObjectId@Object@GAME@@QEBAIXZ
+0001803f0b7e  mov    edx,eax                                       
+0001803f0b80  mov    rcx,QWORD PTR [r13+0x10]                      
+0001803f0b84  call   0x18012bb30                                   
+0001803f0b89  jmp    0x1803f0c29                                   
+0001803f0b8e  mov    rax,QWORD PTR [rsi]                           
+0001803f0b91  call   QWORD PTR [rax+0x610]                         
+0001803f0b97  mov    rcx,rsi                                       
+0001803f0b9a  call   QWORD PTR [rip+0x218588]        # 0x180609128 IAT:Engine.dll!?GetObjectId@Object@GAME@@QEBAIXZ
+0001803f0ba0  mov    ebx,eax                                       
+0001803f0ba2  lea    rax,[rsp+0x20]                                
+0001803f0ba7  cmp    rax,rdi                                       
+0001803f0baa  mov    DWORD PTR [rsp+0x20],ebx                      
+0001803f0bae  jae    0x1803f0bf6                                   
+0001803f0bb0  lea    rax,[rsp+0x20]                                
+0001803f0bb5  cmp    r14,rax                                       
+0001803f0bb8  ja     0x1803f0bf6                                   
+0001803f0bba  lea    rbx,[rsp+0x20]                                
+0001803f0bbf  sub    rbx,r14                                       
+0001803f0bc2  sar    rbx,0x2                                       
+0001803f0bc6  cmp    rdi,r15                                       
+0001803f0bc9  jne    0x1803f0be9                                   
+0001803f0bcb  mov    edx,0x1                                       
+0001803f0bd0  lea    rcx,[rsp+0x28]                                
+0001803f0bd5  call   0x1800292c0                                   
+0001803f0bda  mov    r15,QWORD PTR [rsp+0x38]                      
+0001803f0bdf  mov    rdi,QWORD PTR [rsp+0x30]                      
+0001803f0be4  mov    r14,QWORD PTR [rsp+0x28]                      
+0001803f0be9  test   rdi,rdi                                       
+0001803f0bec  je     0x1803f0c20                                   
+0001803f0bee  mov    eax,DWORD PTR [r14+rbx*4]                     
+0001803f0bf2  mov    DWORD PTR [rdi],eax                           
+0001803f0bf4  jmp    0x1803f0c20                                   
+0001803f0bf6  cmp    rdi,r15                                       
+0001803f0bf9  jne    0x1803f0c19                                   
+0001803f0bfb  mov    edx,0x1                                       
+0001803f0c00  lea    rcx,[rsp+0x28]                                
+0001803f0c05  call   0x1800292c0                                   
+0001803f0c0a  mov    r15,QWORD PTR [rsp+0x38]                      
+0001803f0c0f  mov    r14,QWORD PTR [rsp+0x28]                      
+0001803f0c14  mov    rdi,QWORD PTR [rsp+0x30]                      
+0001803f0c19  test   rdi,rdi                                       
+0001803f0c1c  je     0x1803f0c20                                   
+0001803f0c1e  mov    DWORD PTR [rdi],ebx                           
+0001803f0c20  add    rdi,0x4                                       
+0001803f0c24  mov    QWORD PTR [rsp+0x30],rdi                      
+0001803f0c29  mov    rbx,QWORD PTR [rbp+0x1e8]                     
+0001803f0c30  lea    rcx,[rbp-0x30]                                
+0001803f0c34  call   0x180038f40                                   
+0001803f0c39  mov    eax,DWORD PTR [rsp+0x58]                      
+0001803f0c3d  inc    eax                                           
+0001803f0c3f  mov    DWORD PTR [rsp+0x58],eax                      
+0001803f0c43  cmp    eax,DWORD PTR [rbp-0x80]                      
+0001803f0c46  jb     0x1803f0973                                   
+0001803f0c4c  mov    rax,QWORD PTR [rbx]                           
+0001803f0c4f  mov    rcx,rbx                                       
+0001803f0c52  call   QWORD PTR [rax+0xa0]                          
+0001803f0c58  mov    r13,rdi                                       
+0001803f0c5b  sub    r13,r14                                       
+0001803f0c5e  sar    r13,0x2                                       
+0001803f0c62  test   r13,r13                                       
+0001803f0c65  je     0x1803f0d02                                   
+0001803f0c6b  mov    rsi,r14                                       
+0001803f0c6e  mov    r14,QWORD PTR [rbp+0x1e0]                     
+0001803f0c75  lea    rdi,[rip+0x66bc24]        # 0x180a5c8a0       EXP:?classInfo@Item@GAME@@1VRTTI_ClassInfo@2@B
+0001803f0c7c  nop    DWORD PTR [rax+0x0]                           
+0001803f0c80  mov    ebx,DWORD PTR [rsi]                           
+0001803f0c82  call   QWORD PTR [rip+0x218410]        # 0x180609098 IAT:Engine.dll!?Get@?$Singleton@VObjectManager@GAME@@@GAME@@SAPEAVObjectManager@2@XZ
+0001803f0c88  mov    edx,ebx                                       
+0001803f0c8a  mov    rcx,rax                                       
+0001803f0c8d  call   0x180019d40                                   
+0001803f0c92  test   rax,rax                                       
+0001803f0c95  je     0x1803f0ce2                                   
+0001803f0c97  mov    rdx,QWORD PTR [rax]                           
+0001803f0c9a  mov    rcx,rax                                       
+0001803f0c9d  call   QWORD PTR [rdx]                               
+0001803f0c9f  cmp    rax,rdi                                       
+0001803f0ca2  je     0x1803f0cbe                                   
+0001803f0ca4  mov    rcx,QWORD PTR [rax+0x10]                      
+0001803f0ca8  test   rcx,rcx                                       
+0001803f0cab  je     0x1803f0ce2                                   
+0001803f0cad  cmp    rcx,rdi                                       
+0001803f0cb0  je     0x1803f0cbe                                   
+0001803f0cb2  mov    rdx,rdi                                       
+0001803f0cb5  call   0x180591480                                   
+0001803f0cba  test   al,al                                         
+0001803f0cbc  je     0x1803f0ce2                                   
+0001803f0cbe  xor    r9d,r9d                                       
+0001803f0cc1  mov    r8b,0x1                                       
+0001803f0cc4  mov    edx,DWORD PTR [rsi]                           
+0001803f0cc6  mov    rcx,r14                                       
+0001803f0cc9  call   0x1803ef340                                   
+0001803f0cce  test   al,al                                         
+0001803f0cd0  jne    0x1803f0ce2                                   
+0001803f0cd2  mov    rcx,QWORD PTR [r14+0x10]                      
+0001803f0cd6  test   rcx,rcx                                       
+0001803f0cd9  je     0x1803f0ce2                                   
+0001803f0cdb  mov    edx,DWORD PTR [rsi]                           
+0001803f0cdd  call   0x18012b990                                   
+0001803f0ce2  inc    r12d                                          
+0001803f0ce5  add    rsi,0x4                                       
+0001803f0ce9  movsxd rax,r12d                                      
+0001803f0cec  cmp    rax,r13                                       
+0001803f0cef  jb     0x1803f0c80                                   
+0001803f0cf1  mov    rdi,QWORD PTR [rsp+0x30]                      
+0001803f0cf6  mov    r14,QWORD PTR [rsp+0x28]                      
+0001803f0cfb  mov    rbx,QWORD PTR [rbp+0x1e8]                     
+0001803f0d02  mov    rdx,QWORD PTR [rbp-0x58]                      
+0001803f0d06  cmp    rdx,0x10                                      
+0001803f0d0a  jb     0x1803f0d1e                                   
+0001803f0d0c  inc    rdx                                           
+0001803f0d0f  mov    r8d,0x1                                       
+0001803f0d15  mov    rcx,QWORD PTR [rbp-0x70]                      
+0001803f0d19  call   0x180016620                                   
+0001803f0d1e  mov    esi,DWORD PTR [rsp+0x48]                      
+0001803f0d22  inc    esi                                           
+0001803f0d24  mov    DWORD PTR [rsp+0x48],esi                      
+0001803f0d28  cmp    esi,DWORD PTR [rsp+0x4c]                      
+0001803f0d2c  mov    r13,QWORD PTR [rbp+0x1e0]                     
+0001803f0d33  mov    r12d,0x0                                      
+0001803f0d39  jb     0x1803f0870                                   
+0001803f0d3f  test   r14,r14                                       
+0001803f0d42  je     0x1803f11b7                                   
+0001803f0d48  sub    r15,r14                                       
+0001803f0d4b  sar    r15,0x2                                       
+0001803f0d4f  mov    r8d,0x4                                       
+0001803f0d55  mov    rdx,r15                                       
+0001803f0d58  mov    rcx,r14                                       
+0001803f0d5b  call   0x180016620                                   
+0001803f0d60  jmp    0x1803f11b7                                   
+0001803f0d65  mov    BYTE PTR [rbp+0x1f0],0x1                      
+0001803f0d6c  mov    QWORD PTR [rbp-0x58],0xf                      
+0001803f0d73                                                       
+0001803f0d74  xor    r15d,r15d                                     
+0001803f0d77  mov    QWORD PTR [rbp-0x60],r15                      
+0001803f0d7b  mov    BYTE PTR [rbp-0x70],r15b                      
+0001803f0d7f  lea    rdx,[rip+0x2bf7a2]        # 0x1806b0528       STR:'itemPositionsSavedAsGridCoords'
+0001803f0d86  lea    rcx,[rbp-0x70]                                
+0001803f0d8a  call   0x180016460                                   
+0001803f0d8f  nop                                                  
+0001803f0d90  mov    rax,QWORD PTR [rbx]                           
+0001803f0d93  lea    r8,[rbp+0x1f0]                                
+0001803f0d9a  lea    rdx,[rbp-0x70]                                
+0001803f0d9e  mov    rcx,rbx                                       
+0001803f0da1  call   QWORD PTR [rax+0x40]                          
+0001803f0da4  nop                                                  
+0001803f0da5  lea    rcx,[rbp-0x70]                                
+0001803f0da9  call   0x1800165d0                                   
+0001803f0dae  mov    rax,QWORD PTR [r13+0x28]                      
+0001803f0db2  sub    rax,QWORD PTR [r13+0x20]                      
+0001803f0db6  sar    rax,0x3                                       
+0001803f0dba  mov    DWORD PTR [rbp-0x74],eax                      
+0001803f0dbd  mov    QWORD PTR [rbp-0x58],0xf                      
+0001803f0dc4                                                       
+0001803f0dc5  mov    QWORD PTR [rbp-0x60],r15                      
+0001803f0dc9  mov    BYTE PTR [rbp-0x70],r15b                      
+0001803f0dcd  lea    r8d,[r15+0xd]                                 
+0001803f0dd1  lea    rdx,[rip+0x2bf740]        # 0x1806b0518       STR:'numberOfSacks'
+0001803f0dd8  lea    rcx,[rbp-0x70]                                
+0001803f0ddc  call   0x180016460                                   
+0001803f0de1  nop                                                  
+0001803f0de2  mov    rax,QWORD PTR [rbx]                           
+0001803f0de5  lea    r8,[rbp-0x74]                                 
+0001803f0de9  lea    rdx,[rbp-0x70]                                
+0001803f0ded  mov    rcx,rbx                                       
+0001803f0df0  call   QWORD PTR [rax+0x50]                          
+0001803f0df3  nop                                                  
+0001803f0df4  lea    rcx,[rbp-0x70]                                
+0001803f0df8  call   0x1800165d0                                   
+0001803f0dfd  mov    eax,DWORD PTR [r13+0x18]                      
+0001803f0e01  mov    DWORD PTR [rsp+0x58],eax                      
+0001803f0e05  mov    QWORD PTR [rbp-0x58],0xf                      
+0001803f0e0c                                                       
+0001803f0e0d  mov    QWORD PTR [rbp-0x60],r15                      
+0001803f0e11  mov    BYTE PTR [rbp-0x70],r15b                      
+0001803f0e15  lea    r8d,[r15+0x1a]                                
+0001803f0e19  lea    rdx,[rip+0x2bf798]        # 0x1806b05b8       STR:'currentlyFocusedSackNumber'
+0001803f0e20  lea    rcx,[rbp-0x70]                                
+0001803f0e24  call   0x180016460                                   
+0001803f0e29  nop                                                  
+0001803f0e2a  mov    rax,QWORD PTR [rbx]                           
+0001803f0e2d  lea    r8,[rsp+0x58]                                 
+0001803f0e32  lea    rdx,[rbp-0x70]                                
+0001803f0e36  mov    rcx,rbx                                       
+0001803f0e39  call   QWORD PTR [rax+0x50]                          
+0001803f0e3c  nop                                                  
+0001803f0e3d  lea    rcx,[rbp-0x70]                                
+0001803f0e41  call   0x1800165d0                                   
+0001803f0e46  mov    eax,DWORD PTR [r13+0x1c]                      
+0001803f0e4a  mov    DWORD PTR [rsp+0x54],eax                      
+0001803f0e4e  mov    QWORD PTR [rbp-0x58],0xf                      
+0001803f0e55                                                       
+0001803f0e56  mov    QWORD PTR [rbp-0x60],r15                      
+0001803f0e5a  mov    BYTE PTR [rbp-0x70],r15b                      
+0001803f0e5e  lea    r8d,[r15+0x1b]                                
+0001803f0e62  lea    rdx,[rip+0x2bf72f]        # 0x1806b0598       STR:'currentlySelectedSackNumber'
+0001803f0e69  lea    rcx,[rbp-0x70]                                
+0001803f0e6d  call   0x180016460                                   
+0001803f0e72  nop                                                  
+0001803f0e73  mov    rax,QWORD PTR [rbx]                           
+0001803f0e76  lea    r8,[rsp+0x54]                                 
+0001803f0e7b  lea    rdx,[rbp-0x70]                                
+0001803f0e7f  mov    rcx,rbx                                       
+0001803f0e82  call   QWORD PTR [rax+0x50]                          
+0001803f0e85  nop                                                  
+0001803f0e86  lea    rcx,[rbp-0x70]                                
+0001803f0e8a  call   0x1800165d0                                   
+0001803f0e8f  mov    rdi,QWORD PTR [r13+0x20]                      
+0001803f0e93  cmp    rdi,QWORD PTR [r13+0x28]                      
+0001803f0e97  je     0x1803f11b7                                   
+0001803f0e9d  xorps  xmm6,xmm6                                     
+0001803f0ea0  movss  xmm7,DWORD PTR [rip+0x3b717c]        # 0x1807a8024 
+0001803f0ea7                                                       
+0001803f0ea8  nop    DWORD PTR [rax+rax*1+0x0]                     
+0001803f0eaf                                                       
+0001803f0eb0  mov    rax,QWORD PTR [rbx]                           
+0001803f0eb3  mov    rcx,rbx                                       
+0001803f0eb6  call   QWORD PTR [rax+0x98]                          
+0001803f0ebc  mov    rsi,QWORD PTR [rdi]                           
+0001803f0ebf  xorps  xmm0,xmm0                                     
+0001803f0ec2  movdqu XMMWORD PTR [rsp+0x28],xmm0                   
+0001803f0ec8  mov    QWORD PTR [rsp+0x38],r15                      
+0001803f0ecd  mov    rax,QWORD PTR [rsi+0x20]                      
+0001803f0ed1  mov    rbx,QWORD PTR [rax]                           
+0001803f0ed4  cmp    rbx,rax                                       
+0001803f0ed7  je     0x1803f1058                                   
+0001803f0edd  nop    DWORD PTR [rax]                               
+0001803f0ee0  call   QWORD PTR [rip+0x2181b2]        # 0x180609098 IAT:Engine.dll!?Get@?$Singleton@VObjectManager@GAME@@@GAME@@SAPEAVObjectManager@2@XZ
+0001803f0ee6  mov    rcx,rax                                       
+0001803f0ee9  mov    edx,DWORD PTR [rbx+0x1c]                      
+0001803f0eec  call   0x1800780a0                                   
+0001803f0ef1  mov    r9,rax                                        
+0001803f0ef4  test   rax,rax                                       
+0001803f0ef7  je     0x1803f1002                                   
+0001803f0efd  lea    rcx,[rbp-0x30]                                
+0001803f0f01  call   0x1800410e0                                   
+0001803f0f06  nop                                                  
+0001803f0f07  mov    r8,QWORD PTR [r9]                             
+0001803f0f0a  lea    rdx,[rbp-0x30]                                
+0001803f0f0e  mov    rcx,r9                                        
+0001803f0f11  call   QWORD PTR [r8+0x590]                          
+0001803f0f18  mov    DWORD PTR [rbp-0x30],r15d                     
+0001803f0f1c  movss  xmm2,DWORD PTR [rbx+0x24]                     
+0001803f0f21  movss  xmm1,DWORD PTR [rbx+0x20]                     
+0001803f0f26  cmp    BYTE PTR [rbp+0x1f0],0x0                      
+0001803f0f2d  je     0x1803f0f7a                                   
+0001803f0f2f  mov    rax,QWORD PTR [rdi]                           
+0001803f0f32  mov    DWORD PTR [rbp-0x7c],0xbf800000               
+0001803f0f39  mov    DWORD PTR [rbp-0x78],0xbf800000               
+0001803f0f40  movss  xmm3,DWORD PTR [rax+0xc]                      
+0001803f0f45  ucomiss xmm3,xmm6                                    
+0001803f0f48  je     0x1803f0f66                                   
+0001803f0f4a  movss  xmm0,DWORD PTR [rax+0x10]                     
+0001803f0f4f  ucomiss xmm0,xmm6                                    
+0001803f0f52  je     0x1803f0f66                                   
+0001803f0f54  divss  xmm1,xmm3                                     
+0001803f0f58  movss  DWORD PTR [rbp-0x7c],xmm1                     
+0001803f0f5d  divss  xmm2,xmm0                                     
+0001803f0f61  movss  DWORD PTR [rbp-0x78],xmm2                     
+0001803f0f66  movsd  xmm0,QWORD PTR [rbp-0x7c]                     
+0001803f0f6b  movsd  QWORD PTR [rbp-0x50],xmm0                     
+0001803f0f70  movss  xmm2,DWORD PTR [rbp-0x4c]                     
+0001803f0f75  movss  xmm1,DWORD PTR [rbp-0x50]                     
+0001803f0f7a  addss  xmm1,xmm7                                     
+0001803f0f7e  cvttss2si ecx,xmm1                                   
+0001803f0f82  cmp    ecx,0x80000000                                
+0001803f0f88  je     0x1803f0fa8                                   
+0001803f0f8a  movd   xmm0,ecx                                      
+0001803f0f8e  cvtdq2ps xmm0,xmm0                                   
+0001803f0f91  ucomiss xmm0,xmm1                                    
+0001803f0f94  je     0x1803f0fa8                                   
+0001803f0f96  unpcklps xmm1,xmm1                                   
+0001803f0f99  movmskps eax,xmm1                                    
+0001803f0f9c  and    eax,0x1                                       
+0001803f0f9f  sub    ecx,eax                                       
+0001803f0fa1  movd   xmm1,ecx                                      
+0001803f0fa5  cvtdq2ps xmm1,xmm1                                   
+0001803f0fa8  cvttss2si eax,xmm1                                   
+0001803f0fac  mov    DWORD PTR [rbp+0x160],eax                     
+0001803f0fb2  addss  xmm2,xmm7                                     
+0001803f0fb6  cvttss2si ecx,xmm2                                   
+0001803f0fba  cmp    ecx,0x80000000                                
+0001803f0fc0  je     0x1803f0fe0                                   
+0001803f0fc2  movd   xmm0,ecx                                      
+0001803f0fc6  cvtdq2ps xmm0,xmm0                                   
+0001803f0fc9  ucomiss xmm0,xmm2                                    
+0001803f0fcc  je     0x1803f0fe0                                   
+0001803f0fce  unpcklps xmm2,xmm2                                   
+0001803f0fd1  movmskps eax,xmm2                                    
+0001803f0fd4  and    eax,0x1                                       
+0001803f0fd7  sub    ecx,eax                                       
+0001803f0fd9  movd   xmm2,ecx                                      
+0001803f0fdd  cvtdq2ps xmm2,xmm2                                   
+0001803f0fe0  cvttss2si eax,xmm2                                   
+0001803f0fe4  mov    DWORD PTR [rbp+0x164],eax                     
+0001803f0fea  lea    rdx,[rbp-0x30]                                
+0001803f0fee  lea    rcx,[rsp+0x28]                                
+0001803f0ff3  call   0x1803f4ca0                                   
+0001803f0ff8  nop                                                  
+0001803f0ff9  lea    rcx,[rbp-0x30]                                
+0001803f0ffd  call   0x180038f40                                   
+0001803f1002  cmp    BYTE PTR [rbx+0x19],0x0                       
+0001803f1006  jne    0x1803f104e                                   
+0001803f1008  mov    rax,QWORD PTR [rbx+0x10]                      
+0001803f100c  cmp    BYTE PTR [rax+0x19],0x0                       
+0001803f1010  jne    0x1803f102e                                   
+0001803f1012  mov    rbx,rax                                       
+0001803f1015  mov    rax,QWORD PTR [rax]                           
+0001803f1018  cmp    BYTE PTR [rax+0x19],0x0                       
+0001803f101c  jne    0x1803f104e                                   
+0001803f101e  xchg   ax,ax                                         
+0001803f1020  mov    rbx,rax                                       
+0001803f1023  mov    rax,QWORD PTR [rax]                           
+0001803f1026  cmp    BYTE PTR [rax+0x19],0x0                       
+0001803f102a  je     0x1803f1020                                   
+0001803f102c  jmp    0x1803f104e                                   
+0001803f102e  mov    rax,QWORD PTR [rbx+0x8]                       
+0001803f1032  cmp    BYTE PTR [rax+0x19],0x0                       
+0001803f1036  jne    0x1803f104b                                   
+0001803f1038  cmp    rbx,QWORD PTR [rax+0x10]                      
+0001803f103c  jne    0x1803f104b                                   
+0001803f103e  mov    rbx,rax                                       
+0001803f1041  mov    rax,QWORD PTR [rax+0x8]                       
+0001803f1045  cmp    BYTE PTR [rax+0x19],0x0                       
+0001803f1049  je     0x1803f1038                                   
+0001803f104b  mov    rbx,rax                                       
+0001803f104e  cmp    rbx,QWORD PTR [rsi+0x20]                      
+0001803f1052  jne    0x1803f0ee0                                   
+0001803f1058  mov    rax,QWORD PTR [rdi]                           
+0001803f105b  movzx  ecx,BYTE PTR [rax+0x8]                        
+0001803f105f  mov    BYTE PTR [rbp+0x1f8],cl                       
+0001803f1065  mov    QWORD PTR [rsp+0x78],0xf                      
+0001803f106c                                                       
+0001803f106e  mov    QWORD PTR [rsp+0x70],r15                      
+0001803f1073  mov    BYTE PTR [rsp+0x60],0x0                       
+0001803f1078  mov    r8d,0x8                                       
+0001803f107e  lea    rdx,[rip+0x2bf483]        # 0x1806b0508       STR:'tempBool'
+0001803f1085  lea    rcx,[rsp+0x60]                                
+0001803f108a  call   0x180016460                                   
+0001803f108f  nop                                                  
+0001803f1090  mov    r12,QWORD PTR [rbp+0x1e8]                     
+0001803f1097  mov    rax,QWORD PTR [r12]                           
+0001803f109b  lea    r8,[rbp+0x1f8]                                
+0001803f10a2  lea    rdx,[rsp+0x60]                                
+0001803f10a7  mov    rcx,r12                                       
+0001803f10aa  call   QWORD PTR [rax+0x40]                          
+0001803f10ad  nop                                                  
+0001803f10ae  mov    rdx,QWORD PTR [rsp+0x78]                      
+0001803f10b3  cmp    rdx,0x10                                      
+0001803f10b7  jb     0x1803f10cc                                   
+0001803f10b9  inc    rdx                                           
+0001803f10bc  mov    r8d,0x1                                       
+0001803f10c2  mov    rcx,QWORD PTR [rsp+0x60]                      
+0001803f10c7  call   0x180016620                                   
+0001803f10cc  mov    rcx,QWORD PTR [rsp+0x30]                      
+0001803f10d1  mov    r14,QWORD PTR [rsp+0x28]                      
+0001803f10d6  sub    rcx,r14                                       
+0001803f10d9  movabs rax,0xa0a0a0a0a0a0a0a1                        
+0001803f10e0                                                       
+0001803f10e3  imul   rcx                                           
+0001803f10e6  lea    rsi,[rcx+rdx*1]                               
+0001803f10ea  sar    rsi,0x8                                       
+0001803f10ee  mov    rax,rsi                                       
+0001803f10f1  shr    rax,0x3f                                      
+0001803f10f5  add    rsi,rax                                       
+0001803f10f8  mov    DWORD PTR [rsp+0x50],esi                      
+0001803f10fc  mov    QWORD PTR [rsp+0x78],0xf                      
+0001803f1103                                                       
+0001803f1105  mov    QWORD PTR [rsp+0x70],r15                      
+0001803f110a  mov    BYTE PTR [rsp+0x60],0x0                       
+0001803f110f  mov    r8d,0x4                                       
+0001803f1115  lea    rdx,[rip+0x2bf3e4]        # 0x1806b0500       STR:'size'
+0001803f111c  lea    rcx,[rsp+0x60]                                
+0001803f1121  call   0x180016460                                   
+0001803f1126  nop                                                  
+0001803f1127  mov    rax,QWORD PTR [r12]                           
+0001803f112b  lea    r8,[rsp+0x50]                                 
+0001803f1130  lea    rdx,[rsp+0x60]                                
+0001803f1135  mov    rcx,r12                                       
+0001803f1138  call   QWORD PTR [rax+0x50]                          
+0001803f113b  nop                                                  
+0001803f113c  mov    rdx,QWORD PTR [rsp+0x78]                      
+0001803f1141  cmp    rdx,0x10                                      
+0001803f1145  jb     0x1803f115a                                   
+0001803f1147  inc    rdx                                           
+0001803f114a  mov    r8d,0x1                                       
+0001803f1150  mov    rcx,QWORD PTR [rsp+0x60]                      
+0001803f1155  call   0x180016620                                   
+0001803f115a  mov    ebx,r15d                                      
+0001803f115d  test   rsi,rsi                                       
+0001803f1160  je     0x1803f118c                                   
+0001803f1162  mov    rax,r15                                       
+0001803f1165  data16 data16 nop WORD PTR [rax+rax*1+0x0]           
+0001803f116c                                                       
+0001803f1170  imul   rcx,rax,0x198                                 
+0001803f1177  add    rcx,r14                                       
+0001803f117a  mov    rdx,r12                                       
+0001803f117d  call   0x1803ee8f0                                   
+0001803f1182  inc    ebx                                           
+0001803f1184  movsxd rax,ebx                                       
+0001803f1187  cmp    rax,rsi                                       
+0001803f118a  jb     0x1803f1170                                   
+0001803f118c  mov    rbx,QWORD PTR [rbp+0x1e8]                     
+0001803f1193  mov    rax,QWORD PTR [rbx]                           
+0001803f1196  mov    rcx,rbx                                       
+0001803f1199  call   QWORD PTR [rax+0xa0]                          
+0001803f119f  add    rdi,0x8                                       
+0001803f11a3  lea    rcx,[rsp+0x28]                                
+0001803f11a8  call   0x18029ba80                                   
+0001803f11ad  cmp    rdi,QWORD PTR [r13+0x28]                      
+0001803f11b1  jne    0x1803f0eb0                                   
+0001803f11b7  mov    rax,QWORD PTR [rbx]                           
+0001803f11ba  mov    rcx,rbx                                       
+0001803f11bd  call   QWORD PTR [rax+0xa0]                          
+0001803f11c3  movaps xmm6,XMMWORD PTR [rsp+0x280]                  
+0001803f11ca                                                       
+0001803f11cb  movaps xmm7,XMMWORD PTR [rsp+0x270]                  
+0001803f11d2                                                       
+0001803f11d3  add    rsp,0x298                                     
+0001803f11da  pop    r15                                           
+0001803f11dc  pop    r14                                           
+0001803f11de  pop    r13                                           
+0001803f11e0  pop    r12                                           
+0001803f11e2  pop    rdi                                           
+0001803f11e3  pop    rsi                                           
+0001803f11e4  pop    rbx                                           
+0001803f11e5  pop    rbp                                           
+0001803f11e6  ret                                                  
