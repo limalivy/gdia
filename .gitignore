@@ -1,0 +1,21 @@
+# ---- 构建产物 ----
+gdia/build/
+gdia/.build/
+overlay/build/
+*.o
+*.obj
+
+# ---- 测试截图（体积大，随时可重现）----
+gdia/shots/
+*.png
+
+# ---- 会话恢复快照 ----
+_restore/
+
+# ---- Python 缓存 ----
+__pycache__/
+*.pyc
+
+# ---- 大型导出数据（可用 pe.py / strings.py 重新生成）----
+game_str.json
+engine_str.json

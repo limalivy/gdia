@@ -1,0 +1,59 @@
+# 编译 GDIA.dll（x64，MinGW-w64）
+#   .\build.ps1
+param(
+    [string]$Compiler = 'C:\ProgramData\mingw64\mingw64\bin\g++.exe',
+    [string]$Gcc      = 'C:\ProgramData\mingw64\mingw64\bin\gcc.exe'
+)
+
+$ErrorActionPreference = 'Stop'
+$root = $PSScriptRoot
+$build = Join-Path $root 'build'
+$objDir = Join-Path $root '.build\obj'
+New-Item -ItemType Directory -Force -Path $build, $objDir | Out-Null
+
+# ---------- 1) MinHook（C 源码用 gcc 单独编译）
+$mhRoot = Join-Path $root '.build\minhook-1.3.3'
+if (-not (Test-Path $mhRoot)) { throw "缺少 MinHook 源码：$mhRoot" }
+$mhObjs = @()
+foreach ($f in 'src/hook.c', 'src/trampoline.c', 'src/buffer.c', 'src/hde/hde32.c', 'src/hde/hde64.c') {
+    $o = Join-Path $objDir ((Split-Path $f -Leaf) -replace '\.c$', '.o')
+    if (-not (Test-Path $o) -or (Get-Item (Join-Path $mhRoot $f)).LastWriteTime -gt (Get-Item $o).LastWriteTime) {
+        Push-Location $mhRoot
+        & $Gcc -c -O2 -DNDEBUG -Iinclude -Isrc $f -o $o
+        Pop-Location
+        if ($LASTEXITCODE -ne 0) { throw "MinHook 编译失败: $f" }
+    }
+    $mhObjs += $o
+}
+
+# ---------- 2) 我们自己的源码 + ImGui
+$imgui = Join-Path $root 'third_party\imgui'
+$imguiBackends = Join-Path $imgui 'backends'
+
+$sources = @(
+    (Join-Path $root 'src\dllmain.cpp'),
+    (Join-Path $root 'src\gdia.cpp'),
+    (Join-Path $root 'src\overlay.cpp'),
+    (Join-Path $root 'src\arc.cpp'),
+    (Join-Path $root 'src\arz.cpp'),
+    (Join-Path $imgui 'imgui.cpp'),
+    (Join-Path $imgui 'imgui_draw.cpp'),
+    (Join-Path $imgui 'imgui_tables.cpp'),
+    (Join-Path $imgui 'imgui_widgets.cpp'),
+    (Join-Path $imguiBackends 'imgui_impl_dx11.cpp'),
+    (Join-Path $imguiBackends 'imgui_impl_win32.cpp')
+)
+
+$flags = @(
+    '-std=c++17', '-O2', '-DNDEBUG', '-Wall', '-Wno-unused-parameter',
+    "-I$imgui", "-I$imguiBackends", "-I$root\.build\minhook-1.3.3\include", "-I$root\src"
+)
+
+Write-Host "== 编译 GDIA.dll =="
+& $Compiler @flags -shared -static -static-libgcc -static-libstdc++ `
+    -o (Join-Path $build 'GDIA.dll') @sources @mhObjs `
+    -ld3d11 -ldxgi -ld3dcompiler -lole32 -luuid -lgdi32 -luser32 -ldwmapi -limm32
+if ($LASTEXITCODE -ne 0) { throw "GDIA.dll 编译失败" }
+
+$dll = Get-Item (Join-Path $build 'GDIA.dll')
+Write-Host ("GDIA.dll  {0:N0} bytes  {1}" -f $dll.Length, $dll.LastWriteTime)
