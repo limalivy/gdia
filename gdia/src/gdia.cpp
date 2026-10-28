@@ -1134,6 +1134,14 @@ static BOOL WINAPI hkPeekMessageA(LPMSG msg, HWND hwnd, UINT min, UINT max, UINT
         // 面板开着时，键盘消息也走这里喂给 ImGui（窗口过程可能已被游戏换回，靠它收不到键盘），
         // 并且吞掉，避免在面板里打字触发游戏热键。
 
+        // TSF 接管时：按键必须**放行**——输入法是通过消息循环拿按键来组合的，
+        // 吞掉会导致 TSF 能建立编辑会话却永远收不到击键（实测 33 次 RequestLock、0 次 SetText）。
+        if (g_panelVisible && overlay::tsfActive() &&
+            (msg->message == WM_KEYDOWN || msg->message == WM_KEYUP || msg->message == WM_SYSKEYDOWN ||
+             msg->message == WM_SYSKEYUP)) {
+            overlay::feedMessage(msg->hwnd, msg->message, msg->wParam, msg->lParam);  // ImGui 处理退格等
+            return got;                                                             // 放行给输入法
+        }
         if (g_panelVisible &&
             (msg->message == WM_CHAR || msg->message == WM_KEYDOWN || msg->message == WM_KEYUP ||
              msg->message == WM_SYSKEYDOWN || msg->message == WM_SYSKEYUP)) {
