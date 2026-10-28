@@ -20,6 +20,7 @@ ITfDocumentMgr* g_dm = nullptr;
 ITfContext* g_ctx = nullptr;
 TfEditCookie g_editCookie = 0;
 ITfUIElementMgr* g_uiMgr = nullptr;
+ITfDocumentMgr* g_prevFocus = nullptr;   // AssociateFocus 记录的原焦点
 DWORD g_uiCookie = 0;
 bool g_inited = false;
 HWND g_hwnd = nullptr;
@@ -92,6 +93,7 @@ class TextStore : public ITextStoreACP {
     }
     STDMETHODIMP RequestLock(DWORD flags, HRESULT* phrSession) override {
         if (!phrSession) return E_INVALIDARG;
+        storeLog("RequestLock", flags, m_sink ? 1 : 0);
         *phrSession = m_sink ? m_sink->OnLockGranted(flags) : E_FAIL;
         return S_OK;
     }
@@ -391,13 +393,18 @@ bool init(HWND hwnd) {
 bool activate() {
     if (!g_inited || !g_dm) return false;
     g_dm->Push(g_ctx);
-    const HRESULT hr = g_tm->SetFocus(g_dm);
-    if (FAILED(hr)) logf("TSF: SetFocus 失败 hr=0x%08lX", (unsigned long)hr);
+    // 关键：必须把这个文档管理器关联到游戏窗口，否则窗口仍按 IMM32 处理输入法，
+    // 我们的 TSF 上下文拿不到任何组合/文本操作（实测只剩 AdviseSink 一次）。
+    HRESULT hr = g_tm->AssociateFocus(g_hwnd, g_dm, &g_prevFocus);
+    logf("TSF: AssociateFocus hr=0x%08lX prev=%p", (unsigned long)hr, (void*)g_prevFocus);
+    hr = g_tm->SetFocus(g_dm);
+    logf("TSF: SetFocus hr=0x%08lX", (unsigned long)hr);
     return SUCCEEDED(hr);
 }
 
 void deactivate() {
     if (!g_inited || !g_tm) return;
+    if (g_hwnd) g_tm->AssociateFocus(g_hwnd, g_prevFocus, nullptr);
     g_tm->SetFocus(nullptr);
     g_cands.clear();
     g_sel = 0;
