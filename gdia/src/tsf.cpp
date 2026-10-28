@@ -455,6 +455,31 @@ void deactivate() {
 
 bool ready() { return g_inited; }
 
+// 焦点守卫：窗口原本就关联着别的文档管理器（AssociateFocus 返回的 prev 非空），
+// 游戏/系统随时可能把焦点抢回去。每帧校验一次，被抢走就重新关联，
+// 否则输入法的组合会跑到别的上下文里（表现为"键被吃掉但文字不出现"）。
+void ensureFocus() {
+    if (!g_inited || !g_tm || !g_dm || !g_hwnd) return;
+    ITfDocumentMgr* cur = nullptr;
+    if (SUCCEEDED(g_tm->GetFocus(&cur))) {
+        if (cur != g_dm) {
+            if (cur) cur->Release();
+            g_dm->Push(g_ctx);
+            ITfDocumentMgr* prev = nullptr;
+            const HRESULT hr = g_tm->AssociateFocus(g_hwnd, g_dm, &prev);
+            if (prev) prev->Release();
+            g_tm->SetFocus(g_dm);
+            static int relog = 0;
+            if (relog < 10) {
+                ++relog;
+                logf("TSF: 焦点被抢走 → 重新关联 hr=0x%08lX（第 %d 次）", (unsigned long)hr, relog);
+            }
+            return;
+        }
+        if (cur) cur->Release();
+    }
+}
+
 void setCaretRect(int x, int y) {
     g_caret.left = x;
     g_caret.top = y;
