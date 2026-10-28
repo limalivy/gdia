@@ -39,6 +39,9 @@ void setCaretRect(int x, int y);
 // 每帧校验输入法焦点是否仍在我们这个上下文，被抢走则重新关联
 void ensureFocus();
 
+// 输入法状态：0=未知 1=关闭 2=英文 3=中文
+int imeState();
+
 // 已提交的文本（UTF-16）。取走并清空。
 std::wstring takeCommitted();
 
