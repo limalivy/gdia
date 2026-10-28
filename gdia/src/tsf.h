@@ -32,6 +32,12 @@ bool ready();
 // 已提交的文本（UTF-16）。取走并清空。
 std::wstring takeCommitted();
 
+// 组合中的文本（拼音串），用于面板自绘
+std::wstring compositionText();
+
+// 把存储内容当作已提交文本交出去
+void commitStoreText();
+
 // 当前候选词与选中项（用于面板自绘）。
 std::vector<std::wstring> candidates();
 int selection();

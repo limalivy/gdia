@@ -959,11 +959,16 @@ static void drawPanel() {
 
     if (!g_visible) g_panelWanted = false;
 
-    if (g_exclusiveFs && g_tsfActive && tsf::composing()) {
+    if (g_exclusiveFs && g_tsfActive && (tsf::composing() || !tsf::compositionText().empty())) {
         const std::vector<std::wstring> cands = tsf::candidates();
         const int selIdx = tsf::selection();
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.08f, 0.08f, 0.12f, 0.95f));
-        ImGui::BeginChild("tsf", ImVec2(0, 44), true);
+        ImGui::BeginChild("tsf", ImVec2(0, 46), true);
+        const std::wstring comp = tsf::compositionText();
+        if (!comp.empty()) {
+            ImGui::TextColored(ImVec4(1.0f, 0.95f, 0.6f, 1.0f), "拼音: %s", w2u_tsf(comp).c_str());
+            ImGui::SameLine(0.0f, 16.0f);
+        }
         for (size_t i = 0; i < cands.size(); ++i) {
             if (i) ImGui::SameLine();
             if ((int)i == selIdx)
@@ -1039,10 +1044,12 @@ static void drawFrame(IDXGISwapChain* sc) {
             }
         }
         if (g_tsfActive) {
+            // 组合结束（EndUIElement）时 TSF 会把最终文本放到 g_committed，这里喂给 ImGui
             const std::wstring done = tsf::takeCommitted();
             if (!done.empty()) {
                 ImGuiIO& io = ImGui::GetIO();
                 for (wchar_t c : done) io.AddInputCharacterUTF16((ImWchar16)c);
+                logf("TSF: 文本进入搜索框 %zu 个字符", done.size());
             }
         }
     } else if (g_tsfActive) {
