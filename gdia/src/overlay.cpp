@@ -63,8 +63,82 @@ static bool pointInPanel(int x, int y) {
            y < g_panelRect.bottom;
 }
 
+// ---------------------------------------------------------------- IMM32 自绘输入法 UI
+// 照 SDL3 的成熟做法（src/video/windows/SDL_windowskeyboard.c）：
+//   * WM_IME_SETCONTEXT 里清掉 ISC_SHOWUI* 标志 → 系统不弹组合/候选窗口（正规通道，无跨进程窗口操作）
+//   * WM_IME_STARTCOMPOSITION 仍要 trap，Windows 清标志后也可能弹组合对话框
+//   * WM_IME_COMPOSITION 里自己读 GCS_COMPSTR / GCS_RESULTSTR
+//   * 候选用 ImmGetCandidateListW 自取，画在面板里
+static std::wstring g_comp;                 // 组合串（拼音）
+static std::vector<std::wstring> g_cands;   // 候选词
+static int g_candSel = 0;
+
+static std::wstring imeStr(HIMC ctx, DWORD what) {
+    const LONG n = ::ImmGetCompositionStringW(ctx, what, nullptr, 0);
+    if (n <= 0) return std::wstring();
+    std::wstring s((size_t)n / sizeof(wchar_t), L'\0');
+    ::ImmGetCompositionStringW(ctx, what, &s[0], n);
+    return s;
+}
+
+static void imeReadCandidates(HWND hwnd) {
+    g_cands.clear();
+    HIMC ctx = ::ImmGetContext(hwnd);
+    if (!ctx) return;
+    const DWORD bytes = ::ImmGetCandidateListW(ctx, 0, nullptr, 0);
+    if (bytes > 0) {
+        std::vector<char> buf(bytes, 0);
+        LPCANDIDATELIST list = (LPCANDIDATELIST)buf.data();
+        if (::ImmGetCandidateListW(ctx, 0, list, bytes) > 0) {
+            g_candSel = (int)list->dwSelection;
+            for (DWORD i = 0; i < list->dwCount && i < 9; ++i) {
+                if (list->dwOffset[i] >= bytes) break;
+                g_cands.push_back(std::wstring((const wchar_t*)(buf.data() + list->dwOffset[i])));
+            }
+        }
+    }
+    ::ImmReleaseContext(hwnd, ctx);
+}
 static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (g_ready && g_visible) {
+        // ---- 自绘输入法 UI：告诉系统不要弹出组合/候选窗口（SDL3 同款做法）
+        if (msg == WM_IME_SETCONTEXT) {
+            const LPARAM masked =
+                lp & ~(LPARAM)(ISC_SHOWUICOMPOSITIONWINDOW | ISC_SHOWUIALLCANDIDATEWINDOW);
+            return CallWindowProcW(g_origWndProc, hwnd, msg, wp, masked);
+        }
+        if (msg == WM_IME_STARTCOMPOSITION) {
+            g_comp.clear();
+            g_cands.clear();
+            return 1;   // 拦住：Windows 清标志后仍可能弹组合对话框
+        }
+        if (msg == WM_IME_COMPOSITION) {
+            HIMC ctx = ::ImmGetContext(hwnd);
+            if (ctx) {
+                if (lp & GCS_RESULTSTR) {
+                    const std::wstring done = imeStr(ctx, GCS_RESULTSTR);
+                    if (!done.empty()) {
+                        ImGuiIO& ioo = ImGui::GetIO();
+                        for (wchar_t c : done) ioo.AddInputCharacterUTF16((ImWchar16)c);
+                    }
+                    g_comp.clear();
+                    g_cands.clear();
+                }
+                if (lp & GCS_COMPSTR) g_comp = imeStr(ctx, GCS_COMPSTR);
+                ::ImmReleaseContext(hwnd, ctx);
+            }
+            return 1;
+        }
+        if (msg == WM_IME_ENDCOMPOSITION) {
+            g_comp.clear();
+            g_cands.clear();
+            return 1;
+        }
+        if (msg == WM_IME_NOTIFY) {
+            imeReadCandidates(hwnd);
+            return 1;
+        }
+
         ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp);
         ImGuiIO& io = ImGui::GetIO();
 
@@ -966,35 +1040,27 @@ static void drawPanel() {
                            "输入法：%s", st == 3 ? "中文" : st == 2 ? "英文（按 Shift 切中文）" : "关闭");
     }
 
-    if (g_exclusiveFs && g_tsfActive && (tsf::composing() || !tsf::compositionText().empty())) {
-        const std::vector<std::wstring> cands = tsf::candidates();
-        const int selIdx = tsf::selection();
+    // 输入法组合/候选（自绘）。文案保持中性：拼音、五笔、仓颉、假名都适用。
+    if (g_exclusiveFs && (!g_comp.empty() || !g_cands.empty())) {
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.08f, 0.08f, 0.12f, 0.95f));
-        ImGui::BeginChild("tsf", ImVec2(0, 46), true);
-        const std::wstring comp = tsf::compositionText();
-        if (!comp.empty()) {
-            ImGui::TextColored(ImVec4(1.0f, 0.95f, 0.6f, 1.0f), "拼音: %s", w2u_tsf(comp).c_str());
-            ImGui::SameLine(0.0f, 16.0f);
+        ImGui::BeginChild("ime", ImVec2(0, 46), true);
+        if (!g_comp.empty()) {
+            ImGui::TextColored(ImVec4(1.0f, 0.95f, 0.6f, 1.0f), "输入中：%s", w2u_tsf(g_comp).c_str());
+            if (!g_cands.empty()) ImGui::SameLine(0.0f, 16.0f);
         }
-        for (size_t i = 0; i < cands.size(); ++i) {
+        for (size_t i = 0; i < g_cands.size(); ++i) {
             if (i) ImGui::SameLine();
-            if ((int)i == selIdx)
+            if ((int)i == g_candSel)
                 ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.5f, 1.0f), "%d.%s", (int)i + 1,
-                                   w2u_tsf(cands[i]).c_str());
+                                   w2u_tsf(g_cands[i]).c_str());
             else
-                ImGui::Text("%d.%s", (int)i + 1, w2u_tsf(cands[i]).c_str());
+                ImGui::Text("%d.%s", (int)i + 1, w2u_tsf(g_cands[i]).c_str());
         }
         ImGui::EndChild();
         ImGui::PopStyleColor();
-    } else if (g_exclusiveFs && g_tsfEnabled)
-        ImGui::TextColored(ImVec4(0.6f, 0.9f, 1.0f, 1.0f),
-                           "真全屏 + TSF 已开启：打开面板后即可直接输入中文（候选显示在此处）");
-    else if (g_exclusiveFs)
-        ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.35f, 1.0f),
-                           "真全屏下输入法会被系统顶出全屏；中文请用 Ctrl+V 粘贴（在别处复制好文本）");
-    else
-        ImGui::TextDisabled("点列表选择 · 搜索支持名称/词缀/属性/路径 · 稀有度按名称行颜色判定 · F8 显隐面板");
+    }
 
+    ImGui::TextDisabled("点列表选择 · 搜索支持名称/词缀/属性/路径 · 稀有度按名称行颜色判定 · F8 显隐面板");
     ImGui::SameLine(0.0f, 24.0f);
     if (ImGui::Button("取回选中物品", ImVec2(160, 0)) && sel) requestInsert(sel->id);
     ImGui::End();
@@ -1040,7 +1106,9 @@ static void drawFrame(IDXGISwapChain* sc) {
     pumpIcons();
 
     // ---- TSF：仅当"真独占全屏 + 面板可见（世界已暂停）+ 用户开启一次性开关"时启用
-    if (g_tsfEnabled && g_exclusiveFs && g_visible) {
+    // TSF 路线已验证不可行（输入法不通过 ITextStoreACP 工作），改为 IMM32 自绘方案，
+    // 这里显式禁用，保留代码备查。
+    if (false && g_tsfEnabled && g_exclusiveFs && g_visible) {
         if (!g_tsfActive) {
             if (tsf::init(g_hwnd) && tsf::activate()) {
                 g_tsfActive = true;
