@@ -14,6 +14,7 @@
 
 #include "arc.h"
 #include "arz.h"
+#include "tsf.h"
 
 #include "imgui.h"
 #include "imgui_impl_dx11.h"
@@ -49,6 +50,8 @@ static ID3D11Texture2D* g_bb = nullptr;  // 当前 RTV 对应的后缓冲，用�
 static bool g_visible = false;      // 实际是否绘制（默认静默）
 static bool g_panelWanted = false;  // 用户意图（默认关，只有按 F8 才开）
 static bool g_cjk = false;
+static bool g_tsfEnabled = false;   // TSF 接管是否启用（由一次性开关决定）
+static bool g_tsfActive = false;
 static unsigned g_frame = 0;
 static HWND g_hwnd = nullptr;
 static WNDPROC g_origWndProc = nullptr;
@@ -149,7 +152,11 @@ static void initGraphics(IDXGISwapChain* sc) {
         return;
     }
     g_ready = true;
-    logf("OVERLAY ready（%s 字体）", g_cjk ? "中文" : "ASCII");
+    g_tsfEnabled = tsf::enabledByFlag();
+    DWORD pid = 0;
+    const DWORD winThread = g_hwnd ? GetWindowThreadProcessId(g_hwnd, &pid) : 0;
+    logf("OVERLAY ready（%s 字体）· 窗口线程=%lu 当前线程=%lu · TSF=%s", g_cjk ? "中文" : "ASCII",
+         (unsigned long)winThread, (unsigned long)GetCurrentThreadId(), g_tsfEnabled ? "开" : "关");
 }
 
 // ---------------------------------------------------------------- 图标
@@ -703,6 +710,7 @@ static bool statMatches(const ItemRecord& it) {
 }
 // ---------------------------------------------------------------- 字符输入
 static volatile long g_exclusiveFs = 0;   // 交换链是否独占全屏（仅用于面板提示）
+
 static std::string g_pendingBytes;
 static uint64_t g_pendingAt = 0;
 
@@ -749,6 +757,15 @@ static void feedInputChar(HWND hwnd, unsigned int wp) {
     int n = MultiByteToWideChar(GetACP(), 0, bytes.data(), (int)bytes.size(), wbuf, 8);
     if (n == 0 && bytes.size() > 1) n = MultiByteToWideChar(GetACP(), 0, &b, 1, wbuf, 8);
     for (int i = 0; i < n; ++i) io.AddInputCharacterUTF16((ImWchar16)wbuf[i]);
+}
+
+static std::string w2u_tsf(const std::wstring& w) {
+    if (w.empty()) return std::string();
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return std::string();
+    std::string o((size_t)n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &o[0], n, nullptr, nullptr);
+    return o;
 }
 
 // ---------------------------------------------------------------- 面板
@@ -942,7 +959,25 @@ static void drawPanel() {
 
     if (!g_visible) g_panelWanted = false;
 
-    if (g_exclusiveFs)
+    if (g_exclusiveFs && g_tsfActive && tsf::composing()) {
+        const std::vector<std::wstring> cands = tsf::candidates();
+        const int selIdx = tsf::selection();
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.08f, 0.08f, 0.12f, 0.95f));
+        ImGui::BeginChild("tsf", ImVec2(0, 44), true);
+        for (size_t i = 0; i < cands.size(); ++i) {
+            if (i) ImGui::SameLine();
+            if ((int)i == selIdx)
+                ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.5f, 1.0f), "%d.%s", (int)i + 1,
+                                   w2u_tsf(cands[i]).c_str());
+            else
+                ImGui::Text("%d.%s", (int)i + 1, w2u_tsf(cands[i]).c_str());
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+    } else if (g_exclusiveFs && g_tsfEnabled)
+        ImGui::TextColored(ImVec4(0.6f, 0.9f, 1.0f, 1.0f),
+                           "真全屏 + TSF 已开启：打开面板后即可直接输入中文（候选显示在此处）");
+    else if (g_exclusiveFs)
         ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.35f, 1.0f),
                            "真全屏下输入法会被系统顶出全屏；中文请用 Ctrl+V 粘贴（在别处复制好文本）");
     else
@@ -991,6 +1026,30 @@ static void drawFrame(IDXGISwapChain* sc) {
 
     loadIconsOnce();
     pumpIcons();
+
+    // ---- TSF：仅当"真独占全屏 + 面板可见（世界已暂停）+ 用户开启一次性开关"时启用
+    if (g_tsfEnabled && g_exclusiveFs && g_visible) {
+        if (!g_tsfActive) {
+            if (tsf::init(g_hwnd) && tsf::activate()) {
+                g_tsfActive = true;
+                logf("TSF: 已激活（候选/组合 UI 由面板接管）");
+            } else {
+                logf("TSF: 激活失败 → 本会话不再尝试，保持原有输入路径");
+                g_tsfEnabled = false;
+            }
+        }
+        if (g_tsfActive) {
+            const std::wstring done = tsf::takeCommitted();
+            if (!done.empty()) {
+                ImGuiIO& io = ImGui::GetIO();
+                for (wchar_t c : done) io.AddInputCharacterUTF16((ImWchar16)c);
+            }
+        }
+    } else if (g_tsfActive) {
+        tsf::deactivate();
+        g_tsfActive = false;
+        logf("TSF: 已停用");
+    }
 
     // 指针是否在面板上 → 决定是否屏蔽游戏鼠标
     if (g_hwnd && g_visible) {

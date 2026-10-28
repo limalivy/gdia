@@ -1,0 +1,407 @@
+// TSF（Text Services Framework）接入：让输入法把候选/组合 UI 交给应用画。
+// 只在真独占全屏、且用户手动开启一次性开关时启用（见 tsf.h）。
+#include "tsf.h"
+
+#include <msctf.h>
+#include <textstor.h>
+
+#include <cstdio>
+
+#include "gdia.h"
+
+namespace gdia {
+namespace tsf {
+
+namespace {
+
+ITfThreadMgr* g_tm = nullptr;
+TfClientId g_client = 0;
+ITfDocumentMgr* g_dm = nullptr;
+ITfContext* g_ctx = nullptr;
+TfEditCookie g_editCookie = 0;
+ITfUIElementMgr* g_uiMgr = nullptr;
+DWORD g_uiCookie = 0;
+bool g_inited = false;
+HWND g_hwnd = nullptr;
+
+std::wstring g_committed;
+std::vector<std::wstring> g_cands;
+int g_sel = 0;
+bool g_composing = false;
+
+// 候选（ITfCandidateListUIElement）——MinGW 头里没有，按 Windows SDK 的定义补：
+// IID = {ea1ea138-19df-11d7-a6d2-00065b84435c}，继承 ITfUIElement。
+static const GUID kIID_CandidateList = {
+    0xea1ea138, 0x19df, 0x11d7, {0xa6, 0xd2, 0x00, 0x06, 0x5b, 0x84, 0x43, 0x5c}};
+
+MIDL_INTERFACE("ea1ea138-19df-11d7-a6d2-00065b84435c")
+ITfCandidateListUIElementLocal : public ITfUIElement {
+   public:
+    virtual HRESULT STDMETHODCALLTYPE GetString(UINT uIndex, BSTR* pbstr) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetCount(UINT* puCount) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetSelection(UINT* puIndex) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetStringUpdate(UINT uIndex, DWORD dwFlags) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetPageIndex(UINT* pIndex, UINT uSize, UINT* puPageCnt) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetPageIndex(UINT* pIndex, UINT uPageCnt) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetCurrentPage(UINT* puPage) = 0;
+};
+
+// ---------------- 最小文本存储 ----------------
+class TextStore : public ITextStoreACP {
+   public:
+    TextStore() : m_ref(1) {}
+
+    // IUnknown
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_INVALIDARG;
+        *ppv = nullptr;
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_ITextStoreACP)) {
+            *ppv = static_cast<ITextStoreACP*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return (ULONG)InterlockedIncrement(&m_ref); }
+    STDMETHODIMP_(ULONG) Release() override {
+        LONG r = InterlockedDecrement(&m_ref);
+        if (r == 0) delete this;
+        return (ULONG)r;
+    }
+
+    // ITextStoreACP
+    STDMETHODIMP AdviseSink(REFIID, IUnknown* sink, DWORD) override {
+        if (!sink) return E_INVALIDARG;
+        if (m_sink) m_sink->Release();
+        sink->QueryInterface(IID_ITextStoreACPSink, (void**)&m_sink);
+        return S_OK;
+    }
+    STDMETHODIMP UnadviseSink(IUnknown* sink) override {
+        if (m_sink) {
+            m_sink->Release();
+            m_sink = nullptr;
+        }
+        return S_OK;
+    }
+    STDMETHODIMP RequestLock(DWORD flags, HRESULT* phrSession) override {
+        if (!phrSession) return E_INVALIDARG;
+        *phrSession = m_sink ? m_sink->OnLockGranted(flags) : E_FAIL;
+        return S_OK;
+    }
+    STDMETHODIMP GetStatus(TS_STATUS* st) override {
+        if (!st) return E_INVALIDARG;
+        st->dwDynamicFlags = 0;
+        st->dwStaticFlags = 0;
+        return S_OK;
+    }
+    STDMETHODIMP QueryInsert(LONG, LONG, ULONG, LONG* start, LONG* end) override {
+        if (!start || !end) return E_INVALIDARG;
+        *start = 0;
+        *end = (LONG)m_text.size();
+        return S_OK;
+    }
+    STDMETHODIMP GetSelection(ULONG idx, ULONG count, TS_SELECTION_ACP* sel, ULONG* fetched) override {
+        if (!sel || !fetched) return E_INVALIDARG;
+        if (idx != 0 || count == 0) return TS_E_NOSELECTION;
+        sel[0].acpStart = 0;
+        sel[0].acpEnd = (LONG)m_text.size();
+        sel[0].style.ase = TS_AE_END;
+        sel[0].style.fInterimChar = FALSE;
+        *fetched = 1;
+        return S_OK;
+    }
+    STDMETHODIMP SetSelection(ULONG, const TS_SELECTION_ACP*) override { return S_OK; }
+    STDMETHODIMP GetText(LONG start, LONG end, WCHAR* plain, ULONG plainReq, ULONG* plainRet,
+                         TS_RUNINFO* run, ULONG runReq, ULONG* runRet, LONG* next) override {
+        if (next) *next = (LONG)m_text.size();
+        if (runRet) *runRet = 0;
+        if (!plain || plainReq == 0) {
+            if (plainRet) *plainRet = 0;
+            return S_OK;
+        }
+        const LONG len = (LONG)m_text.size();
+        if (start < 0) start = 0;
+        if (end < 0 || end > len) end = len;
+        ULONG n = (ULONG)(end - start);
+        if (n > plainReq) n = plainReq;
+        for (ULONG i = 0; i < n; ++i) plain[i] = m_text[(size_t)start + i];
+        if (plainRet) *plainRet = n;
+        if (run && runReq > 0) {
+            run[0].type = TS_RT_PLAIN;
+            run[0].uCount = n;
+            if (runRet) *runRet = 1;
+        }
+        return S_OK;
+    }
+    STDMETHODIMP SetText(DWORD, LONG, LONG, const WCHAR* text, ULONG len, TS_TEXTCHANGE* change) override {
+        m_text.assign(text ? text : L"", text ? len : 0);
+        if (change) {
+            change->acpStart = 0;
+            change->acpOldEnd = 0;
+            change->acpNewEnd = (LONG)m_text.size();
+        }
+        return S_OK;
+    }
+    STDMETHODIMP GetFormattedText(LONG, LONG, IDataObject** obj) override {
+        if (obj) *obj = nullptr;
+        return E_NOTIMPL;
+    }
+    STDMETHODIMP GetEmbedded(LONG, REFGUID, REFIID, IUnknown** obj) override {
+        if (obj) *obj = nullptr;
+        return E_NOTIMPL;
+    }
+    STDMETHODIMP QueryInsertEmbedded(const GUID*, const FORMATETC*, BOOL* ok) override {
+        if (ok) *ok = FALSE;
+        return S_OK;
+    }
+    STDMETHODIMP InsertEmbedded(DWORD, LONG, LONG, IDataObject*, TS_TEXTCHANGE*) override {
+        return E_NOTIMPL;
+    }
+    STDMETHODIMP InsertTextAtSelection(DWORD flags, const WCHAR* text, ULONG len, LONG* start,
+                                       LONG* end, TS_TEXTCHANGE* change) override {
+        if (!text) return E_INVALIDARG;
+        const LONG oldLen = (LONG)m_text.size();
+        // 提交的文本走这里；组合中的文本（TS_IAS_QUERYONLY 不退）也先记下来展示
+        m_text.append(text, len);
+        if (start) *start = oldLen;
+        if (end) *end = (LONG)m_text.size();
+        if (change) {
+            change->acpStart = oldLen;
+            change->acpOldEnd = oldLen;
+            change->acpNewEnd = (LONG)m_text.size();
+        }
+        if (!(flags & TS_IAS_QUERYONLY)) {
+            // 视为已提交内容，交给面板
+            g_committed.append(text, len);
+        }
+        return S_OK;
+    }
+    STDMETHODIMP InsertEmbeddedAtSelection(DWORD, IDataObject*, LONG*, LONG*, TS_TEXTCHANGE*) override {
+        return E_NOTIMPL;
+    }
+    STDMETHODIMP RequestSupportedAttrs(DWORD, ULONG, const TS_ATTRID*) override { return S_OK; }
+    STDMETHODIMP RequestAttrsAtPosition(LONG, ULONG, const TS_ATTRID*, DWORD) override { return S_OK; }
+    STDMETHODIMP RequestAttrsTransitioningAtPosition(LONG, ULONG, const TS_ATTRID*, DWORD) override {
+        return S_OK;
+    }
+    STDMETHODIMP FindNextAttrTransition(LONG, LONG, ULONG, const TS_ATTRID*, DWORD, LONG* next, BOOL* found,
+                                        LONG* offset) override {
+        if (next) *next = 0;
+        if (found) *found = FALSE;
+        if (offset) *offset = 0;
+        return S_OK;
+    }
+    STDMETHODIMP RetrieveRequestedAttrs(ULONG, TS_ATTRVAL*, ULONG* fetched) override {
+        if (fetched) *fetched = 0;
+        return S_OK;
+    }
+    STDMETHODIMP GetEndACP(LONG* acp) override {
+        if (!acp) return E_INVALIDARG;
+        *acp = (LONG)m_text.size();
+        return S_OK;
+    }
+    STDMETHODIMP GetActiveView(TsViewCookie* vc) override {
+        if (!vc) return E_INVALIDARG;
+        *vc = 1;
+        return S_OK;
+    }
+    STDMETHODIMP GetACPFromPoint(TsViewCookie, const POINT*, DWORD, LONG* acp) override {
+        if (acp) *acp = 0;
+        return E_NOTIMPL;
+    }
+    STDMETHODIMP GetTextExt(TsViewCookie, LONG, LONG, RECT* rc, BOOL* clipped) override {
+        if (!rc) return E_INVALIDARG;
+        // 故意给一个屏幕外的矩形：即使输入法要定位，也不会出现在屏幕上
+        rc->left = -30000;
+        rc->top = -30000;
+        rc->right = -29990;
+        rc->bottom = -29990;
+        if (clipped) *clipped = FALSE;
+        return S_OK;
+    }
+    STDMETHODIMP GetScreenExt(TsViewCookie, RECT* rc) override {
+        if (!rc) return E_INVALIDARG;
+        rc->left = -30000;
+        rc->top = -30000;
+        rc->right = -29990;
+        rc->bottom = -29990;
+        return S_OK;
+    }
+    STDMETHODIMP GetWnd(TsViewCookie, HWND* wnd) override {
+        if (!wnd) return E_INVALIDARG;
+        *wnd = g_hwnd;
+        return S_OK;
+    }
+
+    void ClearText() { m_text.clear(); }
+
+   private:
+    LONG m_ref;
+    ITextStoreACPSink* m_sink = nullptr;
+    std::wstring m_text;
+};
+
+TextStore* g_store = nullptr;
+
+// ---------------- UI 元素 sink：抑制系统候选窗口 ----------------
+class UiSink : public ITfUIElementSink {
+   public:
+    UiSink() : m_ref(1) {}
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_INVALIDARG;
+        *ppv = nullptr;
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_ITfUIElementSink)) {
+            *ppv = static_cast<ITfUIElementSink*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return (ULONG)InterlockedIncrement(&m_ref); }
+    STDMETHODIMP_(ULONG) Release() override {
+        LONG r = InterlockedDecrement(&m_ref);
+        if (r == 0) delete this;
+        return (ULONG)r;
+    }
+
+    STDMETHODIMP BeginUIElement(DWORD id, BOOL* show) override {
+        if (show) *show = FALSE;   // ★ 关键：告诉输入法"候选 UI 我自己画"
+        logf("TSF: BeginUIElement id=%lu → 抑制系统候选窗口", (unsigned long)id);
+        ReadCandidates(id);
+        return S_OK;
+    }
+    STDMETHODIMP UpdateUIElement(DWORD id) override {
+        ReadCandidates(id);
+        return S_OK;
+    }
+    STDMETHODIMP EndUIElement(DWORD id) override {
+        g_cands.clear();
+        g_sel = 0;
+        g_composing = false;
+        return S_OK;
+    }
+
+   private:
+    void ReadCandidates(DWORD id) {
+        if (!g_uiMgr) return;
+        ITfUIElement* el = nullptr;
+        if (FAILED(g_uiMgr->GetUIElement(id, &el)) || !el) return;
+        ITfCandidateListUIElementLocal* cand = nullptr;
+        if (SUCCEEDED(el->QueryInterface(kIID_CandidateList,
+                                         (void**)&cand)) &&
+            cand) {
+            UINT count = 0;
+            cand->GetCount(&count);
+            g_cands.clear();
+            for (UINT i = 0; i < count && i < 9; ++i) {
+                BSTR s = nullptr;
+                if (SUCCEEDED(cand->GetString(i, &s)) && s) {
+                    g_cands.push_back(std::wstring(s, SysStringLen(s)));
+                    SysFreeString(s);
+                }
+            }
+            UINT sel = 0;
+            if (SUCCEEDED(cand->GetSelection(&sel))) g_sel = (int)sel;
+            g_composing = !g_cands.empty();
+            logf("TSF: 候选 %zu 个（选中 %d）", g_cands.size(), g_sel);
+            cand->Release();
+        }
+        el->Release();
+    }
+    LONG m_ref;
+};
+
+UiSink* g_sink = nullptr;
+
+}  // namespace
+
+bool enabledByFlag() {
+    wchar_t path[MAX_PATH] = {};
+    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", path, MAX_PATH);
+    if (!n) return false;
+    wcscat_s(path, MAX_PATH, L"\\GDIA\\tsf_on.txt");
+    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return false;
+    // 一次性：读完即删，卡死也不会在下次启动复现
+    DeleteFileW(path);
+    logf("TSF: 检测到一次性开关，已删除 %ls", path);
+    return true;
+}
+
+bool init(HWND hwnd) {
+    if (g_inited) return true;
+    g_hwnd = hwnd;
+
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    logf("TSF: CoInitializeEx hr=0x%08lX", (unsigned long)hr);
+
+    hr = CoCreateInstance(CLSID_TF_ThreadMgr, nullptr, CLSCTX_INPROC_SERVER, IID_ITfThreadMgr,
+                          (void**)&g_tm);
+    if (FAILED(hr) || !g_tm) {
+        logf("TSF: CoCreateInstance 失败 hr=0x%08lX", (unsigned long)hr);
+        return false;
+    }
+    hr = g_tm->Activate(&g_client);
+    logf("TSF: Activate hr=0x%08lX client=%lu", (unsigned long)hr, (unsigned long)g_client);
+
+    if (FAILED(g_tm->CreateDocumentMgr(&g_dm)) || !g_dm) {
+        logf("TSF: CreateDocumentMgr 失败");
+        return false;
+    }
+    g_store = new TextStore();
+    hr = g_dm->CreateContext(g_client, 0, g_store, &g_ctx, &g_editCookie);
+    if (FAILED(hr) || !g_ctx) {
+        logf("TSF: CreateContext 失败 hr=0x%08lX", (unsigned long)hr);
+        return false;
+    }
+    if (SUCCEEDED(g_tm->QueryInterface(IID_ITfUIElementMgr, (void**)&g_uiMgr)) && g_uiMgr) {
+        logf("TSF: 拿到 ITfUIElementMgr");
+        ITfSource* src = nullptr;
+        if (SUCCEEDED(g_tm->QueryInterface(IID_ITfSource, (void**)&src)) && src) {
+            g_sink = new UiSink();
+            hr = src->AdviseSink(IID_ITfUIElementSink, g_sink, &g_uiCookie);
+            logf("TSF: AdviseSink(UI 元素) hr=0x%08lX cookie=%lu", (unsigned long)hr,
+                 (unsigned long)g_uiCookie);
+            src->Release();
+        } else {
+            logf("TSF: 拿不到 ITfSource");
+        }
+    } else {
+        logf("TSF: 拿不到 ITfUIElementMgr");
+    }
+
+    g_inited = true;
+    logf("TSF: 初始化完成");
+    return true;
+}
+
+bool activate() {
+    if (!g_inited || !g_dm) return false;
+    g_dm->Push(g_ctx);
+    const HRESULT hr = g_tm->SetFocus(g_dm);
+    if (FAILED(hr)) logf("TSF: SetFocus 失败 hr=0x%08lX", (unsigned long)hr);
+    return SUCCEEDED(hr);
+}
+
+void deactivate() {
+    if (!g_inited || !g_tm) return;
+    g_tm->SetFocus(nullptr);
+    g_cands.clear();
+    g_sel = 0;
+    g_composing = false;
+}
+
+bool ready() { return g_inited; }
+
+std::wstring takeCommitted() {
+    std::wstring out;
+    out.swap(g_committed);
+    if (g_store) g_store->ClearText();
+    return out;
+}
+
+std::vector<std::wstring> candidates() { return g_cands; }
+int selection() { return g_sel; }
+bool composing() { return g_composing; }
+
+}  // namespace tsf
+}  // namespace gdia
