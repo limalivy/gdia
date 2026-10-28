@@ -14,7 +14,6 @@
 
 #include "arc.h"
 #include "arz.h"
-#include "tsf.h"
 
 #include "imgui.h"
 #include "imgui_impl_dx11.h"
@@ -50,8 +49,7 @@ static ID3D11Texture2D* g_bb = nullptr;  // 当前 RTV 对应的后缓冲，用�
 static bool g_visible = false;      // 实际是否绘制（默认静默）
 static bool g_panelWanted = false;  // 用户意图（默认关，只有按 F8 才开）
 static bool g_cjk = false;
-static bool g_tsfEnabled = false;   // TSF 接管是否启用（由一次性开关决定）
-static bool g_tsfActive = false;
+
 static unsigned g_frame = 0;
 static HWND g_hwnd = nullptr;
 static WNDPROC g_origWndProc = nullptr;
@@ -81,6 +79,19 @@ static std::wstring imeStr(HIMC ctx, DWORD what) {
     return s;
 }
 
+// 输入法状态：0=未知 1=关闭 2=英文 3=中文（纯 IMM32 查询）
+static int imeStateLocal() {
+    if (!g_hwnd) return 0;
+    HIMC ctx = ::ImmGetContext(g_hwnd);
+    if (!ctx) return 0;
+    const BOOL open = ::ImmGetOpenStatus(ctx);
+    DWORD conv = 0, sent = 0;
+    ::ImmGetConversionStatus(ctx, &conv, &sent);
+    ::ImmReleaseContext(g_hwnd, ctx);
+    if (!open) return 1;
+    if (conv & IME_CMODE_NATIVE) return 3;
+    return 2;
+}
 static void imeReadCandidates(HWND hwnd) {
     g_cands.clear();
     HIMC ctx = ::ImmGetContext(hwnd);
@@ -243,11 +254,10 @@ static void initGraphics(IDXGISwapChain* sc) {
         return;
     }
     g_ready = true;
-    g_tsfEnabled = tsf::enabledByFlag();
     DWORD pid = 0;
     const DWORD winThread = g_hwnd ? GetWindowThreadProcessId(g_hwnd, &pid) : 0;
-    logf("OVERLAY ready（%s 字体）· 窗口线程=%lu 当前线程=%lu · TSF=%s", g_cjk ? "中文" : "ASCII",
-         (unsigned long)winThread, (unsigned long)GetCurrentThreadId(), g_tsfEnabled ? "开" : "关");
+    logf("OVERLAY ready（%s 字体）· 窗口线程=%lu 当前线程=%lu", g_cjk ? "中文" : "ASCII",
+         (unsigned long)winThread, (unsigned long)GetCurrentThreadId());
 }
 
 // ---------------------------------------------------------------- 图标
@@ -850,7 +860,7 @@ static void feedInputChar(HWND hwnd, unsigned int wp) {
     for (int i = 0; i < n; ++i) io.AddInputCharacterUTF16((ImWchar16)wbuf[i]);
 }
 
-static std::string w2u_tsf(const std::wstring& w) {
+static std::string w2u(const std::wstring& w) {
     if (w.empty()) return std::string();
     const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
     if (n <= 0) return std::string();
@@ -1050,8 +1060,8 @@ static void drawPanel() {
 
     if (!g_visible) g_panelWanted = false;
 
-    if (g_exclusiveFs && g_tsfActive) {
-        const int st = tsf::imeState();
+    if (g_exclusiveFs) {
+        const int st = imeStateLocal();
         ImGui::SameLine(0.0f, 16.0f);
         ImGui::TextColored(st == 3 ? ImVec4(0.4f, 1.0f, 0.5f, 1.0f) : ImVec4(1.0f, 0.8f, 0.3f, 1.0f),
                            "输入法：%s", st == 3 ? "中文" : st == 2 ? "英文（按 Shift 切中文）" : "关闭");
@@ -1062,16 +1072,16 @@ static void drawPanel() {
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.08f, 0.08f, 0.12f, 0.95f));
         ImGui::BeginChild("ime", ImVec2(0, 46), true);
         if (!g_comp.empty()) {
-            ImGui::TextColored(ImVec4(1.0f, 0.95f, 0.6f, 1.0f), "输入中：%s", w2u_tsf(g_comp).c_str());
+            ImGui::TextColored(ImVec4(1.0f, 0.95f, 0.6f, 1.0f), "输入中：%s", w2u(g_comp).c_str());
             if (!g_cands.empty()) ImGui::SameLine(0.0f, 16.0f);
         }
         for (size_t i = 0; i < g_cands.size(); ++i) {
             if (i) ImGui::SameLine();
             if ((int)i == g_candSel)
                 ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.5f, 1.0f), "%d.%s", (int)i + 1,
-                                   w2u_tsf(g_cands[i]).c_str());
+                                   w2u(g_cands[i]).c_str());
             else
-                ImGui::Text("%d.%s", (int)i + 1, w2u_tsf(g_cands[i]).c_str());
+                ImGui::Text("%d.%s", (int)i + 1, w2u(g_cands[i]).c_str());
         }
         ImGui::EndChild();
         ImGui::PopStyleColor();
@@ -1128,43 +1138,6 @@ static void drawFrame(IDXGISwapChain* sc) {
 
     loadIconsOnce();
     pumpIcons();
-
-    // ---- TSF：仅当"真独占全屏 + 面板可见（世界已暂停）+ 用户开启一次性开关"时启用
-    // TSF 路线已验证不可行（输入法不通过 ITextStoreACP 工作），改为 IMM32 自绘方案，
-    // 这里显式禁用，保留代码备查。
-    if (false && g_tsfEnabled && g_exclusiveFs && g_visible) {
-        if (!g_tsfActive) {
-            if (tsf::init(g_hwnd) && tsf::activate()) {
-                g_tsfActive = true;
-                logf("TSF: 已激活（候选/组合 UI 由面板接管）");
-            } else {
-                logf("TSF: 激活失败 → 本会话不再尝试，保持原有输入路径");
-                g_tsfEnabled = false;
-            }
-        }
-        if (g_tsfActive) {
-            // 告诉输入法插入点在哪（搜索框位置），否则它会放弃组合
-            tsf::setCaretRect(16, 40);
-            tsf::ensureFocus();   // 焦点被抢走就重新关联（否则组合会跑到别的上下文）
-            static int lastIme = -1;
-            const int st = tsf::imeState();
-            if (st != lastIme) {
-                lastIme = st;
-                logf("输入法状态: %s", st == 3 ? "中文" : st == 2 ? "英文(输入法开着)" : st == 1 ? "关闭" : "未知");
-            }
-            // 组合结束（EndUIElement）时 TSF 会把最终文本放到 g_committed，这里喂给 ImGui
-            const std::wstring done = tsf::takeCommitted();
-            if (!done.empty()) {
-                ImGuiIO& io = ImGui::GetIO();
-                for (wchar_t c : done) io.AddInputCharacterUTF16((ImWchar16)c);
-                logf("TSF: 文本进入搜索框 %zu 个字符", done.size());
-            }
-        }
-    } else if (g_tsfActive) {
-        tsf::deactivate();
-        g_tsfActive = false;
-        logf("TSF: 已停用");
-    }
 
     // 指针是否在面板上 → 决定是否屏蔽游戏鼠标
     if (g_hwnd && g_visible) {
@@ -1280,8 +1253,6 @@ static void* patchSlot(void** vtbl, UINT index, void* hook, const char* name) {
     logf("OVERLAY 已挂钩 vtable[%u] %s（原 %p）", index, name, original);
     return original;
 }
-bool tsfActive() { return g_tsfActive; }
-
 void feedMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (!g_ready) return;
 

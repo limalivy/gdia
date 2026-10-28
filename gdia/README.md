@@ -333,3 +333,35 @@ g_stashOpen = GameEngine::IsTransferOpen();   // 只代表**共享仓库**窗口
 | 丢物品没被收走 | 日志有没有 `CAPTURE`；没有就确认丢的是**共享仓库最后一页**（不是背包、不是私人仓库） |
 | 点取回没反应 | 日志有没有 `请求取回` / `INSERT[1/4]`；`SetTransferOpen(true)` 出现后才允许回填 |
 | 游戏卡死 | 日志停在哪一步；`[1/4]` = CreateItem 之前，`[2/4]` 之后 = FindNextPosition |
+
+## 全屏下的中文输入（IMM32 自绘 UI）
+
+**问题**：真独占全屏（Exclusive Fullscreen）下，输入法的候选窗口是系统顶层窗口，
+Windows 无法把它合成到独占表面上，会强行把游戏切回窗口模式（黑屏/掉全屏）。
+这是 Windows 与输入法框架的已知兼容问题，游戏本身也一样，官方未修复。
+
+**最终方案**（照 [SDL3 `src/video/windows/SDL_windowskeyboard.c`](https://github.com/libsdl-org/SDL/blob/main/src/video/windows/SDL_windowskeyboard.c) 的成熟做法）：
+用 IMM32 的**正规通道**告诉系统"UI 我自己画"，而不是去挪动/隐藏系统窗口：
+
+```cpp
+// ① 不显示系统的组合窗与候选窗
+if (msg == WM_IME_SETCONTEXT)
+    lParam &= ~(ISC_SHOWUICOMPOSITIONWINDOW | ISC_SHOWUIALLCANDIDATEWINDOW);
+// ② 清标志后 Windows 仍可能弹组合对话框，所以还要拦
+if (msg == WM_IME_STARTCOMPOSITION) return 1;
+// ③ 自己读文本：GCS_COMPSTR=组合串，GCS_RESULTSTR=提交文本
+// ④ 候选用 ImmGetCandidateListW 读，画在面板底部
+```
+
+面板底部显示 `输入中：<组合串>` + 候选列表（选中项高亮），选字后文本进入搜索框。
+**仅在真独占全屏生效**，窗口模式下保持系统原生输入法体验。
+
+**踩过的坑（都已回退，勿重试）**：
+
+| 尝试 | 结果 |
+|---|---|
+| `ImmSetCompositionWindow`/`ImmSetCandidateWindow` 把候选框挪出屏幕 + `ShowWindow` 隐藏 IME 窗口 | **系统级死锁**（黑屏、任务管理器都出不来，只能重启）——在消息泵里做跨进程同步窗口操作 |
+| TSF（`ITfThreadMgr` + `ITextStoreACP` + `ITfUIElementSink`） | 装配、`AssociateFocus`、锁、选择区（含 `TS_DEFAULT_SELECTION`）全部正常（`OnLockGranted=S_OK`），但输入法**始终不调用 `GetText`/`SetText`** —— 它不通过应用提供的文本存储工作，该路线不成立 |
+
+面板收起时会 `ImmNotifyIME(NI_COMPOSITIONSTR, CPS_CANCEL)` 取消残留组合并清空状态，
+不会在下次打开时显示旧候选。

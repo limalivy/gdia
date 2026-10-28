@@ -1123,20 +1123,6 @@ static BOOL WINAPI hkPeekMessageA(LPMSG msg, HWND hwnd, UINT min, UINT max, UINT
         if (!got) return got;
         if (!msg) return got;
 
-        // 【诊断】面板可见时记录所有字符/输入法消息（放在任何过滤之前，确保不漏）
-        if (g_panelVisible &&
-            (msg->message == WM_CHAR || msg->message == WM_IME_CHAR ||
-             msg->message == WM_IME_STARTCOMPOSITION || msg->message == WM_IME_ENDCOMPOSITION ||
-             msg->message == WM_IME_COMPOSITION || msg->message == WM_IME_NOTIFY ||
-             (msg->message >= 0x0281 && msg->message <= 0x0291))) {
-            static int trace = 0;
-            if (trace < 80) {
-                ++trace;
-                logf("输入追踪: msg=0x%04X wp=0x%llX lp=0x%llX", msg->message,
-                     (unsigned long long)msg->wParam, (unsigned long long)msg->lParam);
-            }
-        }
-
         if (!g_panelBlockInput || !(remove & PM_REMOVE)) return got;
         // 面板开着时截获 ESC：请求收起面板，且不让游戏看到（避免弹出游戏菜单）
         if (g_panelVisible &&
@@ -1149,14 +1135,7 @@ static BOOL WINAPI hkPeekMessageA(LPMSG msg, HWND hwnd, UINT min, UINT max, UINT
         // 面板开着时，键盘消息也走这里喂给 ImGui（窗口过程可能已被游戏换回，靠它收不到键盘），
         // 并且吞掉，避免在面板里打字触发游戏热键。
 
-        // TSF 接管时：按键必须**放行**——输入法是通过消息循环拿按键来组合的，
-        // 吞掉会导致 TSF 能建立编辑会话却永远收不到击键（实测 33 次 RequestLock、0 次 SetText）。
-        if (g_panelVisible && overlay::tsfActive() &&
-            (msg->message == WM_KEYDOWN || msg->message == WM_KEYUP || msg->message == WM_SYSKEYDOWN ||
-             msg->message == WM_SYSKEYUP)) {
-            overlay::feedMessage(msg->hwnd, msg->message, msg->wParam, msg->lParam);  // ImGui 处理退格等
-            return got;                                                             // 放行给输入法
-        }
+
         if (g_panelVisible &&
             (msg->message == WM_CHAR || msg->message == WM_IME_CHAR /*0x0286*/ ||
              msg->message == WM_KEYDOWN || msg->message == WM_KEYUP || msg->message == WM_SYSKEYDOWN ||

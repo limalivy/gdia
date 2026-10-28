@@ -83,7 +83,6 @@ bool imeComposing();
 
 namespace overlay {
 void install();
-bool tsfActive();   // TSF 是否已接管（接管时按键必须放行给输入法）
 // 队列层拦截下来的鼠标消息由这里喂给 ImGui（此时窗口过程收不到）
 void feedMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 }  // namespace overlay
