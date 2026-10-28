@@ -499,6 +499,20 @@ void ensureFocus() {
     }
 }
 
+// 当前输入法是否处于中文（native）模式。用来判断"打字没反应"到底是
+// 我们的接管有问题，还是输入法当时就在英文模式（那样根本不会组合）。
+int imeState() {
+    HIMC ctx = ImmGetContext(g_hwnd);
+    if (!ctx) return 0;   // 拿不到上下文
+    const BOOL open = ImmGetOpenStatus(ctx);
+    DWORD conv = 0, sent = 0;
+    ImmGetConversionStatus(ctx, &conv, &sent);
+    ImmReleaseContext(g_hwnd, ctx);
+    if (!open) return 1;                       // 输入法关闭（纯英文）
+    if (conv & IME_CMODE_NATIVE) return 3;     // 中文
+    return 2;                                  // 打开但英文
+}
+
 void setCaretRect(int x, int y) {
     g_caret.left = x;
     g_caret.top = y;

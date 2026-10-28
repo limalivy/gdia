@@ -959,6 +959,13 @@ static void drawPanel() {
 
     if (!g_visible) g_panelWanted = false;
 
+    if (g_exclusiveFs && g_tsfActive) {
+        const int st = tsf::imeState();
+        ImGui::SameLine(0.0f, 16.0f);
+        ImGui::TextColored(st == 3 ? ImVec4(0.4f, 1.0f, 0.5f, 1.0f) : ImVec4(1.0f, 0.8f, 0.3f, 1.0f),
+                           "输入法：%s", st == 3 ? "中文" : st == 2 ? "英文（按 Shift 切中文）" : "关闭");
+    }
+
     if (g_exclusiveFs && g_tsfActive && (tsf::composing() || !tsf::compositionText().empty())) {
         const std::vector<std::wstring> cands = tsf::candidates();
         const int selIdx = tsf::selection();
@@ -1047,6 +1054,12 @@ static void drawFrame(IDXGISwapChain* sc) {
             // 告诉输入法插入点在哪（搜索框位置），否则它会放弃组合
             tsf::setCaretRect(16, 40);
             tsf::ensureFocus();   // 焦点被抢走就重新关联（否则组合会跑到别的上下文）
+            static int lastIme = -1;
+            const int st = tsf::imeState();
+            if (st != lastIme) {
+                lastIme = st;
+                logf("输入法状态: %s", st == 3 ? "中文" : st == 2 ? "英文(输入法开着)" : st == 1 ? "关闭" : "未知");
+            }
             // 组合结束（EndUIElement）时 TSF 会把最终文本放到 g_committed，这里喂给 ImGui
             const std::wstring done = tsf::takeCommitted();
             if (!done.empty()) {
