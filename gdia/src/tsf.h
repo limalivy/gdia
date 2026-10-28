@@ -15,8 +15,12 @@
 namespace gdia {
 namespace tsf {
 
-// 一次性开关文件路径（%LOCALAPPDATA%\GDIA\tsf_on.txt）。存在则启用并删除该文件。
+// 持久开关（%LOCALAPPDATA%\GDIA\tsf_on.txt）。存在则启用；
+// 同时用 tsf_armed.txt 做"上次是否干净退出"的判定，崩溃后自动禁用一次。
 bool enabledByFlag();
+
+// DLL 正常卸载时调用，清除 armed 标记
+void clearArmedMarker();
 
 // 在**游戏窗口线程**上初始化（幂等）。返回是否成功。
 bool init(HWND hwnd);
