@@ -36,6 +36,7 @@ $sources = @(
     (Join-Path $root 'src\overlay.cpp'),
     (Join-Path $root 'src\arc.cpp'),
     (Join-Path $root 'src\arz.cpp'),
+    (Join-Path $root 'src\tsf.cpp'),
     (Join-Path $imgui 'imgui.cpp'),
     (Join-Path $imgui 'imgui_draw.cpp'),
     (Join-Path $imgui 'imgui_tables.cpp'),
@@ -52,7 +53,7 @@ $flags = @(
 Write-Host "== 编译 GDIA.dll =="
 & $Compiler @flags -shared -static -static-libgcc -static-libstdc++ `
     -o (Join-Path $build 'GDIA.dll') @sources @mhObjs `
-    -ld3d11 -ldxgi -ld3dcompiler -lole32 -luuid -lgdi32 -luser32 -ldwmapi -limm32
+    -ld3d11 -ldxgi -ld3dcompiler -lole32 -loleaut32 -luuid -lgdi32 -luser32 -ldwmapi -limm32
 if ($LASTEXITCODE -ne 0) { throw "GDIA.dll 编译失败" }
 
 $dll = Get-Item (Join-Path $build 'GDIA.dll')

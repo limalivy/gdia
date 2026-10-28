@@ -14,6 +14,7 @@
 
 #include "arc.h"
 #include "arz.h"
+#include "tsf.h"
 
 #include "imgui.h"
 #include "imgui_impl_dx11.h"
@@ -49,6 +50,8 @@ static ID3D11Texture2D* g_bb = nullptr;  // 当前 RTV 对应的后缓冲，用�
 static bool g_visible = false;      // 实际是否绘制（默认静默）
 static bool g_panelWanted = false;  // 用户意图（默认关，只有按 F8 才开）
 static bool g_cjk = false;
+static bool g_tsfEnabled = false;   // TSF 接管是否启用（由一次性开关决定）
+static bool g_tsfActive = false;
 static unsigned g_frame = 0;
 static HWND g_hwnd = nullptr;
 static WNDPROC g_origWndProc = nullptr;
@@ -60,8 +63,99 @@ static bool pointInPanel(int x, int y) {
            y < g_panelRect.bottom;
 }
 
+// ---------------------------------------------------------------- IMM32 自绘输入法 UI
+// 照 SDL3 的成熟做法（src/video/windows/SDL_windowskeyboard.c）：
+//   * WM_IME_SETCONTEXT 里清掉 ISC_SHOWUI* 标志 → 系统不弹组合/候选窗口（正规通道，无跨进程窗口操作）
+//   * WM_IME_STARTCOMPOSITION 仍要 trap，Windows 清标志后也可能弹组合对话框
+//   * WM_IME_COMPOSITION 里自己读 GCS_COMPSTR / GCS_RESULTSTR
+//   * 候选用 ImmGetCandidateListW 自取，画在面板里
+static std::wstring g_comp;                 // 组合串（拼音）
+static std::vector<std::wstring> g_cands;   // 候选词
+static int g_candSel = 0;
+
+static std::wstring imeStr(HIMC ctx, DWORD what) {
+    const LONG n = ::ImmGetCompositionStringW(ctx, what, nullptr, 0);
+    if (n <= 0) return std::wstring();
+    std::wstring s((size_t)n / sizeof(wchar_t), L'\0');
+    ::ImmGetCompositionStringW(ctx, what, &s[0], n);
+    return s;
+}
+
+static void imeReadCandidates(HWND hwnd) {
+    g_cands.clear();
+    HIMC ctx = ::ImmGetContext(hwnd);
+    if (!ctx) return;
+    const DWORD bytes = ::ImmGetCandidateListW(ctx, 0, nullptr, 0);
+    if (bytes > 0) {
+        std::vector<char> buf(bytes, 0);
+        LPCANDIDATELIST list = (LPCANDIDATELIST)buf.data();
+        if (::ImmGetCandidateListW(ctx, 0, list, bytes) > 0) {
+            g_candSel = (int)list->dwSelection;
+            for (DWORD i = 0; i < list->dwCount && i < 9; ++i) {
+                if (list->dwOffset[i] >= bytes) break;
+                g_cands.push_back(std::wstring((const wchar_t*)(buf.data() + list->dwOffset[i])));
+            }
+        }
+    }
+    ::ImmReleaseContext(hwnd, ctx);
+}
+// 清空自绘输入法状态。若输入法仍在组合，主动取消（CPS_CANCEL）：
+// 我们在 WM_IME_STARTCOMPOSITION 里返回了 1（接管了组合 UI），面板一关就必须收尾，
+// 否则组合会残留在游戏一侧，且下次打开面板会显示上一次的残留候选。
+static void imeReset(HWND hwnd) {
+    const bool wasComposing = !g_comp.empty() || !g_cands.empty();
+    g_comp.clear();
+    g_cands.clear();
+    g_candSel = 0;
+    if (wasComposing && hwnd) {
+        HIMC ctx = ::ImmGetContext(hwnd);
+        if (ctx) {
+            ::ImmNotifyIME(ctx, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+            ::ImmReleaseContext(hwnd, ctx);
+        }
+    }
+}
+
 static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (g_ready && g_visible) {
+        // ---- 自绘输入法 UI：告诉系统不要弹出组合/候选窗口（SDL3 同款做法）
+        if (msg == WM_IME_SETCONTEXT) {
+            const LPARAM masked =
+                lp & ~(LPARAM)(ISC_SHOWUICOMPOSITIONWINDOW | ISC_SHOWUIALLCANDIDATEWINDOW);
+            return CallWindowProcW(g_origWndProc, hwnd, msg, wp, masked);
+        }
+        if (msg == WM_IME_STARTCOMPOSITION) {
+            g_comp.clear();
+            g_cands.clear();
+            return 1;   // 拦住：Windows 清标志后仍可能弹组合对话框
+        }
+        if (msg == WM_IME_COMPOSITION) {
+            HIMC ctx = ::ImmGetContext(hwnd);
+            if (ctx) {
+                if (lp & GCS_RESULTSTR) {
+                    const std::wstring done = imeStr(ctx, GCS_RESULTSTR);
+                    if (!done.empty()) {
+                        ImGuiIO& ioo = ImGui::GetIO();
+                        for (wchar_t c : done) ioo.AddInputCharacterUTF16((ImWchar16)c);
+                    }
+                    g_comp.clear();
+                    g_cands.clear();
+                }
+                if (lp & GCS_COMPSTR) g_comp = imeStr(ctx, GCS_COMPSTR);
+                ::ImmReleaseContext(hwnd, ctx);
+            }
+            return 1;
+        }
+        if (msg == WM_IME_ENDCOMPOSITION) {
+            g_comp.clear();
+            g_cands.clear();
+            return 1;
+        }
+        if (msg == WM_IME_NOTIFY) {
+            imeReadCandidates(hwnd);
+            return 1;
+        }
+
         ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp);
         ImGuiIO& io = ImGui::GetIO();
 
@@ -149,7 +243,11 @@ static void initGraphics(IDXGISwapChain* sc) {
         return;
     }
     g_ready = true;
-    logf("OVERLAY ready（%s 字体）", g_cjk ? "中文" : "ASCII");
+    g_tsfEnabled = tsf::enabledByFlag();
+    DWORD pid = 0;
+    const DWORD winThread = g_hwnd ? GetWindowThreadProcessId(g_hwnd, &pid) : 0;
+    logf("OVERLAY ready（%s 字体）· 窗口线程=%lu 当前线程=%lu · TSF=%s", g_cjk ? "中文" : "ASCII",
+         (unsigned long)winThread, (unsigned long)GetCurrentThreadId(), g_tsfEnabled ? "开" : "关");
 }
 
 // ---------------------------------------------------------------- 图标
@@ -703,6 +801,7 @@ static bool statMatches(const ItemRecord& it) {
 }
 // ---------------------------------------------------------------- 字符输入
 static volatile long g_exclusiveFs = 0;   // 交换链是否独占全屏（仅用于面板提示）
+
 static std::string g_pendingBytes;
 static uint64_t g_pendingAt = 0;
 
@@ -749,6 +848,15 @@ static void feedInputChar(HWND hwnd, unsigned int wp) {
     int n = MultiByteToWideChar(GetACP(), 0, bytes.data(), (int)bytes.size(), wbuf, 8);
     if (n == 0 && bytes.size() > 1) n = MultiByteToWideChar(GetACP(), 0, &b, 1, wbuf, 8);
     for (int i = 0; i < n; ++i) io.AddInputCharacterUTF16((ImWchar16)wbuf[i]);
+}
+
+static std::string w2u_tsf(const std::wstring& w) {
+    if (w.empty()) return std::string();
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return std::string();
+    std::string o((size_t)n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &o[0], n, nullptr, nullptr);
+    return o;
 }
 
 // ---------------------------------------------------------------- 面板
@@ -942,12 +1050,34 @@ static void drawPanel() {
 
     if (!g_visible) g_panelWanted = false;
 
-    if (g_exclusiveFs)
-        ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.35f, 1.0f),
-                           "真全屏下输入法会被系统顶出全屏；中文请用 Ctrl+V 粘贴（在别处复制好文本）");
-    else
-        ImGui::TextDisabled("点列表选择 · 搜索支持名称/词缀/属性/路径 · 稀有度按名称行颜色判定 · F8 显隐面板");
+    if (g_exclusiveFs && g_tsfActive) {
+        const int st = tsf::imeState();
+        ImGui::SameLine(0.0f, 16.0f);
+        ImGui::TextColored(st == 3 ? ImVec4(0.4f, 1.0f, 0.5f, 1.0f) : ImVec4(1.0f, 0.8f, 0.3f, 1.0f),
+                           "输入法：%s", st == 3 ? "中文" : st == 2 ? "英文（按 Shift 切中文）" : "关闭");
+    }
 
+    // 输入法组合/候选（自绘）。文案保持中性：拼音、五笔、仓颉、假名都适用。
+    if (g_exclusiveFs && (!g_comp.empty() || !g_cands.empty())) {
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.08f, 0.08f, 0.12f, 0.95f));
+        ImGui::BeginChild("ime", ImVec2(0, 46), true);
+        if (!g_comp.empty()) {
+            ImGui::TextColored(ImVec4(1.0f, 0.95f, 0.6f, 1.0f), "输入中：%s", w2u_tsf(g_comp).c_str());
+            if (!g_cands.empty()) ImGui::SameLine(0.0f, 16.0f);
+        }
+        for (size_t i = 0; i < g_cands.size(); ++i) {
+            if (i) ImGui::SameLine();
+            if ((int)i == g_candSel)
+                ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.5f, 1.0f), "%d.%s", (int)i + 1,
+                                   w2u_tsf(g_cands[i]).c_str());
+            else
+                ImGui::Text("%d.%s", (int)i + 1, w2u_tsf(g_cands[i]).c_str());
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+    }
+
+    ImGui::TextDisabled("点列表选择 · 搜索支持名称/词缀/属性/路径 · 稀有度按名称行颜色判定 · F8 显隐面板");
     ImGui::SameLine(0.0f, 24.0f);
     if (ImGui::Button("取回选中物品", ImVec2(160, 0)) && sel) requestInsert(sel->id);
     ImGui::End();
@@ -985,12 +1115,56 @@ static void drawFrame(IDXGISwapChain* sc) {
         f8Held = down;
     }
 
+    const bool wasVisible = g_visible;
     g_visible = g_panelWanted && (g_worldAlive != 0) && (g_stashOpen == 0);
     g_panelVisible = g_visible ? 1 : 0;
+
+    // 面板可见性切换：收起时取消残留组合并清状态；打开时也清一次，避免显示旧内容
+    if (wasVisible != g_visible) {
+        imeReset(g_hwnd);
+        if (!g_visible) logf("面板收起 → 已清理输入法状态");
+    }
     g_wantPause = (g_visible && g_worldAlive) ? 1 : 0;
 
     loadIconsOnce();
     pumpIcons();
+
+    // ---- TSF：仅当"真独占全屏 + 面板可见（世界已暂停）+ 用户开启一次性开关"时启用
+    // TSF 路线已验证不可行（输入法不通过 ITextStoreACP 工作），改为 IMM32 自绘方案，
+    // 这里显式禁用，保留代码备查。
+    if (false && g_tsfEnabled && g_exclusiveFs && g_visible) {
+        if (!g_tsfActive) {
+            if (tsf::init(g_hwnd) && tsf::activate()) {
+                g_tsfActive = true;
+                logf("TSF: 已激活（候选/组合 UI 由面板接管）");
+            } else {
+                logf("TSF: 激活失败 → 本会话不再尝试，保持原有输入路径");
+                g_tsfEnabled = false;
+            }
+        }
+        if (g_tsfActive) {
+            // 告诉输入法插入点在哪（搜索框位置），否则它会放弃组合
+            tsf::setCaretRect(16, 40);
+            tsf::ensureFocus();   // 焦点被抢走就重新关联（否则组合会跑到别的上下文）
+            static int lastIme = -1;
+            const int st = tsf::imeState();
+            if (st != lastIme) {
+                lastIme = st;
+                logf("输入法状态: %s", st == 3 ? "中文" : st == 2 ? "英文(输入法开着)" : st == 1 ? "关闭" : "未知");
+            }
+            // 组合结束（EndUIElement）时 TSF 会把最终文本放到 g_committed，这里喂给 ImGui
+            const std::wstring done = tsf::takeCommitted();
+            if (!done.empty()) {
+                ImGuiIO& io = ImGui::GetIO();
+                for (wchar_t c : done) io.AddInputCharacterUTF16((ImWchar16)c);
+                logf("TSF: 文本进入搜索框 %zu 个字符", done.size());
+            }
+        }
+    } else if (g_tsfActive) {
+        tsf::deactivate();
+        g_tsfActive = false;
+        logf("TSF: 已停用");
+    }
 
     // 指针是否在面板上 → 决定是否屏蔽游戏鼠标
     if (g_hwnd && g_visible) {
@@ -1106,6 +1280,8 @@ static void* patchSlot(void** vtbl, UINT index, void* hook, const char* name) {
     logf("OVERLAY 已挂钩 vtable[%u] %s（原 %p）", index, name, original);
     return original;
 }
+bool tsfActive() { return g_tsfActive; }
+
 void feedMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (!g_ready) return;
 
