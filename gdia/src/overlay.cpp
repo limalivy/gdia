@@ -1046,6 +1046,7 @@ static void drawFrame(IDXGISwapChain* sc) {
         if (g_tsfActive) {
             // 告诉输入法插入点在哪（搜索框位置），否则它会放弃组合
             tsf::setCaretRect(16, 40);
+            tsf::ensureFocus();   // 焦点被抢走就重新关联（否则组合会跑到别的上下文）
             // 组合结束（EndUIElement）时 TSF 会把最终文本放到 g_committed，这里喂给 ImGui
             const std::wstring done = tsf::takeCommitted();
             if (!done.empty()) {

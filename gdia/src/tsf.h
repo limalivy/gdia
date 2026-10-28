@@ -36,6 +36,9 @@ bool ready();
 // 更新输入法插入点（客户区坐标），用于候选/组合定位
 void setCaretRect(int x, int y);
 
+// 每帧校验输入法焦点是否仍在我们这个上下文，被抢走则重新关联
+void ensureFocus();
+
 // 已提交的文本（UTF-16）。取走并清空。
 std::wstring takeCommitted();
 

@@ -1121,8 +1121,23 @@ static BOOL WINAPI hkPeekMessageA(LPMSG msg, HWND hwnd, UINT min, UINT max, UINT
     for (int guard = 0; guard < 256; ++guard) {
         const BOOL got = o_peekMessageA(msg, hwnd, min, max, remove);
         if (!got) return got;
-        if (!g_panelBlockInput || !(remove & PM_REMOVE)) return got;
         if (!msg) return got;
+
+        // 【诊断】面板可见时记录所有字符/输入法消息（放在任何过滤之前，确保不漏）
+        if (g_panelVisible &&
+            (msg->message == WM_CHAR || msg->message == WM_IME_CHAR ||
+             msg->message == WM_IME_STARTCOMPOSITION || msg->message == WM_IME_ENDCOMPOSITION ||
+             msg->message == WM_IME_COMPOSITION || msg->message == WM_IME_NOTIFY ||
+             (msg->message >= 0x0281 && msg->message <= 0x0291))) {
+            static int trace = 0;
+            if (trace < 80) {
+                ++trace;
+                logf("输入追踪: msg=0x%04X wp=0x%llX lp=0x%llX", msg->message,
+                     (unsigned long long)msg->wParam, (unsigned long long)msg->lParam);
+            }
+        }
+
+        if (!g_panelBlockInput || !(remove & PM_REMOVE)) return got;
         // 面板开着时截获 ESC：请求收起面板，且不让游戏看到（避免弹出游戏菜单）
         if (g_panelVisible &&
             (msg->message == WM_KEYDOWN || msg->message == WM_SYSKEYDOWN || msg->message == WM_KEYUP ||
