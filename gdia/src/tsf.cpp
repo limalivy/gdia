@@ -60,11 +60,24 @@ static void storeLog(const char* what, size_t a, size_t b) {
 }
 static unsigned g_seenMask = 0;   // 位图：记录哪些方法已被调用过（每个只打一次）
 
-// 首次调用打点：把"输入法调用了哪些存储方法"完整记录下来
+static int g_callLog = 0;
+
+// 全量记录（总上限 120 行）：看组合期间输入法到底调用了什么、按什么顺序
 static void mark(const char* what, unsigned bit, long a = 0, long b = 0) {
-    if (g_seenMask & (1u << bit)) return;
-    g_seenMask |= (1u << bit);
-    logf("TSF 存储首次调用: %s (a=%ld b=%ld)", what, a, b);
+    (void)bit;
+    if (g_callLog >= 120) return;
+    ++g_callLog;
+    logf("存储调用[%d]: %s (a=%ld b=%ld) mask=0x%X", g_callLog, what, a, b, g_seenMask);
+}
+// 文本或选择变化后必须通知 sink，否则 TSF 缓存的插入点会失效
+static void NotifyChangeImpl(ITextStoreACPSink* sink, LONG oldEnd, LONG newEnd) {
+    if (!sink) return;
+    TS_TEXTCHANGE tc = {};
+    tc.acpStart = oldEnd;
+    tc.acpOldEnd = oldEnd;
+    tc.acpNewEnd = newEnd;
+    sink->OnTextChange(0, &tc);
+    sink->OnSelectionChange();   // 该接口无参
 }
 // ---------------- 最小文本存储 ----------------
 class TextStore : public ITextStoreACP {
@@ -106,7 +119,7 @@ class TextStore : public ITextStoreACP {
     }
     STDMETHODIMP RequestLock(DWORD flags, HRESULT* phrSession) override {
         if (!phrSession) return E_INVALIDARG;
-        storeLog("RequestLock", flags, m_sink ? 1 : 0);
+        mark("RequestLock", 13, (long)flags, m_sink ? 1 : 0);
         *phrSession = m_sink ? m_sink->OnLockGranted(flags) : E_FAIL;
         return S_OK;
     }
@@ -125,11 +138,16 @@ class TextStore : public ITextStoreACP {
         return S_OK;
     }
     STDMETHODIMP GetSelection(ULONG idx, ULONG count, TS_SELECTION_ACP* sel, ULONG* fetched) override {
-        mark("GetSelection", 3);
+        mark("GetSelection", 3, (long)idx, (long)count);
         if (!sel || !fetched) return E_INVALIDARG;
-        if (idx != 0 || count == 0) return TS_E_NOSELECTION;
-        sel[0].acpStart = 0;
-        sel[0].acpEnd = (LONG)m_text.size();
+        if (count == 0) return E_INVALIDARG;
+        // idx 常见两种取值：0 或 TS_DEFAULT_SELECTION(0xFFFFFFFF)。
+        // 后者是"给我默认插入点"的标准请求，必须返回选择区——之前直接回
+        // TS_E_NOSELECTION，输入法因此找不到插入点而放弃组合（日志里 a=-1 反复出现）。
+        if (idx != 0 && idx != (ULONG)-1 && idx != TS_DEFAULT_SELECTION) return TS_E_NOSELECTION;
+        const LONG end = (LONG)m_text.size();
+        sel[0].acpStart = end;
+        sel[0].acpEnd = end;
         sel[0].style.ase = TS_AE_END;
         sel[0].style.fInterimChar = FALSE;
         *fetched = 1;
@@ -138,7 +156,7 @@ class TextStore : public ITextStoreACP {
     STDMETHODIMP SetSelection(ULONG, const TS_SELECTION_ACP*) override { mark("SetSelection", 4); return S_OK; }
     STDMETHODIMP GetText(LONG start, LONG end, WCHAR* plain, ULONG plainReq, ULONG* plainRet,
                          TS_RUNINFO* run, ULONG runReq, ULONG* runRet, LONG* next) override {
-        mark("GetText", 5);
+        mark("GetText", 5, (long)start, (long)end);
         if (next) *next = (LONG)m_text.size();
         if (runRet) *runRet = 0;
         if (!plain || plainReq == 0) {
@@ -159,9 +177,12 @@ class TextStore : public ITextStoreACP {
         }
         return S_OK;
     }
-    STDMETHODIMP SetText(DWORD, LONG, LONG, const WCHAR* text, ULONG len, TS_TEXTCHANGE* change) override {
+    STDMETHODIMP SetText(DWORD flags, LONG start, LONG end, const WCHAR* text, ULONG len, TS_TEXTCHANGE* change) override {
+        mark("SetText", 11, (long)flags, (long)len);
         storeLog("SetText", len, m_text.size());
+        const LONG oldLen = (LONG)m_text.size();
         m_text.assign(text ? text : L"", text ? len : 0);
+        NotifyChange(oldLen, oldLen, (LONG)m_text.size());
         if (change) {
             change->acpStart = 0;
             change->acpOldEnd = 0;
@@ -188,6 +209,7 @@ class TextStore : public ITextStoreACP {
                                        LONG* end, TS_TEXTCHANGE* change) override {
         if (!text) return E_INVALIDARG;
         const LONG oldLen = (LONG)m_text.size();
+        mark("InsertTextAtSelection", 12, (long)flags, (long)len);
         storeLog("InsertTextAtSelection", len, (size_t)flags);
         m_text.append(text, len);
         if (start) *start = oldLen;
@@ -201,6 +223,7 @@ class TextStore : public ITextStoreACP {
             // 视为已提交内容，交给面板
             g_committed.append(text, len);
         }
+        NotifyChange(oldLen, oldLen, (LONG)m_text.size());
         return S_OK;
     }
     STDMETHODIMP InsertEmbeddedAtSelection(DWORD, IDataObject*, LONG*, LONG*, TS_TEXTCHANGE*) override {
@@ -269,6 +292,7 @@ class TextStore : public ITextStoreACP {
 
     void ClearText() { m_text.clear(); }
 
+    void NotifyChange(LONG oldEnd, LONG oldNew, LONG newEnd) { NotifyChangeImpl(m_sink, oldEnd, newEnd); }
     const std::wstring& Text() const { return m_text; }
     void Clear() { m_text.clear(); }
 
