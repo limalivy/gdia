@@ -1143,8 +1143,9 @@ static BOOL WINAPI hkPeekMessageA(LPMSG msg, HWND hwnd, UINT min, UINT max, UINT
             return got;                                                             // 放行给输入法
         }
         if (g_panelVisible &&
-            (msg->message == WM_CHAR || msg->message == WM_KEYDOWN || msg->message == WM_KEYUP ||
-             msg->message == WM_SYSKEYDOWN || msg->message == WM_SYSKEYUP)) {
+            (msg->message == WM_CHAR || msg->message == WM_IME_CHAR /*0x0286*/ ||
+             msg->message == WM_KEYDOWN || msg->message == WM_KEYUP || msg->message == WM_SYSKEYDOWN ||
+             msg->message == WM_SYSKEYUP)) {
             // 游戏的消息泵不做 TranslateMessage，WM_KEYDOWN 不会变成 WM_CHAR，
             // 面板里就打不出字。这里自己补一次翻译，产生的 WM_CHAR 会在下一轮被我们捞到。
             if (msg->message == WM_IME_STARTCOMPOSITION) g_imeComposeUntil = GetTickCount64() + 10000;
