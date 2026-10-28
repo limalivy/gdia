@@ -21,6 +21,8 @@ ITfContext* g_ctx = nullptr;
 TfEditCookie g_editCookie = 0;
 ITfUIElementMgr* g_uiMgr = nullptr;
 ITfDocumentMgr* g_prevFocus = nullptr;   // AssociateFocus 记录的原焦点
+ITfContext* g_ctx2 = nullptr;            // 压在"原文档管理器"里的上下文
+TfEditCookie g_cookie2 = 0;
 // 输入法用来定位候选/组合窗口的插入点矩形。必须是**有效坐标**：
 // 返回屏幕外坐标（-30000）会让输入法判定插入点无效而放弃组合（实测 0 次 SetText）。
 static RECT g_caret = {8, 60, 12, 80};
@@ -120,7 +122,14 @@ class TextStore : public ITextStoreACP {
     STDMETHODIMP RequestLock(DWORD flags, HRESULT* phrSession) override {
         if (!phrSession) return E_INVALIDARG;
         mark("RequestLock", 13, (long)flags, m_sink ? 1 : 0);
-        *phrSession = m_sink ? m_sink->OnLockGranted(flags) : E_FAIL;
+        const HRESULT hr = m_sink ? m_sink->OnLockGranted(flags) : E_FAIL;
+        *phrSession = hr;
+        static int lockLog = 0;
+        if (lockLog < 12) {
+            ++lockLog;
+            logf("锁结果: flags=%lu sink=%d OnLockGranted=0x%08lX", (unsigned long)flags,
+                 m_sink ? 1 : 0, (unsigned long)hr);
+        }
         return S_OK;
     }
     STDMETHODIMP GetStatus(TS_STATUS* st) override {
@@ -128,6 +137,8 @@ class TextStore : public ITextStoreACP {
         if (!st) return E_INVALIDARG;
         st->dwDynamicFlags = 0;
         st->dwStaticFlags = 0;
+        static int stLog = 0;
+        if (stLog < 3) { ++stLog; logf("状态返回: dyn=0 static=0"); }
         return S_OK;
     }
     STDMETHODIMP QueryInsert(LONG, LONG, ULONG, LONG* start, LONG* end) override {
@@ -151,6 +162,11 @@ class TextStore : public ITextStoreACP {
         sel[0].style.ase = TS_AE_END;
         sel[0].style.fInterimChar = FALSE;
         *fetched = 1;
+        static int selLog = 0;
+        if (selLog < 12) {
+            ++selLog;
+            logf("选择区返回: idx=%ld start=%ld end=%ld", (long)idx, (long)end, (long)end);
+        }
         return S_OK;
     }
     STDMETHODIMP SetSelection(ULONG, const TS_SELECTION_ACP*) override { mark("SetSelection", 4); return S_OK; }
@@ -477,19 +493,43 @@ bool init(HWND hwnd) {
 
 bool activate() {
     if (!g_inited || !g_dm) return false;
-    g_dm->Push(g_ctx);
-    // 关键：必须把这个文档管理器关联到游戏窗口，否则窗口仍按 IMM32 处理输入法，
-    // 我们的 TSF 上下文拿不到任何组合/文本操作（实测只剩 AdviseSink 一次）。
-    HRESULT hr = g_tm->AssociateFocus(g_hwnd, g_dm, &g_prevFocus);
-    logf("TSF: AssociateFocus hr=0x%08lX prev=%p", (unsigned long)hr, (void*)g_prevFocus);
-    hr = g_tm->SetFocus(g_dm);
+
+    // 第一次激活时，先把窗口"原有"的文档管理器接过来（prev 非空说明窗口本来就有）。
+    // 之前我们用自己的 dm 替换它，但输入法的组合仍发生在原有那套里——
+    // 正确做法是把我们的上下文**压进原有的文档管理器**，让它成为顶层的编辑上下文。
+    ITfDocumentMgr* target = g_dm;
+    if (!g_prevFocus) {
+        ITfDocumentMgr* prev = nullptr;
+        if (SUCCEEDED(g_tm->AssociateFocus(g_hwnd, nullptr, &prev)) && prev) {
+            g_prevFocus = prev;
+            logf("TSF: 接管窗口原有文档管理器 %p", (void*)prev);
+        }
+    }
+    if (g_prevFocus) {
+        if (!g_ctx2) {
+            const HRESULT hrc =
+                g_prevFocus->CreateContext(g_client, 0, g_store, &g_ctx2, &g_cookie2);
+            logf("TSF: 在原管理器里建上下文 hr=0x%08lX ctx=%p", (unsigned long)hrc, (void*)g_ctx2);
+        }
+        if (g_ctx2) {
+            g_prevFocus->Push(g_ctx2);
+            target = g_prevFocus;
+        }
+    } else {
+        g_dm->Push(g_ctx);
+    }
+
+    HRESULT hr = g_tm->AssociateFocus(g_hwnd, target, nullptr);
+    logf("TSF: AssociateFocus hr=0x%08lX target=%s", (unsigned long)hr,
+         target == g_dm ? "自建" : "原有");
+    hr = g_tm->SetFocus(target);
     logf("TSF: SetFocus hr=0x%08lX", (unsigned long)hr);
     return SUCCEEDED(hr);
 }
 
 void deactivate() {
     if (!g_inited || !g_tm) return;
-    if (g_hwnd) g_tm->AssociateFocus(g_hwnd, g_prevFocus, nullptr);
+    if (g_prevFocus && g_ctx2) g_prevFocus->Pop(g_cookie2);
     g_tm->SetFocus(nullptr);
     g_cands.clear();
     g_sel = 0;
@@ -505,13 +545,14 @@ void ensureFocus() {
     if (!g_inited || !g_tm || !g_dm || !g_hwnd) return;
     ITfDocumentMgr* cur = nullptr;
     if (SUCCEEDED(g_tm->GetFocus(&cur))) {
-        if (cur != g_dm) {
+        ITfDocumentMgr* want = g_prevFocus ? g_prevFocus : g_dm;
+        if (cur != want) {
             if (cur) cur->Release();
-            g_dm->Push(g_ctx);
+            if (g_prevFocus && g_ctx2) g_prevFocus->Push(g_ctx2); else g_dm->Push(g_ctx);
             ITfDocumentMgr* prev = nullptr;
-            const HRESULT hr = g_tm->AssociateFocus(g_hwnd, g_dm, &prev);
+            const HRESULT hr = g_tm->AssociateFocus(g_hwnd, want, &prev);
             if (prev) prev->Release();
-            g_tm->SetFocus(g_dm);
+            g_tm->SetFocus(want);
             static int relog = 0;
             if (relog < 10) {
                 ++relog;
