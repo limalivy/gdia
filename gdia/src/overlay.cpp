@@ -99,6 +99,23 @@ static void imeReadCandidates(HWND hwnd) {
     }
     ::ImmReleaseContext(hwnd, ctx);
 }
+// 清空自绘输入法状态。若输入法仍在组合，主动取消（CPS_CANCEL）：
+// 我们在 WM_IME_STARTCOMPOSITION 里返回了 1（接管了组合 UI），面板一关就必须收尾，
+// 否则组合会残留在游戏一侧，且下次打开面板会显示上一次的残留候选。
+static void imeReset(HWND hwnd) {
+    const bool wasComposing = !g_comp.empty() || !g_cands.empty();
+    g_comp.clear();
+    g_cands.clear();
+    g_candSel = 0;
+    if (wasComposing && hwnd) {
+        HIMC ctx = ::ImmGetContext(hwnd);
+        if (ctx) {
+            ::ImmNotifyIME(ctx, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+            ::ImmReleaseContext(hwnd, ctx);
+        }
+    }
+}
+
 static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (g_ready && g_visible) {
         // ---- 自绘输入法 UI：告诉系统不要弹出组合/候选窗口（SDL3 同款做法）
@@ -1098,8 +1115,15 @@ static void drawFrame(IDXGISwapChain* sc) {
         f8Held = down;
     }
 
+    const bool wasVisible = g_visible;
     g_visible = g_panelWanted && (g_worldAlive != 0) && (g_stashOpen == 0);
     g_panelVisible = g_visible ? 1 : 0;
+
+    // 面板可见性切换：收起时取消残留组合并清状态；打开时也清一次，避免显示旧内容
+    if (wasVisible != g_visible) {
+        imeReset(g_hwnd);
+        if (!g_visible) logf("面板收起 → 已清理输入法状态");
+    }
     g_wantPause = (g_visible && g_worldAlive) ? 1 : 0;
 
     loadIconsOnce();
