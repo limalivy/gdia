@@ -46,6 +46,12 @@ ITfCandidateListUIElementLocal : public ITfUIElement {
     virtual HRESULT STDMETHODCALLTYPE GetCurrentPage(UINT* puPage) = 0;
 };
 
+static int g_storeLog = 0;
+static void storeLog(const char* what, size_t a, size_t b) {
+    if (g_storeLog >= 40) return;
+    ++g_storeLog;
+    logf("TSF 存储: %s(%zu, %zu)", what, a, b);
+}
 // ---------------- 最小文本存储 ----------------
 class TextStore : public ITextStoreACP {
    public:
@@ -72,6 +78,7 @@ class TextStore : public ITextStoreACP {
     // ITextStoreACP
     STDMETHODIMP AdviseSink(REFIID, IUnknown* sink, DWORD) override {
         if (!sink) return E_INVALIDARG;
+        storeLog("AdviseSink", 0, 0);
         if (m_sink) m_sink->Release();
         sink->QueryInterface(IID_ITextStoreACPSink, (void**)&m_sink);
         return S_OK;
@@ -134,6 +141,7 @@ class TextStore : public ITextStoreACP {
         return S_OK;
     }
     STDMETHODIMP SetText(DWORD, LONG, LONG, const WCHAR* text, ULONG len, TS_TEXTCHANGE* change) override {
+        storeLog("SetText", len, m_text.size());
         m_text.assign(text ? text : L"", text ? len : 0);
         if (change) {
             change->acpStart = 0;
@@ -161,7 +169,7 @@ class TextStore : public ITextStoreACP {
                                        LONG* end, TS_TEXTCHANGE* change) override {
         if (!text) return E_INVALIDARG;
         const LONG oldLen = (LONG)m_text.size();
-        // 提交的文本走这里；组合中的文本（TS_IAS_QUERYONLY 不退）也先记下来展示
+        storeLog("InsertTextAtSelection", len, (size_t)flags);
         m_text.append(text, len);
         if (start) *start = oldLen;
         if (end) *end = (LONG)m_text.size();
@@ -235,11 +243,16 @@ class TextStore : public ITextStoreACP {
 
     void ClearText() { m_text.clear(); }
 
+    const std::wstring& Text() const { return m_text; }
+    void Clear() { m_text.clear(); }
+
    private:
     LONG m_ref;
     ITextStoreACPSink* m_sink = nullptr;
     std::wstring m_text;
 };
+
+
 
 TextStore* g_store = nullptr;
 
@@ -278,6 +291,7 @@ class UiSink : public ITfUIElementSink {
         g_cands.clear();
         g_sel = 0;
         g_composing = false;
+        commitStoreText();   // 组合结束 → 把最终文本交给面板
         return S_OK;
     }
 
@@ -392,11 +406,25 @@ void deactivate() {
 
 bool ready() { return g_inited; }
 
+// 组合中的文本（拼音串）。TSF 会把组合串写进我们的文本存储，直接读出来给面板显示。
+std::wstring compositionText() {
+    if (!g_store) return std::wstring();
+    return g_store->Text();
+}
+
+// 取走"已提交"的文本：组合结束（EndUIElement）时把存储里的最终文本交出去。
 std::wstring takeCommitted() {
     std::wstring out;
     out.swap(g_committed);
-    if (g_store) g_store->ClearText();
     return out;
+}
+
+void commitStoreText() {
+    if (!g_store) return;
+    const std::wstring s = g_store->Text();
+    if (!s.empty()) g_committed += s;
+    g_store->Clear();
+    logf("TSF: 提交 %zu 个字符", s.size());
 }
 
 std::vector<std::wstring> candidates() { return g_cands; }
