@@ -33,6 +33,9 @@ bool activate();
 
 bool ready();
 
+// 更新输入法插入点（客户区坐标），用于候选/组合定位
+void setCaretRect(int x, int y);
+
 // 已提交的文本（UTF-16）。取走并清空。
 std::wstring takeCommitted();
 

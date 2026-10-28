@@ -21,6 +21,9 @@ ITfContext* g_ctx = nullptr;
 TfEditCookie g_editCookie = 0;
 ITfUIElementMgr* g_uiMgr = nullptr;
 ITfDocumentMgr* g_prevFocus = nullptr;   // AssociateFocus 记录的原焦点
+// 输入法用来定位候选/组合窗口的插入点矩形。必须是**有效坐标**：
+// 返回屏幕外坐标（-30000）会让输入法判定插入点无效而放弃组合（实测 0 次 SetText）。
+static RECT g_caret = {8, 60, 12, 80};
 DWORD g_uiCookie = 0;
 bool g_inited = false;
 HWND g_hwnd = nullptr;
@@ -221,20 +224,22 @@ class TextStore : public ITextStoreACP {
     }
     STDMETHODIMP GetTextExt(TsViewCookie, LONG, LONG, RECT* rc, BOOL* clipped) override {
         if (!rc) return E_INVALIDARG;
-        // 故意给一个屏幕外的矩形：即使输入法要定位，也不会出现在屏幕上
-        rc->left = -30000;
-        rc->top = -30000;
-        rc->right = -29990;
-        rc->bottom = -29990;
+        // 用面板里的搜索框位置（由 overlay 每帧更新）：给输入法一个有效的插入点，
+        // 否则它会认为无法插入而根本不开始组合。
+        *rc = g_caret;
         if (clipped) *clipped = FALSE;
         return S_OK;
     }
     STDMETHODIMP GetScreenExt(TsViewCookie, RECT* rc) override {
         if (!rc) return E_INVALIDARG;
-        rc->left = -30000;
-        rc->top = -30000;
-        rc->right = -29990;
-        rc->bottom = -29990;
+        if (g_hwnd) {
+            GetClientRect(g_hwnd, rc);
+        } else {
+            rc->left = 0;
+            rc->top = 0;
+            rc->right = 1920;
+            rc->bottom = 1080;
+        }
         return S_OK;
     }
     STDMETHODIMP GetWnd(TsViewCookie, HWND* wnd) override {
@@ -449,6 +454,13 @@ void deactivate() {
 }
 
 bool ready() { return g_inited; }
+
+void setCaretRect(int x, int y) {
+    g_caret.left = x;
+    g_caret.top = y;
+    g_caret.right = x + 2;
+    g_caret.bottom = y + 20;
+}
 
 // 组合中的文本（拼音串）。TSF 会把组合串写进我们的文本存储，直接读出来给面板显示。
 std::wstring compositionText() {
