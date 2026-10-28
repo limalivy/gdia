@@ -36,7 +36,6 @@ $sources = @(
     (Join-Path $root 'src\overlay.cpp'),
     (Join-Path $root 'src\arc.cpp'),
     (Join-Path $root 'src\arz.cpp'),
-    (Join-Path $root 'src\tsf.cpp'),
     (Join-Path $imgui 'imgui.cpp'),
     (Join-Path $imgui 'imgui_draw.cpp'),
     (Join-Path $imgui 'imgui_tables.cpp'),
