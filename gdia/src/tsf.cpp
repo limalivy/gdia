@@ -280,8 +280,21 @@ class UiSink : public ITfUIElementSink {
     }
 
     STDMETHODIMP BeginUIElement(DWORD id, BOOL* show) override {
-        if (show) *show = FALSE;   // ★ 关键：告诉输入法"候选 UI 我自己画"
-        logf("TSF: BeginUIElement id=%lu → 抑制系统候选窗口", (unsigned long)id);
+        if (show) *show = FALSE;   // ★ 告诉输入法"候选 UI 我自己画"
+        logf("TSF: BeginUIElement id=%lu → 已请求抑制系统候选窗口", (unsigned long)id);
+        if (g_uiMgr) {
+            ITfUIElement* el = nullptr;
+            if (SUCCEEDED(g_uiMgr->GetUIElement(id, &el)) && el) {
+                BSTR desc = nullptr;
+                if (SUCCEEDED(el->GetDescription(&desc)) && desc) {
+                    logf("TSF: 元素描述=%ls", desc);
+                    SysFreeString(desc);
+                } else {
+                    logf("TSF: 元素无描述");
+                }
+                el->Release();
+            }
+        }
         ReadCandidates(id);
         return S_OK;
     }
@@ -331,16 +344,39 @@ UiSink* g_sink = nullptr;
 
 }  // namespace
 
-bool enabledByFlag() {
-    wchar_t path[MAX_PATH] = {};
+static bool makeFlagPath(wchar_t* path, const wchar_t* name) {
     const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", path, MAX_PATH);
     if (!n) return false;
-    wcscat_s(path, MAX_PATH, L"\\GDIA\\tsf_on.txt");
-    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return false;
-    // 一次性：读完即删，卡死也不会在下次启动复现
-    DeleteFileW(path);
-    logf("TSF: 检测到一次性开关，已删除 %ls", path);
+    wcscat_s(path, MAX_PATH, L"\\GDIA\\");
+    wcscat_s(path, MAX_PATH, name);
     return true;
+}
+
+// 持久开关 + 崩溃保险：
+//   tsf_on.txt 存在 → 启用；同时写 tsf_armed.txt 标记"本次已启用"。
+//   正常退出（DLL 卸载）时删除标记；若上次是强制重启/崩溃，标记仍在 →
+//   本次自动禁用一次（并把标记清掉），避免卡死后开机再进同一个坑。
+bool enabledByFlag() {
+    wchar_t on[MAX_PATH] = {}, armed[MAX_PATH] = {};
+    if (!makeFlagPath(on, L"tsf_on.txt") || !makeFlagPath(armed, L"tsf_armed.txt")) return false;
+    if (GetFileAttributesW(on) == INVALID_FILE_ATTRIBUTES) return false;
+
+    if (GetFileAttributesW(armed) != INVALID_FILE_ATTRIBUTES) {
+        DeleteFileW(armed);
+        logf("TSF: 上次未正常退出（检测到 armed 标记）→ 本次禁用 TSF");
+        return false;
+    }
+    HANDLE h = CreateFileW(armed, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    logf("TSF: 开关存在，本次启用（已写 armed 标记）");
+    return true;
+}
+
+// DLL 正常卸载时调用：删掉 armed 标记，表示这次是干净退出
+void clearArmedMarker() {
+    wchar_t armed[MAX_PATH] = {};
+    if (!makeFlagPath(armed, L"tsf_armed.txt")) return;
+    DeleteFileW(armed);
 }
 
 bool init(HWND hwnd) {
@@ -372,7 +408,8 @@ bool init(HWND hwnd) {
     if (SUCCEEDED(g_tm->QueryInterface(IID_ITfUIElementMgr, (void**)&g_uiMgr)) && g_uiMgr) {
         logf("TSF: 拿到 ITfUIElementMgr");
         ITfSource* src = nullptr;
-        if (SUCCEEDED(g_tm->QueryInterface(IID_ITfSource, (void**)&src)) && src) {
+        // 规范做法：UI 元素 sink 由 ITfUIElementMgr 上的 ITfSource 订阅
+        if (SUCCEEDED(g_uiMgr->QueryInterface(IID_ITfSource, (void**)&src)) && src) {
             g_sink = new UiSink();
             hr = src->AdviseSink(IID_ITfUIElementSink, g_sink, &g_uiCookie);
             logf("TSF: AdviseSink(UI 元素) hr=0x%08lX cookie=%lu", (unsigned long)hr,
