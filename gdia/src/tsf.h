@@ -1,0 +1,41 @@
+#pragma once
+// 真独占全屏下的输入法支持（TSF）。
+// 目的：让输入法把候选/组合 UI 交给我们画（ITfUIElementSink 返回 fShow=FALSE），
+// 从而不产生系统顶层窗口 → 不会把游戏顶出独占全屏。
+//
+// 安全设计：
+//   * 默认关闭，只有存在一次性开关文件时才启用（读完即删，卡死也不会在下次启动复现）；
+//   * 所有 TSF 调用都在游戏窗口线程上、且不在 PeekMessage 内部做同步窗口操作；
+//   * 任何一步失败只记录日志并放弃，不影响既有输入路径。
+#include <windows.h>
+
+#include <string>
+#include <vector>
+
+namespace gdia {
+namespace tsf {
+
+// 一次性开关文件路径（%LOCALAPPDATA%\GDIA\tsf_on.txt）。存在则启用并删除该文件。
+bool enabledByFlag();
+
+// 在**游戏窗口线程**上初始化（幂等）。返回是否成功。
+bool init(HWND hwnd);
+
+// 面板关闭时调用：把焦点从我们的 TSF 上下文撤掉。
+void deactivate();
+
+// 面板打开时调用：把我们创建的上下文设为焦点，输入法随后会往这里组合。
+bool activate();
+
+bool ready();
+
+// 已提交的文本（UTF-16）。取走并清空。
+std::wstring takeCommitted();
+
+// 当前候选词与选中项（用于面板自绘）。
+std::vector<std::wstring> candidates();
+int selection();
+bool composing();
+
+}  // namespace tsf
+}  // namespace gdia
