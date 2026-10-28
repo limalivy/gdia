@@ -51,10 +51,20 @@ ITfCandidateListUIElementLocal : public ITfUIElement {
 };
 
 static int g_storeLog = 0;
+
+
 static void storeLog(const char* what, size_t a, size_t b) {
     if (g_storeLog >= 40) return;
     ++g_storeLog;
     logf("TSF 存储: %s(%zu, %zu)", what, a, b);
+}
+static unsigned g_seenMask = 0;   // 位图：记录哪些方法已被调用过（每个只打一次）
+
+// 首次调用打点：把"输入法调用了哪些存储方法"完整记录下来
+static void mark(const char* what, unsigned bit, long a = 0, long b = 0) {
+    if (g_seenMask & (1u << bit)) return;
+    g_seenMask |= (1u << bit);
+    logf("TSF 存储首次调用: %s (a=%ld b=%ld)", what, a, b);
 }
 // ---------------- 最小文本存储 ----------------
 class TextStore : public ITextStoreACP {
@@ -101,18 +111,21 @@ class TextStore : public ITextStoreACP {
         return S_OK;
     }
     STDMETHODIMP GetStatus(TS_STATUS* st) override {
+        mark("GetStatus", 1);
         if (!st) return E_INVALIDARG;
         st->dwDynamicFlags = 0;
         st->dwStaticFlags = 0;
         return S_OK;
     }
     STDMETHODIMP QueryInsert(LONG, LONG, ULONG, LONG* start, LONG* end) override {
+        mark("QueryInsert", 2);
         if (!start || !end) return E_INVALIDARG;
         *start = 0;
         *end = (LONG)m_text.size();
         return S_OK;
     }
     STDMETHODIMP GetSelection(ULONG idx, ULONG count, TS_SELECTION_ACP* sel, ULONG* fetched) override {
+        mark("GetSelection", 3);
         if (!sel || !fetched) return E_INVALIDARG;
         if (idx != 0 || count == 0) return TS_E_NOSELECTION;
         sel[0].acpStart = 0;
@@ -122,9 +135,10 @@ class TextStore : public ITextStoreACP {
         *fetched = 1;
         return S_OK;
     }
-    STDMETHODIMP SetSelection(ULONG, const TS_SELECTION_ACP*) override { return S_OK; }
+    STDMETHODIMP SetSelection(ULONG, const TS_SELECTION_ACP*) override { mark("SetSelection", 4); return S_OK; }
     STDMETHODIMP GetText(LONG start, LONG end, WCHAR* plain, ULONG plainReq, ULONG* plainRet,
                          TS_RUNINFO* run, ULONG runReq, ULONG* runRet, LONG* next) override {
+        mark("GetText", 5);
         if (next) *next = (LONG)m_text.size();
         if (runRet) *runRet = 0;
         if (!plain || plainReq == 0) {
@@ -209,11 +223,13 @@ class TextStore : public ITextStoreACP {
         return S_OK;
     }
     STDMETHODIMP GetEndACP(LONG* acp) override {
+        mark("GetEndACP", 6);
         if (!acp) return E_INVALIDARG;
         *acp = (LONG)m_text.size();
         return S_OK;
     }
     STDMETHODIMP GetActiveView(TsViewCookie* vc) override {
+        mark("GetActiveView", 7);
         if (!vc) return E_INVALIDARG;
         *vc = 1;
         return S_OK;
@@ -223,6 +239,7 @@ class TextStore : public ITextStoreACP {
         return E_NOTIMPL;
     }
     STDMETHODIMP GetTextExt(TsViewCookie, LONG, LONG, RECT* rc, BOOL* clipped) override {
+        mark("GetTextExt", 8);
         if (!rc) return E_INVALIDARG;
         // 用面板里的搜索框位置（由 overlay 每帧更新）：给输入法一个有效的插入点，
         // 否则它会认为无法插入而根本不开始组合。
@@ -231,6 +248,7 @@ class TextStore : public ITextStoreACP {
         return S_OK;
     }
     STDMETHODIMP GetScreenExt(TsViewCookie, RECT* rc) override {
+        mark("GetScreenExt", 9);
         if (!rc) return E_INVALIDARG;
         if (g_hwnd) {
             GetClientRect(g_hwnd, rc);
@@ -243,6 +261,7 @@ class TextStore : public ITextStoreACP {
         return S_OK;
     }
     STDMETHODIMP GetWnd(TsViewCookie, HWND* wnd) override {
+        mark("GetWnd", 10);
         if (!wnd) return E_INVALIDARG;
         *wnd = g_hwnd;
         return S_OK;
