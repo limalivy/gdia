@@ -1172,6 +1172,8 @@ static void* patchSlot(void** vtbl, UINT index, void* hook, const char* name) {
     logf("OVERLAY 已挂钩 vtable[%u] %s（原 %p）", index, name, original);
     return original;
 }
+bool tsfActive() { return g_tsfActive; }
+
 void feedMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (!g_ready) return;
 
