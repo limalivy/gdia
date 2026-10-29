@@ -587,7 +587,9 @@ static uint32_t rarityOf(const ItemRecord& r) {
     return 2;
 }
 
-static int g_selected = -1;   // 当前选中的物品 id
+static int g_selected = -1;   // 当前选中的物品 id（未固定那一栏显示它）
+static int g_pinned = -1;     // 被固定（对比参照）的物品 id；<=0 表示没有固定
+static int g_pinnedSide = -1; // 固定件所在栏：0=左 1=右
 
 // GD 的文本内嵌 ^X 颜色码（^y 魔法词缀、^g 稀有词缀、^E 物理伤害、^H 随机范围…）。
 // 大写比小写更亮；^n / ^- 是复位（^- 恢复上一段颜色）。
@@ -870,6 +872,62 @@ static std::string w2u(const std::wstring& w) {
 }
 
 // ---------------------------------------------------------------- 面板
+// 一栏装备详情：栏头两个按钮（固定 / 取回）+ 图标 + 逐行文本
+static void drawDetailPane(const ItemRecord* it, int side) {
+    if (!it) {
+        ImGui::TextDisabled("（没有可显示的物品）");
+        ImGui::TextDisabled("把装备拖进共享仓库最后一页，它就会被收进来。");
+        return;
+    }
+
+    const bool isPinned = (g_pinned == (int)it->id);
+    if (isPinned) {
+        if (ImGui::Button("取消固定", ImVec2(96, 0))) {
+            g_pinned = -1;
+            g_pinnedSide = -1;
+            g_selected = (int)it->id;   // 取消后这件继续显示
+        }
+    } else {
+        if (ImGui::Button("固定", ImVec2(96, 0))) {
+            g_pinned = (int)it->id;
+            g_pinnedSide = side;
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("取回", ImVec2(96, 0))) requestInsert(it->id);
+    ImGui::SameLine();
+    if (isPinned) ImGui::TextDisabled("已固定（对比参照）");
+    ImGui::Separator();
+
+    auto iconIt = g_icons.find(it->id);
+    if (iconIt != g_icons.end() && iconIt->second.srv) {
+        const float maxW = 72.0f, maxH = 96.0f;
+        const float w = (float)iconIt->second.w;
+        const float h = (float)iconIt->second.h;
+        float scale = 1.0f;
+        if (w > 0 && h > 0) scale = std::min(maxW / w, maxH / h);
+        ImGui::Image((ImTextureID)(intptr_t)iconIt->second.srv, ImVec2(w * scale, h * scale));
+        ImGui::SameLine();
+    } else {
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        ImVec2 q(p.x + 56.0f, p.y + 56.0f);
+        ImU32 col = ImGui::ColorConvertFloat4ToU32(colorForClass(rarityOf(*it)));
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(p, q, col, 8.0f);
+        dl->AddRect(p, q, IM_COL32(0, 0, 0, 140), 8.0f);
+        ImGui::Dummy(ImVec2(56.0f, 56.0f));
+        ImGui::SameLine();
+    }
+    ImGui::BeginGroup();
+    for (const auto& l : it->lines) {
+        if (gdStripColorCodes(l.text).empty()) {
+            ImGui::Spacing();
+            continue;
+        }
+        drawGameText(l.text, colorForClass(l.cls));   // 按 ^X 逐段上色
+    }
+    ImGui::EndGroup();
+}
 static void drawPanel() {
     const auto items = snapshot();
 
@@ -1002,6 +1060,18 @@ static void drawPanel() {
         g_selected = (int)sel->id;
     }
 
+    // ---- 固定件：从**全部库存**里找（即使被当前搜索过滤掉，对比参照也要保留在栏里）
+    const ItemRecord* pinned = nullptr;
+    if (g_pinned > 0) {
+        for (const auto& it : items)
+            if ((int)it.id == g_pinned) pinned = &it;
+        if (!pinned) {   // 已被取回/删除 → 清掉固定状态
+            g_pinned = -1;
+            g_pinnedSide = -1;
+        }
+    }
+    if (pinned && g_pinnedSide < 0) g_pinnedSide = 0;
+
     // 左：结果列表
     ImGui::BeginChild("list", ImVec2(420, -34), true);
     if (view.empty()) {
@@ -1010,10 +1080,14 @@ static void drawPanel() {
         for (const auto* it : view) {
             ImGui::PushID((int)it->id);
             const std::string clean = gdStripColorCodes(it->name);
-            char label[256];
-            snprintf(label, sizeof(label), "Lv%-3u %s", it->level, clean.c_str());
+            char label[300];
+            snprintf(label, sizeof(label), "Lv%-3u %s%s", it->level, clean.c_str(),
+                     (g_pinned == (int)it->id) ? "  [已固定]" : "");
             ImGui::PushStyleColor(ImGuiCol_Text, colorForClass(rarityOf(*it)));
-            if (ImGui::Selectable(label, g_selected == (int)it->id)) g_selected = (int)it->id;
+            if (ImGui::Selectable(label, g_selected == (int)it->id)) {
+                // 点中的是固定件 → 忽略（不会取消固定、也不切换另一栏）
+                if (g_pinned != (int)it->id) g_selected = (int)it->id;
+            }
             ImGui::PopStyleColor();
             ImGui::PopID();
         }
@@ -1021,75 +1095,24 @@ static void drawPanel() {
     ImGui::EndChild();
     ImGui::SameLine();
 
-    // 右：详情
-    ImGui::BeginChild("detail", ImVec2(0, -34), true);
-    if (!sel) {
-        ImGui::TextDisabled("没有可显示的物品。");
-        ImGui::TextDisabled("把装备拖进共享仓库最后一页，它就会被收进来。");
-    } else {
-        auto iconIt = g_icons.find(sel->id);
-        if (iconIt != g_icons.end() && iconIt->second.srv) {
-            const float maxW = 72.0f, maxH = 96.0f;
-            const float w = (float)iconIt->second.w;
-            const float h = (float)iconIt->second.h;
-            float scale = 1.0f;
-            if (w > 0 && h > 0) scale = std::min(maxW / w, maxH / h);
-            ImGui::Image((ImTextureID)(intptr_t)iconIt->second.srv, ImVec2(w * scale, h * scale));
-            ImGui::SameLine();
-        } else {
-            ImVec2 p = ImGui::GetCursorScreenPos();
-            ImVec2 q(p.x + 56.0f, p.y + 56.0f);
-            ImU32 col = ImGui::ColorConvertFloat4ToU32(colorForClass(rarityOf(*sel)));
-            ImDrawList* dl = ImGui::GetWindowDrawList();
-            dl->AddRectFilled(p, q, col, 8.0f);
-            dl->AddRect(p, q, IM_COL32(0, 0, 0, 140), 8.0f);
-            ImGui::Dummy(ImVec2(56.0f, 56.0f));
-            ImGui::SameLine();
-        }
-        ImGui::BeginGroup();
-        for (const auto& l : sel->lines) {
-            if (gdStripColorCodes(l.text).empty()) {
-                ImGui::Spacing();
-                continue;
-            }
-            drawGameText(l.text, colorForClass(l.cls));   // 按 ^X 逐段上色（词缀颜色对齐游戏）
-        }
-        ImGui::EndGroup();
-    }
-    ImGui::EndChild();
-
-    if (!g_visible) g_panelWanted = false;
-
-    if (g_exclusiveFs) {
-        const int st = imeStateLocal();
-        ImGui::SameLine(0.0f, 16.0f);
-        ImGui::TextColored(st == 3 ? ImVec4(0.4f, 1.0f, 0.5f, 1.0f) : ImVec4(1.0f, 0.8f, 0.3f, 1.0f),
-                           "输入法：%s", st == 3 ? "中文" : st == 2 ? "英文（按 Shift 切中文）" : "关闭");
-    }
-
-    // 输入法组合/候选（自绘）。文案保持中性：拼音、五笔、仓颉、假名都适用。
-    if (g_exclusiveFs && (!g_comp.empty() || !g_cands.empty())) {
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.08f, 0.08f, 0.12f, 0.95f));
-        ImGui::BeginChild("ime", ImVec2(0, 46), true);
-        if (!g_comp.empty()) {
-            ImGui::TextColored(ImVec4(1.0f, 0.95f, 0.6f, 1.0f), "输入中：%s", w2u(g_comp).c_str());
-            if (!g_cands.empty()) ImGui::SameLine(0.0f, 16.0f);
-        }
-        for (size_t i = 0; i < g_cands.size(); ++i) {
-            if (i) ImGui::SameLine();
-            if ((int)i == g_candSel)
-                ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.5f, 1.0f), "%d.%s", (int)i + 1,
-                                   w2u(g_cands[i]).c_str());
-            else
-                ImGui::Text("%d.%s", (int)i + 1, w2u(g_cands[i]).c_str());
-        }
+    // 右：详情（有固定件时左右各 50%）
+    if (pinned) {
+        const float half =
+            (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+        const ItemRecord* leftIt = (g_pinnedSide == 0) ? pinned : sel;
+        const ItemRecord* rightIt = (g_pinnedSide == 0) ? sel : pinned;
+        ImGui::BeginChild("detailL", ImVec2(half, -34), true);
+        drawDetailPane(leftIt, 0);
         ImGui::EndChild();
-        ImGui::PopStyleColor();
+        ImGui::SameLine();
+        ImGui::BeginChild("detailR", ImVec2(0, -34), true);
+        drawDetailPane(rightIt, 1);
+        ImGui::EndChild();
+    } else {
+        ImGui::BeginChild("detail", ImVec2(0, -34), true);
+        drawDetailPane(sel, 0);
+        ImGui::EndChild();
     }
-
-    ImGui::TextDisabled("点列表选择 · 搜索支持名称/词缀/属性/路径 · 稀有度按名称行颜色判定 · F8 显隐面板");
-    ImGui::SameLine(0.0f, 24.0f);
-    if (ImGui::Button("取回选中物品", ImVec2(160, 0)) && sel) requestInsert(sel->id);
     ImGui::End();
 }
 
