@@ -880,23 +880,20 @@ static void drawDetailPane(const ItemRecord* it, int side) {
         return;
     }
 
-    const bool isPinned = (g_pinned == (int)it->id);
-    if (isPinned) {
-        if (ImGui::Button("取消固定", ImVec2(96, 0))) {
+    // 复选框：勾上 = 固定这一栏的装备（会顶掉之前固定那件，全局只保留一个）
+    bool pinnedHere = (g_pinned == (int)it->id) && (g_pinnedSide == side);
+    if (ImGui::Checkbox("固定", &pinnedHere)) {
+        if (pinnedHere) {
+            g_pinned = (int)it->id;
+            g_pinnedSide = side;
+        } else {
             g_pinned = -1;
             g_pinnedSide = -1;
             g_selected = (int)it->id;   // 取消后这件继续显示
         }
-    } else {
-        if (ImGui::Button("固定", ImVec2(96, 0))) {
-            g_pinned = (int)it->id;
-            g_pinnedSide = side;
-        }
     }
     ImGui::SameLine();
     if (ImGui::Button("取回", ImVec2(96, 0))) requestInsert(it->id);
-    ImGui::SameLine();
-    if (isPinned) ImGui::TextDisabled("已固定（对比参照）");
     ImGui::Separator();
 
     auto iconIt = g_icons.find(it->id);
@@ -1095,8 +1092,11 @@ static void drawPanel() {
     ImGui::EndChild();
     ImGui::SameLine();
 
-    // 右：详情（有固定件时左右各 50%）
-    if (pinned) {
+    // 右：详情。只有"固定件与当前选中不是同一件"时才分两栏——
+    // 否则同一件装备会被显示两遍（且两个勾选框都像是"已固定"）。
+    const ItemRecord* single = sel ? sel : pinned;
+    const bool compare = pinned && single && (pinned->id != single->id);
+    if (compare) {
         const float half =
             (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
         const ItemRecord* leftIt = (g_pinnedSide == 0) ? pinned : sel;
@@ -1110,7 +1110,8 @@ static void drawPanel() {
         ImGui::EndChild();
     } else {
         ImGui::BeginChild("detail", ImVec2(0, -34), true);
-        drawDetailPane(sel, 0);
+        // 单栏时把 side 传固定件所在侧，勾选框状态才正确
+        drawDetailPane(single, (pinned && g_pinnedSide >= 0) ? g_pinnedSide : 0);
         ImGui::EndChild();
     }
     ImGui::End();
