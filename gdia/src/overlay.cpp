@@ -51,8 +51,12 @@ static bool g_panelWanted = false;  // 用户意图（默认关，只有按 F8 �
 static bool g_cjk = false;
 
 static unsigned g_frame = 0;
+static ULONGLONG g_toastUntil = 0;  // 注入成功提示的结束时刻（0 = 不显示）
+static bool g_toastLogged = false;
 static HWND g_hwnd = nullptr;
 static WNDPROC g_origWndProc = nullptr;
+
+
 
 // 只在面板可见且 ImGui 想要输入时吞消息，其余全部原样转发给游戏
 // 判断某个点是否在面板矩形内（矩形是客户区坐标）
@@ -254,6 +258,8 @@ static void initGraphics(IDXGISwapChain* sc) {
         return;
     }
     g_ready = true;
+    g_toastUntil = GetTickCount64() + 6000;  // 注入成功提示：6 秒
+
     DWORD pid = 0;
     const DWORD winThread = g_hwnd ? GetWindowThreadProcessId(g_hwnd, &pid) : 0;
     logf("OVERLAY ready（%s 字体）· 窗口线程=%lu 当前线程=%lu", g_cjk ? "中文" : "ASCII",
@@ -1180,6 +1186,40 @@ static void drawPanel() {
     ImGui::End();
 }
 
+// 注入成功提示：直接画在游戏自己的 swapchain 上，不创建窗口 →
+// 不会切出全屏、不抢焦点、不吃鼠标键盘；面板打开时让位。
+static void drawToast(double t) {
+    ImGuiIO& io = ImGui::GetIO();
+    const double fadeIn = t < 0.25 ? t / 0.25 : 1.0;
+    const double fadeOut = t > 5.2 ? (6.0 - t) / 0.8 : 1.0;
+    double a = fadeIn * fadeOut;
+    if (a < 0.0) a = 0.0;
+    if (a > 1.0) a = 1.0;
+    const float alpha = (float)a;
+
+    if (!g_toastLogged) {
+        g_toastLogged = true;
+        logf("TOAST 注入成功提示（exclusive=%ld 尺寸 %.0fx%.0f）", (long)g_exclusiveFs, io.DisplaySize.x,
+             io.DisplaySize.y);
+    }
+
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.06f), ImGuiCond_Always,
+                            ImVec2(0.5f, 0.0f));
+    ImGui::SetNextWindowBgAlpha(0.80f * alpha);
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16.0f, 10.0f));
+    ImGui::Begin("##gdia_toast", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
+                     ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                     ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing);
+    ImGui::TextUnformatted("GDIA 注入成功");
+    ImGui::TextDisabled("F8 打开物品仓库（游戏内、共享仓库关闭时可用）");
+    ImGui::End();
+    ImGui::PopStyleVar(4);
+}
+
 // ---------------------------------------------------------------- 每帧
 static void drawFrame(IDXGISwapChain* sc) {
     if (sc) {
@@ -1250,7 +1290,13 @@ static void drawFrame(IDXGISwapChain* sc) {
     }
 
     ImGui::NewFrame();
-    if (g_visible) drawPanel();
+    if (g_frame == 0) logf("FRAME 首帧已渲染（exclusive=%ld）", (long)g_exclusiveFs);
+    if (g_visible) {
+        g_toastUntil = 0;  // 面板打开过就不再提示
+        drawPanel();
+    } else if (g_toastUntil && GetTickCount64() < g_toastUntil) {
+        drawToast((double)(GetTickCount64() - (g_toastUntil - 6000)) / 1000.0);
+    }
     ImGui::Render();
 
     // 后缓冲身份变化（交换链重建/切分辨率）→ 重建 RTV，否则会花屏
@@ -1287,6 +1333,7 @@ static void drawFrame(IDXGISwapChain* sc) {
 }
 
 // ---------------------------------------------------------------- 钩子
+
 static HRESULT WINAPI hkPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
     if (!g_initTried) initGraphics(sc);
     if (g_ready && !g_disabled) drawFrame(sc);
@@ -1355,6 +1402,14 @@ void feedMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 void install() {
+    // 早期注入（Steam 启动时由 winmm 代理带入）时游戏的 d3d11.dll 还没加载：
+    // 等它出现再取 vtable，免得在进程初始化阶段就初始化显卡驱动。
+    // 手动注入（游戏已在跑）时这里几乎立即返回。
+    const ULONGLONG waitStart = GetTickCount64();
+    while (!GetModuleHandleA("d3d11.dll") && GetTickCount64() - waitStart < 15000) Sleep(10);
+    const ULONGLONG waited = GetTickCount64() - waitStart;
+    if (waited >= 50) logf("OVERLAY 等待 d3d11.dll %lu ms", (unsigned long)waited);
+
     WNDCLASSA wc = {};
     wc.lpfnWndProc = DefWindowProcA;
     wc.hInstance = GetModuleHandleA(nullptr);

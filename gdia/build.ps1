@@ -57,3 +57,14 @@ if ($LASTEXITCODE -ne 0) { throw "GDIA.dll 编译失败" }
 
 $dll = Get-Item (Join-Path $build 'GDIA.dll')
 Write-Host ("GDIA.dll  {0:N0} bytes  {1}" -f $dll.Length, $dll.LastWriteTime)
+
+# ---------- 3) winmm 代理（Steam 启动游戏时由加载器带入，负责加载 GDIA.dll）
+# -Wno-attributes：Windows 头里 timeGetTime 等被声明成 dllimport，我们这里要重新定义并导出，
+# 编译器会提示「previous dllimport ignored」，是预期行为（导出表已用 objdump 核对过）。
+Write-Host "== 编译 winmm 代理 =="
+& $Compiler @flags '-Wno-attributes' -shared -static -static-libgcc -static-libstdc++ `
+    -o (Join-Path $build 'winmm.dll') (Join-Path $root 'src\proxy\winmm_proxy.cpp')
+if ($LASTEXITCODE -ne 0) { throw "winmm.dll 编译失败" }
+
+$proxy = Get-Item (Join-Path $build 'winmm.dll')
+Write-Host ("winmm.dll {0:N0} bytes  {1}" -f $proxy.Length, $proxy.LastWriteTime)

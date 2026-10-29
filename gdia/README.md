@@ -121,17 +121,55 @@ cd G:\workspace\aigdn\gdia
 > ⚠️ **GD 在窗口失去焦点时会停止渲染和主循环**（CPU 直接掉到 0，`Present`/`Update` 都不再被调用）。
 > 测试时一定先点一下游戏窗口让它在前台，否则面板不刷新、也不会有任何逻辑动作。
 
+## Steam 启动自动注入（winmm 代理，免脚本）
+
+在 `x64\` 放一个代理 `winmm.dll`：Steam 一启动游戏，Windows 加载器按「应用目录优先」把它带进进程，它再把 `%LOCALAPPDATA%\GDIA\GDIA.dll` 载入。之后从 Steam 点「开始游戏」即可，不用再跑脚本。
+
+```powershell
+.\tools\install_proxy.ps1            # 安装（写 x64\winmm.dll + %LOCALAPPDATA%\GDIA\GDIA.dll）
+.\tools\install_proxy.ps1 -Status    # 看状态和日志
+.\tools\install_proxy.ps1 -Uninstall # 卸载（只删这两个文件，物品数据保留）
+```
+
+启动后的时序（`%TEMP%\gdia.log` 可见）：
+
+1. 进程启动 → `winmm.dll` 代理加载 → 载入 `GDIA.dll`；
+2. **等进程启动满 15 秒**（见下）→ 解析符号 → 装钩子 → 建 overlay；
+3. 第一帧在游戏自己的 swapchain 上画「GDIA 注入成功」提示（不建窗口、不抢焦点、不吃输入），6 秒后淡出；
+4. 进游戏后按 `F8` 开面板。
+
+### 为什么必须导出全部 180 个 winmm 函数
+
+Steam 会往游戏进程里注入 `steamclient64.dll` / `gameoverlayrenderer64.dll`，它们**也按应用目录优先解析自己的 winmm 导入**。只导出游戏用到的 3 个计时函数时，`steamclient64.dll` 会因为「无法定位程序输入点 waveOutGetDevCapsW」加载失败，游戏随即退出（Steam 还会不停重试启动）。
+
+所以 `src/proxy/winmm_exports.inc` 是**从 `System32\winmm.dll` 的导出表生成**的 180 个转发器，一个都不能少。转发是"首次调用时才去真 winmm 取地址"；真 winmm 加载失败只会让对应函数返回 0，不会拖垮游戏。
+
+### 为什么初始化要等 15 秒
+
+代理是在进程启动瞬间把 GDIA 带进来的，那会儿游戏还在初始化（Steam overlay 也在注入）。这个阶段建 D3D 假设备、改 swapchain vtable 会和它抢——实测游戏会在首帧前后崩，进程卡死、崩溃上报都弹不出来。等进程启动满 15 秒再初始化，就等价于"手动注入到已经跑起来的游戏"，实测连续启动稳定。
+
+注意：15 秒是从**进程启动**算，不是从点「开始游戏」算。
+
+### 注意事项
+
+- 只覆盖 **x64** 启动项（`x64\grim dawn.exe`）；Steam 里选 32 位版不会有面板。
+- 代理是**新增文件**，不在 Steam 清单里，更新/校验都不会动它；想还原就删 `x64\winmm.dll`。
+- 代理日志：`%TEMP%\gdia_proxy.log`（记录哪个进程、何时、加载了哪个 `GDIA.dll`）。
+
 ## 目录
 
 ```
 gdia/
 ├─ DESIGN.md              设计文档：符号表、架构、线程模型、踩坑记录、风险
+├─ docs/steam-auto-inject.md  Steam 启动自动注入的方案与实测记录
 ├─ src/gdia.cpp           核心：符号解析、inline hook、捕获/回填、文件存储
-├─ src/overlay.cpp        dxgi Present 钩子 + ImGui 面板 + 输入
-├─ src/dllmain.cpp        入口（初始化全部在独立线程）
+├─ src/overlay.cpp        dxgi Present 钩子 + ImGui 面板 + 输入 + 注入成功提示
+├─ src/dllmain.cpp        入口（初始化全部在独立线程；早期注入时等 15 秒稳定期）
+├─ src/proxy/             winmm 代理（Steam 启动自动注入）+ 180 个导出转发
 ├─ src/gdia.h             共享声明
-├─ build.ps1              编译（MinGW + MinHook + ImGui）
+├─ build.ps1              编译（MinGW + MinHook + ImGui，产出 GDIA.dll 和 winmm.dll）
 ├─ run.ps1                免提权注入（CreateRemoteThread + LoadLibraryW）
+├─ tools/install_proxy.ps1  安装/卸载 winmm 代理
 ├─ third_party/imgui/     ImGui 1.90.9（core + dx11 + win32 后端）
 └─ .build/minhook-1.3.3/  MinHook 1.3.3（MIT）
 ```
