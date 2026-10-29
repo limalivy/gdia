@@ -782,6 +782,9 @@ static const int kStatMinDefault = -999999;   // 下限默认值（不启用数�
 static const int kStatMaxDefault = 999999;    // 上限默认值
 static int g_statMin = kStatMinDefault;
 static int g_statMax = kStatMaxDefault;
+// 界面显示用：空 = 用默认值（不启用该侧边界）
+static char g_statMinText[16] = "";
+static char g_statMaxText[16] = "";
 static int g_typeFilter = 0;                            // 0=全部，>0 为类型表下标+1
 static bool g_rar[5] = {true, true, true, true, true};  // 普通/魔法/稀有/史诗/传奇
 static int g_levelMin = 1;
@@ -1018,6 +1021,8 @@ static void drawPanel() {
         g_statName[0] = 0;
         g_statMin = kStatMinDefault;
         g_statMax = kStatMaxDefault;
+        g_statMinText[0] = 0;
+        g_statMaxText[0] = 0;
         g_typeFilter = 0;
         g_levelMin = 1;
         g_levelMax = 100;
@@ -1050,16 +1055,25 @@ static void drawPanel() {
     ImGui::TextUnformatted("数值");
     ImGui::SameLine();
     ImGui::SetNextItemWidth(100.0f);
-    ImGui::InputInt("##statmin", &g_statMin, 0, 0);
+    if (ImGui::InputTextWithHint("##statmin", "下限", g_statMinText, sizeof(g_statMinText),
+                                 ImGuiInputTextFlags_CharsDecimal))
+        g_statMin = g_statMinText[0] ? atoi(g_statMinText) : kStatMinDefault;
     ImGui::SameLine();
     ImGui::TextUnformatted("~");
     ImGui::SameLine();
     ImGui::SetNextItemWidth(100.0f);
-    ImGui::InputInt("##statmax", &g_statMax, 0, 0);
-    if (g_statMin > g_statMax) {   // 填反了就交换，避免筛不出任何东西
+    if (ImGui::InputTextWithHint("##statmax", "上限", g_statMaxText, sizeof(g_statMaxText),
+                                 ImGuiInputTextFlags_CharsDecimal))
+        g_statMax = g_statMaxText[0] ? atoi(g_statMaxText) : kStatMaxDefault;
+    // 两侧都显式填写且填反 → 交换（只有一侧为空时不判断）
+    if (g_statMinText[0] && g_statMaxText[0] && g_statMin > g_statMax) {
         const int tmp = g_statMin;
         g_statMin = g_statMax;
         g_statMax = tmp;
+        char tmpText[16];
+        memcpy(tmpText, g_statMinText, sizeof(tmpText));
+        memcpy(g_statMinText, g_statMaxText, sizeof(g_statMinText));
+        memcpy(g_statMaxText, tmpText, sizeof(g_statMaxText));
     }
 
     // 应用过滤
