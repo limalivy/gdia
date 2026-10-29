@@ -892,7 +892,7 @@ static void drawDetailPane(const ItemRecord* it, int side) {
             g_selected = (int)it->id;   // 取消后这件继续显示
         }
     }
-    ImGui::SameLine();
+    ImGui::SameLine(0.0f, 28.0f);   // 与复选框拉开距离，避免误点
     if (ImGui::Button("取回", ImVec2(96, 0))) requestInsert(it->id);
     ImGui::Separator();
 
