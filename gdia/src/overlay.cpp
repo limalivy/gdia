@@ -244,8 +244,12 @@ static void initGraphics(IDXGISwapChain* sc) {
     g_hwnd = desc.OutputWindow;
     if (g_hwnd) {
         ImGui_ImplWin32_Init(g_hwnd);
-        io.MouseDrawCursor = true;          // 用 ImGui 自己的软光标，不碰游戏光标
-        io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+        // 软光标只在面板打开时开（见 drawFrame）：面板背景会把游戏自己的光标盖住，需要它；
+        // 其余时候（比如注入成功提示）游戏光标本来就在，再画一个就是"双箭头"，掉帧时还会脱节。
+        // 光标全程用游戏自己的：不画 ImGui 的软光标（那是第二个箭头，掉帧时还会脱节），
+        // 也不让 ImGui 调 SetCursor 去改/藏系统光标（游戏自己管）。
+        io.MouseDrawCursor = false;
+        io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NoMouseCursorChange;
         g_origWndProc =
             (WNDPROC)SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, (LONG_PTR)wndProc);
         logf("OVERLAY 输入已接管 hwnd=%p（原 WndProc=%p）", (void*)g_hwnd, (void*)g_origWndProc);
@@ -1280,6 +1284,7 @@ static void drawFrame(IDXGISwapChain* sc) {
     } else {
         g_panelBlockInput = 0;
     }
+
 
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();
