@@ -739,7 +739,7 @@ static std::string typeKeyOf(const ItemRecord& it) {
 }
 
 // 从一行属性文本里取出"当前数值/数值区间"。
-//   "69-113 物理伤害"        → [69, 113]   （区间：下限与上限都要落在筛选范围内）
+//   "69-113 物理伤害"        → [69, 113]   （区间：与筛选范围有交集即命中）
 //   "+134% 流血伤害 [131-151]" → [134, 134]  （中括号是浮动范围提示，不算当前值）
 //   "-20% 火焰抗性"          → [-20, -20]   （支持负值：装备可能减属性）
 //   "每秒攻击 1.93 次"        → [1.93, 1.93]（支持小数）
@@ -839,8 +839,9 @@ static bool statMatches(const ItemRecord& it) {
 
         double lo = 0, hi = 0;
         if (!parseLineValue(clean, lo, hi)) continue;   // 这一行没有数字 → 无法比较，跳过
-        // 浮动数值：下限与上限都必须落在 [g_statMin, g_statMax] 内
-        if (lo >= (double)g_statMin && hi <= (double)g_statMax) return true;
+        // 区间**有交集**即命中：[lo,hi] 与 [下限,上限] 相交
+        //   单值时退化为 下限 <= v <= 上限
+        if (lo <= (double)g_statMax && hi >= (double)g_statMin) return true;
     }
     return false;
 }
