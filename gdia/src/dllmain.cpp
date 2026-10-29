@@ -7,6 +7,34 @@ static DWORD WINAPI worker(LPVOID) {
 
     gdia::initStore();
 
+    // 物理代理（x64\winmm.dll）在进程启动的瞬间就把我们带进来了，那时游戏还在初始化，
+    // Steam overlay 也正在往进程里注入。这个阶段建 D3D 假设备、改 swapchain vtable 会和它抢，
+    // 实测会让游戏在首帧前后崩掉。
+    // 所以：等进程启动满 15 秒再初始化，效果等价于"手动注入到已经跑起来的游戏"。
+    // 手动注入时进程早已启动，这段直接跳过。
+    {
+        FILETIME create = {}, ex = {}, k = {}, u = {};
+        ULARGE_INTEGER created = {};
+        if (GetProcessTimes(GetCurrentProcess(), &create, &ex, &k, &u)) {
+            created.LowPart = create.dwLowDateTime;
+            created.HighPart = create.dwHighDateTime;
+        }
+        if (created.QuadPart) {
+            FILETIME nowFt = {};
+            GetSystemTimeAsFileTime(&nowFt);
+            ULARGE_INTEGER now = {};
+            now.LowPart = nowFt.dwLowDateTime;
+            now.HighPart = nowFt.dwHighDateTime;
+            const ULONGLONG upMs = (now.QuadPart - created.QuadPart) / 10000;
+            if (upMs < 5000) {
+                gdia::logf("早期注入：进程启动 %llu ms，等到 15 秒再初始化",
+                           (unsigned long long)upMs);
+                if (upMs < 15000) Sleep((DWORD)(15000 - upMs));
+                gdia::logf("早期注入：稳定期结束，开始初始化");
+            }
+        }
+    }
+
     if (gdia::resolveSymbols())
         gdia::logf("符号解析完成");
     else

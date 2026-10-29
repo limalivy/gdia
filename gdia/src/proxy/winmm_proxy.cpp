@@ -1,0 +1,172 @@
+// winmm.dll 代理（x64）：游戏启动时由加载器带入，再把 GDIA.dll 载进本进程。
+//
+// 为什么要导出全部 180 个函数：Steam 注入进游戏进程的 steamclient64.dll /
+// gameoverlayrenderer64.dll 也会按「应用目录优先」解析它们自己的 winmm 导入。
+// 只导出 3 个计时函数时，steamclient64.dll 会报「无法定位程序输入点
+// waveOutGetDevCapsW」加载失败，游戏随即退出。
+//
+// 转发方式：每个导出都是一个 8 参数（整数/指针）的转发器，首次调用时才去
+// System32\winmm.dll 取真实地址。x64 只有一种调用约定，winmm 的参数全是整数/指针，
+// 多传的参数被调方会忽略，所以可以共用同一个签名。
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+#include <cstdio>
+#include <cstring>
+#include <string>
+
+namespace {
+
+using GenericFn = UINT_PTR(WINAPI*)(UINT_PTR, UINT_PTR, UINT_PTR, UINT_PTR, UINT_PTR, UINT_PTR,
+                                    UINT_PTR, UINT_PTR);
+
+LONG g_selfState = 0;
+HMODULE g_real = nullptr;
+LONG g_realState = 0;
+
+void logLine(const char* text) {
+    wchar_t dir[MAX_PATH] = {};
+    const DWORD n = GetTempPathW(MAX_PATH, dir);
+    if (n == 0 || n >= MAX_PATH) return;
+    std::wstring path(dir);
+    path += L"gdia_proxy.log";
+
+    HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    SetFilePointer(h, 0, nullptr, FILE_END);
+    DWORD written = 0;
+    WriteFile(h, text, (DWORD)std::strlen(text), &written, nullptr);
+    WriteFile(h, "\r\n", 2, &written, nullptr);
+    CloseHandle(h);
+}
+
+// 真 winmm 从 System32 按绝对路径加载（同名 DLL 从不同目录可以共存，实测两个 handle 不同）
+HMODULE realWinmm() {
+    if (g_real) return g_real;
+    if (InterlockedCompareExchange(&g_realState, 1, 0) == 0) {
+        wchar_t dir[MAX_PATH] = {};
+        const UINT n = GetSystemDirectoryW(dir, MAX_PATH);
+        if (n > 0 && n < MAX_PATH) {
+            std::wstring path(dir, n);
+            path += L"\\winmm.dll";
+            g_real = LoadLibraryW(path.c_str());
+        }
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "[proxy] real winmm=%p", (void*)g_real);
+        logLine(buf);
+        InterlockedExchange(&g_realState, 2);
+        return g_real;
+    }
+    for (int i = 0; i < 3000; ++i) {
+        if (InterlockedCompareExchange(&g_realState, 2, 2) != 1) break;
+        Sleep(1);
+    }
+    return g_real;
+}
+
+GenericFn realProc(const char* name) {
+    const HMODULE m = realWinmm();
+    return m ? (GenericFn)GetProcAddress(m, name) : nullptr;
+}
+
+bool fileExists(const std::wstring& path) {
+    return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+std::wstring gdiaDllPath(HMODULE self) {
+    wchar_t buf[MAX_PATH * 2] = {};
+
+    // 1) 开发用：环境变量直接指定
+    DWORD n = GetEnvironmentVariableW(L"GDIA_DLL", buf, MAX_PATH * 2);
+    if (n > 0 && n < MAX_PATH * 2 && fileExists(buf)) return buf;
+
+    // 2) 安装位置：%LOCALAPPDATA%\GDIA\GDIA.dll
+    n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH * 2);
+    if (n > 0 && n < MAX_PATH * 2) {
+        std::wstring p(buf, n);
+        p += L"\\GDIA\\GDIA.dll";
+        if (fileExists(p)) return p;
+    }
+
+    // 3) 与代理同目录
+    n = GetModuleFileNameW(self, buf, MAX_PATH * 2);
+    if (n > 0 && n < MAX_PATH * 2) {
+        std::wstring p(buf, n);
+        const size_t slash = p.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) {
+            p.resize(slash + 1);
+            p += L"GDIA.dll";
+            if (fileExists(p)) return p;
+        }
+    }
+    return std::wstring();
+}
+
+std::string toUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    if (bytes <= 0) return {};
+    std::string out((size_t)bytes, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &out[0], bytes, nullptr, nullptr);
+    return out;
+}
+
+DWORD WINAPI loaderThread(LPVOID param) {
+    const HMODULE self = (HMODULE)param;
+    char buf[1024];
+    std::snprintf(buf, sizeof(buf), "[proxy] attached pid=%lu", GetCurrentProcessId());
+    logLine(buf);
+
+    // 崩溃上报程序也在这个目录里，别往它进程里塞 GDIA（否则崩溃日志会被它清空）
+    wchar_t exe[MAX_PATH] = {};
+    if (GetModuleFileNameW(nullptr, exe, MAX_PATH) > 0) {
+        const std::wstring path = exe;
+        const size_t slash = path.find_last_of(L"\\/");
+        const std::wstring base = slash == std::wstring::npos ? path : path.substr(slash + 1);
+        if (lstrcmpiW(base.c_str(), L"crashreporter.exe") == 0) {
+            logLine("[proxy] host is crashreporter, skip GDIA");
+            return 0;
+        }
+    }
+
+    const std::wstring dll = gdiaDllPath(self);
+    if (dll.empty()) {
+        logLine("[proxy] GDIA.dll not found (checked GDIA_DLL, %LOCALAPPDATA%\\GDIA, proxy dir)");
+        return 0;
+    }
+    std::snprintf(buf, sizeof(buf), "[proxy] loading %s", toUtf8(dll).c_str());
+    logLine(buf);
+
+    const HMODULE mod = LoadLibraryW(dll.c_str());
+    std::snprintf(buf, sizeof(buf), "[proxy] LoadLibrary %s module=%p err=%lu", mod ? "ok" : "FAILED",
+                  (void*)mod, mod ? 0UL : GetLastError());
+    logLine(buf);
+    return 0;
+}
+
+}  // namespace
+
+// 参数名用 a..h，避免与任何头文件里的同名形参打架
+#define FORWARD(name)                                                                              \
+    extern "C" __declspec(dllexport) UINT_PTR WINAPI name(UINT_PTR a, UINT_PTR b, UINT_PTR c,      \
+                                                          UINT_PTR d, UINT_PTR e, UINT_PTR f,      \
+                                                          UINT_PTR g, UINT_PTR h) {                \
+        static GenericFn fn = nullptr;                                                             \
+        if (!fn) fn = realProc(#name);                                                             \
+        return fn ? fn(a, b, c, d, e, f, g, h) : 0;                                                \
+    }
+
+#include "winmm_exports.inc"
+
+#undef FORWARD
+
+BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        // DllMain 里只起线程：LoadLibrary 放到线程里做，别在加载器锁里干活
+        if (InterlockedExchange(&g_selfState, 1) == 0) DisableThreadLibraryCalls(instance);
+        HANDLE t = CreateThread(nullptr, 0, loaderThread, (LPVOID)instance, 0, nullptr);
+        if (t) CloseHandle(t);
+    }
+    return TRUE;
+}
