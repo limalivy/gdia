@@ -18,6 +18,7 @@ void logInit();
 void logf(const char* fmt, ...);
 
 // ---- 初始化
+bool preflight();       // 版本指纹 + 符号/地址自检：不通过就完全不注入
 bool resolveSymbols();
 bool installHooks();
 void initStore();

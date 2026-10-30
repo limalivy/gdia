@@ -35,6 +35,13 @@ static DWORD WINAPI worker(LPVOID) {
         }
     }
 
+    // 预检：游戏版本指纹 / 必需符号 / 地址对不上就什么都不做
+    // （不装钩子、不建 overlay），游戏照常可玩。
+    if (!gdia::preflight()) {
+        gdia::logf("预检未通过：GDIA 本次不启用");
+        return 0;
+    }
+
     if (gdia::resolveSymbols())
         gdia::logf("符号解析完成");
     else

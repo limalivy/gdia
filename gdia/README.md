@@ -150,6 +150,25 @@ Steam 会往游戏进程里注入 `steamclient64.dll` / `gameoverlayrenderer64.d
 
 注意：15 秒是从**进程启动**算，不是从点「开始游戏」算。
 
+### 版本闸门：预检不过就不启用
+
+真正装钩子之前（进程启动 15 秒后）先做一次预检，任何一项不通过就**不装钩子、不建 overlay**，游戏照常玩：
+
+1. **版本指纹**：`Game.dll` / `Engine.dll` 的文件大小 + PE 链接时间戳必须和已适配版本一致；
+2. **必需符号**：`Game.dll` 的 13 个导出 + `Engine.dll` 的 3 个导出逐个 `GetProcAddress`，缺一个就放弃；
+3. **地址自检**：地址必须落在对应模块、在可执行页、首字节不是 `0xCC`/`0x00`（防止指到填充或错位）；
+4. **输入层**：`user32!PeekMessageA` / `GetAsyncKeyState` 能解析且地址合法；
+5. **swapchain vtable**：槽位必须指向 `dxgi.dll` 才改。
+
+游戏更新后：改 `gdia.cpp` 里的 `kKnownModules`（文件大小/PE 时间戳）和 `kSymChecks`（符号表），重编译安装即可。预检失败时 `%TEMP%\gdia.log` 会写清楚是哪一项、期望值和实际值，例如：
+
+```
+预检失败：Game.dll 不是已适配版本（size 11385856，期望 11385856；stamp 0x6AC7F64B，期望 0x6AC7F64C）
+预检失败 1 项（可选缺失 5）→ 不装钩子、不建 overlay，游戏不受影响
+```
+
+注意：`GDIA.dll` 仍会被代理 `LoadLibrary` 进来（代理本身不知道游戏版本），但预检不过时它什么都不做、直接退出初始化。
+
 ### 注意事项
 
 - 只覆盖 **x64** 启动项（`x64\grim dawn.exe`）；Steam 里选 32 位版不会有面板。
