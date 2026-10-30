@@ -310,6 +310,11 @@ static void* resolveSymbol(HMODULE game, const char* name, uint32_t rva) {
     return fn;
 }
 
+// 可选符号：找不到就返回 nullptr（不按 RVA 猜——猜错就是崩）
+static void* resolveExport(HMODULE mod, const char* name) {
+    return reinterpret_cast<void*>(GetProcAddress(mod, name));
+}
+
 bool resolveSymbols() {
     HMODULE game = GetModuleHandleA("Game.dll");
     if (!game) {
@@ -335,25 +340,199 @@ bool resolveSymbols() {
     p_getMainPlayer =
         (GetMainPlayerFn)resolveSymbol(game, "?GetMainPlayer@GameEngine@GAME@@QEBAPEAVPlayer@2@XZ", 0x2EBB70);
     p_getBitmap =
-        (GetBitmapFn)resolveSymbol(game, "?GetBitmap@Item@GAME@@UEBAPEBVGraphicsTexture@2@XZ", 0x167E0);
+        (GetBitmapFn)resolveExport(game, "?GetBitmap@Item@GAME@@UEBAPEBVGraphicsTexture@2@XZ");
     p_getBitmapName = (GetBitmapNameFn)resolveSymbol(
         game, "?GetBitmapName@Item@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z",
         0x15880);
-    p_gtGetTexture = (GtGetTextureFn)resolveSymbol(
-        game, "?GetTexture@GraphicsTexture@GAME@@QEBAPEBVRenderTexture@2@XZ", 0xEAB60);
-    p_gtReady = (GtReadyFn)resolveSymbol(
-        game, "?GetIsReadyToUse@GraphicsTexture@GAME@@QEBA_NXZ", 0xEAA20);
-    p_gtWidth =
-        (GtIntFn)resolveSymbol(game, "?GetWidth@GraphicsTexture@GAME@@QEBAHXZ", 0xEAA40);
-    p_gtHeight =
-        (GtIntFn)resolveSymbol(game, "?GetHeight@GraphicsTexture@GAME@@QEBAHXZ", 0xEAA60);
+    p_gtGetTexture = (GtGetTextureFn)resolveExport(
+        game, "?GetTexture@GraphicsTexture@GAME@@QEBAPEBVRenderTexture@2@XZ");
+    p_gtReady = (GtReadyFn)resolveExport(
+        game, "?GetIsReadyToUse@GraphicsTexture@GAME@@QEBA_NXZ");
+    p_gtWidth = (GtIntFn)resolveExport(game, "?GetWidth@GraphicsTexture@GAME@@QEBAHXZ");
+    p_gtHeight = (GtIntFn)resolveExport(game, "?GetHeight@GraphicsTexture@GAME@@QEBAHXZ");
     p_gtGetRect =
-        (GtGetRectFn)resolveSymbol(game, "?GetRect@GraphicsTexture@GAME@@QEBA?AVRect@2@XZ", 0xEAA90);
+        (GtGetRectFn)resolveExport(game, "?GetRect@GraphicsTexture@GAME@@QEBA?AVRect@2@XZ");
     resolveDisplayTextAddrs(game);
     resolveBitmapAddrs(game);
     logf("symbols ok: replica=%p create=%p addAtPoint=%p transfer=%p", (void*)p_getReplica,
          (void*)p_createItem, (void*)p_addItemAtPoint, (void*)p_getPlayerTransfer);
     return p_getReplica && p_createItem && p_addItemAtPoint && p_getPlayerTransfer;
+}
+
+// ---------------------------------------------------------------- 预检
+// 游戏更新后符号/布局一旦对不上，就"不注入"：宁可没有面板，也不要拿着过期地址去调游戏函数把游戏搞崩。
+// 游戏更新后需要同步改这里的指纹（文件大小 + PE 链接时间戳）和符号表。
+namespace {
+
+struct KnownModule {
+    const char* name;
+    unsigned long long size;
+    DWORD stamp;
+};
+
+// 已适配版本：1.3.1.1（x64，2026-10-09 构建）
+const KnownModule kKnownModules[] = {
+    {"Game.dll", 11385856ULL, 0x6AC7F64B},
+    {"Engine.dll", 4485632ULL, 0x6AC7F5F7},
+};
+
+struct SymCheck {
+    const char* module;
+    const char* name;
+    bool required;
+};
+
+// required=true：缺了就不注入；false：缺了只是少个附加功能
+const SymCheck kSymChecks[] = {
+    {"Game.dll", "?GetItemReplicaInfo@Item@GAME@@UEBAXAEAUItemReplicaInfo@2@@Z", true},
+    {"Game.dll", "?CreateItem@Item@GAME@@SAPEAV12@AEBUItemReplicaInfo@2@@Z", true},
+    {"Game.dll", "?AddItemAndReturnPoint@InventorySack@GAME@@QEAA?AVVec2@2@PEAVItem@2@@Z", true},
+    {"Game.dll", "?GetPlayerTransfer@GameEngine@GAME@@QEAAAEAV?$vector@PEAVInventorySack@GAME@@@mem@@XZ", true},
+    {"Game.dll", "?GetItemLevel@Item@GAME@@QEBAIXZ", true},
+    {"Game.dll", "?IsTransferOpen@GameEngine@GAME@@QEBA_NXZ", true},
+    {"Game.dll", "?FindNextPosition@InventorySack@GAME@@IEBA_NPEBVItem@2@AEAVRect@2@_N@Z", true},
+    {"Game.dll", "?GetMainPlayer@GameEngine@GAME@@QEBAPEAVPlayer@2@XZ", true},
+    {"Game.dll", "?GetBitmapName@Item@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z", true},
+    {"Game.dll", "?AddItem@InventorySack@GAME@@QEAA_NAEBVVec2@2@PEAVItem@2@_N@Z", true},
+    {"Game.dll", "?AddItem@InventorySack@GAME@@QEAA_NPEAVItem@2@_N1@Z", true},
+    {"Game.dll", "?Update@GameEngine@GAME@@QEAAXH@Z", true},
+    {"Game.dll", "?SetTransferOpen@GameEngine@GAME@@QEAAX_N@Z", true},
+
+    {"Engine.dll", "?PauseGameTime@GAME@@YAXXZ", true},
+    {"Engine.dll", "?UnpauseGameTime@GAME@@YAXXZ", true},
+    {"Engine.dll", "?IsGameTimePaused@GAME@@YA_NXZ", true},
+
+    {"Game.dll", "?GetBitmap@Item@GAME@@UEBAPEBVGraphicsTexture@2@XZ", false},
+    {"Game.dll", "?GetTexture@GraphicsTexture@GAME@@QEBAPEBVRenderTexture@2@XZ", false},
+    {"Game.dll", "?GetIsReadyToUse@GraphicsTexture@GAME@@QEBA_NXZ", false},
+    {"Game.dll", "?GetWidth@GraphicsTexture@GAME@@QEBAHXZ", false},
+    {"Game.dll", "?GetHeight@GraphicsTexture@GAME@@QEBAHXZ", false},
+    {"Game.dll", "?GetRect@GraphicsTexture@GAME@@QEBA?AVRect@2@XZ", false},
+
+    {"Engine.dll", "?Update@SoundManager@GAME@@QEAAXHPEBVWorldFrustum@2@@Z", false},
+    {"Engine.dll", "?Pause@SoundManager@GAME@@QEAAXXZ", false},
+    {"Engine.dll", "?UnPause@SoundManager@GAME@@QEAAXXZ", false},
+};
+
+bool readPeStamp(HMODULE mod, unsigned long long* size, DWORD* stamp) {
+    char path[MAX_PATH] = {};
+    if (!mod || !GetModuleFileNameA(mod, path, MAX_PATH)) return false;
+    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    IMAGE_DOS_HEADER dos = {};
+    DWORD got = 0;
+    bool ok = false;
+    if (ReadFile(h, &dos, sizeof(dos), &got, nullptr) && got == sizeof(dos) &&
+        dos.e_magic == IMAGE_DOS_SIGNATURE) {
+        LARGE_INTEGER off = {};
+        off.QuadPart = dos.e_lfanew;
+        if (SetFilePointerEx(h, off, nullptr, FILE_BEGIN)) {
+            DWORD sig = 0;
+            if (ReadFile(h, &sig, sizeof(sig), &got, nullptr) && got == sizeof(sig) &&
+                sig == IMAGE_NT_SIGNATURE) {
+                IMAGE_FILE_HEADER fh = {};
+                if (ReadFile(h, &fh, sizeof(fh), &got, nullptr) && got == sizeof(fh)) {
+                    LARGE_INTEGER sz = {};
+                    GetFileSizeEx(h, &sz);
+                    *size = (unsigned long long)sz.QuadPart;
+                    *stamp = fh.TimeDateStamp;
+                    ok = true;
+                }
+            }
+        }
+    }
+    CloseHandle(h);
+    return ok;
+}
+
+// 地址必须落在该模块里、可执行、且不像填充/空洞
+bool addressSane(HMODULE mod, const void* p, const char* what) {
+    if (!mod || !p) return false;
+    MEMORY_BASIC_INFORMATION mbi = {};
+    if (!VirtualQuery(p, &mbi, sizeof(mbi))) return false;
+    if (mbi.State != MEM_COMMIT || mbi.AllocationBase != (void*)mod) {
+        logf("预检：%s 地址不在模块内（%p）", what, p);
+        return false;
+    }
+    const DWORD prot = mbi.Protect & 0xFF;
+    if (prot != PAGE_EXECUTE && prot != PAGE_EXECUTE_READ && prot != PAGE_EXECUTE_READWRITE &&
+        prot != PAGE_EXECUTE_WRITECOPY) {
+        logf("预检：%s 不在可执行页（prot=0x%lX）", what, (unsigned long)mbi.Protect);
+        return false;
+    }
+    const unsigned char b = *(const unsigned char*)p;
+    if (b == 0xCC || b == 0x00) {
+        logf("预检：%s 首字节 0x%02X，疑似指错位置", what, b);
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+bool preflight() {
+    int fails = 0;
+    int optionalMissing = 0;
+
+    // 1) 版本指纹：不是已适配的构建就直接放弃
+    for (const KnownModule& km : kKnownModules) {
+        unsigned long long size = 0;
+        DWORD stamp = 0;
+        if (!readPeStamp(GetModuleHandleA(km.name), &size, &stamp)) {
+            logf("预检失败：读不到 %s", km.name);
+            ++fails;
+            continue;
+        }
+        if (size != km.size || stamp != km.stamp) {
+            logf("预检失败：%s 不是已适配版本（size %llu，期望 %llu；stamp 0x%08lX，期望 0x%08lX）", km.name,
+                 size, km.size, (unsigned long)stamp, (unsigned long)km.stamp);
+            ++fails;
+        }
+    }
+
+    // 2) 符号：必需的全都在，且地址看起来是函数
+    for (const SymCheck& sc : kSymChecks) {
+        HMODULE mod = GetModuleHandleA(sc.module);
+        void* p = mod ? (void*)GetProcAddress(mod, sc.name) : nullptr;
+        if (!p) {
+            if (sc.required) {
+                logf("预检失败：缺符号 %s!%s", sc.module, sc.name);
+                ++fails;
+            } else {
+                ++optionalMissing;
+            }
+            continue;
+        }
+        if (!addressSane(mod, p, sc.name)) ++fails;
+    }
+
+    // 3) 物品文本实现（本地化文本全靠它）
+    HMODULE game = GetModuleHandleA("Game.dll");
+    int textImpls = 0;
+    for (const char* n : kDisplayTextExports)
+        if (game && GetProcAddress(game, n)) ++textImpls;
+    if (textImpls <= 0) {
+        logf("预检失败：GetUIDisplayText 实现一个都没解析到");
+        ++fails;
+    }
+
+    // 4) 输入层（user32 导出，和游戏版本无关，但要确认能挂）
+    HMODULE user32 = GetModuleHandleA("user32.dll");
+    for (const char* n : {"PeekMessageA", "GetAsyncKeyState"}) {
+        void* p = user32 ? (void*)GetProcAddress(user32, n) : nullptr;
+        if (!p || !addressSane(user32, p, n)) {
+            logf("预检失败：%s 不可用", n);
+            ++fails;
+        }
+    }
+
+    if (fails) {
+        logf("预检失败 %d 项（可选缺失 %d）→ 不装钩子、不建 overlay，游戏不受影响", fails, optionalMissing);
+        return false;
+    }
+    logf("预检通过：版本指纹匹配，必需符号齐全，可选缺失 %d", optionalMissing);
+    return true;
 }
 
 // ---------------------------------------------------------------- 仓库页

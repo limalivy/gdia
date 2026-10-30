@@ -1377,6 +1377,16 @@ static HRESULT WINAPI hkResize(IDXGISwapChain* sc, UINT count, UINT w, UINT h, D
     return hr;
 }
 
+// 槽位必须指向 dxgi.dll（IDXGISwapChain 的实现）才动它
+static bool slotInDxgi(void** vtbl, UINT index) {
+    void* p = vtbl[index];
+    HMODULE dxgi = GetModuleHandleA("dxgi.dll");
+    if (!p || !dxgi) return false;
+    MEMORY_BASIC_INFORMATION mbi = {};
+    if (!VirtualQuery(p, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) return false;
+    return mbi.AllocationBase == (void*)dxgi;
+}
+
 // 改 vtable 槽位（返回原函数）
 static void* patchSlot(void** vtbl, UINT index, void* hook, const char* name) {
     void* original = vtbl[index];
@@ -1450,11 +1460,19 @@ void install() {
     }
 
     void** vtbl = *(void***)sc;
+    if (!slotInDxgi(vtbl, kIdxPresent) || !slotInDxgi(vtbl, kIdxResize)) {
+        logf("OVERLAY 预检失败：swapchain vtable 槽位不在 dxgi.dll，放弃挂载");
+        sc->Release();
+        ctx->Release();
+        dev->Release();
+        DestroyWindow(hwnd);
+        return;
+    }
     o_present = (PresentFn)patchSlot(vtbl, kIdxPresent, (void*)hkPresent, "Present");
     o_resize = (ResizeFn)patchSlot(vtbl, kIdxResize, (void*)hkResize, "ResizeBuffers");
     IDXGISwapChain1* sc1 = nullptr;
     if (SUCCEEDED(sc->QueryInterface(IID_IDXGISwapChain1, (void**)&sc1)) && sc1) {
-        if (*(void***)sc1 == vtbl)
+        if (*(void***)sc1 == vtbl && slotInDxgi(vtbl, kIdxPresent1))
             o_present1 = (Present1Fn)patchSlot(vtbl, kIdxPresent1, (void*)hkPresent1, "Present1");
         sc1->Release();
     }
