@@ -24,4 +24,4 @@
 - `_restore/` —— 前一会话 `session-1ff38720` 的解码产物：`turns.md`（逐轮问答原文）、`session-1ff38720.jsonl`（完整事件流）、`*-digest.md`（含工具调用）、`decode.js`（DSH 会话 zstd 多帧解码器）
 
 ## 目标版本
-Grim Dawn v1.3.0.8 (x64)，Steam build 25813250。游戏更新后 RVA 会漂移，优先用导出修饰名或特征码重定位。
+分析资料基于 Grim Dawn v1.3.0.8 (x64)，Steam build 25813250；**当前产品（`gdia/`）已适配 v1.3.1.1**，版本指纹与维护流程见 `AGENTS.md` 和 `gdia/docs/symbols.md`。游戏更新后 RVA 会漂移，优先用导出修饰名或特征码重定位。

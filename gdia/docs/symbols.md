@@ -1,0 +1,233 @@
+# 游戏更新后：符号定位与维护手册
+
+> 适用对象：给 GDIA 做版本适配的人（或 agent）。
+> 目标：游戏更新后，用最少步骤把 `preflight()` 需要的符号和版本指纹补齐；补不齐就让 GDIA 老实不启用。
+
+---
+
+## 0. 为什么需要这份文档
+
+GDIA 不靠偏移量工作，靠 **Game.dll / Engine.dll 的导出修饰名**（MSVC mangled name）拿函数地址。
+但有两件事会随更新变：
+
+1. **文件变了** → 我们记录的版本指纹（文件大小 + PE 链接时间戳）对不上；
+2. **签名变了** → 修饰名跟着变，`GetProcAddress` 就找不到。
+
+`preflight()` 会在装钩子前把这两件事都查一遍，任何一项不过就**完全不注入**（游戏照常玩）。
+所以更新后的维护工作 = 让预检重新通过 = 更新指纹 + 更新符号表。
+
+---
+
+## 1. 要改的两处
+
+都在 `gdia/src/gdia.cpp`：
+
+```cpp
+const KnownModule kKnownModules[] = {
+    {"Game.dll",   11385856ULL, 0x6AC7F64B},
+    {"Engine.dll",  4485632ULL, 0x6AC7F5F7},
+};
+
+const SymCheck kSymChecks[] = {
+    {"Game.dll", "?Update@GameEngine@GAME@@QEAAXH@Z", true},
+    ...
+};
+```
+
+- `kKnownModules`：文件名、字节数、PE `TimeDateStamp`
+- `kSymChecks`：`{模块, 修饰名, 是否必需}`；`required=false` 的缺失只降级、不阻止注入
+
+改完 `cd gdia; .\build.ps1`，再 `.\tools\install_proxy.ps1`。
+
+---
+
+## 2. 第一步：取新版本的指纹
+
+```powershell
+$d = 'C:\Program Files (x86)\Steam\steamapps\common\Grim Dawn\x64'
+foreach ($n in 'Game.dll','Engine.dll') {
+    $p  = Join-Path $d $n
+    $fs = [IO.File]::OpenRead($p)
+    $br = [IO.BinaryReader]::new($fs)
+    $fs.Position = 0x3C; $lfanew = $br.ReadInt32()
+    $fs.Position = $lfanew + 8          # COFF 头里的 TimeDateStamp
+    $stamp = $br.ReadUInt32(); $br.Close(); $fs.Close()
+    '{0}: size={1} stamp=0x{2:X8}' -f $n, (Get-Item $p).Length, $stamp
+}
+```
+
+把 `size` 和 `stamp` 填进 `kKnownModules`。
+（`stamp` 是链接时间，每次重新编译必变，正好当"构建指纹"用。）
+
+---
+
+## 3. 第二步：导出新版本的符号表
+
+```powershell
+cd G:\workspace\aigdn
+python gdia\tools\dump_exports.py "<GD>\x64\Game.dll"   > game_exports_new.txt
+python gdia\tools\dump_exports.py "<GD>\x64\Engine.dll" > engine_exports_new.txt
+```
+
+输出格式和仓库里的 `game_exports.txt` 一样：`<rva 8 位十六进制> <修饰名>`。
+
+把上一版留着的表改名前先备份（`game_exports_<旧版本>.txt`），然后只比**名字**：
+
+```powershell
+$old = Get-Content game_exports_1311.txt | ForEach-Object { ($_ -split ' ',2)[1] }
+$new = Get-Content game_exports_new.txt  | ForEach-Object { ($_ -split ' ',2)[1] }
+Compare-Object $old $new | Where-Object SideIndicator -eq '<=' | Select-Object -First 50   # 旧有新无
+```
+
+`<=` 就是"这一版消失的名字"——其中命中 `kSymChecks` 的就是要处理的。
+
+---
+
+## 4. 第三步：按类名找回候选
+
+同名方法一般还在，只是**签名变了**（参数/const/返回值）。按"类名 + 方法名"搜新表：
+
+```powershell
+Select-String -Path game_exports_new.txt -Pattern 'Update@GameEngine@GAME'  | ForEach-Object { $_.Line }
+Select-String -Path game_exports_new.txt -Pattern '@InventorySack@GAME@@'   | ForEach-Object { $_.Line }
+```
+
+修饰名怎么读（够用版）：
+
+| 片段 | 含义 |
+|---|---|
+| `?方法@类@GAME@@` | 方法名 / 类名 / 命名空间 |
+| 紧跟的 `Q…` / `U…` / `S…` | 普通成员 / 虚函数 / 静态成员 |
+| 第 4 个字母 `A` / `B` | 非 const / const |
+| `X` `H` `I` `_N` | 返回 void / 参数 int / 参数 unsigned / bool |
+| `PEAV` `AEBV` `AEAV` `?AV` | 指针 / const 引用 / 引用 / 按值返回 |
+| `?$vector@…@mem@@` | 容器类型（`mem` 是分配器名） |
+
+例：`?Update@GameEngine@GAME@@QEAAXH@Z` = `GameEngine::Update(int)`，返回 void，非 const，普通成员。
+
+- 如果找到的候选**参数不同**（比如多了个 `_N`），那就是签名真的变了，按新名字更新；
+- 如果候选**完全找不到**，见第 7 节。
+
+---
+
+## 5. 第四步：改代码并验证
+
+1. 更新 `kKnownModules` + `kSymChecks`；
+2. `. \build.ps1`（先退游戏，否则 DLL 被占用）；
+3. `.\tools\install_proxy.ps1`；
+4. `Start-Process 'steam://rungameid/219990'`，等约 15 秒；
+5. 看 `%TEMP%\gdia.log`：
+
+```
+预检通过：版本指纹匹配，必需符号齐全，可选缺失 N
+符号解析完成
+钩子安装完成
+OVERLAY ready
+TOAST 注入成功提示
+OVERLAY 已绘制 600 帧        ← 之后应持续增长
+```
+
+6. 功能自测：
+   - 进世界 → `F8` 面板出现；
+   - 共享仓库最后一页放一件装备 → 面板计数 +1（保存到 `%LOCALAPPDATA%\GDIA\items`）；
+   - 点「取回」→ 关面板、打开共享仓库 → 物品出现在同一页；
+   - 面板打开时世界暂停、关闭后恢复；
+   - 全屏下中文输入法能打字。
+
+预检失败会写明是哪一项，例如：
+
+```
+预检失败：缺符号 Game.dll!?GetItemLevel@Item@GAME@@QEBAIXZ
+预检失败 1 项（可选缺失 5）→ 不装钩子、不建 overlay，游戏不受影响
+```
+
+---
+
+## 6. 符号清单
+
+### 必需（缺一个就不注入）
+
+| # | 符号 | 作用 | 缺失后果 |
+|---|---|---|---|
+| 1 | `?GetItemReplicaInfo@Item@GAME@@UEBAXAEAUItemReplicaInfo@2@@Z` | 把物品读成字段化副本 | 无法入库 |
+| 2 | `?CreateItem@Item@GAME@@SAPEAV12@AEBUItemReplicaInfo@2@@Z` | 从副本重建物品 | 无法取回 |
+| 3 | `?AddItemAndReturnPoint@InventorySack@GAME@@QEAA?AVVec2@2@PEAVItem@2@@Z` | 把物品放进指定仓库格 | 取回失败 |
+| 4 | `?GetPlayerTransfer@GameEngine@GAME@@QEAAAEAV?$vector@PEAVInventorySack@GAME@@@mem@@XZ` | 拿共享仓库页数组 | 整个仓库逻辑失效 |
+| 5 | `?GetItemLevel@Item@GAME@@QEBAIXZ` | 物品等级 | 等级筛选/显示 |
+| 6 | `?IsTransferOpen@GameEngine@GAME@@QEBA_NXZ` | 仓库是否打开（面板门槛） | 面板可能和玩家抢仓库 |
+| 7 | `?FindNextPosition@InventorySack@GAME@@IEBA_NPEBVItem@2@AEAVRect@2@_N@Z` | 找空位 | 取回失败 |
+| 8 | `?GetMainPlayer@GameEngine@GAME@@QEBAPEAVPlayer@2@XZ` | 世界是否加载 / 生成文本需要角色 | 世界判定失效 |
+| 9 | `?GetBitmapName@Item@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z` | 图标名 | 图标缺失（离线图标仍可用） |
+| 10 | `?AddItem@InventorySack@GAME@@QEAA_NAEBVVec2@2@PEAVItem@2@_N@Z` | **捕获钩子**（按格放） | 收不到装备 |
+| 11 | `?AddItem@InventorySack@GAME@@QEAA_NPEAVItem@2@_N1@Z` | **捕获钩子**（按指针放） | 收不到装备 |
+| 12 | `?Update@GameEngine@GAME@@QEAAXH@Z` | **每帧状态机钩子** | 面板/输入/暂停全失效 |
+| 13 | `?SetTransferOpen@GameEngine@GAME@@QEAAX_N@Z` | 仅日志 | 无（可考虑删） |
+| 14 | `Engine.dll` `?PauseGameTime@GAME@@YAXXZ` | 面板打开时暂停世界 | 面板开着世界照跑 |
+| 15 | `Engine.dll` `?UnpauseGameTime@GAME@@YAXXZ` | 拦截外部恢复 | 可能被游戏恢复 |
+| 16 | `Engine.dll` `?IsGameTimePaused@GAME@@YA_NXZ` | 判断是否已暂停 | 暂停状态判断 |
+
+### 可选（缺失只降级，`required=false`）
+
+| 符号 | 作用 | 缺失后果 |
+|---|---|---|
+| `?GetBitmap@Item@GAME@@UEBAPEBVGraphicsTexture@2@XZ` 及 `kBitmapExports` 里的同类 | 运行时图标路径 | 走离线 ARC 图标 |
+| `?GetTexture@GraphicsTexture@…`、`?GetIsReadyToUse@…`、`?GetWidth@…`、`?GetHeight@…`、`?GetRect@…` | 纹理解码 | 同上 |
+| `Engine.dll` `?Update@SoundManager@…`、`?Pause@SoundManager@…`、`?UnPause@SoundManager@…` | 面板打开时暂停音频 | 仍会暂停世界，只是音频不停 |
+
+> 可选符号**不要**用 RVA 猜：代码里已经改成 `resolveExport()`，找不到就是 `nullptr`，对应功能自动关闭。
+
+---
+
+## 7. 连候选都找不到怎么办
+
+按优先级：
+
+1. **确认是不是改成了内联/私有**：看同类名附近有没有语义相近的新名字（参数列表可能被合并）。
+2. **反汇编定位**（仓库根目录的分析脚本，都基于 `pe.py`）：
+   - `python annotate.py <dll> <起RVA> <止RVA>` —— 反汇编这一段并标注字符串/导出/IAT 引用，例如 `python annotate.py Game.dll 2d54b0 2d5560`；
+   - `python callers.py <dll> <IAT RVA>` —— 列出所有经该 IAT 项发起的调用点（追"谁调了某个 API"）；
+   - `python strings.py <dll> [out.json]` —— 重新生成字符串 + 交叉引用索引；
+   - `python sigs.py` —— 用脚本内预设的旧版本目标算特征码，在版本之间对齐函数；
+   - 根目录的 `game_exports.txt`、`game_str.json` 是 **1.3.0.8** 时期的对照物，可用来比对"同一个类在旧版长什么样"。
+3. **抄旧 RVA 是最后手段，而且只能当线索**：`resolveSymbol` 的第三个参数（RVA）是历史遗留，跨版本一定错，仅用于在 IDA/objdump 里跳过去对照，**不要**指望它能在新版本里调通。
+4. **判断这个功能值不值得保**：
+   - 影响"收装备/取回"的，必须找到，否则 GDIA 没有意义；
+   - 只影响显示/音频的，直接改成 `required=false`，让它降级。
+
+---
+
+## 8. 常见坑
+
+- **同一个方法有多个重载**：`InventorySack::AddItem` 有两个（`Vec2` 和指针），两个都要勾，漏一个会漏收。
+- **`const` 会进名字**：`QEAA` 和 `QEBA` 是两个名字，别看错。
+- **按类导出的虚函数是一组**：`GetBitmap` / `GetUIDisplayText` 每个 Item 子类一份（`kBitmapExports` / `kDisplayTextExports`）。新增资料片如果加了物品子类，需要在列表里补——但**不要**改 vtable 槽位号：代码是按"导出实现地址"在运行时匹配槽位的，写死槽位必错。
+- **不要新增硬编码 RVA**：预检只认导出名；写了 RVA 也不会被使用，还会误导后来人。
+- **指纹对不上时不要绕**：直接改 `kKnownModules` 是**声明"这一版适配过"**，前提是你真的把符号和功能都验过。
+- **改了 `Game.dll`/`Engine.dll` 里任何东西都会变指纹**（包括 Steam 校验后重新下载）。
+
+---
+
+## 9. 命令速查
+
+```powershell
+# 版本指纹
+#   （见第 2 节）
+
+# 导出符号表
+python gdia\tools\dump_exports.py "<GD>\x64\Game.dll"   > game_exports_new.txt
+python gdia\tools\dump_exports.py "<GD>\x64\Engine.dll" > engine_exports_new.txt
+
+# 按类/方法搜
+Select-String -Path game_exports_new.txt -Pattern '@InventorySack@GAME@@' | ForEach-Object { $_.Line }
+
+# 新旧对比（只列消失的）
+$old = Get-Content game_exports_old.txt | % { ($_ -split ' ',2)[1] }
+$new = Get-Content game_exports_new.txt | % { ($_ -split ' ',2)[1] }
+Compare-Object $old $new | ? SideIndicator -eq '<='
+
+# 构建 / 安装 / 启动 / 看日志
+cd gdia; .\build.ps1
+.\tools\install_proxy.ps1
+Start-Process 'steam://rungameid/219990'
+Get-Content "$env:TEMP\gdia.log" -Tail 30
+```
