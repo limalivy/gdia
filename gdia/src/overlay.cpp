@@ -513,6 +513,7 @@ static void loadIconFromArc(uint32_t itemId, const std::string& texName) {
 static void loadIconsOnce() {
     if (g_iconsLoaded || !g_device) return;
     g_iconsLoaded = true;
+    const uint64_t t0 = gdia::nowUs();
     const std::string gameDir = findGameDir();
     if (gdia::arc::openAll(gameDir))
         logf("ARC 已打开（%zu 个条目，含资料片包）", gdia::arc::entryCount());
@@ -586,7 +587,8 @@ static void loadIconsOnce() {
         fclose(f);
     } while (FindNextFileA(h, &fd));
     FindClose(h);
-    logf("ICON 已加载 %zu 个", g_icons.size());
+    logf("ICON 已加载 %zu 个（离线补图+读缓存共 %.1f ms）", g_icons.size(),
+         (gdia::nowUs() - t0) / 1000.0);
 }
 
 // 取一件物品的稀有度（名称行的 textClass），没有就用普通白
@@ -919,6 +921,27 @@ static std::string w2u(const std::wstring& w) {
 }
 
 // ---------------------------------------------------------------- 面板
+// ---- 性能统计（压力测试用）：只计时、不改行为。每 300 帧汇总一行 PERF。
+enum {
+    kPerfSnapshot,
+    kPerfTypes,
+    kPerfFilter,
+    kPerfSort,
+    kPerfList,
+    kPerfDetail,
+    kPerfTotal,
+    kPerfCount
+};
+static uint64_t g_perfSum[kPerfCount];
+static uint64_t g_perfMax[kPerfCount];
+static uint32_t g_perfFrames = 0;
+
+static void perfTick(int slot, uint64_t us) {
+    g_perfSum[slot] += us;
+    if (us > g_perfMax[slot]) g_perfMax[slot] = us;
+}
+static void perfFlush(size_t all, size_t matched, uint64_t frameUs);
+
 // 一栏装备详情：栏头两个按钮（固定 / 取回）+ 图标 + 逐行文本
 static void drawDetailPane(const ItemRecord* it, int side) {
     if (!it) {
@@ -972,8 +995,60 @@ static void drawDetailPane(const ItemRecord* it, int side) {
     }
     ImGui::EndGroup();
 }
+// ---------------------------------------------------------------- 过滤管线
+// 面板每帧都跑三段：收集类型表 → 过滤 → 排序。抽成函数是为了让压测（runBench）
+// 跑的就是面板本身这份代码，避免"测的和用的不是一套"。
+static void collectTypes(const std::vector<ItemRecord>& items, std::vector<std::string>& types) {
+    types.clear();
+    for (const auto& it : items) {
+        std::string k = typeKeyOf(it);
+        if (std::find(types.begin(), types.end(), k) == types.end()) types.push_back(k);
+    }
+    std::sort(types.begin(), types.end());
+}
+
+static void filterView(const std::vector<ItemRecord>& items, const std::vector<std::string>& types,
+                       std::vector<const ItemRecord*>& view) {
+    bool allRar = true;
+    for (bool b : g_rar)
+        if (!b) allRar = false;
+
+    view.clear();
+    view.reserve(items.size());
+    for (const auto& it : items) {
+        if ((int)it.level < g_levelMin || (int)it.level > g_levelMax) continue;
+        if (!allRar && !g_rar[rarityIndex(it)]) continue;
+        if (g_typeFilter > 0 && typeKeyOf(it) != types[(size_t)g_typeFilter - 1]) continue;
+        if (!textMatchesAll(it)) continue;
+        if (!statMatches(it)) continue;
+        view.push_back(&it);
+    }
+}
+
+static void sortView(std::vector<const ItemRecord*>& view) {
+    if (g_sort == 0)          // 等级降序
+        std::sort(view.begin(), view.end(), [](const ItemRecord* a, const ItemRecord* b) {
+            if (a->level != b->level) return a->level > b->level;
+            return a->id > b->id;
+        });
+    else if (g_sort == 1)     // 等级升序
+        std::sort(view.begin(), view.end(), [](const ItemRecord* a, const ItemRecord* b) {
+            if (a->level != b->level) return a->level < b->level;
+            return a->id > b->id;
+        });
+    else if (g_sort == 2)     // 名称
+        std::sort(view.begin(), view.end(),
+                  [](const ItemRecord* a, const ItemRecord* b) { return a->name < b->name; });
+    else                      // 最近入库
+        std::sort(view.begin(), view.end(),
+                  [](const ItemRecord* a, const ItemRecord* b) { return a->id > b->id; });
+}
+
 static void drawPanel() {
+    const uint64_t tPanel = gdia::nowUs();
+    const uint64_t tSnap = gdia::nowUs();
     const auto items = snapshot();
+    perfTick(kPerfSnapshot, gdia::nowUs() - tSnap);
 
     // 固定全屏：不要标题栏（不能拖动）、不可移动/缩放/折叠
     ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);
@@ -999,11 +1074,9 @@ static void drawPanel() {
 
     // 类型表：从库存的记录路径动态收集（无映射表）
     std::vector<std::string> types;
-    for (const auto& it : items) {
-        std::string k = typeKeyOf(it);
-        if (std::find(types.begin(), types.end(), k) == types.end()) types.push_back(k);
-    }
-    std::sort(types.begin(), types.end());
+    const uint64_t tTypes = gdia::nowUs();
+    collectTypes(items, types);
+    perfTick(kPerfTypes, gdia::nowUs() - tTypes);
 
     // 第 1 行：关键词 + 等级区间 + 排序 + 清除
     ImGui::SetNextItemWidth(380.0f);
@@ -1086,37 +1159,14 @@ static void drawPanel() {
         memcpy(g_statMaxText, tmpText, sizeof(g_statMaxText));
     }
 
-    // 应用过滤
-    bool allRar = true;
-    for (bool b : g_rar)
-        if (!b) allRar = false;
-
+    // 应用过滤 + 排序
     std::vector<const ItemRecord*> view;
-    view.reserve(items.size());
-    for (const auto& it : items) {
-        if ((int)it.level < g_levelMin || (int)it.level > g_levelMax) continue;
-        if (!allRar && !g_rar[rarityIndex(it)]) continue;
-        if (g_typeFilter > 0 && typeKeyOf(it) != types[(size_t)g_typeFilter - 1]) continue;
-        if (!textMatchesAll(it)) continue;
-        if (!statMatches(it)) continue;
-        view.push_back(&it);
-    }
-    if (g_sort == 0)          // 等级降序
-        std::sort(view.begin(), view.end(), [](const ItemRecord* a, const ItemRecord* b) {
-            if (a->level != b->level) return a->level > b->level;
-            return a->id > b->id;
-        });
-    else if (g_sort == 1)     // 等级升序
-        std::sort(view.begin(), view.end(), [](const ItemRecord* a, const ItemRecord* b) {
-            if (a->level != b->level) return a->level < b->level;
-            return a->id > b->id;
-        });
-    else if (g_sort == 2)     // 名称
-        std::sort(view.begin(), view.end(),
-                  [](const ItemRecord* a, const ItemRecord* b) { return a->name < b->name; });
-    else                      // 最近入库
-        std::sort(view.begin(), view.end(),
-                  [](const ItemRecord* a, const ItemRecord* b) { return a->id > b->id; });
+    const uint64_t tFilter = gdia::nowUs();
+    filterView(items, types, view);
+    perfTick(kPerfFilter, gdia::nowUs() - tFilter);
+    const uint64_t tSort = gdia::nowUs();
+    sortView(view);
+    perfTick(kPerfSort, gdia::nowUs() - tSort);
 
     ImGui::SameLine(0.0f, 24.0f);
     ImGui::TextDisabled("匹配 %zu / %zu", view.size(), items.size());
@@ -1143,6 +1193,7 @@ static void drawPanel() {
     if (pinned && g_pinnedSide < 0) g_pinnedSide = 0;
 
     // 左：结果列表
+    const uint64_t tList = gdia::nowUs();
     ImGui::BeginChild("list", ImVec2(420, -34), true);
     if (view.empty()) {
         ImGui::TextDisabled(items.empty() ? "（空）把装备拖进共享仓库最后一页试试" : "（没有匹配的装备）");
@@ -1163,8 +1214,10 @@ static void drawPanel() {
         }
     }
     ImGui::EndChild();
+    perfTick(kPerfList, gdia::nowUs() - tList);
     ImGui::SameLine();
 
+    const uint64_t tDetail = gdia::nowUs();
     // 右：详情。只有"固定件与当前选中不是同一件"时才分两栏——
     // 否则同一件装备会被显示两遍（且两个勾选框都像是"已固定"）。
     const ItemRecord* single = sel ? sel : pinned;
@@ -1187,7 +1240,157 @@ static void drawPanel() {
         drawDetailPane(single, (pinned && g_pinnedSide >= 0) ? g_pinnedSide : 0);
         ImGui::EndChild();
     }
+    perfTick(kPerfDetail, gdia::nowUs() - tDetail);
     ImGui::End();
+
+    perfTick(kPerfTotal, gdia::nowUs() - tPanel);
+    perfFlush(items.size(), view.size(), gdia::nowUs() - tPanel);
+}
+
+// 每 300 帧输出一行汇总（均值和峰值），慢帧单独打一条。
+// 只读当前搜索状态，方便把数字和"当时搜的是什么"对上。
+static void perfFlush(size_t all, size_t matched, uint64_t frameUs) {
+    if (frameUs > 8000) {
+        logf("PERF 慢帧 %.1f ms | 全部=%zu 匹配=%zu 关键词=\"%s\" 属性=\"%s\"", frameUs / 1000.0, all,
+             matched, g_search, g_statName);
+    }
+    if (++g_perfFrames < 300) return;
+    logf("PERF 面板 %u 帧 | 全部=%zu 匹配=%zu 关键词=\"%s\" 属性=\"%s\" 值=%d~%d 类型=%d 排序=%d",
+         g_perfFrames, all, matched, g_search, g_statName, g_statMin, g_statMax, g_typeFilter, g_sort);
+    logf("PERF 均值 µs snapshot=%.0f 类型表=%.0f 过滤=%.0f 排序=%.0f 列表=%.0f 详情=%.0f 合计=%.0f",
+         (double)g_perfSum[kPerfSnapshot] / g_perfFrames, (double)g_perfSum[kPerfTypes] / g_perfFrames,
+         (double)g_perfSum[kPerfFilter] / g_perfFrames, (double)g_perfSum[kPerfSort] / g_perfFrames,
+         (double)g_perfSum[kPerfList] / g_perfFrames, (double)g_perfSum[kPerfDetail] / g_perfFrames,
+         (double)g_perfSum[kPerfTotal] / g_perfFrames);
+    logf("PERF 峰值 µs snapshot=%llu 类型表=%llu 过滤=%llu 排序=%llu 列表=%llu 详情=%llu 合计=%llu",
+         (unsigned long long)g_perfMax[kPerfSnapshot], (unsigned long long)g_perfMax[kPerfTypes],
+         (unsigned long long)g_perfMax[kPerfFilter], (unsigned long long)g_perfMax[kPerfSort],
+         (unsigned long long)g_perfMax[kPerfList], (unsigned long long)g_perfMax[kPerfDetail],
+         (unsigned long long)g_perfMax[kPerfTotal]);
+    for (int i = 0; i < kPerfCount; ++i) g_perfSum[i] = g_perfMax[i] = 0;
+    g_perfFrames = 0;
+}
+
+// ---------------------------------------------------------------- 压测（bench.txt）
+// overlay 就绪后跑一次离线基准：用的就是面板那份 snapshot/collectTypes/filterView/
+// sortView，不碰 D3D、不需要窗口焦点，结果进日志。跑完把搜索条件恢复成默认。
+static void runBenchCase(const char* name, const std::vector<ItemRecord>& items, int rounds) {
+    std::vector<std::string> types;
+    std::vector<const ItemRecord*> view;
+    collectTypes(items, types);   // 预热
+    filterView(items, types, view);
+    sortView(view);
+
+    uint64_t sum = 0, worst = 0;
+    for (int i = 0; i < rounds; ++i) {
+        const uint64_t t = gdia::nowUs();
+        collectTypes(items, types);
+        filterView(items, types, view);
+        sortView(view);
+        const uint64_t d = gdia::nowUs() - t;
+        sum += d;
+        if (d > worst) worst = d;
+    }
+    logf("BENCH 案例=\"%s\" 全部=%zu 匹配=%zu 类型数=%zu | 均值 %.0f µs 峰值 %llu µs（%d 轮）", name,
+         items.size(), view.size(), types.size(), (double)sum / rounds,
+         (unsigned long long)worst, rounds);
+}
+
+static void runBenchSnapshot(const std::vector<ItemRecord>& items, int rounds) {
+    uint64_t sum = 0, worst = 0;
+    for (int i = 0; i < rounds; ++i) {
+        const uint64_t t = gdia::nowUs();
+        const std::vector<ItemRecord> copy = snapshot();
+        const uint64_t d = gdia::nowUs() - t;
+        sum += d;
+        if (d > worst) worst = d;
+        (void)copy;
+    }
+    logf("BENCH snapshot 复制 %zu 件 | 均值 %.0f µs 峰值 %llu µs（%d 轮）", items.size(),
+         (double)sum / rounds, (unsigned long long)worst, rounds);
+}
+
+static void runBench() {
+    const std::vector<ItemRecord> items = snapshot();
+    if (items.empty()) {
+        logf("BENCH 跳过：库存为空");
+        return;
+    }
+    logf("BENCH 开始：库存 %zu 件（bench.txt 触发，仅测 CPU，不画 UI）", items.size());
+    const uint64_t tAll = gdia::nowUs();
+
+    // 每组都从"干净条件"开始
+    auto reset = [] {
+        g_search[0] = 0;
+        g_statName[0] = 0;
+        g_statMin = kStatMinDefault;
+        g_statMax = kStatMaxDefault;
+        g_typeFilter = 0;
+        g_levelMin = 1;
+        g_levelMax = 100;
+        g_sort = 0;
+        for (bool& b : g_rar) b = true;
+    };
+
+    runBenchSnapshot(items, 30);
+
+    reset();
+    runBenchCase("全量·等级降序", items, 30);
+
+    reset();
+    g_sort = 2;
+    runBenchCase("全量·名称排序", items, 30);
+
+    reset();
+    snprintf(g_search, sizeof(g_search), "sword");
+    runBenchCase("关键词 sword", items, 30);
+
+    reset();
+    snprintf(g_search, sizeof(g_search), "物理伤害");
+    runBenchCase("关键词 物理伤害", items, 30);
+
+    reset();
+    snprintf(g_search, sizeof(g_search), "sword 物理");
+    runBenchCase("关键词 sword+物理（多词）", items, 30);
+
+    reset();
+    snprintf(g_statName, sizeof(g_statName), "物理伤害");
+    g_statMin = 100;
+    g_statMax = 999999;
+    runBenchCase("属性 物理伤害 100~999999", items, 30);
+
+    reset();
+    snprintf(g_search, sizeof(g_search), "sword");
+    snprintf(g_statName, sizeof(g_statName), "物理伤害");
+    g_statMin = 100;
+    g_statMax = 999999;
+    runBenchCase("关键词+属性（最重）", items, 30);
+
+    reset();
+    {
+        std::vector<std::string> types;
+        collectTypes(items, types);
+        g_typeFilter = types.empty() ? 0 : 1;
+    }
+    runBenchCase("类型过滤（第 1 个类型）", items, 30);
+
+    // 规模扫描：把库存原地复制成 N 件，看过滤/排序随件数怎么涨（合成数据，只看斜率）
+    for (size_t n : {size_t(1200), size_t(2400), size_t(4800), size_t(9600)}) {
+        std::vector<ItemRecord> big;
+        big.reserve(n);
+        while (big.size() < n) {
+            for (const auto& it : items) {
+                big.push_back(it);
+                if (big.size() >= n) break;
+            }
+        }
+        reset();
+        snprintf(g_search, sizeof(g_search), "sword");
+        runBenchCase("规模扫描·关键词 sword", big, 10);
+    }
+
+    reset();
+    logf("BENCH 结束：总用时 %.1f ms", (gdia::nowUs() - tAll) / 1000.0);
 }
 
 // 注入成功提示：直接画在游戏自己的 swapchain 上，不创建窗口 →
@@ -1231,6 +1434,35 @@ static void drawFrame(IDXGISwapChain* sc) {
         if (SUCCEEDED(sc->GetFullscreenState(&fs, nullptr))) g_exclusiveFs = fs ? 1 : 0;
     }
     if (!g_ready || g_disabled) return;
+
+    // 帧间隔（渲染线程视角）：压力测试判断"掉帧"用，不影响渲染
+    {
+        static uint64_t lastUs = 0;
+        static uint64_t sumUs = 0;
+        static uint32_t nFrames = 0;
+        const uint64_t t = gdia::nowUs();
+        if (lastUs) {
+            sumUs += t - lastUs;
+            if (++nFrames >= 300) {
+                const double ms = sumUs / 1000.0 / nFrames;
+                logf("PERF 帧间隔 %.2f ms（%.1f fps）面板=%s", ms, ms > 0 ? 1000.0 / ms : 0.0,
+                     g_visible ? "开" : "关");
+                sumUs = 0;
+                nFrames = 0;
+            }
+        }
+        lastUs = t;
+    }
+
+    // bench.txt：压测模式，overlay 就绪后跑一次（进程内只跑一次）
+    {
+        static bool benchRan = false;
+        if (!benchRan) {
+            benchRan = true;
+            if (GetFileAttributesA((storeDir() + "\\bench.txt").c_str()) != INVALID_FILE_ATTRIBUTES)
+                runBench();
+        }
+    }
 
     // ESC：收起面板（游戏菜单不弹出）
     if (g_requestClosePanel) {
