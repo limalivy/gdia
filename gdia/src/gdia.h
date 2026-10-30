@@ -17,6 +17,9 @@ namespace gdia {
 void logInit();
 void logf(const char* fmt, ...);
 
+// ---- 计时（QPC，微秒）——只用于性能统计日志
+uint64_t nowUs();
+
 // ---- 初始化
 bool preflight();       // 版本指纹 + 符号/地址自检：不通过就完全不注入
 bool resolveSymbols();

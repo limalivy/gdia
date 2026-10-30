@@ -75,8 +75,9 @@ README.md                 工作区总览（人类看）
 gdia/README.md            产品说明、踩坑记录、限制
 gdia/docs/symbols.md      游戏更新后：符号定位与维护手册
 gdia/docs/steam-auto-inject.md  Steam 自动注入方案与实测记录
+gdia/docs/stress-report.md 1200 件装备压力测试报告 + 优化方案（动性能前先读）
 gdia/src/                 产品源码（gdia.cpp / overlay.cpp / dllmain.cpp / arc / arz / proxy）
-gdia/tools/               安装脚本、诊断脚本、dump_exports.py
+gdia/tools/               安装脚本、诊断脚本、dump_exports.py、stress_make.py
 gdia/build/               构建产物（GDIA.dll / winmm.dll）
 *.txt / *.json / *.md     根目录分析资料（旧版本导出表、字符串索引、反汇编片段）
 ```
