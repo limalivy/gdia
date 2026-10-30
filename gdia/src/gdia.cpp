@@ -41,18 +41,6 @@ void logInit() {
     g_log = fopen(path, "w");
 }
 
-// QPC 微秒：压力测试里各处计时的统一入口（GetTickCount64 只有 15.6ms 精度，不够）
-uint64_t nowUs() {
-    static LARGE_INTEGER freq = [] {
-        LARGE_INTEGER f = {};
-        QueryPerformanceFrequency(&f);
-        return f;
-    }();
-    LARGE_INTEGER c = {};
-    QueryPerformanceCounter(&c);
-    return (uint64_t)((double)c.QuadPart * 1000000.0 / (double)freq.QuadPart);
-}
-
 void logf(const char* fmt, ...) {
     if (!g_log) return;
     EnterCriticalSection(&g_logLock);
@@ -748,7 +736,6 @@ static bool readItemFile(const std::string& path, ItemRecord& r) {
 static void ensureDir(const std::string& dir) { CreateDirectoryA(dir.c_str(), nullptr); }
 
 void initStore() {
-    const uint64_t t0 = nowUs();
     const char* local = getenv("LOCALAPPDATA");
     if (!local) {
         logf("FATAL 取不到 LOCALAPPDATA");
@@ -800,9 +787,6 @@ void initStore() {
     }
     logf("store: %s，已载入 %zu 件，nextId=%u，自动测试=%s", g_storeDir.c_str(), g_records.size(),
          g_nextId, g_forceTest ? "开（忽略仓库打开门槛）" : "关");
-    const double ms = (nowUs() - t0) / 1000.0;
-    logf("PERF store 读盘 %zu 件用时 %.1f ms（%.0f µs/件）", g_records.size(), ms,
-         g_records.empty() ? 0.0 : ms * 1000.0 / (double)g_records.size());
 }
 
 // ---------------------------------------------------------------- 捕获
