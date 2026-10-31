@@ -232,6 +232,30 @@ gdia/
 | 仓库页 | `?GetPlayerTransfer@GameEngine@…`（`vector<InventorySack*>`） |
 | 状态 | `?Update@GameEngine@…`、`?SetTransferOpen@GameEngine@…`、`?GetMainPlayer@GameEngine@…` |
 
+### 造出来的 `Item*` 只创建、不析构
+
+`?CreateItem@Item@GAME@@…` 是静态工厂，把 replica 反序列化成一个**无归属**的物品对象（不挂在任何容器里，游戏不感知）。
+它被两处用到：「取回」（随后 `FindNextPosition` + `AddItem` 送进共享仓库，那才是正式入档）和「刷新缓存」（只为拿一份新文本）。
+
+**造出来的对象一律不释放**，理由：
+
+- 游戏**没有导出单件销毁接口**，能用的只有虚表第 0 槽的 MSVC scalar deleting destructor —— 未公开的内部 ABI；
+- 即便分配/释放恰好对称，也无法确认对象内部是否被游戏登记过（释放后留悬空引用 = 崩溃）；
+- 崩一次就可能带坏存档，代价远大于这点内存。
+
+**代价**（来自 `Game.dll` 反汇编：`0x180324120` 里按模板分两条路，先 `mov ecx, 0x1650` / `0xC68` 再调 `operator new`）：
+
+| 部分 | 单件 | 1000 件 |
+|---|---|---|
+| `ItemEquipment`（装备用，`0x1650`） | 5,712 B | 5.6 MB |
+| 对象内部的记录路径字符串（长路径走堆） | ≈ 200 B | 0.2 MB |
+| 合计 | **≈ 5.9 KB** | **≈ 5.8 MB** |
+
+刷一次 1200 件的库约 **6.9 MB**，只活在本进程里，退出游戏全部归还。
+另外 `GetUIDisplayText` 填的那个 `vector<GameTextLine>` 也是我们持有、无法安全释放的（每次调用约 2.4 KB），按同一原则保留。
+
+> 历史记录：曾实现过"虚表析构"版本，实机 3 轮共 3600 次 create + destroy 无异常；但"没崩"不等于安全，已按红线撤掉。
+
 ## 面板打开时暂停游戏世界（最终方案）
 
 **问题的本质**：GD 的输入分布在很多地方（自己的 `DirectInput.dll` 走 `GetCursorPos`/`GetKeyState`，

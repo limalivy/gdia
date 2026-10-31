@@ -10,7 +10,7 @@
 - `hook_save.js` —— Frida：hook `SaveManager::DirectWrite` / `AddJob` / 原子写，感知存档写入
 - `hook_stash.js` —— Frida：仓库加页（`GetMaximumSacks` + `AddTransferSack`）、`SetDims` 尺寸观测/放大
 - `overlay/` —— D3D11 + ImGui 游戏内绘制 demo（x64 DLL + 注入脚本），`overlay\run.ps1` 可把文字画进游戏画面
-- `gdia/` —— **装备助手**：hook `InventorySack::AddItem`，把放进共享仓库最后一页的装备收进本地库（字段化 replica 文件），D3D11+ImGui 面板点「取回」塞回仓库；免管理员注入，捕获/持久化/回填均已实机验证
+- `gdia/` —— **装备助手**：hook `InventorySack::AddItem`，把放进共享仓库最后一页的装备收进本地库（字段化 replica 文件），D3D11+ImGui 面板点「取回」塞回仓库；免管理员注入，捕获/持久化/回填均已实机验证。造出来的游戏对象只创建、**不主动析构**（原因与内存代价见 `gdia/README.md`），这条也是 `AGENTS.md` 的红线
 
 ## 分析工具（Python，需 objdump）
 - `pe.py` / `strings.py` / `annotate.py` / `callers.py` / `direct.py` / `summary.py` / `sigs.py` / `symtab.py`

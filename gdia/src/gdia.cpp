@@ -1336,8 +1336,12 @@ static void processInserts() {
 
 // ---------------------------------------------------------------- 缓存重建
 // 面板「刷新缓存」：按当前游戏数据重新生成每件装备的文本（名称 + 属性行）。
-// 文本只能由游戏自己生成，所以必须把物品再造一次（CreateItem + GetUIDisplayText）；
-// 造完立刻销毁，不留对象在内存里。
+// 文本只能由游戏自己生成，所以必须把物品再造一次（CreateItem + GetUIDisplayText）。
+// 造出来的 Item* **不主动析构**：游戏没有导出单件销毁接口，唯一可行的是虚表第 0 槽的
+// scalar deleting destructor，属于未公开的内部 ABI；万一释放方式与分配器不匹配、
+// 或对象在游戏内部被登记过，代价是游戏崩溃/存档损坏，远大于这点内存。
+// 代价：每件约 5.7KB（ItemEquipment，0x1650），1000 件约 5.8MB，游戏退出才归还。
+// 详见 gdia/README.md「造出来的 Item* 只创建、不析构」。
 // 全流程在游戏线程分帧跑，每帧最多约 2ms：上千件也不会卡住画面。
 static volatile long g_refreshReq = 0;
 static volatile long g_refreshBusy = 0;
@@ -1349,28 +1353,8 @@ static unsigned long long g_refreshStartMs = 0;
 static std::vector<uint32_t> g_refreshIds;
 static size_t g_refreshIdx = 0;
 
-// 销毁 CreateItem 造出来的临时物品：MSVC 虚表第 0 槽是 scalar deleting destructor
-//（this + flags，flags=1 = 析构后连带释放内存）。先确认这个槽确实落在 Game.dll 里，
-// 不是就宁可不删——泄漏一件，好过调错地址。
-static void destroyItem(void* item) {
-    if (!item) return;
-    void** vt = *(void***)item;
-    void* fn = vt ? vt[0] : nullptr;
-    HMODULE game = GetModuleHandleA("Game.dll");
-    HMODULE owner = nullptr;
-    if (!fn || !game ||
-        !GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            (LPCSTR)fn, &owner) ||
-        owner != game) {
-        logf("REFRESH 警告：析构槽 %p 不在 Game.dll，跳过销毁（这件泄漏）", fn);
-        return;
-    }
-    typedef void (*DelFn)(void*, unsigned int);
-    ((DelFn)fn)(item, 1);
-}
-
-// 重建一件：保留原 id / timeMs（选中、固定、排序都不会乱），只换文本
+// 重建一件：保留原 id / timeMs（选中/固定/排序都不会乱），只换文本。
+// 造出来的 Item* 用完就不管了（不析构，原因见本节开头与 gdia/README.md）。
 static bool refreshOne(uint32_t id) {
     ItemRecord old;
     {
@@ -1395,7 +1379,7 @@ static bool refreshOne(uint32_t id) {
     ItemRecord nr = old;
     nr.lines.clear();
     fillDisplayText(item, nr, true);
-    destroyItem(item);
+    // item 不析构：释放方式不可控，宁可泄漏（每件约 5.7KB），见 gdia/README.md
 
     if (nr.lines.empty()) {
         logf("REFRESH 失败 id=%u base=%s：游戏没给文本", id, old.baseRecord.c_str());
