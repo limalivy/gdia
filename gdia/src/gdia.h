@@ -66,6 +66,15 @@ std::vector<ItemRecord> snapshot();
 void requestInsert(uint32_t id);
 size_t pendingInsertCount();
 
+// ---- 游戏数据指纹 / 缓存重建（面板「刷新缓存」）
+// 库里的名称和属性行是捕获那一刻游戏生成的快照；ARZ 或 Text_*.arc 变了就得重建。
+bool dataChanged();     // 磁盘数据与本库文本对应的版本不一致
+bool refreshBusy();     // 正在重建（期间面板锁定输入）
+long refreshDone();     // 本次已重建件数
+long refreshTotal();    // 本次总件数
+long refreshFailed();   // 上一次重建失败的件数
+void requestRefresh();  // 面板点击 → 游戏线程分帧执行
+
 // 面板挡住鼠标：渲染线程每帧更新，游戏线程的 GetAsyncKeyState 钩子读它
 extern volatile long g_panelBlockInput;
 extern volatile long g_wantPause;   // 面板打开 → 请求暂停游戏时间

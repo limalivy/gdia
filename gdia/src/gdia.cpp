@@ -101,6 +101,8 @@ static void updatePauseState();   // 前置声明（实现放在 installHooks �
 volatile long g_stashOpen = 0;   // 共享仓库是否打开，每帧用 IsTransferOpen() 刷新
 static bool g_forceTest = false;            // autotest.txt 存在时为真：忽略"仓库打开"门槛
 static bool g_iconProbe = false;            // icon_probe.txt 存在时：用合成物品验证图标路径
+static bool g_refreshTest = false;          // refresh_test.txt 存在时：进世界后自动触发一次重建
+static bool g_refreshTestFired = false;
 static bool g_autoRequested = false;
 static uint64_t g_startMs = 0;
 
@@ -733,6 +735,160 @@ static bool readItemFile(const std::string& path, ItemRecord& r) {
     return rd.ok;
 }
 
+// ---------------------------------------------------------------- 数据指纹
+// 装备的数值来自 ARZ 里的 dbr，名称/属性行的文字来自 resources\Text_*.arc。
+// 这两类文件被更新（游戏补丁、汉化包、Steam 校验重下）后，库里已捕获的文本就过期了。
+// 这里只记「文件大小 + 最后写入时间」：约 30 个文件、几十微秒，不读任何文件内容。
+struct StampFile {
+    std::string rel;
+    unsigned long long size;
+    unsigned long long ftime;
+};
+
+static std::string g_gdRoot;             // 游戏根目录（x64 的上一级）
+static std::string g_dataStampSaved;     // 库里的文本对应的指纹（data_stamp.txt 内容）
+static volatile int g_dataChanged = 0;   // 磁盘数据 ≠ 库文本 → 面板提示「刷新缓存」
+
+static std::string gameRootDir() {
+    char buf[MAX_PATH] = {};
+    const DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
+    if (!n) return std::string();
+    std::string exe(buf, n);
+    size_t p = exe.find_last_of("\\/");
+    if (p == std::string::npos) return std::string();
+    exe.resize(p);   // ...\Grim Dawn\x64
+    p = exe.find_last_of("\\/");
+    if (p == std::string::npos) return std::string();
+    exe.resize(p);   // ...\Grim Dawn
+    return exe;
+}
+
+static void addStampFile(std::vector<StampFile>& out, const std::string& rel) {
+    StampFile f;
+    f.rel = rel;
+    f.size = 0;
+    f.ftime = 0;
+    WIN32_FILE_ATTRIBUTE_DATA ad = {};
+    if (GetFileAttributesExA((g_gdRoot + "\\" + rel).c_str(), GetFileExInfoStandard, &ad)) {
+        f.size = ((unsigned long long)ad.nFileSizeHigh << 32) | ad.nFileSizeLow;
+        f.ftime = ((unsigned long long)ad.ftLastWriteTime.dwHighDateTime << 32) |
+                  ad.ftLastWriteTime.dwLowDateTime;
+    }
+    out.push_back(f);
+}
+
+// 通配一批文件：Text_*.arc 这样不写死语言，语言包增减也能覆盖到
+static void addStampGlob(std::vector<StampFile>& out, const std::string& dirRel, const char* pattern) {
+    const std::string dir = g_gdRoot + "\\" + dirRel;
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA((dir + "\\" + pattern).c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        addStampFile(out, dirRel + "\\" + fd.cFileName);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+}
+
+// mods\<名字>\database\*.arz + resources\Text_*.arc（玩 mod 时属性来自这里）
+static void addStampMods(std::vector<StampFile>& out) {
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA((g_gdRoot + "\\mods\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        if (fd.cFileName[0] == '.') continue;
+        const std::string sub = std::string("mods\\") + fd.cFileName;
+        addStampGlob(out, sub + "\\database", "*.arz");
+        addStampGlob(out, sub + "\\resources", "Text_*.arc");
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+}
+
+static std::string buildDataStamp() {
+    std::vector<StampFile> v;
+    // 本体 + 资料片 + 试炼场：物品 dbr、词缀 dbr、掉落表都在这些 ARZ 里
+    static const char* kArz[] = {
+        "database\\database.arz",           "gdx1\\database\\GDX1.arz",
+        "gdx2\\database\\GDX2.arz",         "gdx3\\database\\GDX3.arz",
+        "survivalmode1\\database\\SurvivalMode1.arz",
+        "survivalmode2\\database\\SurvivalMode2.arz",
+        "survivalmode3\\database\\SurvivalMode3.arz",
+    };
+    for (const char* rel : kArz) addStampFile(v, rel);
+    addStampGlob(v, "resources", "Text_*.arc");
+    addStampMods(v);
+    // 版本也纳进来：Game.dll 一变就是整个游戏换版，文本同样要重建
+    addStampFile(v, "x64\\Game.dll");
+    addStampFile(v, "x64\\Engine.dll");
+
+    std::sort(v.begin(), v.end(),
+              [](const StampFile& a, const StampFile& b) { return a.rel < b.rel; });
+    std::string s;
+    char line[600];
+    for (const auto& f : v) {
+        snprintf(line, sizeof(line), "%s|%llu|%llu\n", f.rel.c_str(), f.size, f.ftime);
+        s += line;
+    }
+    return s;
+}
+
+static std::string dataStampPath() { return g_storeDir + "\\data_stamp.txt"; }
+
+static bool readWholeFile(const std::string& path, std::string& out) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    out.clear();
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
+    fclose(f);
+    return true;
+}
+
+static bool writeWholeFile(const std::string& path, const std::string& data) {
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) return false;
+    const bool ok = fwrite(data.data(), 1, data.size(), f) == data.size();
+    fclose(f);
+    return ok;
+}
+
+// 排查用：打印第一处不同的行（最多 6 行，不做完整 diff）
+static void logStampDiff(const std::string& a, const std::string& b) {
+    auto next = [](const std::string& s, size_t& p) {
+        if (p >= s.size()) return std::string();
+        size_t e = s.find('\n', p);
+        if (e == std::string::npos) e = s.size();
+        std::string r = s.substr(p, e - p);
+        p = e + 1;
+        return r;
+    };
+    size_t pa = 0, pb = 0;
+    for (int shown = 0; shown < 6; ++shown) {
+        const std::string x = next(a, pa);
+        const std::string y = next(b, pb);
+        if (x.empty() && y.empty()) return;
+        if (x != y) logf("  数据变化：%s → %s", x.c_str(), y.c_str());
+    }
+}
+
+// 每 2 秒对一次（游戏线程调用，纯文件属性查询，不碰游戏 API）
+static unsigned long long g_stampNextMs = 0;
+static void pollDataStamp() {
+    if (g_gdRoot.empty() || refreshBusy()) return;
+    const unsigned long long now = GetTickCount64();
+    if (now < g_stampNextMs) return;
+    g_stampNextMs = now + 2000;
+    const std::string cur = buildDataStamp();
+    const int changed = (cur != g_dataStampSaved) ? 1 : 0;
+    if (changed != g_dataChanged) {
+        g_dataChanged = changed;
+        logf("数据指纹%s", changed ? "变化 → 面板提示刷新缓存" : "恢复（与库一致）");
+        if (changed) logStampDiff(g_dataStampSaved, cur);
+    }
+}
+
 static void ensureDir(const std::string& dir) { CreateDirectoryA(dir.c_str(), nullptr); }
 
 void initStore() {
@@ -765,6 +921,9 @@ void initStore() {
         (GetFileAttributesA((g_storeDir + "\\autotest.txt").c_str()) != INVALID_FILE_ATTRIBUTES);
     g_iconProbe =
         (GetFileAttributesA((g_storeDir + "\\icon_probe.txt").c_str()) != INVALID_FILE_ATTRIBUTES);
+    // refresh_test.txt：进世界 6 秒后自动触发一次「刷新缓存」，用于无人值守验证
+    g_refreshTest =
+        (GetFileAttributesA((g_storeDir + "\\refresh_test.txt").c_str()) != INVALID_FILE_ATTRIBUTES);
     if (g_forceTest) {
         ItemRecord probe;
         probe.id = 99999;
@@ -785,6 +944,31 @@ void initStore() {
         logf("[自检] replica 字段序列化往返：写=%d 读=%d 一致=%d", wrote ? 1 : 0, read ? 1 : 0,
              same ? 1 : 0);
     }
+    // 数据指纹：库里存的是捕获时的文本，判断它还对不对应当前游戏数据
+    g_gdRoot = gameRootDir();
+    if (g_gdRoot.empty()) {
+        logf("WARN 取不到游戏根目录，跳过数据指纹");
+    } else {
+        const std::string cur = buildDataStamp();
+        std::string saved;
+        if (!g_records.empty() && readWholeFile(dataStampPath(), saved) && !saved.empty()) {
+            g_dataStampSaved = saved;
+            g_dataChanged = (saved != cur) ? 1 : 0;
+            if (g_dataChanged) {
+                logf("数据指纹与库不一致：游戏数据更新过，面板会提示「刷新缓存」");
+                logStampDiff(saved, cur);
+            } else {
+                logf("数据指纹：与库一致（%zu 项）", std::count(cur.begin(), cur.end(), '\n'));
+            }
+        } else {
+            // 首次运行或库为空：以当前数据为准，不打扰用户
+            g_dataStampSaved = cur;
+            g_dataChanged = 0;
+            logf("数据指纹：已建立 %zu 字节", cur.size());
+            writeWholeFile(dataStampPath(), cur);
+        }
+    }
+
     logf("store: %s，已载入 %zu 件，nextId=%u，自动测试=%s", g_storeDir.c_str(), g_records.size(),
          g_nextId, g_forceTest ? "开（忽略仓库打开门槛）" : "关");
 }
@@ -846,16 +1030,17 @@ static bool isNameClass(uint32_t cls) {
 
 // 调游戏自己的 GetUIDisplayText —— 名称/属性/词缀都是游戏按当前语言生成的，
 // 我们只负责存字符串，不做任何语言表或资源映射。
-static void fillDisplayText(void* item, ItemRecord& r) {
+// quiet：批量重建时上千件不能每件都写日志（logf 逐行 flush，会拖慢游戏线程）。
+static void fillDisplayText(void* item, ItemRecord& r, bool quiet = false) {
     if (!p_getMainPlayer || !g_engine) {
-        logf("display-text: 没有角色/引擎，跳过");
+        if (!quiet) logf("display-text: 没有角色/引擎，跳过");
         return;
     }
     int slot = g_displayTextSlot;
     if (slot < 0) {
         slot = findDisplayTextSlot(item);
         if (slot < 0) {
-            logf("display-text: vtable 里没找到 GetUIDisplayText 槽位");
+            if (!quiet) logf("display-text: vtable 里没找到 GetUIDisplayText 槽位");
             return;
         }
         g_displayTextSlot = slot;
@@ -870,7 +1055,7 @@ static void fillDisplayText(void* item, ItemRecord& r) {
     const uint8_t* b = (const uint8_t*)vec[0];
     const uint8_t* e = (const uint8_t*)vec[1];
     if (!b || !e || e <= b) {
-        logf("display-text: 游戏返回 0 行");
+        if (!quiet) logf("display-text: 游戏返回 0 行");
         return;
     }
     size_t n = (size_t)(e - b) / sizeof(GameTextLineW);
@@ -880,7 +1065,7 @@ static void fillDisplayText(void* item, ItemRecord& r) {
         std::string text = toUtf8(line->text);
         if (!text.empty()) r.lines.push_back({line->textClass, text});
     }
-    logf("display-text: 生成 %zu 行", r.lines.size());
+    if (!quiet) logf("display-text: 生成 %zu 行", r.lines.size());
 }
 
 // ---------------------------------------------------------------- 图标
@@ -1078,6 +1263,7 @@ static void buildReplica(const ItemRecord& r, Replica& rep) {
 
 static void processInserts() {
     if (!g_engine) return;
+    if (refreshBusy()) return;   // 重建期间不取回：库和面板列表都在改写中
     if (!g_stashOpen && !g_forceTest) return;
     if (p_getMainPlayer && !p_getMainPlayer(g_engine)) return;
     uint64_t now = GetTickCount64();
@@ -1146,6 +1332,145 @@ static void processInserts() {
     }
     InterlockedIncrement(&g_returned);
     logf("INSERT ok id=%u base=%s item=%p sack=%p", id, r.baseRecord.c_str(), item, sack);
+}
+
+// ---------------------------------------------------------------- 缓存重建
+// 面板「刷新缓存」：按当前游戏数据重新生成每件装备的文本（名称 + 属性行）。
+// 文本只能由游戏自己生成，所以必须把物品再造一次（CreateItem + GetUIDisplayText）；
+// 造完立刻销毁，不留对象在内存里。
+// 全流程在游戏线程分帧跑，每帧最多约 2ms：上千件也不会卡住画面。
+static volatile long g_refreshReq = 0;
+static volatile long g_refreshBusy = 0;
+static volatile long g_refreshDone = 0;
+static volatile long g_refreshTotal = 0;
+static volatile long g_refreshFailed = 0;   // 本次失败件数
+static long g_refreshFailedLast = 0;        // 上一次（给面板显示）
+static unsigned long long g_refreshStartMs = 0;
+static std::vector<uint32_t> g_refreshIds;
+static size_t g_refreshIdx = 0;
+
+// 销毁 CreateItem 造出来的临时物品：MSVC 虚表第 0 槽是 scalar deleting destructor
+//（this + flags，flags=1 = 析构后连带释放内存）。先确认这个槽确实落在 Game.dll 里，
+// 不是就宁可不删——泄漏一件，好过调错地址。
+static void destroyItem(void* item) {
+    if (!item) return;
+    void** vt = *(void***)item;
+    void* fn = vt ? vt[0] : nullptr;
+    HMODULE game = GetModuleHandleA("Game.dll");
+    HMODULE owner = nullptr;
+    if (!fn || !game ||
+        !GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCSTR)fn, &owner) ||
+        owner != game) {
+        logf("REFRESH 警告：析构槽 %p 不在 Game.dll，跳过销毁（这件泄漏）", fn);
+        return;
+    }
+    typedef void (*DelFn)(void*, unsigned int);
+    ((DelFn)fn)(item, 1);
+}
+
+// 重建一件：保留原 id / timeMs（选中、固定、排序都不会乱），只换文本
+static bool refreshOne(uint32_t id) {
+    ItemRecord old;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        bool found = false;
+        for (const auto& r : g_records)
+            if (r.id == id) {
+                old = r;
+                found = true;
+                break;
+            }
+        if (!found) return true;   // 刷新期间被取回 → 跳过，不算失败
+    }
+
+    Replica rep = {};
+    buildReplica(old, rep);
+    void* item = p_createItem(&rep);
+    if (!item) {
+        logf("REFRESH 失败 id=%u base=%s：CreateItem 返回空", id, old.baseRecord.c_str());
+        return false;
+    }
+    ItemRecord nr = old;
+    nr.lines.clear();
+    fillDisplayText(item, nr, true);
+    destroyItem(item);
+
+    if (nr.lines.empty()) {
+        logf("REFRESH 失败 id=%u base=%s：游戏没给文本", id, old.baseRecord.c_str());
+        return false;
+    }
+    nr.name = composeName(nr);
+    for (const auto& l : nr.lines)
+        if (isNameClass(l.cls)) {
+            nr.name = l.text;
+            break;
+        }
+    writeItemFile(nr);
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        for (auto& r : g_records)
+            if (r.id == id) {
+                r = nr;
+                break;
+            }
+    }
+    return true;
+}
+
+static void startRefresh() {
+    if (!g_refreshReq || g_refreshBusy) return;
+    g_refreshReq = 0;
+    if (!p_createItem || !p_getMainPlayer || !g_engine || !p_getMainPlayer(g_engine)) {
+        logf("REFRESH 跳过：还没进世界");
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_records.empty()) {
+        logf("REFRESH 跳过：库里没有装备");
+        return;
+    }
+    g_refreshIds.clear();
+    g_refreshIds.reserve(g_records.size());
+    for (const auto& r : g_records) g_refreshIds.push_back(r.id);
+    g_refreshIdx = 0;
+    g_refreshDone = 0;
+    g_refreshFailed = 0;
+    g_refreshTotal = (long)g_refreshIds.size();
+    g_refreshStartMs = GetTickCount64();
+    g_refreshBusy = 1;
+    logf("REFRESH 开始：%ld 件", g_refreshTotal);
+}
+
+static void stepRefresh() {
+    if (!g_refreshBusy) return;
+    LARGE_INTEGER freq, t0, t1;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&t0);
+    while (g_refreshIdx < g_refreshIds.size()) {
+        if (!refreshOne(g_refreshIds[g_refreshIdx])) g_refreshFailed++;
+        g_refreshIdx++;
+        g_refreshDone++;
+        QueryPerformanceCounter(&t1);
+        const double us = (double)(t1.QuadPart - t0.QuadPart) * 1000000.0 / (double)freq.QuadPart;
+        if (us >= 2000.0) break;   // 每帧最多 2ms，剩下的下一帧继续
+    }
+    if (g_refreshIdx < g_refreshIds.size()) return;
+
+    g_refreshBusy = 0;
+    g_refreshFailedLast = g_refreshFailed;
+    if (g_refreshFailed == 0) {
+        const std::string cur = buildDataStamp();
+        g_dataStampSaved = cur;
+        g_dataChanged = 0;
+        writeWholeFile(dataStampPath(), cur);
+    }
+    logf("REFRESH 结束：%ld 件，失败 %ld，用时 %llu ms（%s）", g_refreshTotal, g_refreshFailed,
+         GetTickCount64() - g_refreshStartMs,
+         g_refreshFailed == 0 ? "指纹已更新" : "有失败，指纹不更新");
+    g_refreshIds.clear();
+    g_refreshIdx = 0;
 }
 
 // 图标自测：用 CreateItem 造一件临时物品，走真实的 GetBitmap→RenderTexture→SRV 路径。
@@ -1243,6 +1568,16 @@ static void hkUpdate(void* engine, int unk) {
         }
     }
     updatePauseState();
+    if (g_refreshTest && !g_refreshTestFired && g_worldAlive &&
+        (GetTickCount64() - g_startMs) > 6000) {
+        g_refreshTestFired = true;
+        DeleteFileA((g_storeDir + "\\refresh_test.txt").c_str());
+        logf("[自动测试] 触发「刷新缓存」");
+        requestRefresh();
+    }
+    pollDataStamp();
+    startRefresh();
+    stepRefresh();
     runIconProbe();
     processInserts();
     o_update(engine, unk);
@@ -1577,6 +1912,16 @@ void requestInsert(uint32_t id) {
 size_t pendingInsertCount() {
     std::lock_guard<std::mutex> lock(g_mutex);
     return g_pending.size();
+}
+
+bool dataChanged() { return g_dataChanged != 0; }
+bool refreshBusy() { return g_refreshBusy != 0; }
+long refreshDone() { return g_refreshDone; }
+long refreshTotal() { return g_refreshTotal; }
+long refreshFailed() { return g_refreshFailedLast; }
+
+void requestRefresh() {
+    if (!g_refreshBusy) g_refreshReq = 1;
 }
 
 }  // namespace gdia
