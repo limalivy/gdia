@@ -29,11 +29,22 @@ foreach ($f in 'src/hook.c', 'src/trampoline.c', 'src/buffer.c', 'src/hde/hde32.
 # ---------- 2) 我们自己的源码 + ImGui
 $imgui = Join-Path $root 'third_party\imgui'
 $imguiBackends = Join-Path $imgui 'backends'
+$sqliteDir = Join-Path $root 'third_party\sqlite'
+
+# SQLite（C 源码，单独用 gcc 编）：只用来存可重建的装备描述缓存
+$sqliteObj = Join-Path $objDir 'sqlite3.o'
+if (-not (Test-Path $sqliteObj) -or (Get-Item (Join-Path $sqliteDir 'sqlite3.c')).LastWriteTime -gt (Get-Item $sqliteObj).LastWriteTime) {
+    & $Gcc -c -O2 -DNDEBUG -DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_OMIT_DEPRECATED `
+        -DSQLITE_DQS=0 -DSQLITE_DEFAULT_MEMSTATUS=0 -I$sqliteDir `
+        (Join-Path $sqliteDir 'sqlite3.c') -o $sqliteObj
+    if ($LASTEXITCODE -ne 0) { throw "SQLite 编译失败" }
+}
 
 $sources = @(
     (Join-Path $root 'src\dllmain.cpp'),
     (Join-Path $root 'src\gdia.cpp'),
     (Join-Path $root 'src\overlay.cpp'),
+    (Join-Path $root 'src\store.cpp'),
     (Join-Path $root 'src\arc.cpp'),
     (Join-Path $root 'src\arz.cpp'),
     (Join-Path $imgui 'imgui.cpp'),
@@ -46,12 +57,12 @@ $sources = @(
 
 $flags = @(
     '-std=c++17', '-O2', '-DNDEBUG', '-Wall', '-Wno-unused-parameter',
-    "-I$imgui", "-I$imguiBackends", "-I$root\.build\minhook-1.3.3\include", "-I$root\src"
+    "-I$imgui", "-I$imguiBackends", "-I$root\.build\minhook-1.3.3\include", "-I$root\src", "-I$sqliteDir"
 )
 
 Write-Host "== 编译 GDIA.dll =="
 & $Compiler @flags -shared -static -static-libgcc -static-libstdc++ `
-    -o (Join-Path $build 'GDIA.dll') @sources @mhObjs `
+    -o (Join-Path $build 'GDIA.dll') @sources @mhObjs $sqliteObj `
     -ld3d11 -ldxgi -ld3dcompiler -lole32 -loleaut32 -luuid -lgdi32 -luser32 -ldwmapi -limm32
 if ($LASTEXITCODE -ne 0) { throw "GDIA.dll 编译失败" }
 
