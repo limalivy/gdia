@@ -974,6 +974,7 @@ static void drawDetailPane(const ItemRecord* it, int side) {
 }
 static void drawPanel() {
     const auto items = snapshot();
+    const bool busy = refreshBusy();   // 重建中：功能区整体禁用，只留进度条
 
     // 固定全屏：不要标题栏（不能拖动）、不可移动/缩放/折叠
     ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);
@@ -992,6 +993,11 @@ static void drawPanel() {
 
     ImGui::TextColored(ImVec4(0.5f, 1.0f, 0.5f, 1.0f), "库存 %zu 件 · 本次取回 %ld 件 · 待回填 %zu",
                        items.size(), g_returned, pendingInsertCount());
+    if (refreshFailed() > 0) {
+        ImGui::SameLine(0.0f, 16.0f);
+        ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.40f, 1.0f), "上次重建 %ld 件失败（见 gdia.log）",
+                           refreshFailed());
+    }
     ImGui::SameLine(0.0f, 20.0f);
     ImGui::TextDisabled("引擎%s · 收货页 = 共享仓库最后一页 · 点「取回」后关面板并打开共享仓库即写入",
                         g_engine ? "就绪" : "等待中");
@@ -1005,7 +1011,8 @@ static void drawPanel() {
     }
     std::sort(types.begin(), types.end());
 
-    // 第 1 行：关键词 + 等级区间 + 排序 + 清除
+    // 第 1 行：关键词 + 等级区间 + 排序 + 清除（重建期间整行禁用）
+    if (busy) ImGui::BeginDisabled();
     ImGui::SetNextItemWidth(380.0f);
     ImGui::InputTextWithHint("##search", "关键词（空格分词，需全部命中：名称/词缀/属性/路径）", g_search,
                              sizeof(g_search));
@@ -1038,6 +1045,40 @@ static void drawPanel() {
         g_levelMax = 100;
         for (bool& b : g_rar) b = true;
     }
+    if (busy) ImGui::EndDisabled();
+
+    // 第 1 行最右侧空白处：刷新缓存。库里的名称/属性是**捕获那一刻**的快照，
+    // ARZ 或 Text_*.arc 更新后必须按当前游戏数据重建，否则显示和搜索都还是旧值。
+    {
+        const float rightEdge = ImGui::GetWindowContentRegionMax().x;
+        if (busy) {
+            const float w = 260.0f;
+            const long total = refreshTotal();
+            const long done = refreshDone();
+            char label[64];
+            snprintf(label, sizeof(label), "重建中 %ld/%ld", done, total);
+            ImGui::SameLine(rightEdge - w);
+            ImGui::ProgressBar(total > 0 ? (float)done / (float)total : 0.0f, ImVec2(w, 0.0f), label);
+        } else {
+            const char* kBtn = "刷新缓存";
+            const float btnW = ImGui::CalcTextSize(kBtn).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+            if (dataChanged()) {
+                const char* kHint = "游戏数据已更新";
+                ImGui::SameLine(rightEdge - btnW - ImGui::CalcTextSize(kHint).x - 16.0f);
+                ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f), "%s", kHint);
+            }
+            ImGui::SameLine(rightEdge - btnW);
+            if (ImGui::Button(kBtn)) {
+                requestRefresh();
+                logf("面板：请求重建全部装备文本");
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("按当前游戏数据重新生成全部装备的名称与属性（期间面板锁定）");
+        }
+    }
+
+    // 以下操作区在重建期间统一禁用（BeginChild 会继承禁用标记）
+    if (busy) ImGui::BeginDisabled();
 
     // 第 2 行：稀有度 + 类型
     const char* kRarNames[] = {"普通", "魔法", "稀有", "史诗", "传奇"};
@@ -1085,6 +1126,7 @@ static void drawPanel() {
         memcpy(g_statMinText, g_statMaxText, sizeof(g_statMinText));
         memcpy(g_statMaxText, tmpText, sizeof(g_statMaxText));
     }
+    if (busy) ImGui::EndDisabled();
 
     // 应用过滤
     bool allRar = true;
@@ -1121,6 +1163,9 @@ static void drawPanel() {
     ImGui::SameLine(0.0f, 24.0f);
     ImGui::TextDisabled("匹配 %zu / %zu", view.size(), items.size());
     ImGui::Separator();
+
+    // 结果列表 + 详情：重建期间同样锁定（不能取回、不能切换固定）
+    if (busy) ImGui::BeginDisabled();
 
     const ItemRecord* sel = nullptr;
     for (const auto* it : view)
@@ -1187,6 +1232,7 @@ static void drawPanel() {
         drawDetailPane(single, (pinned && g_pinnedSide >= 0) ? g_pinnedSide : 0);
         ImGui::EndChild();
     }
+    if (busy) ImGui::EndDisabled();
     ImGui::End();
 }
 
@@ -1232,10 +1278,12 @@ static void drawFrame(IDXGISwapChain* sc) {
     }
     if (!g_ready || g_disabled) return;
 
-    // ESC：收起面板（游戏菜单不弹出）
+    // ESC：收起面板（游戏菜单不弹出）。重建期间不收，进度要一直看得见
     if (g_requestClosePanel) {
         g_requestClosePanel = 0;
-        if (g_panelWanted) {
+        if (refreshBusy()) {
+            // 忽略
+        } else if (g_panelWanted) {
             g_panelWanted = false;
             logf("ESC → 收起面板（游戏菜单不弹出）");
         }
@@ -1245,7 +1293,7 @@ static void drawFrame(IDXGISwapChain* sc) {
     {
         static bool f8Held = false;
         const bool down = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
-        if (down && !f8Held && g_worldAlive) {
+        if (down && !f8Held && g_worldAlive && !refreshBusy()) {
             if (g_stashOpen) {
                 logf("F8 被忽略：共享仓库打开中（面板保持关闭）");
             } else {
