@@ -43,6 +43,11 @@ struct ItemRecord {
 
     std::string baseRecord, prefixRecord, suffixRecord, modifierRecord, materiaRecord, relicBonus,
         enchantmentRecord, transmuteRecord, ascendant1, ascendant2;
+    std::string mod;      // 当前 mod 名（空 = 原版）
+    std::string cloudId;  // 预留：云同步 id
+
+    uint32_t materiaCombines = 0, prefixRarity = 0;   // iagd 字段，本版本恒 0
+    bool hardcore = false;                            // 专家模式（iagd IsHardcore）
 
     uint32_t seed = 0, relicSeed = 0, enchantmentLevel = 0, enchantmentSeed = 0, var1 = 0;
     float velocity[3] = {0, 0, 0};

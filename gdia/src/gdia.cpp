@@ -13,6 +13,7 @@
 #include <cstring>
 
 #include "MinHook.h"
+#include "store.h"
 #include <d3d11.h>
 
 namespace gdia {
@@ -563,177 +564,6 @@ static std::mutex g_iconMutex;
 static std::mutex g_mutex;
 static std::vector<ItemRecord> g_records;
 static std::deque<uint32_t> g_pending;
-static uint32_t g_nextId = 1;
-
-static std::string itemPath(uint32_t id) {
-    char buf[32];
-    snprintf(buf, sizeof(buf), "\\items\\%05u.gdi", id);
-    return g_storeDir + buf;
-}
-
-// 文件格式 v2：magic/version + 数值字段 + 10 个长度前缀字符串
-static void putU32(std::vector<uint8_t>& v, uint32_t x) {
-    v.insert(v.end(), (uint8_t*)&x, (uint8_t*)&x + 4);
-}
-static void putU64(std::vector<uint8_t>& v, uint64_t x) {
-    v.insert(v.end(), (uint8_t*)&x, (uint8_t*)&x + 8);
-}
-static void putStr(std::vector<uint8_t>& v, const std::string& s) {
-    uint16_t n = (uint16_t)std::min<size_t>(s.size(), 60000);
-    v.insert(v.end(), (uint8_t*)&n, (uint8_t*)&n + 2);
-    v.insert(v.end(), s.begin(), s.begin() + n);
-}
-
-struct Reader {
-    const uint8_t* p;
-    size_t left;
-    bool ok = true;
-    uint32_t u32() {
-        if (left < 4) { ok = false; return 0; }
-        uint32_t x;
-        memcpy(&x, p, 4);
-        p += 4;
-        left -= 4;
-        return x;
-    }
-    uint64_t u64() {
-        if (left < 8) { ok = false; return 0; }
-        uint64_t x;
-        memcpy(&x, p, 8);
-        p += 8;
-        left -= 8;
-        return x;
-    }
-    std::string str() {
-        if (left < 2) { ok = false; return {}; }
-        uint16_t n;
-        memcpy(&n, p, 2);
-        p += 2;
-        left -= 2;
-        if (left < n) { ok = false; return {}; }
-        std::string s((const char*)p, n);
-        p += n;
-        left -= n;
-        return s;
-    }
-};
-
-static bool writeItemFile(const ItemRecord& r) {
-    std::vector<uint8_t> v;
-    const char magic[4] = {'G', 'D', 'I', 'A'};
-    v.insert(v.end(), magic, magic + 4);
-    putU32(v, 4);           // version（v4 追加 GetBitmapName 贴图名）
-    putU32(v, r.id);
-    putU32(v, r.level);
-    putU64(v, r.timeMs);
-    putU32(v, r.itemId);
-    putU32(v, r.seed);
-    putU32(v, r.relicSeed);
-    putU32(v, r.enchantmentLevel);
-    putU32(v, r.enchantmentSeed);
-    putU32(v, r.var1);
-    uint32_t vb[3];
-    memcpy(vb, r.velocity, sizeof(vb));
-    putU32(v, vb[0]);
-    putU32(v, vb[1]);
-    putU32(v, vb[2]);
-    putU32(v, r.owner);
-    putU32(v, r.unknownDropData);
-    putU32(v, r.stackSize);
-    putU32(v, r.seedRerolls);
-    putU32(v, r.affixRerolls);
-    putU32(v, r.unknownFoa1);
-    putU32(v, r.unknownFoa2);
-    putStr(v, r.baseRecord);
-    putStr(v, r.prefixRecord);
-    putStr(v, r.suffixRecord);
-    putStr(v, r.modifierRecord);
-    putStr(v, r.materiaRecord);
-    putStr(v, r.relicBonus);
-    putStr(v, r.enchantmentRecord);
-    putStr(v, r.transmuteRecord);
-    putStr(v, r.ascendant1);
-    putStr(v, r.ascendant2);
-    putU32(v, (uint32_t)r.lines.size());
-    for (const auto& l : r.lines) {
-        putU32(v, l.cls);
-        putStr(v, l.text);
-    }
-    putStr(v, r.bitmapName);
-
-    FILE* f = fopen(itemPath(r.id).c_str(), "wb");
-    if (!f) return false;
-    bool ok = fwrite(v.data(), 1, v.size(), f) == v.size();
-    fclose(f);
-    return ok;
-}
-
-static bool readItemFile(const std::string& path, ItemRecord& r) {
-    FILE* f = fopen(path.c_str(), "rb");
-    if (!f) return false;
-    std::vector<uint8_t> v;
-    uint8_t buf[4096];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) v.insert(v.end(), buf, buf + n);
-    fclose(f);
-    if (v.size() < 16 || memcmp(v.data(), "GDIA", 4) != 0) return false;
-
-    Reader rd{v.data() + 4, v.size() - 4};
-    uint32_t version = rd.u32();
-    if (version < 2 || version > 4) {
-        logf("跳过未知版本文件（v%u）：%s", version, path.c_str());
-        return false;
-    }
-    r.id = rd.u32();
-    r.level = rd.u32();
-    r.timeMs = rd.u64();
-    r.itemId = rd.u32();
-    r.seed = rd.u32();
-    r.relicSeed = rd.u32();
-    r.enchantmentLevel = rd.u32();
-    r.enchantmentSeed = rd.u32();
-    r.var1 = rd.u32();
-    for (int i = 0; i < 3; ++i) {
-        uint32_t bits = rd.u32();
-        memcpy(&r.velocity[i], &bits, 4);
-    }
-    r.owner = rd.u32();
-    r.unknownDropData = rd.u32();
-    r.stackSize = rd.u32();
-    r.seedRerolls = rd.u32();
-    r.affixRerolls = rd.u32();
-    r.unknownFoa1 = rd.u32();
-    r.unknownFoa2 = rd.u32();
-    r.baseRecord = rd.str();
-    r.prefixRecord = rd.str();
-    r.suffixRecord = rd.str();
-    r.modifierRecord = rd.str();
-    r.materiaRecord = rd.str();
-    r.relicBonus = rd.str();
-    r.enchantmentRecord = rd.str();
-    r.transmuteRecord = rd.str();
-    r.ascendant1 = rd.str();
-    r.ascendant2 = rd.str();
-    if (version >= 3) {
-        uint32_t count = rd.u32();
-        if (count > 400) count = 400;
-        for (uint32_t i = 0; i < count; ++i) {
-            TextLine l;
-            l.cls = rd.u32();
-            l.text = rd.str();
-            r.lines.push_back(l);
-        }
-    }
-    if (version >= 4) r.bitmapName = rd.str();
-    r.name = composeName(r);
-    for (const auto& l : r.lines) {   // 有游戏给的名称行就用它
-        if ((l.cls >= 2 && l.cls <= 6) || l.cls == 9 || l.cls == 0xD) {
-            r.name = l.text;
-            break;
-        }
-    }
-    return rd.ok;
-}
 
 // ---------------------------------------------------------------- 数据指纹
 // 装备的数值来自 ARZ 里的 dbr，名称/属性行的文字来自 resources\Text_*.arc。
@@ -833,27 +663,6 @@ static std::string buildDataStamp() {
     return s;
 }
 
-static std::string dataStampPath() { return g_storeDir + "\\data_stamp.txt"; }
-
-static bool readWholeFile(const std::string& path, std::string& out) {
-    FILE* f = fopen(path.c_str(), "rb");
-    if (!f) return false;
-    out.clear();
-    char buf[4096];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
-    fclose(f);
-    return true;
-}
-
-static bool writeWholeFile(const std::string& path, const std::string& data) {
-    FILE* f = fopen(path.c_str(), "wb");
-    if (!f) return false;
-    const bool ok = fwrite(data.data(), 1, data.size(), f) == data.size();
-    fclose(f);
-    return ok;
-}
-
 // 排查用：打印第一处不同的行（最多 6 行，不做完整 diff）
 static void logStampDiff(const std::string& a, const std::string& b) {
     auto next = [](const std::string& s, size_t& p) {
@@ -899,23 +708,47 @@ void initStore() {
     }
     g_storeDir = std::string(local) + "\\GDIA";
     ensureDir(g_storeDir);
-    ensureDir(g_storeDir + "\\items");
     ensureDir(g_storeDir + "\\icons");
 
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA((g_storeDir + "\\items\\*.gdi").c_str(), &fd);
-    if (h != INVALID_HANDLE_VALUE) {
-        do {
-            ItemRecord r;
-            if (readItemFile(g_storeDir + "\\items\\" + fd.cFileName, r)) {
-                g_records.push_back(r);
-                g_nextId = std::max(g_nextId, r.id + 1);
-            }
-        } while (FindNextFileA(h, &fd));
-        FindClose(h);
-    }
+    // 装备本体（单文件、定长块、每块 CRC）
+    storeInit(g_storeDir);
+    storeLoadAll(g_records);
     std::sort(g_records.begin(), g_records.end(),
               [](const ItemRecord& a, const ItemRecord& b) { return a.id < b.id; });
+
+    // 描述缓存（SQLite，可重建）：填 name / 文本行 / level / bitmap，同时取出它对应的数据指纹
+    std::string descStamp;
+    descFill(g_records, descStamp);
+
+    // store_test.txt：自检 items.gsv 的追加 / 读回 / 删除（一次性，跑完自动删标记）
+    if (GetFileAttributesA((g_storeDir + "\\store_test.txt").c_str()) != INVALID_FILE_ATTRIBUTES) {
+        ItemRecord probe;
+        probe.timeMs = GetTickCount64();
+        probe.level = 84;
+        probe.baseRecord = "records/items/selftest/base.dbr";
+        probe.prefixRecord = "records/items/lootaffixes/prefix/selftest_a.dbr";
+        probe.seed = 0x12345678u;
+        probe.relicSeed = 7;
+        probe.stackSize = 3;
+        probe.mod = "selftest-mod";
+        const uint32_t id = storeAppend(probe);
+        std::vector<ItemRecord> back;
+        storeLoadAll(back);
+        bool same = false;
+        for (const auto& x : back) {
+            if (x.id == id && x.seed == probe.seed && x.relicSeed == probe.relicSeed &&
+                x.stackSize == probe.stackSize && x.baseRecord == probe.baseRecord &&
+                x.prefixRecord == probe.prefixRecord && x.mod == probe.mod) {
+                same = true;
+                break;
+            }
+        }
+        const bool removed = storeRemove(id);
+        logf("[自检] items.gsv 追加/读回/删除：id=%u 一致=%d 删除=%d", id, same ? 1 : 0,
+             removed ? 1 : 0);
+        DeleteFileA((g_storeDir + "\\store_test.txt").c_str());
+    }
+
     g_startMs = GetTickCount64();
     g_forceTest =
         (GetFileAttributesA((g_storeDir + "\\autotest.txt").c_str()) != INVALID_FILE_ATTRIBUTES);
@@ -924,53 +757,31 @@ void initStore() {
     // refresh_test.txt：进世界 6 秒后自动触发一次「刷新缓存」，用于无人值守验证
     g_refreshTest =
         (GetFileAttributesA((g_storeDir + "\\refresh_test.txt").c_str()) != INVALID_FILE_ATTRIBUTES);
-    if (g_forceTest) {
-        ItemRecord probe;
-        probe.id = 99999;
-        probe.level = 84;
-        probe.timeMs = GetTickCount64();
-        probe.baseRecord = "records/items/selftest/base.dbr";
-        probe.prefixRecord = "records/items/lootaffixes/prefix/selftest_a.dbr";
-        probe.seed = 0x12345678u;
-        probe.relicSeed = 7;
-        probe.name = composeName(probe);
-        bool wrote = writeItemFile(probe);
-        ItemRecord back;
-        bool read = readItemFile(itemPath(99999), back);
-        DeleteFileA(itemPath(99999).c_str());
-        bool same = read && back.seed == probe.seed && back.relicSeed == probe.relicSeed &&
-                    back.level == probe.level && back.baseRecord == probe.baseRecord &&
-                    back.prefixRecord == probe.prefixRecord && back.suffixRecord == probe.suffixRecord;
-        logf("[自检] replica 字段序列化往返：写=%d 读=%d 一致=%d", wrote ? 1 : 0, read ? 1 : 0,
-             same ? 1 : 0);
-    }
-    // 数据指纹：库里存的是捕获时的文本，判断它还对不对应当前游戏数据
+
+    // 数据指纹：以描述缓存里记的为准，缺库/不一致都提示刷新
     g_gdRoot = gameRootDir();
     if (g_gdRoot.empty()) {
         logf("WARN 取不到游戏根目录，跳过数据指纹");
     } else {
         const std::string cur = buildDataStamp();
-        std::string saved;
-        if (!g_records.empty() && readWholeFile(dataStampPath(), saved) && !saved.empty()) {
-            g_dataStampSaved = saved;
-            g_dataChanged = (saved != cur) ? 1 : 0;
-            if (g_dataChanged) {
-                logf("数据指纹与库不一致：游戏数据更新过，面板会提示「刷新缓存」");
-                logStampDiff(saved, cur);
-            } else {
-                logf("数据指纹：与库一致（%zu 项）", std::count(cur.begin(), cur.end(), '\n'));
-            }
+        g_dataStampSaved = descStamp;
+        if (g_records.empty() || descStamp.empty()) {
+            g_dataChanged = g_records.empty() ? 0 : 1;
+            if (g_dataChanged) logf("数据指纹：描述缓存缺失，面板会提示「刷新缓存」");
         } else {
-            // 首次运行或库为空：以当前数据为准，不打扰用户
-            g_dataStampSaved = cur;
-            g_dataChanged = 0;
-            logf("数据指纹：已建立 %zu 字节", cur.size());
-            writeWholeFile(dataStampPath(), cur);
+            g_dataChanged = (descStamp != cur) ? 1 : 0;
+            if (g_dataChanged) {
+                logf("数据指纹与描述缓存不一致：游戏数据更新过，面板会提示「刷新缓存」");
+                logStampDiff(descStamp, cur);
+            } else {
+                logf("数据指纹：与描述缓存一致（%zu 项）", std::count(cur.begin(), cur.end(), '\n'));
+            }
         }
     }
 
-    logf("store: %s，已载入 %zu 件，nextId=%u，自动测试=%s", g_storeDir.c_str(), g_records.size(),
-         g_nextId, g_forceTest ? "开（忽略仓库打开门槛）" : "关");
+    logf("store: %s，已载入 %zu 件（本体 %s / 描述 %s），自动测试=%s", g_storeDir.c_str(),
+         g_records.size(), storePath().c_str(), descStamp.empty() ? "缺失" : "就绪",
+         g_forceTest ? "开（忽略仓库打开门槛）" : "关");
 }
 
 // ---------------------------------------------------------------- 捕获
@@ -1155,8 +966,7 @@ static bool captureItem(void* item) {
     p_getReplica(item, &rep);
 
     ItemRecord r;
-    r.id = g_nextId++;
-    r.itemId = rep.id;
+    r.itemId = rep.id;   // 只用于日志，不再持久化
     r.timeMs = GetTickCount64();
     r.level = p_getItemLevel ? p_getItemLevel(item) : 0;
     r.baseRecord = readMsvcString(rep.baseRecord);
@@ -1201,7 +1011,11 @@ static bool captureItem(void* item) {
         }
     }
 
-    bool written = writeItemFile(r);
+    // 本体落到 items.gsv（id 由存储层单调分配）；写失败就把物品让回游戏
+    if (storeAppend(r) == 0) {
+        logf("CAPTURE 跳过：存储写入失败，物品留在仓库");
+        return false;
+    }
     grabIcon(item, r.id);
     {
         std::lock_guard<std::mutex> lock(g_mutex);
@@ -1211,7 +1025,7 @@ static bool captureItem(void* item) {
     logf("CAPTURE id=%u itemId=%u lv=%u base=%s", r.id, r.itemId, r.level, r.baseRecord.c_str());
     logf("       prefix=%s suffix=%s modifier=%s", r.prefixRecord.c_str(), r.suffixRecord.c_str(),
          r.modifierRecord.c_str());
-    logf("       写盘=%s 文件=%s", written ? "ok" : "FAILED", itemPath(r.id).c_str());
+    logf("       已写块 slot 存储=%s", storePath().c_str());
     return true;
 }
 
@@ -1321,7 +1135,7 @@ static void processInserts() {
         return;
     }
 
-    DeleteFileA(itemPath(id).c_str());
+    storeRemove(id);                  // 释放 items.gsv 里的槽位
     DeleteFileA(iconPath(id).c_str());
     {
         std::lock_guard<std::mutex> lock(g_mutex);
@@ -1379,6 +1193,7 @@ static bool refreshOne(uint32_t id) {
     ItemRecord nr = old;
     nr.lines.clear();
     fillDisplayText(item, nr, true);
+    if (p_getItemLevel) nr.level = p_getItemLevel(item);   // level 属于描述，跟着一起刷新
     // item 不析构：释放方式不可控，宁可泄漏（每件约 5.7KB），见 gdia/README.md
 
     if (nr.lines.empty()) {
@@ -1391,7 +1206,7 @@ static bool refreshOne(uint32_t id) {
             nr.name = l.text;
             break;
         }
-    writeItemFile(nr);
+    // 文本只进内存；整库重建在 stepRefresh 收尾时统一写 items.desc.db
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         for (auto& r : g_records)
@@ -1445,10 +1260,21 @@ static void stepRefresh() {
     g_refreshBusy = 0;
     g_refreshFailedLast = g_refreshFailed;
     if (g_refreshFailed == 0) {
+        // 整库重建描述缓存（临时文件 + 原子替换），装备本体一个字节都不动
         const std::string cur = buildDataStamp();
-        g_dataStampSaved = cur;
-        g_dataChanged = 0;
-        writeWholeFile(dataStampPath(), cur);
+        std::vector<ItemRecord> all;
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            all = g_records;
+        }
+        const unsigned long long t0 = GetTickCount64();
+        if (descRebuild(all, cur)) {
+            g_dataStampSaved = cur;
+            g_dataChanged = 0;
+            logf("REFRESH 描述库重建完成（%zu 件，%llu ms）", all.size(), GetTickCount64() - t0);
+        } else {
+            logf("REFRESH 描述库重建失败，保持旧缓存");
+        }
     }
     logf("REFRESH 结束：%ld 件，失败 %ld，用时 %llu ms（%s）", g_refreshTotal, g_refreshFailed,
          GetTickCount64() - g_refreshStartMs,

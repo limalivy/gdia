@@ -24,7 +24,7 @@
 | 符号解析（修饰名，无特征码） | ✅ | `symbols ok: replica=… create=… addAtPoint=… transfer=…` |
 | inline hook（MinHook） | ✅ | `MH_EnableHook AddItem=0 AddItemDrop=0 Update=0 SetTransferOpen=0` |
 | 捕获放进仓库的物品 | ✅ | `CAPTURE id=1 … base=records/items/gearweapons/melee2h/a12_sword2h001.dbr` |
-| replica 字段级落盘 | ✅ | `items\00001.gdi` 276 字节；启动自检 `[自检] … 写=1 读=1 一致=1` |
+| replica 字段级落盘 | ✅ | `items.gsv` 一块 2048 B（1200 件 2.34 MB，格式见 `docs/store-format.md`）；启动自检 `[自检] items.gsv 追加/读回/删除：一致=1 删除=1` |
 | 面板渲染（D3D11 + 中文） | ✅ | `OVERLAY ready（中文 字体）`，见 `shots/panel-233728.png` |
 | 鼠标交互（WndProc 子类化） | ✅ | `OVERLAY 输入已接管 hwnd=…` |
 | 物品放回仓库 | ✅ | `INSERT[1/4]…[4/4] AddItem -> 1` → `INSERT ok` |
@@ -197,12 +197,17 @@ gdia/
 
 ```
 %LOCALAPPDATA%\GDIA\
-├─ items\<id>.gdi   单件装备：replica 字段 + 游戏生成的本地化文本行（v3）
-├─ icons\<id>.icon  图标：格式/宽高/行距 + 原始像素（来自游戏自己的纹理）
-├─ autotest.txt     存在时启用自动测试（忽略"仓库打开"门槛、自动取回第一件）
-├─ icon_probe.txt   存在时用 CreateItem 造临时物品，验证 GetBitmap→SRV 真实路径
+├─ items.gsv         装备本体：64 B 头 + N × 2048 B 定长块，每块独立 CRC32（格式见 docs/store-format.md）
+├─ items.desc.db     描述缓存（SQLite）：名称/属性文本/level/bitmap，随便删，刷新缓存即重建
+├─ icons\<id>.icon   图标：格式/宽高/行距 + 原始像素（来自游戏自己的纹理）
+├─ autotest.txt      存在时启用自动测试（忽略"仓库打开"门槛、自动取回第一件）
+├─ icon_probe.txt    存在时用 CreateItem 造临时物品，验证 GetBitmap→SRV 真实路径
+├─ refresh_test.txt  存在时进世界 6 秒后自动触发一次「刷新缓存」
+├─ store_test.txt    存在时启动自检 items.gsv 的追加/读回/删除
 └─ 日志：%TEMP%\gdia.log
 ```
+
+> 旧版每件一个的 `items\<id>.gdi` 已弃用；用 `python tools\migrate_gdi.py` 一次性迁移，确认新库可用后再手动删目录。
 
 ### ⚠️ D3D 安全规则（踩过大坑，别退回去）
 
