@@ -28,14 +28,17 @@ const KnownModule kKnownModules[] = {
     {"Engine.dll",  4485632ULL, 0x6AC7F5F7},
 };
 
-const SymCheck kSymChecks[] = {
-    {"Game.dll", "?Update@GameEngine@GAME@@QEAAXH@Z", true},
+// 一张表：预检（preflight）、解析（resolveSymbols）、装钩子（installHooks）都用它
+const SymDef kSymbols[] = {
+    {"Game.dll", "?Update@GameEngine@GAME@@QEAAXH@Z", 0x2D54B0, true, (void**)&p_update},
     ...
 };
 ```
 
 - `kKnownModules`：文件名、字节数、PE `TimeDateStamp`
-- `kSymChecks`：`{模块, 修饰名, 是否必需}`；`required=false` 的缺失只降级、不阻止注入
+- `kSymbols`：`{模块, 修饰名, 回退 RVA, 是否必需, 解析结果写到哪个指针}`；`required=false` 的缺失只降级、不阻止注入。
+  加符号只改这一行——预检和解析会自动覆盖，不要再在别处抄名字串。
+  `rva` 只在导出名缺失时兜底，跨版本一定错，仅用于对照；不想要兜底就写 `0`。
 
 改完 `cd gdia; .\build.ps1`，再 `.\tools\install_proxy.ps1`。
 
@@ -79,7 +82,7 @@ $new = Get-Content game_exports_new.txt  | ForEach-Object { ($_ -split ' ',2)[1]
 Compare-Object $old $new | Where-Object SideIndicator -eq '<=' | Select-Object -First 50   # 旧有新无
 ```
 
-`<=` 就是"这一版消失的名字"——其中命中 `kSymChecks` 的就是要处理的。
+`<=` 就是"这一版消失的名字"——其中命中 `kSymbols` 的就是要处理的。
 
 ---
 
@@ -112,7 +115,7 @@ Select-String -Path game_exports_new.txt -Pattern '@InventorySack@GAME@@'   | Fo
 
 ## 5. 第四步：改代码并验证
 
-1. 更新 `kKnownModules` + `kSymChecks`；
+1. 更新 `kKnownModules` + `kSymbols`（修饰名/RVA/必需性/落点都在同一行）；
 2. `. \build.ps1`（先退游戏，否则 DLL 被占用）；
 3. `.\tools\install_proxy.ps1`；
 4. `Start-Process 'steam://rungameid/219990'`，等约 15 秒；
@@ -189,7 +192,7 @@ OVERLAY 已绘制 600 帧        ← 之后应持续增长
    - `python strings.py <dll> [out.json]` —— 重新生成字符串 + 交叉引用索引；
    - `python sigs.py` —— 用脚本内预设的旧版本目标算特征码，在版本之间对齐函数；
    - 根目录的 `game_exports.txt`、`game_str.json` 是 **1.3.0.8** 时期的对照物，可用来比对"同一个类在旧版长什么样"。
-3. **抄旧 RVA 是最后手段，而且只能当线索**：`resolveSymbol` 的第三个参数（RVA）是历史遗留，跨版本一定错，仅用于在 IDA/objdump 里跳过去对照，**不要**指望它能在新版本里调通。
+3. **抄旧 RVA 是最后手段，而且只能当线索**：`kSymbols` 里的 `rva` 字段是历史遗留，跨版本一定错，仅用于在 IDA/objdump 里跳过去对照，**不要**指望它能在新版本里调通（导出名取到了就不会用 RVA）。
 4. **判断这个功能值不值得保**：
    - 影响"收装备/取回"的，必须找到，否则 GDIA 没有意义；
    - 只影响显示/音频的，直接改成 `required=false`，让它降级。
