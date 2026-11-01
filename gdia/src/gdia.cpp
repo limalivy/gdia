@@ -60,6 +60,8 @@ void logf(const char* fmt, ...) {
 }
 
 // ---------------------------------------------------------------- 游戏函数
+// 类型和指针都声明在 kSymbols 上方：修饰名、回退 RVA、必需性、落点只写一遍，
+// 预检和解析各遍历这张表一次。加符号只改表里一行，别在别处再抄一遍名字串。
 typedef bool (*AddItemFn)(void* sack, const void* pos, void* item, bool skipSound);
 typedef void (*GetReplicaFn)(void* item, void* outReplica);
 typedef void* (*CreateItemFn)(void* replica);
@@ -72,17 +74,28 @@ typedef bool (*FindNextPositionFn)(void* sack, const void* item, void* rect, boo
 typedef bool (*AddItemDropFn)(void* sack, void* item, bool findPosition, bool skipSound);
 typedef void (*SetTransferOpenFn)(void* engine, bool open);
 typedef void* (*GetMainPlayerFn)(void* engine);
-typedef void* (*GetBitmapFn)(void* item);                     // -> GraphicsTexture const*
 typedef void (*GetBitmapNameFn)(void* item, void* outStdString);
 typedef void* (*GtGetTextureFn)(const void* gt, int frame);   // -> RenderTexture const*
 typedef bool (*GtReadyFn)(const void* gt);
-typedef int (*GtIntFn)(const void* gt);
-typedef void (*GtGetRectFn)(void* outRect, const void* gt);   // Rect 按值返回 16B → 隐藏返回指针在 RCX
+typedef void (*PauseGameTimeFn)();
+typedef void (*UnpauseGameTimeFn)();
+typedef bool (*IsGameTimePausedFn)();
+typedef void (*SoundUpdateFn)(void* self, int a, const void* frustum);
+typedef void (*SoundPauseFn)(void* self);
+typedef BOOL(WINAPI* PeekMessageAFn)(LPMSG, HWND, UINT, UINT, UINT);
+typedef SHORT(WINAPI* GetAsyncKeyStateFn)(int);
 
+// 跳板：MinHook 填，钩子里调原函数
 static AddItemFn o_addItem = nullptr;
 static AddItemDropFn o_addItemDrop = nullptr;
 static UpdateFn o_update = nullptr;
 static SetTransferOpenFn o_setTransferOpen = nullptr;
+
+// 原函数地址：全部由 kSymbols 填
+static AddItemFn p_addItem = nullptr;
+static AddItemDropFn p_addItemDrop = nullptr;
+static UpdateFn p_update = nullptr;
+static SetTransferOpenFn p_setTransferOpen = nullptr;
 static GetReplicaFn p_getReplica = nullptr;
 static CreateItemFn p_createItem = nullptr;
 static AddItemAndReturnPointFn p_addItemAtPoint = nullptr;
@@ -91,13 +104,79 @@ static GetItemLevelFn p_getItemLevel = nullptr;
 static FindNextPositionFn p_findNextPosition = nullptr;
 static GetMainPlayerFn p_getMainPlayer = nullptr;
 static IsTransferOpenFn p_isTransferOpen = nullptr;
-static GetBitmapFn p_getBitmap = nullptr;
 static GetBitmapNameFn p_getBitmapName = nullptr;
 static GtGetTextureFn p_gtGetTexture = nullptr;
 static GtReadyFn p_gtReady = nullptr;
-static GtIntFn p_gtWidth = nullptr;
-static GtIntFn p_gtHeight = nullptr;
-static GtGetRectFn p_gtGetRect = nullptr;
+static PauseGameTimeFn p_pauseGameTime = nullptr;
+static UnpauseGameTimeFn p_unpauseGameTime = nullptr;
+static IsGameTimePausedFn p_isGameTimePaused = nullptr;
+static void* g_soundUpdateFn = nullptr;
+static SoundPauseFn p_soundPause = nullptr;
+static SoundPauseFn p_soundUnPause = nullptr;
+static PeekMessageAFn p_peekMessageA = nullptr;
+static GetAsyncKeyStateFn p_getAsyncKeyState = nullptr;
+
+// 符号表。slot 是 void**：GetProcAddress 本身就返回 void*，C++ 不允许 void* 隐式转成
+// 函数指针，所以统一按地址写回（Win64 上函数指针与数据指针同宽）。
+// rva = 导出名万一没了时的回退地址（0 表示不猜）；required = 缺了就不注入。
+struct SymDef {
+    const char* module;
+    const char* name;
+    uint32_t rva;
+    bool required;
+    void** slot;
+};
+
+static const SymDef kSymbols[] = {
+    // ---- 捕获 / 取回：整条链少一环功能就废，全部必需
+    {"Game.dll", "?GetItemReplicaInfo@Item@GAME@@UEBAXAEAUItemReplicaInfo@2@@Z",
+     0x3244D0, true, (void**)&p_getReplica},
+    {"Game.dll", "?CreateItem@Item@GAME@@SAPEAV12@AEBUItemReplicaInfo@2@@Z",
+     0x324120, true, (void**)&p_createItem},
+    {"Game.dll", "?AddItemAndReturnPoint@InventorySack@GAME@@QEAA?AVVec2@2@PEAVItem@2@@Z",
+     0x3215B0, true, (void**)&p_addItemAtPoint},
+    {"Game.dll",
+     "?GetPlayerTransfer@GameEngine@GAME@@QEAAAEAV?$vector@PEAVInventorySack@GAME@@@mem@@XZ",
+     0x2DF480, true, (void**)&p_getPlayerTransfer},
+    {"Game.dll", "?IsTransferOpen@GameEngine@GAME@@QEBA_NXZ",
+     0x2F52B0, true, (void**)&p_isTransferOpen},
+    {"Game.dll", "?FindNextPosition@InventorySack@GAME@@IEBA_NPEBVItem@2@AEAVRect@2@_N@Z",
+     0x321D60, true, (void**)&p_findNextPosition},
+    {"Game.dll", "?GetMainPlayer@GameEngine@GAME@@QEBAPEAVPlayer@2@XZ",
+     0x2EBB70, true, (void**)&p_getMainPlayer},
+    {"Game.dll", "?GetItemLevel@Item@GAME@@QEBAIXZ", 0x2633C0, true, (void**)&p_getItemLevel},
+
+    // ---- 钩子目标（AddItem 两个重载 + 每帧 Update + 仓库开关）
+    {"Game.dll", "?AddItem@InventorySack@GAME@@QEAA_NAEBVVec2@2@PEAVItem@2@_N@Z",
+     0x31FED0, true, (void**)&p_addItem},
+    {"Game.dll", "?AddItem@InventorySack@GAME@@QEAA_NPEAVItem@2@_N1@Z",
+     0x3216E0, true, (void**)&p_addItemDrop},
+    {"Game.dll", "?Update@GameEngine@GAME@@QEAAXH@Z", 0x2D54B0, true, (void**)&p_update},
+    {"Game.dll", "?SetTransferOpen@GameEngine@GAME@@QEAAX_N@Z",
+     0x2F52C0, true, (void**)&p_setTransferOpen},
+
+    // ---- 图标：没有它只是没图，不影响存取
+    {"Game.dll",
+     "?GetBitmapName@Item@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z",
+     0x15880, true, (void**)&p_getBitmapName},
+    {"Game.dll", "?GetTexture@GraphicsTexture@GAME@@QEBAPEBVRenderTexture@2@XZ",
+     0, false, (void**)&p_gtGetTexture},
+    {"Game.dll", "?GetIsReadyToUse@GraphicsTexture@GAME@@QEBA_NXZ",
+     0, false, (void**)&p_gtReady},
+
+    // ---- Engine.dll：暂停 + 音频（暂停是面板能安全停留的前提）
+    {"Engine.dll", "?PauseGameTime@GAME@@YAXXZ", 0x1E9630, true, (void**)&p_pauseGameTime},
+    {"Engine.dll", "?UnpauseGameTime@GAME@@YAXXZ", 0x1E9650, true, (void**)&p_unpauseGameTime},
+    {"Engine.dll", "?IsGameTimePaused@GAME@@YA_NXZ", 0x1E9760, true, (void**)&p_isGameTimePaused},
+    {"Engine.dll", "?Update@SoundManager@GAME@@QEAAXHPEBVWorldFrustum@2@@Z",
+     0, false, (void**)&g_soundUpdateFn},
+    {"Engine.dll", "?Pause@SoundManager@GAME@@QEAAXXZ", 0, false, (void**)&p_soundPause},
+    {"Engine.dll", "?UnPause@SoundManager@GAME@@QEAAXXZ", 0, false, (void**)&p_soundUnPause},
+
+    // ---- 输入：和游戏版本无关，但要确认能挂
+    {"user32.dll", "PeekMessageA", 0, true, (void**)&p_peekMessageA},
+    {"user32.dll", "GetAsyncKeyState", 0, true, (void**)&p_getAsyncKeyState},
+};
 
 static bool g_inserting = false;
 static void updatePauseState();   // 前置声明（实现放在 installHooks 之前）
@@ -306,20 +385,7 @@ static std::string baseName(const std::string& record) {
 }
 
 // ---------------------------------------------------------------- 符号
-static void* resolveSymbol(HMODULE game, const char* name, uint32_t rva) {
-    void* fn = reinterpret_cast<void*>(GetProcAddress(game, name));
-    if (!fn) {
-        fn = reinterpret_cast<uint8_t*>(game) + rva;
-        logf("WARN 符号缺失 %s，回退 RVA 0x%05X -> %p", name, rva, fn);
-    }
-    return fn;
-}
-
-// 可选符号：找不到就返回 nullptr（不按 RVA 猜——猜错就是崩）
-static void* resolveExport(HMODULE mod, const char* name) {
-    return reinterpret_cast<void*>(GetProcAddress(mod, name));
-}
-
+// 按 kSymbols 走一遍：先按导出名取，取不到才回退表里写的 RVA（没写 RVA 的不猜——猜错就是崩）
 bool resolveSymbols() {
     HMODULE game = GetModuleHandleA("Game.dll");
     if (!game) {
@@ -327,36 +393,16 @@ bool resolveSymbols() {
         return false;
     }
     logf("Game.dll base = %p", (void*)game);
-    p_getReplica = (GetReplicaFn)resolveSymbol(
-        game, "?GetItemReplicaInfo@Item@GAME@@UEBAXAEAUItemReplicaInfo@2@@Z", 0x3244D0);
-    p_createItem = (CreateItemFn)resolveSymbol(
-        game, "?CreateItem@Item@GAME@@SAPEAV12@AEBUItemReplicaInfo@2@@Z", 0x324120);
-    p_addItemAtPoint = (AddItemAndReturnPointFn)resolveSymbol(
-        game, "?AddItemAndReturnPoint@InventorySack@GAME@@QEAA?AVVec2@2@PEAVItem@2@@Z", 0x3215B0);
-    p_getPlayerTransfer = (GetPlayerTransferFn)resolveSymbol(
-        game,
-        "?GetPlayerTransfer@GameEngine@GAME@@QEAAAEAV?$vector@PEAVInventorySack@GAME@@@mem@@XZ",
-        0x2DF480);
-    p_getItemLevel = (GetItemLevelFn)resolveSymbol(game, "?GetItemLevel@Item@GAME@@QEBAIXZ", 0x2633C0);
-    p_isTransferOpen = (IsTransferOpenFn)resolveSymbol(
-        game, "?IsTransferOpen@GameEngine@GAME@@QEBA_NXZ", 0x2F52B0);
-    p_findNextPosition = (FindNextPositionFn)resolveSymbol(
-        game, "?FindNextPosition@InventorySack@GAME@@IEBA_NPEBVItem@2@AEAVRect@2@_N@Z", 0x321D60);
-    p_getMainPlayer =
-        (GetMainPlayerFn)resolveSymbol(game, "?GetMainPlayer@GameEngine@GAME@@QEBAPEAVPlayer@2@XZ", 0x2EBB70);
-    p_getBitmap =
-        (GetBitmapFn)resolveExport(game, "?GetBitmap@Item@GAME@@UEBAPEBVGraphicsTexture@2@XZ");
-    p_getBitmapName = (GetBitmapNameFn)resolveSymbol(
-        game, "?GetBitmapName@Item@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z",
-        0x15880);
-    p_gtGetTexture = (GtGetTextureFn)resolveExport(
-        game, "?GetTexture@GraphicsTexture@GAME@@QEBAPEBVRenderTexture@2@XZ");
-    p_gtReady = (GtReadyFn)resolveExport(
-        game, "?GetIsReadyToUse@GraphicsTexture@GAME@@QEBA_NXZ");
-    p_gtWidth = (GtIntFn)resolveExport(game, "?GetWidth@GraphicsTexture@GAME@@QEBAHXZ");
-    p_gtHeight = (GtIntFn)resolveExport(game, "?GetHeight@GraphicsTexture@GAME@@QEBAHXZ");
-    p_gtGetRect =
-        (GtGetRectFn)resolveExport(game, "?GetRect@GraphicsTexture@GAME@@QEBA?AVRect@2@XZ");
+    for (const SymDef& s : kSymbols) {
+        HMODULE mod = GetModuleHandleA(s.module);
+        if (!mod) continue;
+        void* fn = reinterpret_cast<void*>(GetProcAddress(mod, s.name));
+        if (!fn && s.rva) {
+            fn = reinterpret_cast<uint8_t*>(mod) + s.rva;
+            logf("WARN 符号缺失 %s!%s，回退 RVA 0x%05X -> %p", s.module, s.name, s.rva, fn);
+        }
+        if (fn && s.slot) *s.slot = fn;
+    }
     resolveDisplayTextAddrs(game);
     resolveBitmapAddrs(game);
     logf("symbols ok: replica=%p create=%p addAtPoint=%p transfer=%p", (void*)p_getReplica,
@@ -379,44 +425,6 @@ struct KnownModule {
 const KnownModule kKnownModules[] = {
     {"Game.dll", 11385856ULL, 0x6AC7F64B},
     {"Engine.dll", 4485632ULL, 0x6AC7F5F7},
-};
-
-struct SymCheck {
-    const char* module;
-    const char* name;
-    bool required;
-};
-
-// required=true：缺了就不注入；false：缺了只是少个附加功能
-const SymCheck kSymChecks[] = {
-    {"Game.dll", "?GetItemReplicaInfo@Item@GAME@@UEBAXAEAUItemReplicaInfo@2@@Z", true},
-    {"Game.dll", "?CreateItem@Item@GAME@@SAPEAV12@AEBUItemReplicaInfo@2@@Z", true},
-    {"Game.dll", "?AddItemAndReturnPoint@InventorySack@GAME@@QEAA?AVVec2@2@PEAVItem@2@@Z", true},
-    {"Game.dll", "?GetPlayerTransfer@GameEngine@GAME@@QEAAAEAV?$vector@PEAVInventorySack@GAME@@@mem@@XZ", true},
-    {"Game.dll", "?GetItemLevel@Item@GAME@@QEBAIXZ", true},
-    {"Game.dll", "?IsTransferOpen@GameEngine@GAME@@QEBA_NXZ", true},
-    {"Game.dll", "?FindNextPosition@InventorySack@GAME@@IEBA_NPEBVItem@2@AEAVRect@2@_N@Z", true},
-    {"Game.dll", "?GetMainPlayer@GameEngine@GAME@@QEBAPEAVPlayer@2@XZ", true},
-    {"Game.dll", "?GetBitmapName@Item@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z", true},
-    {"Game.dll", "?AddItem@InventorySack@GAME@@QEAA_NAEBVVec2@2@PEAVItem@2@_N@Z", true},
-    {"Game.dll", "?AddItem@InventorySack@GAME@@QEAA_NPEAVItem@2@_N1@Z", true},
-    {"Game.dll", "?Update@GameEngine@GAME@@QEAAXH@Z", true},
-    {"Game.dll", "?SetTransferOpen@GameEngine@GAME@@QEAAX_N@Z", true},
-
-    {"Engine.dll", "?PauseGameTime@GAME@@YAXXZ", true},
-    {"Engine.dll", "?UnpauseGameTime@GAME@@YAXXZ", true},
-    {"Engine.dll", "?IsGameTimePaused@GAME@@YA_NXZ", true},
-
-    {"Game.dll", "?GetBitmap@Item@GAME@@UEBAPEBVGraphicsTexture@2@XZ", false},
-    {"Game.dll", "?GetTexture@GraphicsTexture@GAME@@QEBAPEBVRenderTexture@2@XZ", false},
-    {"Game.dll", "?GetIsReadyToUse@GraphicsTexture@GAME@@QEBA_NXZ", false},
-    {"Game.dll", "?GetWidth@GraphicsTexture@GAME@@QEBAHXZ", false},
-    {"Game.dll", "?GetHeight@GraphicsTexture@GAME@@QEBAHXZ", false},
-    {"Game.dll", "?GetRect@GraphicsTexture@GAME@@QEBA?AVRect@2@XZ", false},
-
-    {"Engine.dll", "?Update@SoundManager@GAME@@QEAAXHPEBVWorldFrustum@2@@Z", false},
-    {"Engine.dll", "?Pause@SoundManager@GAME@@QEAAXXZ", false},
-    {"Engine.dll", "?UnPause@SoundManager@GAME@@QEAAXXZ", false},
 };
 
 bool readPeStamp(HMODULE mod, unsigned long long* size, DWORD* stamp) {
@@ -496,20 +504,20 @@ bool preflight() {
         }
     }
 
-    // 2) 符号：必需的全都在，且地址看起来是函数
-    for (const SymCheck& sc : kSymChecks) {
-        HMODULE mod = GetModuleHandleA(sc.module);
-        void* p = mod ? (void*)GetProcAddress(mod, sc.name) : nullptr;
+    // 2) 符号：走 resolveSymbols 用的同一张表——必需的全在，且地址看起来是函数
+    for (const SymDef& s : kSymbols) {
+        HMODULE mod = GetModuleHandleA(s.module);
+        void* p = mod ? (void*)GetProcAddress(mod, s.name) : nullptr;
         if (!p) {
-            if (sc.required) {
-                logf("预检失败：缺符号 %s!%s", sc.module, sc.name);
+            if (s.required) {
+                logf("预检失败：缺符号 %s!%s", s.module, s.name);
                 ++fails;
             } else {
                 ++optionalMissing;
             }
             continue;
         }
-        if (!addressSane(mod, p, sc.name)) ++fails;
+        if (!addressSane(mod, p, s.name)) ++fails;
     }
 
     // 3) 物品文本实现（本地化文本全靠它）
@@ -522,15 +530,6 @@ bool preflight() {
         ++fails;
     }
 
-    // 4) 输入层（user32 导出，和游戏版本无关，但要确认能挂）
-    HMODULE user32 = GetModuleHandleA("user32.dll");
-    for (const char* n : {"PeekMessageA", "GetAsyncKeyState"}) {
-        void* p = user32 ? (void*)GetProcAddress(user32, n) : nullptr;
-        if (!p || !addressSane(user32, p, n)) {
-            logf("预检失败：%s 不可用", n);
-            ++fails;
-        }
-    }
 
     if (fails) {
         logf("预检失败 %d 项（可选缺失 %d）→ 不装钩子、不建 overlay，游戏不受影响", fails, optionalMissing);
@@ -1420,7 +1419,6 @@ static void hkSetTransferOpen(void* engine, bool open) {
 
 // 游戏通过轮询 GetAsyncKeyState 读鼠标按键（exe 和 Game.dll 都导入），
 // 所以在窗口过程里吞消息不够，必须把轮询结果也改成"没按"。
-typedef SHORT(WINAPI* GetAsyncKeyStateFn)(int);
 static GetAsyncKeyStateFn o_getAsyncKeyState = nullptr;
 
 static SHORT WINAPI hkGetAsyncKeyState(int vk) {
@@ -1446,7 +1444,6 @@ static SHORT WINAPI hkGetAsyncKeyState(int vk) {
 
 // 游戏的消息泵（Engine.dll 导入 PeekMessageA）直接从队列取消息，不走窗口过程。
 // 所以在队列层过滤：面板上的鼠标消息从队列里吃掉，再手动喂给 ImGui。
-typedef BOOL(WINAPI* PeekMessageAFn)(LPMSG, HWND, UINT, UINT, UINT);
 static PeekMessageAFn o_peekMessageA = nullptr;
 
 static bool isMouseMessage(UINT m) { return m >= WM_MOUSEFIRST && m <= WM_MOUSELAST; }
@@ -1507,22 +1504,11 @@ static BOOL WINAPI hkPeekMessageA(LPMSG msg, HWND hwnd, UINT min, UINT max, UINT
 // 引擎自己的 DirectInput.dll 和 Widget.dll 走的是 GetCursorPos / GetKeyState / GetKeyboardState，
 // 不是 GetAsyncKeyState。这三个必须一起封，否则"位置+按下"会从它们漏给游戏。
 // ---- 面板打开时暂停游戏时间（和 ESC 菜单同一个机制：世界停住、不会自动存档）
-typedef void (*PauseGameTimeFn)();
-typedef void (*UnpauseGameTimeFn)();
-typedef bool (*IsGameTimePausedFn)();
-
-static PauseGameTimeFn p_pauseGameTime = nullptr;
-static UnpauseGameTimeFn p_unpauseGameTime = nullptr;
-static IsGameTimePausedFn p_isGameTimePaused = nullptr;
+// 函数地址在 kSymbols 里统一解析，这里只留状态
 static bool g_pausedByUs = false;
 
 // ---- 音频：SoundManager 是成员函数，先钩每帧调用的 Update 拿到实例
-typedef void (*SoundUpdateFn)(void* self, int a, const void* frustum);
-typedef void (*SoundPauseFn)(void* self);
 static SoundUpdateFn o_soundUpdate = nullptr;
-static void* g_soundUpdateFn = nullptr;
-static SoundPauseFn p_soundPause = nullptr;
-static SoundPauseFn p_soundUnPause = nullptr;
 static SoundPauseFn o_soundUnPause = nullptr;   // UnPause 的跳板
 static void* g_soundManager = nullptr;
 static bool g_audioPausedByUs = false;
@@ -1562,8 +1548,7 @@ static void applyAudioPause(bool pause) {
 }
 
 // 面板打开期间，任何来源（切出切回、菜单、其它逻辑）对 UnpauseGameTime 的调用都吞掉
-typedef void (*UnpauseGameTimeFn2)();
-static UnpauseGameTimeFn2 o_unpauseGameTime = nullptr;
+static UnpauseGameTimeFn o_unpauseGameTime = nullptr;
 static void hkUnpauseGameTime();
 
 static void updatePauseState() {
@@ -1617,45 +1602,31 @@ static void hkUnpauseGameTime() {
     if (o_unpauseGameTime) o_unpauseGameTime();
 }
 bool installHooks() {
-    HMODULE engine = GetModuleHandleA("Engine.dll");
-    if (engine) {
-        p_pauseGameTime =
-            (PauseGameTimeFn)resolveSymbol(engine, "?PauseGameTime@GAME@@YAXXZ", 0x1E9630);
-        p_unpauseGameTime =
-            (UnpauseGameTimeFn)resolveSymbol(engine, "?UnpauseGameTime@GAME@@YAXXZ", 0x1E9650);
-        p_isGameTimePaused =
-            (IsGameTimePausedFn)resolveSymbol(engine, "?IsGameTimePaused@GAME@@YA_NXZ", 0x1E9760);
-        logf("暂停接口: pause=%p unpause=%p isPaused=%p", (void*)p_pauseGameTime,
-             (void*)p_unpauseGameTime, (void*)p_isGameTimePaused);
+    // 函数地址已经由 resolveSymbols() 按 kSymbols 填好，这里只负责装钩子
+    logf("暂停接口: pause=%p unpause=%p isPaused=%p", (void*)p_pauseGameTime,
+         (void*)p_unpauseGameTime, (void*)p_isGameTimePaused);
+    logf("音频接口: update=%p pause=%p unpause=%p", g_soundUpdateFn, (void*)p_soundPause,
+         (void*)p_soundUnPause);
+    if (!p_pauseGameTime) logf("WARN 找不到 Engine.dll，暂停功能不可用");
 
-        // 音频：SoundManager 在 Engine.dll
-        void* soundUpdate = (void*)GetProcAddress(engine, "?Update@SoundManager@GAME@@QEAAXHPEBVWorldFrustum@2@@Z");
-        g_soundUpdateFn = soundUpdate;
-        p_soundPause = (SoundPauseFn)GetProcAddress(engine, "?Pause@SoundManager@GAME@@QEAAXXZ");
-        p_soundUnPause = (SoundPauseFn)GetProcAddress(engine, "?UnPause@SoundManager@GAME@@QEAAXXZ");
-        logf("音频接口: update=%p pause=%p unpause=%p", soundUpdate, (void*)p_soundPause,
-             (void*)p_soundUnPause);
-    } else {
-        logf("WARN 找不到 Engine.dll，暂停功能不可用");
-    }
-
-    HMODULE game = GetModuleHandleA("Game.dll");
-    if (!game) return false;
+    if (!GetModuleHandleA("Game.dll")) return false;
     if (MH_Initialize() != MH_OK) {
         logf("FATAL MinHook 初始化失败");
         return false;
     }
-    void* addItem = resolveSymbol(
-        game, "?AddItem@InventorySack@GAME@@QEAA_NAEBVVec2@2@PEAVItem@2@_N@Z", 0x31FED0);
-    void* update = resolveSymbol(game, "?Update@GameEngine@GAME@@QEAAXH@Z", 0x2D54B0);
+    if (!p_addItem || !p_update) {
+        logf("FATAL 钩子目标为空（AddItem=%p Update=%p）", (void*)p_addItem, (void*)p_update);
+        return false;
+    }
 
-    MH_STATUS s1 = MH_CreateHook(addItem, (LPVOID)hkAddItem, (LPVOID*)&o_addItem);
-    MH_STATUS s2 = MH_CreateHook(update, (LPVOID)hkUpdate, (LPVOID*)&o_update);
+    MH_STATUS s1 = MH_CreateHook((void*)p_addItem, (LPVOID)hkAddItem, (LPVOID*)&o_addItem);
+    MH_STATUS s2 = MH_CreateHook((void*)p_update, (LPVOID)hkUpdate, (LPVOID*)&o_update);
     logf("MH_CreateHook AddItem=%d Update=%d", (int)s1, (int)s2);
     if (s1 != MH_OK || s2 != MH_OK) return false;
-    void* addItemDrop = resolveSymbol(
-        game, "?AddItem@InventorySack@GAME@@QEAA_NPEAVItem@2@_N1@Z", 0x3216E0);
-    MH_STATUS s4 = MH_CreateHook(addItemDrop, (LPVOID)hkAddItemDrop, (LPVOID*)&o_addItemDrop);
+    MH_STATUS s4 = (p_addItemDrop)
+                       ? MH_CreateHook((void*)p_addItemDrop, (LPVOID)hkAddItemDrop,
+                                       (LPVOID*)&o_addItemDrop)
+                       : MH_ERROR_NOT_EXECUTABLE;
     // 面板打开期间禁止任何"恢复世界时间"的调用（切出切回等路径）
     if (p_unpauseGameTime) {
         if (MH_CreateHook((void*)p_unpauseGameTime, (LPVOID)hkUnpauseGameTime,
@@ -1676,34 +1647,29 @@ bool installHooks() {
         logf("已挂钩 SoundManager::UnPause（面板打开期间禁止恢复音频）");
     }
 
-    void* setOpen = resolveSymbol(game, "?SetTransferOpen@GameEngine@GAME@@QEAAX_N@Z", 0x2F52C0);
-    MH_STATUS s3 = MH_CreateHook(setOpen, (LPVOID)hkSetTransferOpen, (LPVOID*)&o_setTransferOpen);
-    HMODULE user32 = GetModuleHandleA("user32.dll");
-    if (user32) {
-
+    MH_STATUS s3 = (p_setTransferOpen)
+                       ? MH_CreateHook((void*)p_setTransferOpen, (LPVOID)hkSetTransferOpen,
+                                       (LPVOID*)&o_setTransferOpen)
+                       : MH_ERROR_NOT_EXECUTABLE;
+    if (p_peekMessageA &&
+        MH_CreateHook((void*)p_peekMessageA, (LPVOID)hkPeekMessageA, (LPVOID*)&o_peekMessageA) == MH_OK) {
+        MH_EnableHook((void*)p_peekMessageA);
+        logf("已挂钩 PeekMessageA（队列层拦截面板鼠标消息）");
+    } else {
+        logf("WARN PeekMessageA 挂钩失败");
     }
-    if (user32) {
-        void* pea = (void*)GetProcAddress(user32, "PeekMessageA");
-        if (pea && MH_CreateHook(pea, (LPVOID)hkPeekMessageA, (LPVOID*)&o_peekMessageA) == MH_OK) {
-            MH_EnableHook(pea);
-            logf("已挂钩 PeekMessageA（队列层拦截面板鼠标消息）");
-        } else {
-            logf("WARN PeekMessageA 挂钩失败");
-        }
+    if (p_getAsyncKeyState &&
+        MH_CreateHook((void*)p_getAsyncKeyState, (LPVOID)hkGetAsyncKeyState,
+                      (LPVOID*)&o_getAsyncKeyState) == MH_OK) {
+        MH_EnableHook((void*)p_getAsyncKeyState);
+        logf("已挂钩 GetAsyncKeyState（面板挡住时屏蔽鼠标按键）");
+    } else {
+        logf("WARN GetAsyncKeyState 挂钩失败");
     }
-    if (user32) {
-        void* gas = (void*)GetProcAddress(user32, "GetAsyncKeyState");
-        if (gas && MH_CreateHook(gas, (LPVOID)hkGetAsyncKeyState, (LPVOID*)&o_getAsyncKeyState) == MH_OK) {
-            MH_EnableHook(gas);
-            logf("已挂钩 GetAsyncKeyState（面板挡住时屏蔽鼠标按键）");
-        } else {
-            logf("WARN GetAsyncKeyState 挂钩失败");
-        }
-    }
-    MH_STATUS e1 = MH_EnableHook(addItem);
-    MH_STATUS e2 = MH_EnableHook(update);
-    MH_STATUS e3 = (s3 == MH_OK) ? MH_EnableHook(setOpen) : s3;
-    MH_STATUS e4 = (s4 == MH_OK) ? MH_EnableHook(addItemDrop) : s4;
+    MH_STATUS e1 = MH_EnableHook((void*)p_addItem);
+    MH_STATUS e2 = MH_EnableHook((void*)p_update);
+    MH_STATUS e3 = (s3 == MH_OK) ? MH_EnableHook((void*)p_setTransferOpen) : s3;
+    MH_STATUS e4 = (s4 == MH_OK) ? MH_EnableHook((void*)p_addItemDrop) : s4;
     logf("MH_EnableHook AddItem=%d AddItemDrop=%d Update=%d SetTransferOpen=%d", (int)e1, (int)e4,
          (int)e2, (int)e3);
     return e1 == MH_OK && e2 == MH_OK;
