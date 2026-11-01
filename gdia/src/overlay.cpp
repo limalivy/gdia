@@ -8,7 +8,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -972,8 +974,54 @@ static void drawDetailPane(const ItemRecord* it, int side) {
     }
     ImGui::EndGroup();
 }
+// ---------------------------------------------------------------- 面板数据快照
+// 每帧深拷贝 1200 件（4.3 万个 string、约 3.2ms）纯属浪费，而且拷贝时还持着 g_mutex，
+// 会拖住游戏线程的 AddItem 钩子。所以分成两级缓存：
+//   数据版本没变 → 复用上一份只读快照（一次原子读，不拷贝、不加锁）
+//   筛选条件没变 → 复用上一帧的视图（标签、颜色都已算好，本帧零分配）
+static std::shared_ptr<const std::vector<ItemRecord>> g_snap;
+static uint64_t g_snapVersion = 0;
+
+static std::vector<std::string> g_types;   // 由 baseRecord 推导的类型表（无映射表）
+static uint64_t g_typesVersion = 0;
+
+struct ViewRow {
+    const ItemRecord* it = nullptr;
+    std::string label;   // "Lv94 名称"：预生成，列表里不再拼串
+    ImVec4 color;
+};
+
+// 影响筛选结果的输入；全字段比较，任何一项变了才重算视图
+struct FilterKey {
+    char search[160];
+    char stat[80];
+    int lmin, lmax, smin, smax, type, sort;
+    bool rar[5];
+    bool operator==(const FilterKey& o) const {
+        return lmin == o.lmin && lmax == o.lmax && smin == o.smin && smax == o.smax &&
+               type == o.type && sort == o.sort && memcmp(search, o.search, sizeof(search)) == 0 &&
+               memcmp(stat, o.stat, sizeof(stat)) == 0 && memcmp(rar, o.rar, sizeof(rar)) == 0;
+    }
+};
+static std::vector<ViewRow> g_view;
+static FilterKey g_viewKey;
+static uint64_t g_viewVersion = 0;
+static bool g_viewValid = false;
+
 static void drawPanel() {
-    const auto items = snapshot();
+    // 快照：数据变了才重新取（全量拷贝只发生在变化后的这一帧）
+    {
+        const uint64_t v = dataVersion();
+        if (!g_snap || v != g_snapVersion) {
+            uint64_t got = 0;
+            g_snap = snapshotShared(&got);
+            g_snapVersion = got;
+            g_viewValid = false;   // 旧视图里的指针属于旧快照，立刻作废
+            g_view.clear();
+            logf("UI 快照 v=%llu（%zu 件）", (unsigned long long)got, g_snap ? g_snap->size() : 0);
+        }
+    }
+    const std::vector<ItemRecord>& items = *g_snap;
     const bool busy = refreshBusy();   // 重建中：功能区整体禁用，只留进度条
 
     // 固定全屏：不要标题栏（不能拖动）、不可移动/缩放/折叠
@@ -1003,13 +1051,16 @@ static void drawPanel() {
                         g_engine ? "就绪" : "等待中");
     ImGui::Separator();
 
-    // 类型表：从库存的记录路径动态收集（无映射表）
-    std::vector<std::string> types;
-    for (const auto& it : items) {
-        std::string k = typeKeyOf(it);
-        if (std::find(types.begin(), types.end(), k) == types.end()) types.push_back(k);
+    // 类型表：从库存的记录路径动态收集（无映射表）；跟着数据版本重算
+    if (g_typesVersion != g_snapVersion) {
+        g_types.clear();
+        for (const auto& it : items) {
+            std::string k = typeKeyOf(it);
+            if (std::find(g_types.begin(), g_types.end(), k) == g_types.end()) g_types.push_back(k);
+        }
+        std::sort(g_types.begin(), g_types.end());
+        g_typesVersion = g_snapVersion;
     }
-    std::sort(types.begin(), types.end());
 
     // 第 1 行：关键词 + 等级区间 + 排序 + 清除（重建期间整行禁用）
     if (busy) ImGui::BeginDisabled();
@@ -1090,9 +1141,9 @@ static void drawPanel() {
     ImGui::TextUnformatted("类型");
     ImGui::SameLine();
     std::vector<const char*> typeLabels;
-    typeLabels.reserve(types.size() + 1);
+    typeLabels.reserve(g_types.size() + 1);
     typeLabels.push_back("全部");
-    for (const auto& s : types) typeLabels.push_back(s.c_str());
+    for (const auto& s : g_types) typeLabels.push_back(s.c_str());
     ImGui::SetNextItemWidth(140.0f);
     if (g_typeFilter >= (int)typeLabels.size()) g_typeFilter = 0;
     ImGui::Combo("##type", &g_typeFilter, typeLabels.data(), (int)typeLabels.size());
@@ -1128,50 +1179,73 @@ static void drawPanel() {
     }
     if (busy) ImGui::EndDisabled();
 
-    // 应用过滤
-    bool allRar = true;
-    for (bool b : g_rar)
-        if (!b) allRar = false;
+    // 筛选条件：任何一项变了才重算视图（命中时本帧零分配，标签和颜色上次已算好）
+    FilterKey cur = {};
+    memcpy(cur.search, g_search, sizeof(cur.search));
+    memcpy(cur.stat, g_statName, sizeof(cur.stat));
+    cur.lmin = g_levelMin;
+    cur.lmax = g_levelMax;
+    cur.smin = g_statMin;
+    cur.smax = g_statMax;
+    cur.type = g_typeFilter;
+    cur.sort = g_sort;
+    for (int i = 0; i < 5; ++i) cur.rar[i] = g_rar[i];
 
-    std::vector<const ItemRecord*> view;
-    view.reserve(items.size());
-    for (const auto& it : items) {
-        if ((int)it.level < g_levelMin || (int)it.level > g_levelMax) continue;
-        if (!allRar && !g_rar[rarityIndex(it)]) continue;
-        if (g_typeFilter > 0 && typeKeyOf(it) != types[(size_t)g_typeFilter - 1]) continue;
-        if (!textMatchesAll(it)) continue;
-        if (!statMatches(it)) continue;
-        view.push_back(&it);
+    if (!g_viewValid || g_viewVersion != g_snapVersion || !(cur == g_viewKey)) {
+        bool allRar = true;
+        for (bool b : g_rar)
+            if (!b) allRar = false;
+
+        g_view.clear();
+        g_view.reserve(items.size());
+        for (const auto& it : items) {
+            if ((int)it.level < cur.lmin || (int)it.level > cur.lmax) continue;
+            if (!allRar && !g_rar[rarityIndex(it)]) continue;
+            if (cur.type > 0 && typeKeyOf(it) != g_types[(size_t)cur.type - 1]) continue;
+            if (!textMatchesAll(it)) continue;
+            if (!statMatches(it)) continue;
+            ViewRow row;
+            row.it = &it;
+            char label[300];
+            snprintf(label, sizeof(label), "Lv%-3u %s", it.level, gdStripColorCodes(it.name).c_str());
+            row.label = label;
+            row.color = colorForClass(rarityOf(it));
+            g_view.push_back(std::move(row));
+        }
+        if (cur.sort == 0)          // 等级降序
+            std::sort(g_view.begin(), g_view.end(), [](const ViewRow& a, const ViewRow& b) {
+                if (a.it->level != b.it->level) return a.it->level > b.it->level;
+                return a.it->id > b.it->id;
+            });
+        else if (cur.sort == 1)     // 等级升序
+            std::sort(g_view.begin(), g_view.end(), [](const ViewRow& a, const ViewRow& b) {
+                if (a.it->level != b.it->level) return a.it->level < b.it->level;
+                return a.it->id > b.it->id;
+            });
+        else if (cur.sort == 2)     // 名称
+            std::sort(g_view.begin(), g_view.end(),
+                      [](const ViewRow& a, const ViewRow& b) { return a.it->name < b.it->name; });
+        else                        // 最近入库
+            std::sort(g_view.begin(), g_view.end(),
+                      [](const ViewRow& a, const ViewRow& b) { return a.it->id > b.it->id; });
+
+        g_viewKey = cur;
+        g_viewVersion = g_snapVersion;
+        g_viewValid = true;
     }
-    if (g_sort == 0)          // 等级降序
-        std::sort(view.begin(), view.end(), [](const ItemRecord* a, const ItemRecord* b) {
-            if (a->level != b->level) return a->level > b->level;
-            return a->id > b->id;
-        });
-    else if (g_sort == 1)     // 等级升序
-        std::sort(view.begin(), view.end(), [](const ItemRecord* a, const ItemRecord* b) {
-            if (a->level != b->level) return a->level < b->level;
-            return a->id > b->id;
-        });
-    else if (g_sort == 2)     // 名称
-        std::sort(view.begin(), view.end(),
-                  [](const ItemRecord* a, const ItemRecord* b) { return a->name < b->name; });
-    else                      // 最近入库
-        std::sort(view.begin(), view.end(),
-                  [](const ItemRecord* a, const ItemRecord* b) { return a->id > b->id; });
 
     ImGui::SameLine(0.0f, 24.0f);
-    ImGui::TextDisabled("匹配 %zu / %zu", view.size(), items.size());
+    ImGui::TextDisabled("匹配 %zu / %zu", g_view.size(), items.size());
     ImGui::Separator();
 
     // 结果列表 + 详情：重建期间同样锁定（不能取回、不能切换固定）
     if (busy) ImGui::BeginDisabled();
 
     const ItemRecord* sel = nullptr;
-    for (const auto* it : view)
-        if ((int)it->id == g_selected) sel = it;
-    if (!sel && !view.empty()) {
-        sel = view.front();
+    for (const auto& row : g_view)
+        if ((int)row.it->id == g_selected) sel = row.it;
+    if (!sel && !g_view.empty()) {
+        sel = g_view.front().it;
         g_selected = (int)sel->id;
     }
 
@@ -1189,16 +1263,19 @@ static void drawPanel() {
 
     // 左：结果列表
     ImGui::BeginChild("list", ImVec2(420, -34), true);
-    if (view.empty()) {
+    if (g_view.empty()) {
         ImGui::TextDisabled(items.empty() ? "（空）把装备拖进共享仓库最后一页试试" : "（没有匹配的装备）");
     } else {
-        for (const auto* it : view) {
+        for (const auto& row : g_view) {
+            const ItemRecord* it = row.it;
             ImGui::PushID((int)it->id);
-            const std::string clean = gdStripColorCodes(it->name);
-            char label[300];
-            snprintf(label, sizeof(label), "Lv%-3u %s%s", it->level, clean.c_str(),
-                     (g_pinned == (int)it->id) ? "  [已固定]" : "");
-            ImGui::PushStyleColor(ImGuiCol_Text, colorForClass(rarityOf(*it)));
+            const char* label = row.label.c_str();
+            std::string pinnedLabel;
+            if (g_pinned == (int)it->id) {
+                pinnedLabel = row.label + "  [已固定]";
+                label = pinnedLabel.c_str();
+            }
+            ImGui::PushStyleColor(ImGuiCol_Text, row.color);
             if (ImGui::Selectable(label, g_selected == (int)it->id)) {
                 // 点中的是固定件 → 忽略（不会取消固定、也不切换另一栏）
                 if (g_pinned != (int)it->id) g_selected = (int)it->id;
