@@ -30,15 +30,19 @@ struct Header {   // 必须是 64 字节
     uint32_t version;
     uint32_t blockSize;
     uint32_t slotCount;
-    uint32_t headerCrc;
+    uint32_t headerCrc;   // 只覆盖 [0,20)：magic/version/blockSize/slotCount
     uint64_t createTimeMs;
-    uint8_t reserved[32];
+    // id 计数器提示：让「删掉最高号 + 重启」也不复用 id（图标文件按 id 命名）。
+    // 不在 headerCrc 覆盖内，所以读到 0 或落后于现存最大 id 都按 max(提示, 最大 id+1) 兜底。
+    uint32_t nextId;
+    uint8_t reserved[28];
 };
 static_assert(sizeof(Header) == 64, "文件头必须是 64 字节");
 
 HANDLE g_file = INVALID_HANDLE_VALUE;
 uint32_t g_slotCount = 0;
 uint32_t g_nextId = 1;
+uint32_t g_nextIdHint = 0;   // 磁盘上那份头里的 nextId（0 = 未知）
 uint64_t g_createTimeMs = 0;
 std::vector<uint32_t> g_freeSlots;
 std::unordered_map<uint32_t, uint32_t> g_slotOfId;
@@ -89,13 +93,23 @@ Header makeHeader() {
     h.blockSize = kBlockSize;
     h.slotCount = g_slotCount;
     h.createTimeMs = g_createTimeMs;
+    h.nextId = g_nextId;
     h.headerCrc = crc32((const uint8_t*)&h, 20);
     return h;
 }
 
 bool writeHeader() {
     Header h = makeHeader();
-    return writeAt(0, &h, sizeof(h));
+    if (!writeAt(0, &h, sizeof(h))) return false;
+    g_nextIdHint = g_nextId;   // 磁盘上那份头里的值
+    return true;
+}
+
+// 落盘。入库/取回之后必须刷一次：不刷的话最后一次写只躺在系统缓存里，
+// 断电/蓝屏时可能丢——丢了「取回」那一块，就会出现游戏里有一件、库里还留着同一件。
+void flushStore() {
+    if (g_file == INVALID_HANDLE_VALUE) return;
+    if (!FlushFileBuffers(g_file)) logf("STORE 刷盘失败（err=%lu）", GetLastError());
 }
 
 // ---------------------------------------------------------------- payload 编解码
@@ -263,6 +277,7 @@ bool storeInit(const std::string& dir) {
             h.blockSize == kBlockSize && h.headerCrc == crc32((const uint8_t*)&h, 20)) {
             g_slotCount = h.slotCount;
             g_createTimeMs = h.createTimeMs;
+            g_nextIdHint = h.nextId;   // 老文件这里是 0，交给 storeLoadAll 兜底
             logf("STORE 已打开：%u 槽位 / %.2f MB", g_slotCount, (double)sz.QuadPart / 1048576.0);
             return true;
         }
@@ -329,6 +344,7 @@ int storeLoadAll(std::vector<ItemRecord>& out) {
         out.push_back(r);
     }
     g_nextId = maxId + 1;
+    if (g_nextId < g_nextIdHint) g_nextId = g_nextIdHint;   // 删掉最高号也不复用 id
     if (g_damaged) writeHeader();   // 头可能是推算出来的，补一份正确的
     logf("STORE 载入 %zu 件（损坏 %d，空闲槽 %zu，nextId=%u）", out.size(), g_damaged,
          g_freeSlots.size(), g_nextId);
@@ -356,10 +372,11 @@ uint32_t storeAppend(ItemRecord& r) {
         if (!isNew) g_freeSlots.push_back(slot);
         return 0;
     }
-    if (isNew) {
-        g_slotCount = slot + 1;
-        writeHeader();
-    }
+    if (isNew) g_slotCount = slot + 1;
+    // 头里带着 nextId，所以每次入库都得写它（64 字节，算不上写热点）。
+    // 顺序是块先、头后：中途断电最多丢这次追加，不会让头指向一个不存在的块。
+    if (!writeHeader()) logf("STORE 头写入失败（块已写，id 计数器可能落后）");
+    flushStore();
     g_slotOfId[r.id] = slot;
     return r.id;
 }
@@ -372,6 +389,7 @@ bool storeRemove(uint32_t id) {
         logf("STORE 清块失败 slot=%u id=%u", it->second, id);
         return false;
     }
+    flushStore();   // 装备已经进游戏了，这一块必须当场落盘
     g_freeSlots.push_back(it->second);
     g_slotOfId.erase(it);
     return true;

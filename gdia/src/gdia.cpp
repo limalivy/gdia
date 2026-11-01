@@ -1135,7 +1135,12 @@ static void processInserts() {
         return;
     }
 
-    storeRemove(id);                  // 释放 items.gsv 里的槽位
+    if (!storeRemove(id)) {   // 块没清掉：磁盘上这件还在，不能装作取回完成
+        dropPending(id);      // 取回已经在游戏里生效，再试会造出第二件
+        logf("INSERT 警告 id=%u：items.gsv 清块失败，记录与图标保留", id);
+        logf("      这件已经进了仓库，但库里还占着一块；重启后它会再出现一次，需要手动处理");
+        return;
+    }
     DeleteFileA(iconPath(id).c_str());
     {
         std::lock_guard<std::mutex> lock(g_mutex);
