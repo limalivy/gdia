@@ -181,8 +181,10 @@ Steam 会往游戏进程里注入 `steamclient64.dll` / `gameoverlayrenderer64.d
 gdia/
 ├─ DESIGN.md              设计文档：符号表、架构、线程模型、踩坑记录、风险
 ├─ docs/steam-auto-inject.md  Steam 启动自动注入的方案与实测记录
-├─ src/gdia.cpp           核心：符号解析、inline hook、捕获/回填、文件存储
+├─ src/gdia.cpp           核心：符号表、inline hook、捕获/回填、存储编排、数据指纹
 ├─ src/overlay.cpp        dxgi Present 钩子 + ImGui 面板 + 输入 + 注入成功提示
+├─ src/store.cpp          items.gsv 定长块 + items.desc.db 描述缓存
+├─ src/icons.cpp          图标：单一 owner（.icon 文件 / GPU 纹理 / 待处理队列）
 ├─ src/dllmain.cpp        入口（初始化全部在独立线程；早期注入时等 15 秒稳定期）
 ├─ src/proxy/             winmm 代理（Steam 启动自动注入）+ 180 个导出转发
 ├─ src/gdia.h             共享声明
