@@ -7,10 +7,12 @@
 #include "gdia.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 
 #include "MinHook.h"
 #include "store.h"
@@ -565,6 +567,14 @@ static std::mutex g_mutex;
 static std::vector<ItemRecord> g_records;
 static std::deque<uint32_t> g_pending;
 
+// 只读快照（面板用）：数据突变时只把版本 +1（O(1)，游戏线程不拷贝），
+// 渲染线程发现版本变了才真的拷一份，之后每帧只做一次原子读。
+static std::atomic<uint64_t> g_dataVersion{0};
+static std::shared_ptr<const std::vector<ItemRecord>> g_published;
+static uint64_t g_publishedVersion = 0;   // g_published 对应的版本（持 g_mutex 写）
+
+static void bumpDataVersion() { g_dataVersion.fetch_add(1, std::memory_order_release); }
+
 // ---------------------------------------------------------------- 数据指纹
 // 装备的数值来自 ARZ 里的 dbr，名称/属性行的文字来自 resources\Text_*.arc。
 // 这两类文件被更新（游戏补丁、汉化包、Steam 校验重下）后，库里已捕获的文本就过期了。
@@ -1020,6 +1030,7 @@ static bool captureItem(void* item) {
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_records.push_back(r);
+        bumpDataVersion();
     }
     InterlockedIncrement(&g_captured);
     logf("CAPTURE id=%u itemId=%u lv=%u base=%s", r.id, r.itemId, r.level, r.baseRecord.c_str());
@@ -1148,6 +1159,7 @@ static void processInserts() {
                                        [id](const ItemRecord& x) { return x.id == id; }),
                         g_records.end());
         if (!g_pending.empty() && g_pending.front() == id) g_pending.pop_front();
+        bumpDataVersion();
     }
     InterlockedIncrement(&g_returned);
     logf("INSERT ok id=%u base=%s item=%p sack=%p", id, r.baseRecord.c_str(), item, sack);
@@ -1264,6 +1276,8 @@ static void stepRefresh() {
 
     g_refreshBusy = 0;
     g_refreshFailedLast = g_refreshFailed;
+    // 标题/等级/属性行都换过了：只在这里 +1，避免逐件刷新时面板每帧重算
+    bumpDataVersion();
     if (g_refreshFailed == 0) {
         // 整库重建描述缓存（临时文件 + 原子替换），装备本体一个字节都不动
         const std::string cur = buildDataStamp();
@@ -1714,6 +1728,20 @@ std::string storeDir() { return g_storeDir; }
 std::vector<ItemRecord> snapshot() {
     std::lock_guard<std::mutex> lock(g_mutex);
     return g_records;
+}
+
+uint64_t dataVersion() { return g_dataVersion.load(std::memory_order_acquire); }
+
+std::shared_ptr<const std::vector<ItemRecord>> snapshotShared(uint64_t* version) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const uint64_t v = g_dataVersion.load(std::memory_order_relaxed);
+    if (!g_published || g_publishedVersion != v) {
+        // 全量拷贝只在这里发生：数据变化后的第一帧付一次（1200 件约 3ms）
+        g_published = std::make_shared<const std::vector<ItemRecord>>(g_records);
+        g_publishedVersion = v;
+    }
+    if (version) *version = v;
+    return g_published;
 }
 
 void requestInsert(uint32_t id) {

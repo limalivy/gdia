@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -67,6 +68,12 @@ std::string iconDir();
 std::string storeDir();
 
 // ---- 面板侧
+// 渲染线程每帧不该深拷贝整个库（1200 件 ≈ 3.2ms，且拷贝时还持着 g_mutex）：
+//   数据没变 → dataVersion() 不变，直接复用上一次的快照（只做一次原子读）
+//   数据变了 → 再调 snapshotShared 拿新的一份（拷贝只在变化后的那一帧发生）
+// snapshot() 是"拷一份走"的老接口，只给一次性场景用（启动补图），不要放进每帧路径。
+uint64_t dataVersion();
+std::shared_ptr<const std::vector<ItemRecord>> snapshotShared(uint64_t* version);
 std::vector<ItemRecord> snapshot();
 void requestInsert(uint32_t id);
 size_t pendingInsertCount();
