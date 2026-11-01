@@ -45,6 +45,7 @@ $sources = @(
     (Join-Path $root 'src\gdia.cpp'),
     (Join-Path $root 'src\overlay.cpp'),
     (Join-Path $root 'src\store.cpp'),
+    (Join-Path $root 'src\icons.cpp'),
     (Join-Path $root 'src\arc.cpp'),
     (Join-Path $root 'src\arz.cpp'),
     (Join-Path $imgui 'imgui.cpp'),

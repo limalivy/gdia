@@ -56,16 +56,8 @@ struct ItemRecord {
     uint32_t unknownFoa1 = 0, unknownFoa2 = 0;
 };
 
-// ---- 图标（在游戏线程抓到 SRV 指针，交给渲染线程复制到我们自己的纹理）
-struct PendingIcon {
-    uint32_t itemId = 0;
-    void* srv = nullptr;      // ID3D11ShaderResourceView*（游戏资源，可能被复用）
-    char texName[256] = {};   // 从 Items.arc 取图时用的贴图名
-};
-void takePendingIcons(std::vector<PendingIcon>& out);
-std::string iconPath(uint32_t id);   // %LOCALAPPDATA%\GDIA\icons\<id>.icon
-std::string iconDir();
-std::string storeDir();
+// ---- 图标：见 icons.h（单一 owner：文件、GPU 纹理、队列都在那里）
+std::string storeDir();   // %LOCALAPPDATA%\GDIA
 
 // ---- 面板侧
 // 渲染线程每帧不该深拷贝整个库（1200 件 ≈ 3.2ms，且拷贝时还持着 g_mutex）：

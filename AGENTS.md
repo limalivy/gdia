@@ -77,7 +77,7 @@ gdia/README.md            产品说明、踩坑记录、限制
 gdia/docs/symbols.md      游戏更新后：符号定位与维护手册
 gdia/docs/store-format.md 装备存储格式（items.gsv 定长块 + items.desc.db 描述缓存）
 gdia/docs/steam-auto-inject.md  Steam 自动注入方案与实测记录
-gdia/src/                 产品源码（gdia.cpp / overlay.cpp / store.cpp / dllmain.cpp / arc / arz / proxy）
+gdia/src/                 产品源码（gdia.cpp / overlay.cpp / store.cpp / icons.cpp / dllmain.cpp / arc / arz / proxy）
 gdia/tools/               安装脚本、诊断脚本、dump_exports.py、migrate_gdi.py
 gdia/third_party/         ImGui 1.90.9 / MinHook 1.3.3 / SQLite 3.54.1（均静态编进 DLL）
 gdia/build/               构建产物（GDIA.dll / winmm.dll）

@@ -16,6 +16,7 @@
 
 #include "arc.h"
 #include "arz.h"
+#include "icons.h"
 
 #include "imgui.h"
 #include "imgui_impl_dx11.h"
@@ -273,171 +274,9 @@ static void initGraphics(IDXGISwapChain* sc) {
 }
 
 // ---------------------------------------------------------------- 图标
-// 捕获时拿到的是游戏资源里的 SRV；这里把它复制成我们自己的纹理并读回像素存盘，
-// 这样物品在游戏里被销毁、或者下次重启游戏后，图标依然能显示。
-struct IconTex {
-    ID3D11ShaderResourceView* srv = nullptr;
-    uint32_t w = 0;
-    uint32_t h = 0;
-};
-static std::map<uint32_t, IconTex> g_icons;
-
-static void loadIconFromArc(uint32_t itemId, const std::string& texName);
+// 抓取/复制/落盘/释放全部收在 icons.cpp（单一 owner），这里只负责启动时打开资源包、
+// 调一次 loadAll，以及每帧调 pump。
 static bool g_iconsLoaded = false;
-
-#pragma pack(push, 1)
-struct IconHeader {
-    char magic[4];   // "GDII"
-    uint32_t version;
-    uint32_t format;
-    uint32_t width;
-    uint32_t height;
-    uint32_t rowPitch;
-    uint32_t dataSize;
-};
-#pragma pack(pop)
-
-static bool isBCFormat(DXGI_FORMAT f) {
-    return f >= DXGI_FORMAT_BC1_TYPELESS && f <= DXGI_FORMAT_BC7_UNORM_SRGB;
-}
-static UINT blockRows(DXGI_FORMAT f, UINT height) {
-    return isBCFormat(f) ? (height + 3) / 4 : height;
-}
-
-static void saveIconFile(uint32_t id, ID3D11Texture2D* tex) {
-    D3D11_TEXTURE2D_DESC d = {};
-    tex->GetDesc(&d);
-    D3D11_TEXTURE2D_DESC s = d;
-    s.Usage = D3D11_USAGE_STAGING;
-    s.BindFlags = 0;
-    s.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    s.MiscFlags = 0;
-    ID3D11Texture2D* stage = nullptr;
-    if (FAILED(g_device->CreateTexture2D(&s, nullptr, &stage))) return;
-    g_context->CopyResource(stage, tex);
-    D3D11_MAPPED_SUBRESOURCE m = {};
-    if (SUCCEEDED(g_context->Map(stage, 0, D3D11_MAP_READ, 0, &m))) {
-        IconHeader hdr = {};
-        memcpy(hdr.magic, "GDII", 4);
-        hdr.version = 1;
-        hdr.format = (uint32_t)d.Format;
-        hdr.width = d.Width;
-        hdr.height = d.Height;
-        hdr.rowPitch = m.RowPitch;
-        hdr.dataSize = m.RowPitch * blockRows(d.Format, d.Height);
-        FILE* f = fopen(iconPath(id).c_str(), "wb");
-        if (f) {
-            fwrite(&hdr, sizeof(hdr), 1, f);
-            fwrite(m.pData, 1, hdr.dataSize, f);
-            fclose(f);
-            logf("ICON 存盘 id=%u %ux%u fmt=%u pitch=%u", id, d.Width, d.Height, (unsigned)d.Format,
-                 m.RowPitch);
-        }
-        g_context->Unmap(stage, 0);
-    }
-    stage->Release();
-}
-
-// 自检：不需要游戏里的物品，用我们自己造的一张纹理走完整条管线
-// （SRV → CopySubresourceRegion → 读回 → 存 .icon → 重新上传），
-// 只有 icon_selftest.txt 存在时执行。
-static std::vector<PendingIcon> g_selftestPending;
-
-static void selfTestIcons() {
-    static bool done = false;
-    if (done || !g_device) return;
-    done = true;
-    std::string flag = iconDir() + "\\..\\icon_selftest.txt";
-    if (GetFileAttributesA(flag.c_str()) == INVALID_FILE_ATTRIBUTES) return;
-
-    D3D11_TEXTURE2D_DESC d = {};
-    d.Width = 32;
-    d.Height = 32;
-    d.MipLevels = 1;
-    d.ArraySize = 1;
-    d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    d.SampleDesc.Count = 1;
-    d.Usage = D3D11_USAGE_DEFAULT;
-    d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    std::vector<uint32_t> px(32 * 32);
-    for (int y = 0; y < 32; ++y)
-        for (int x = 0; x < 32; ++x)
-            px[y * 32 + x] = (((x / 4) + (y / 4)) & 1) ? 0xFF40C040u : 0xFF202020u;
-    D3D11_SUBRESOURCE_DATA sd = {};
-    sd.pSysMem = px.data();
-    sd.SysMemPitch = 32 * 4;
-    ID3D11Texture2D* tex = nullptr;
-    if (SUCCEEDED(g_device->CreateTexture2D(&d, &sd, &tex))) {
-        ID3D11ShaderResourceView* srv = nullptr;
-        if (SUCCEEDED(g_device->CreateShaderResourceView(tex, nullptr, &srv))) {
-            PendingIcon pi;
-            pi.itemId = 1;   // 自检时挂到第 1 件物品上，方便肉眼确认显示效果
-            pi.srv = srv;
-            g_selftestPending.push_back(pi);
-            logf("ICON 自检：已造 32x32 棋盘纹理，进入复制/读回/存盘管线");
-        }
-        tex->Release();
-    }
-}
-
-static void pumpIcons() {
-    if (g_disabled || !g_device) return;
-    if (FAILED(g_device->GetDeviceRemovedReason())) return;
-    selfTestIcons();
-    std::vector<PendingIcon> pend;
-    takePendingIcons(pend);
-    if (!g_selftestPending.empty()) {
-        pend.insert(pend.end(), g_selftestPending.begin(), g_selftestPending.end());
-        g_selftestPending.clear();
-    }
-    if (pend.empty() || !g_device) return;
-    for (const auto& p : pend) {
-        if (!p.srv) {                 // 没有 SRV，但知道贴图名 → 从 Items.arc 取
-            if (p.texName[0]) loadIconFromArc(p.itemId, p.texName);
-            continue;
-        }
-        ID3D11ShaderResourceView* srv = (ID3D11ShaderResourceView*)p.srv;
-        if (!srv) continue;
-        ID3D11Resource* res = nullptr;
-        srv->GetResource(&res);   // ID3D11View::GetResource 返回 void
-        if (!res) {
-            srv->Release();
-            continue;
-        }
-        ID3D11Texture2D* src = nullptr;
-        if (FAILED(res->QueryInterface(IID_ID3D11Texture2D, (void**)&src)) || !src) {
-            res->Release();
-            srv->Release();
-            continue;
-        }
-        D3D11_TEXTURE2D_DESC d = {};
-        src->GetDesc(&d);
-        D3D11_TEXTURE2D_DESC dstDesc = d;
-        dstDesc.Usage = D3D11_USAGE_DEFAULT;
-        dstDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        dstDesc.CPUAccessFlags = 0;
-        dstDesc.MiscFlags = 0;
-        dstDesc.ArraySize = 1;
-        dstDesc.MipLevels = 1;
-        dstDesc.SampleDesc.Count = 1;
-        dstDesc.SampleDesc.Quality = 0;
-        ID3D11Texture2D* dst = nullptr;
-        if (SUCCEEDED(g_device->CreateTexture2D(&dstDesc, nullptr, &dst))) {
-            g_context->CopySubresourceRegion(dst, 0, 0, 0, 0, src, 0, nullptr);
-            ID3D11ShaderResourceView* view = nullptr;
-            if (SUCCEEDED(g_device->CreateShaderResourceView(dst, nullptr, &view))) {
-                auto it = g_icons.find(p.itemId);
-                if (it != g_icons.end()) it->second.srv->Release();
-                g_icons[p.itemId] = IconTex{view, d.Width, d.Height};
-                saveIconFile(p.itemId, dst);
-            }
-            dst->Release();
-        }
-        src->Release();
-        res->Release();
-        srv->Release();
-    }
-}
 
 static std::string findGameDir() {
     char exe[MAX_PATH] = {};
@@ -452,66 +291,6 @@ static std::string findGameDir() {
     }
     return dir;
 }
-static ID3D11ShaderResourceView* textureFromImage(const gdia::arc::TexImage& img) {
-    if (!g_device || !img.dxgiFormat || img.pixels.empty()) return nullptr;
-    D3D11_TEXTURE2D_DESC d = {};
-    d.Width = img.width;
-    d.Height = img.height;
-    d.MipLevels = 1;
-    d.ArraySize = 1;
-    d.Format = (DXGI_FORMAT)img.dxgiFormat;
-    d.SampleDesc.Count = 1;
-    d.Usage = D3D11_USAGE_IMMUTABLE;
-    d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    D3D11_SUBRESOURCE_DATA sd = {};
-    sd.pSysMem = img.pixels.data();
-    sd.SysMemPitch = img.rowPitch;
-    ID3D11Texture2D* tex = nullptr;
-    if (FAILED(g_device->CreateTexture2D(&d, &sd, &tex)) || !tex) return nullptr;
-    ID3D11ShaderResourceView* srv = nullptr;
-    g_device->CreateShaderResourceView(tex, nullptr, &srv);
-    tex->Release();
-    return srv;
-}
-
-static void saveIconFromImage(uint32_t itemId, const gdia::arc::TexImage& img) {
-    FILE* f = fopen(iconPath(itemId).c_str(), "wb");
-    if (!f) return;
-    IconHeader hdr = {};
-    memcpy(hdr.magic, "GDII", 4);
-    hdr.version = 1;
-    hdr.format = img.dxgiFormat;
-    hdr.width = img.width;
-    hdr.height = img.height;
-    hdr.rowPitch = img.rowPitch;
-    hdr.dataSize = (uint32_t)img.pixels.size();
-    fwrite(&hdr, sizeof(hdr), 1, f);
-    fwrite(img.pixels.data(), 1, img.pixels.size(), f);
-    fclose(f);
-}
-
-static void loadIconFromArc(uint32_t itemId, const std::string& texName) {
-    std::string real = gdia::arc::resolve(texName);
-    if (real.empty()) {
-        logf("ARC 找不到贴图: \"%s\"（游戏给的名字）", texName.c_str());
-        return;
-    }
-    if (real != texName) logf("ARC 名字解析: \"%s\" -> \"%s\"", texName.c_str(), real.c_str());
-    gdia::arc::TexImage img;
-    if (!gdia::arc::loadTex(real, img)) {
-        logf("ARC 解包失败: %s", real.c_str());
-        return;
-    }
-    ID3D11ShaderResourceView* srv = textureFromImage(img);
-    logf("ARC 取图 %s -> %ux%u fmt=%u srv=%p", real.c_str(), img.width, img.height, img.dxgiFormat,
-         (void*)srv);
-    if (!srv) return;
-    auto it = g_icons.find(itemId);
-    if (it != g_icons.end()) it->second.srv->Release();
-    g_icons[itemId] = IconTex{srv, img.width, img.height};
-    saveIconFromImage(itemId, img);   // 存盘：下次启动直接读文件
-}
-
 static void loadIconsOnce() {
     if (g_iconsLoaded || !g_device) return;
     g_iconsLoaded = true;
@@ -521,74 +300,19 @@ static void loadIconsOnce() {
     else
         logf("ARC 打开失败: %s", gameDir.c_str());
 
-
-
     if (gdia::arz::openAll(gameDir))
         logf("ARZ 已打开（%zu 条记录，含资料片库）", gdia::arz::recordCount());
     else
         logf("ARZ 打开失败: %s", gameDir.c_str());
 
-    if (gdia::arc::isOpen() && gdia::arz::isOpen()) {
-        const auto items = snapshot();
-        int filled = 0, missing = 0;
-        for (const auto& it : items) {
-            if (GetFileAttributesA(iconPath(it.id).c_str()) != INVALID_FILE_ATTRIBUTES) continue;
-            const std::string bmp = gdia::arz::bitmapOf(it.baseRecord);
-            if (bmp.empty()) {
-                ++missing;
-                logf("ICON 无 bitmap 字段: id=%u %s", it.id, it.baseRecord.c_str());
-                continue;
-            }
-            loadIconFromArc(it.id, bmp);
-            ++filled;
-        }
-        logf("ICON 离线补图完成：补齐 %d 件，缺名字 %d 件", filled, missing);
-    }
+    // 图标本体（读 icons\*.icon，缺图的按 ARZ 的 bitmap 字段从 Items.arc 补）交给 icons 模块
+    gdia::icons::loadAll(g_device, g_context, snapshot());
 
     // hidden.txt：面板启动即隐藏，供自动化测试"点穿"到游戏 UI
     if (GetFileAttributesA((storeDir() + "\\hidden.txt").c_str()) != INVALID_FILE_ATTRIBUTES) {
         g_visible = false;
         logf("OVERLAY 检测到 hidden.txt，面板启动即隐藏（F8 可唤醒）");
     }
-    std::string dir = iconDir();
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA((dir + "\\*.icon").c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) return;
-    do {
-        std::string path = dir + "\\" + fd.cFileName;
-        uint32_t id = (uint32_t)atoi(fd.cFileName);
-        FILE* f = fopen(path.c_str(), "rb");
-        if (!f) continue;
-        IconHeader hdr = {};
-        std::vector<uint8_t> data;
-        if (fread(&hdr, sizeof(hdr), 1, f) == 1 && memcmp(hdr.magic, "GDII", 4) == 0) {
-            data.resize(hdr.dataSize);
-            if (fread(data.data(), 1, hdr.dataSize, f) == hdr.dataSize && hdr.width && hdr.height) {
-                D3D11_TEXTURE2D_DESC d = {};
-                d.Width = hdr.width;
-                d.Height = hdr.height;
-                d.MipLevels = 1;
-                d.ArraySize = 1;
-                d.Format = (DXGI_FORMAT)hdr.format;
-                d.SampleDesc.Count = 1;
-                d.Usage = D3D11_USAGE_IMMUTABLE;
-                d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-                D3D11_SUBRESOURCE_DATA sd = {};
-                sd.pSysMem = data.data();
-                sd.SysMemPitch = hdr.rowPitch;
-                ID3D11Texture2D* tex = nullptr;
-                if (SUCCEEDED(g_device->CreateTexture2D(&d, &sd, &tex))) {
-                    ID3D11ShaderResourceView* view = nullptr;
-                    if (SUCCEEDED(g_device->CreateShaderResourceView(tex, nullptr, &view)))
-                        g_icons[id] = IconTex{view, hdr.width, hdr.height};
-                    tex->Release();
-                }
-            }
-        }
-        fclose(f);
-    } while (FindNextFileA(h, &fd));
-    FindClose(h);
-    logf("ICON 已加载 %zu 个", g_icons.size());
 }
 
 // 取一件物品的稀有度（名称行的 textClass），没有就用普通白
@@ -945,14 +669,15 @@ static void drawDetailPane(const ItemRecord* it, int side) {
     if (ImGui::Button("取回", ImVec2(96, 0))) requestInsert(it->id);
     ImGui::Separator();
 
-    auto iconIt = g_icons.find(it->id);
-    if (iconIt != g_icons.end() && iconIt->second.srv) {
+    uint32_t iw = 0, ih = 0;
+    ID3D11ShaderResourceView* iconSrv = icons::srvOf(it->id, &iw, &ih);
+    if (iconSrv) {
         const float maxW = 72.0f, maxH = 96.0f;
-        const float w = (float)iconIt->second.w;
-        const float h = (float)iconIt->second.h;
+        const float w = (float)iw;
+        const float h = (float)ih;
         float scale = 1.0f;
         if (w > 0 && h > 0) scale = std::min(maxW / w, maxH / h);
-        ImGui::Image((ImTextureID)(intptr_t)iconIt->second.srv, ImVec2(w * scale, h * scale));
+        ImGui::Image((ImTextureID)(intptr_t)iconSrv, ImVec2(w * scale, h * scale));
         ImGui::SameLine();
     } else {
         ImVec2 p = ImGui::GetCursorScreenPos();
@@ -1393,7 +1118,7 @@ static void drawFrame(IDXGISwapChain* sc) {
     g_wantPause = (g_visible && g_worldAlive) ? 1 : 0;
 
     loadIconsOnce();
-    pumpIcons();
+    if (SUCCEEDED(g_device->GetDeviceRemovedReason())) icons::pump(g_device, g_context);
 
     // 指针是否在面板上 → 决定是否屏蔽游戏鼠标
     if (g_hwnd && g_visible) {

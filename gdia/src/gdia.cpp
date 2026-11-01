@@ -15,6 +15,7 @@
 #include <memory>
 
 #include "MinHook.h"
+#include "icons.h"
 #include "store.h"
 #include <d3d11.h>
 
@@ -560,8 +561,6 @@ static void* intakeSack() {
 
 // ---------------------------------------------------------------- 存储
 static std::string g_storeDir;
-static std::vector<PendingIcon> g_pendingIcons;
-static std::mutex g_iconMutex;
 static std::mutex g_mutex;
 static std::vector<ItemRecord> g_records;
 static std::deque<uint32_t> g_pending;
@@ -718,6 +717,7 @@ void initStore() {
     g_storeDir = std::string(local) + "\\GDIA";
     ensureDir(g_storeDir);
     ensureDir(g_storeDir + "\\icons");
+    icons::init(g_storeDir);
 
     // 装备本体（单文件、定长块、每块 CRC）
     storeInit(g_storeDir);
@@ -962,13 +962,8 @@ static void grabIcon(void* item, uint32_t itemId) {
     }
 
     if (!srv && !texName[0]) return;
-    std::lock_guard<std::mutex> lock(g_iconMutex);
-    PendingIcon pi;
-    pi.itemId = itemId;
-    pi.srv = srv;
-    snprintf(pi.texName, sizeof(pi.texName), "%s", texName);
-    g_pendingIcons.push_back(pi);
-    logf("icon: 已入队 id=%u（srv=%p 贴图名=\"%s\"）", itemId, srv, pi.texName);
+    logf("icon: 登记 id=%u（srv=%p 贴图名=\"%s\"）", itemId, srv, texName);
+    icons::onCaptured(itemId, srv, texName);   // 复制/上传/落盘由 icons 模块在渲染线程做
 }
 static bool captureItem(void* item) {
     Replica rep = {};
@@ -1151,7 +1146,7 @@ static void processInserts() {
         logf("      这件已经进了仓库，但库里还占着一块；重启后它会再出现一次，需要手动处理");
         return;
     }
-    DeleteFileA(iconPath(id).c_str());
+    icons::onRemoved(id);   // 删 .icon + 排队释放 GPU 纹理（唯一出口）
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_records.erase(std::remove_if(g_records.begin(), g_records.end(),
@@ -1676,19 +1671,6 @@ bool installHooks() {
 }
 
 // ---------------------------------------------------------------- 面板接口
-void takePendingIcons(std::vector<PendingIcon>& out) {
-    std::lock_guard<std::mutex> lock(g_iconMutex);
-    out.insert(out.end(), g_pendingIcons.begin(), g_pendingIcons.end());
-    g_pendingIcons.clear();
-}
-
-std::string iconPath(uint32_t id) {
-    char buf[64];
-    snprintf(buf, sizeof(buf), "\\icons\\%05u.icon", id);
-    return g_storeDir + buf;
-}
-
-std::string iconDir() { return g_storeDir + "\\icons"; }
 std::string storeDir() { return g_storeDir; }
 
 std::vector<ItemRecord> snapshot() {
