@@ -16,6 +16,7 @@
 
 #include "MinHook.h"
 #include "core/library.h"
+#include "game/api.h"
 #include "core/store_port.h"
 #include "core/text.h"
 #include "icons.h"
@@ -62,62 +63,11 @@ void logf(const char* fmt, ...) {
     LeaveCriticalSection(&g_logLock);
 }
 
-// ---------------------------------------------------------------- 游戏函数
-// 类型和指针都声明在 kSymbols 上方：修饰名、回退 RVA、必需性、落点只写一遍，
-// 预检和解析各遍历这张表一次。加符号只改表里一行，别在别处再抄一遍名字串。
-typedef bool (*AddItemFn)(void* sack, const void* pos, void* item, bool skipSound);
-typedef void (*GetReplicaFn)(void* item, void* outReplica);
-typedef void* (*CreateItemFn)(void* replica);
-typedef void (*AddItemAndReturnPointFn)(void* sack, void* item);
-typedef void* (*GetPlayerTransferFn)(void* engine);
-typedef uint32_t (*GetItemLevelFn)(void* item);
-typedef void (*UpdateFn)(void* engine, int unk);
-typedef bool (*IsTransferOpenFn)(const void* engine);
-typedef bool (*FindNextPositionFn)(void* sack, const void* item, void* rect, bool findPosition);
-typedef bool (*AddItemDropFn)(void* sack, void* item, bool findPosition, bool skipSound);
-typedef void (*SetTransferOpenFn)(void* engine, bool open);
-typedef void* (*GetMainPlayerFn)(void* engine);
-typedef void (*GetBitmapNameFn)(void* item, void* outStdString);
-typedef void* (*GtGetTextureFn)(const void* gt, int frame);   // -> RenderTexture const*
-typedef bool (*GtReadyFn)(const void* gt);
-typedef void (*PauseGameTimeFn)();
-typedef void (*UnpauseGameTimeFn)();
-typedef bool (*IsGameTimePausedFn)();
-typedef void (*SoundUpdateFn)(void* self, int a, const void* frustum);
-typedef void (*SoundPauseFn)(void* self);
-typedef BOOL(WINAPI* PeekMessageAFn)(LPMSG, HWND, UINT, UINT, UINT);
-typedef SHORT(WINAPI* GetAsyncKeyStateFn)(int);
-
 // 跳板：MinHook 填，钩子里调原函数
 static AddItemFn o_addItem = nullptr;
 static AddItemDropFn o_addItemDrop = nullptr;
 static UpdateFn o_update = nullptr;
 static SetTransferOpenFn o_setTransferOpen = nullptr;
-
-// 原函数地址：全部由 kSymbols 填
-static AddItemFn p_addItem = nullptr;
-static AddItemDropFn p_addItemDrop = nullptr;
-static UpdateFn p_update = nullptr;
-static SetTransferOpenFn p_setTransferOpen = nullptr;
-static GetReplicaFn p_getReplica = nullptr;
-static CreateItemFn p_createItem = nullptr;
-static AddItemAndReturnPointFn p_addItemAtPoint = nullptr;
-static GetPlayerTransferFn p_getPlayerTransfer = nullptr;
-static GetItemLevelFn p_getItemLevel = nullptr;
-static FindNextPositionFn p_findNextPosition = nullptr;
-static GetMainPlayerFn p_getMainPlayer = nullptr;
-static IsTransferOpenFn p_isTransferOpen = nullptr;
-static GetBitmapNameFn p_getBitmapName = nullptr;
-static GtGetTextureFn p_gtGetTexture = nullptr;
-static GtReadyFn p_gtReady = nullptr;
-static PauseGameTimeFn p_pauseGameTime = nullptr;
-static UnpauseGameTimeFn p_unpauseGameTime = nullptr;
-static IsGameTimePausedFn p_isGameTimePaused = nullptr;
-static void* g_soundUpdateFn = nullptr;
-static SoundPauseFn p_soundPause = nullptr;
-static SoundPauseFn p_soundUnPause = nullptr;
-static PeekMessageAFn p_peekMessageA = nullptr;
-static GetAsyncKeyStateFn p_getAsyncKeyState = nullptr;
 
 // 符号表。slot 是 void**：GetProcAddress 本身就返回 void*，C++ 不允许 void* 隐式转成
 // 函数指针，所以统一按地址写回（Win64 上函数指针与数据指针同宽）。
@@ -133,52 +83,52 @@ struct SymDef {
 static const SymDef kSymbols[] = {
     // ---- 捕获 / 取回：整条链少一环功能就废，全部必需
     {"Game.dll", "?GetItemReplicaInfo@Item@GAME@@UEBAXAEAUItemReplicaInfo@2@@Z",
-     0x3244D0, true, (void**)&p_getReplica},
+     0x3244D0, true, (void**)&game::api().getReplica},
     {"Game.dll", "?CreateItem@Item@GAME@@SAPEAV12@AEBUItemReplicaInfo@2@@Z",
-     0x324120, true, (void**)&p_createItem},
+     0x324120, true, (void**)&game::api().createItem},
     {"Game.dll", "?AddItemAndReturnPoint@InventorySack@GAME@@QEAA?AVVec2@2@PEAVItem@2@@Z",
-     0x3215B0, true, (void**)&p_addItemAtPoint},
+     0x3215B0, true, (void**)&game::api().addItemAtPoint},
     {"Game.dll",
      "?GetPlayerTransfer@GameEngine@GAME@@QEAAAEAV?$vector@PEAVInventorySack@GAME@@@mem@@XZ",
-     0x2DF480, true, (void**)&p_getPlayerTransfer},
+     0x2DF480, true, (void**)&game::api().getPlayerTransfer},
     {"Game.dll", "?IsTransferOpen@GameEngine@GAME@@QEBA_NXZ",
-     0x2F52B0, true, (void**)&p_isTransferOpen},
+     0x2F52B0, true, (void**)&game::api().isTransferOpen},
     {"Game.dll", "?FindNextPosition@InventorySack@GAME@@IEBA_NPEBVItem@2@AEAVRect@2@_N@Z",
-     0x321D60, true, (void**)&p_findNextPosition},
+     0x321D60, true, (void**)&game::api().findNextPosition},
     {"Game.dll", "?GetMainPlayer@GameEngine@GAME@@QEBAPEAVPlayer@2@XZ",
-     0x2EBB70, true, (void**)&p_getMainPlayer},
-    {"Game.dll", "?GetItemLevel@Item@GAME@@QEBAIXZ", 0x2633C0, true, (void**)&p_getItemLevel},
+     0x2EBB70, true, (void**)&game::api().getMainPlayer},
+    {"Game.dll", "?GetItemLevel@Item@GAME@@QEBAIXZ", 0x2633C0, true, (void**)&game::api().getItemLevel},
 
     // ---- 钩子目标（AddItem 两个重载 + 每帧 Update + 仓库开关）
     {"Game.dll", "?AddItem@InventorySack@GAME@@QEAA_NAEBVVec2@2@PEAVItem@2@_N@Z",
-     0x31FED0, true, (void**)&p_addItem},
+     0x31FED0, true, (void**)&game::api().addItem},
     {"Game.dll", "?AddItem@InventorySack@GAME@@QEAA_NPEAVItem@2@_N1@Z",
-     0x3216E0, true, (void**)&p_addItemDrop},
-    {"Game.dll", "?Update@GameEngine@GAME@@QEAAXH@Z", 0x2D54B0, true, (void**)&p_update},
+     0x3216E0, true, (void**)&game::api().addItemDrop},
+    {"Game.dll", "?Update@GameEngine@GAME@@QEAAXH@Z", 0x2D54B0, true, (void**)&game::api().update},
     {"Game.dll", "?SetTransferOpen@GameEngine@GAME@@QEAAX_N@Z",
-     0x2F52C0, true, (void**)&p_setTransferOpen},
+     0x2F52C0, true, (void**)&game::api().setTransferOpen},
 
     // ---- 图标：没有它只是没图，不影响存取
     {"Game.dll",
      "?GetBitmapName@Item@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z",
-     0x15880, true, (void**)&p_getBitmapName},
+     0x15880, true, (void**)&game::api().getBitmapName},
     {"Game.dll", "?GetTexture@GraphicsTexture@GAME@@QEBAPEBVRenderTexture@2@XZ",
-     0, false, (void**)&p_gtGetTexture},
+     0, false, (void**)&game::api().gtGetTexture},
     {"Game.dll", "?GetIsReadyToUse@GraphicsTexture@GAME@@QEBA_NXZ",
-     0, false, (void**)&p_gtReady},
+     0, false, (void**)&game::api().gtReady},
 
     // ---- Engine.dll：暂停 + 音频（暂停是面板能安全停留的前提）
-    {"Engine.dll", "?PauseGameTime@GAME@@YAXXZ", 0x1E9630, true, (void**)&p_pauseGameTime},
-    {"Engine.dll", "?UnpauseGameTime@GAME@@YAXXZ", 0x1E9650, true, (void**)&p_unpauseGameTime},
-    {"Engine.dll", "?IsGameTimePaused@GAME@@YA_NXZ", 0x1E9760, true, (void**)&p_isGameTimePaused},
+    {"Engine.dll", "?PauseGameTime@GAME@@YAXXZ", 0x1E9630, true, (void**)&game::api().pauseGameTime},
+    {"Engine.dll", "?UnpauseGameTime@GAME@@YAXXZ", 0x1E9650, true, (void**)&game::api().unpauseGameTime},
+    {"Engine.dll", "?IsGameTimePaused@GAME@@YA_NXZ", 0x1E9760, true, (void**)&game::api().isGameTimePaused},
     {"Engine.dll", "?Update@SoundManager@GAME@@QEAAXHPEBVWorldFrustum@2@@Z",
-     0, false, (void**)&g_soundUpdateFn},
-    {"Engine.dll", "?Pause@SoundManager@GAME@@QEAAXXZ", 0, false, (void**)&p_soundPause},
-    {"Engine.dll", "?UnPause@SoundManager@GAME@@QEAAXXZ", 0, false, (void**)&p_soundUnPause},
+     0, false, (void**)&game::api().soundUpdate},
+    {"Engine.dll", "?Pause@SoundManager@GAME@@QEAAXXZ", 0, false, (void**)&game::api().soundPause},
+    {"Engine.dll", "?UnPause@SoundManager@GAME@@QEAAXXZ", 0, false, (void**)&game::api().soundUnPause},
 
     // ---- 输入：和游戏版本无关，但要确认能挂
-    {"user32.dll", "PeekMessageA", 0, true, (void**)&p_peekMessageA},
-    {"user32.dll", "GetAsyncKeyState", 0, true, (void**)&p_getAsyncKeyState},
+    {"user32.dll", "PeekMessageA", 0, true, (void**)&game::api().peekMessageA},
+    {"user32.dll", "GetAsyncKeyState", 0, true, (void**)&game::api().getAsyncKeyState},
 };
 
 static bool g_inserting = false;
@@ -390,9 +340,9 @@ bool resolveSymbols() {
     }
     resolveDisplayTextAddrs(game);
     resolveBitmapAddrs(game);
-    logf("symbols ok: replica=%p create=%p addAtPoint=%p transfer=%p", (void*)p_getReplica,
-         (void*)p_createItem, (void*)p_addItemAtPoint, (void*)p_getPlayerTransfer);
-    return p_getReplica && p_createItem && p_addItemAtPoint && p_getPlayerTransfer;
+    logf("symbols ok: replica=%p create=%p addAtPoint=%p transfer=%p", (void*)game::api().getReplica,
+         (void*)game::api().createItem, (void*)game::api().addItemAtPoint, (void*)game::api().getPlayerTransfer);
+    return game::api().getReplica && game::api().createItem && game::api().addItemAtPoint && game::api().getPlayerTransfer;
 }
 
 // ---------------------------------------------------------------- 预检
@@ -526,8 +476,8 @@ bool preflight() {
 
 // ---------------------------------------------------------------- 仓库页
 static void** transferVector() {
-    if (!g_engine || !p_getPlayerTransfer) return nullptr;
-    return (void**)p_getPlayerTransfer(g_engine);
+    if (!g_engine || !game::api().getPlayerTransfer) return nullptr;
+    return (void**)game::api().getPlayerTransfer(g_engine);
 }
 
 static size_t transferSackCount() {
@@ -818,7 +768,7 @@ static int findDisplayTextSlot(void* item) {
 // 我们只负责存字符串，不做任何语言表或资源映射。
 // quiet：批量重建时上千件不能每件都写日志（logf 逐行 flush，会拖慢游戏线程）。
 static void fillDisplayText(void* item, ItemRecord& r, bool quiet = false) {
-    if (!p_getMainPlayer || !g_engine) {
+    if (!game::api().getMainPlayer || !g_engine) {
         if (!quiet) logf("display-text: 没有角色/引擎，跳过");
         return;
     }
@@ -832,7 +782,7 @@ static void fillDisplayText(void* item, ItemRecord& r, bool quiet = false) {
         g_displayTextSlot = slot;
         logf("display-text: vtable 槽位 = %d", slot);
     }
-    void* character = p_getMainPlayer(g_engine);
+    void* character = game::api().getMainPlayer(g_engine);
     void* vec[3] = {nullptr, nullptr, nullptr};   // MSVC vector<GameTextLine>
     typedef void (*Fn)(void*, void*, void*, bool);
     void** vt = *(void***)item;
@@ -888,16 +838,16 @@ static void* findSRV(void* renderTexture) {
 // 之后即使物品不在游戏里，也能按名字从 Items.arc 取图（iagd 的做法）。
 static void grabIcon(void* item, uint32_t itemId) {
     char texName[256] = {};
-    if (p_getBitmapName) {
+    if (game::api().getBitmapName) {
         MsvcString nm = {};
-        p_getBitmapName(item, &nm);
+        game::api().getBitmapName(item, &nm);
         std::string s = readMsvcString(nm);
         if (!s.empty()) snprintf(texName, sizeof(texName), "%s", s.c_str());
         logf("icon: GetBitmapName=\"%s\"", texName[0] ? texName : "(空)");
     }
 
     void* srv = nullptr;
-    if (p_gtGetTexture && g_bitmapCount > 0) {
+    if (game::api().gtGetTexture && g_bitmapCount > 0) {
         int slot = g_bitmapSlot;
         if (slot < 0) {
             slot = findVtableSlot(item, g_bitmapAddrs, g_bitmapCount);
@@ -917,8 +867,8 @@ static void grabIcon(void* item, uint32_t itemId) {
             void** vt = *(void***)item;
             void* gt = ((BitmapFn)vt[slot])(item);
             if (gt) {
-                bool ready = p_gtReady ? p_gtReady(gt) : true;
-                void* rt = p_gtGetTexture(gt, 0);
+                bool ready = game::api().gtReady ? game::api().gtReady(gt) : true;
+                void* rt = game::api().gtGetTexture(gt, 0);
                 srv = ready ? findSRV(rt) : nullptr;
                 logf("icon: gt=%p ready=%d rt=%p srv=%p", gt, ready ? 1 : 0, rt, srv);
             } else {
@@ -933,12 +883,12 @@ static void grabIcon(void* item, uint32_t itemId) {
 }
 static bool captureItem(void* item) {
     Replica rep = {};
-    p_getReplica(item, &rep);
+    game::api().getReplica(item, &rep);
 
     ItemRecord r;
     r.itemId = rep.id;   // 只用于日志，不再持久化
     r.timeMs = GetTickCount64();
-    r.level = p_getItemLevel ? p_getItemLevel(item) : 0;
+    r.level = game::api().getItemLevel ? game::api().getItemLevel(item) : 0;
     r.baseRecord = readMsvcString(rep.baseRecord);
     r.prefixRecord = readMsvcString(rep.prefixRecord);
     r.suffixRecord = readMsvcString(rep.suffixRecord);
@@ -967,9 +917,9 @@ static bool captureItem(void* item) {
         logf("CAPTURE 跳过：baseRecord 为空（replica 不完整）");
         return false;
     }
-    if (p_getBitmapName) {
+    if (game::api().getBitmapName) {
         MsvcString nm = {};
-        p_getBitmapName(item, &nm);
+        game::api().getBitmapName(item, &nm);
         r.bitmapName = readMsvcString(nm);
     }
     fillDisplayText(item, r);
@@ -1041,7 +991,7 @@ static void processInserts() {
     if (!g_engine) return;
     if (refreshBusy()) return;   // 重建期间不取回：库和面板列表都在改写中
     if (!g_stashOpen && !g_forceTest) return;
-    if (p_getMainPlayer && !p_getMainPlayer(g_engine)) return;
+    if (game::api().getMainPlayer && !game::api().getMainPlayer(g_engine)) return;
     uint64_t now = GetTickCount64();
     if (now - g_lastInsertMs < 1000) return;
 
@@ -1061,7 +1011,7 @@ static void processInserts() {
     buildReplica(r, rep);
 
     logf("INSERT[1/4] 开始：id=%u base=%s stackSize=1", id, r.baseRecord.c_str());
-    void* item = p_createItem(&rep);
+    void* item = game::api().createItem(&rep);
     logf("INSERT[2/4] CreateItem -> %p", item);
     if (!item) {
         logf("INSERT 失败：CreateItem 返回空");
@@ -1071,7 +1021,7 @@ static void processInserts() {
     }
 
     float pos[4] = {0, 0, 0, 0};
-    bool ok = p_findNextPosition && p_findNextPosition(sack, item, pos, true);
+    bool ok = game::api().findNextPosition && game::api().findNextPosition(sack, item, pos, true);
     logf("INSERT[3/4] FindNextPosition -> %d  pos=(%.2f,%.2f)", ok ? 1 : 0, pos[0], pos[1]);
     if (!ok) {
         logf("INSERT 暂停：仓库页放不下，物品留在库里等下次");
@@ -1127,7 +1077,7 @@ static bool refreshOne(uint32_t id) {
 
     Replica rep = {};
     buildReplica(old, rep);
-    void* item = p_createItem(&rep);
+    void* item = game::api().createItem(&rep);
     if (!item) {
         logf("REFRESH 失败 id=%u base=%s：CreateItem 返回空", id, old.baseRecord.c_str());
         return false;
@@ -1135,7 +1085,7 @@ static bool refreshOne(uint32_t id) {
     ItemRecord nr = old;
     nr.lines.clear();
     fillDisplayText(item, nr, true);
-    if (p_getItemLevel) nr.level = p_getItemLevel(item);   // level 属于描述，跟着一起刷新
+    if (game::api().getItemLevel) nr.level = game::api().getItemLevel(item);   // level 属于描述，跟着一起刷新
     // item 不析构：释放方式不可控，宁可泄漏（每件约 5.7KB），见 gdia/README.md
 
     if (nr.lines.empty()) {
@@ -1156,7 +1106,7 @@ static bool refreshOne(uint32_t id) {
 static void startRefresh() {
     if (!g_refreshReq || g_refreshBusy) return;
     g_refreshReq = 0;
-    if (!p_createItem || !p_getMainPlayer || !g_engine || !p_getMainPlayer(g_engine)) {
+    if (!game::api().createItem || !game::api().getMainPlayer || !g_engine || !game::api().getMainPlayer(g_engine)) {
         logf("REFRESH 跳过：还没进世界");
         return;
     }
@@ -1219,8 +1169,8 @@ static bool g_probeTriedMenu = false;
 static bool g_probeTriedWorld = false;
 
 static void runIconProbe() {
-    if (!g_iconProbe || !g_engine || !p_createItem) return;
-    bool alive = p_getMainPlayer && p_getMainPlayer(g_engine) != nullptr;
+    if (!g_iconProbe || !g_engine || !game::api().createItem) return;
+    bool alive = game::api().getMainPlayer && game::api().getMainPlayer(g_engine) != nullptr;
     if (alive ? g_probeTriedWorld : g_probeTriedMenu) return;
     if (alive)
         g_probeTriedWorld = true;
@@ -1239,7 +1189,7 @@ static void runIconProbe() {
     }
     Replica rep = {};
     buildReplica(r, rep);
-    void* item = p_createItem(&rep);
+    void* item = game::api().createItem(&rep);
     logf("ICON 探测：CreateItem -> %p (base=%s)", item, r.baseRecord.c_str());
     if (!item) return;
     grabIcon(item, r.id);   // 真实路径：GetBitmap → RenderTexture → SRV
@@ -1263,8 +1213,8 @@ static void hkUpdate(void* engine, int unk) {
         logf("Update 钩子生效（engine=%p 仓库页数=%zu）", engine, transferSackCount());
     }
     // 仓库是否打开：用游戏自己的查询（权威），每帧刷新
-    if (p_isTransferOpen) {
-        const long open = p_isTransferOpen(engine) ? 1 : 0;
+    if (game::api().isTransferOpen) {
+        const long open = game::api().isTransferOpen(engine) ? 1 : 0;
         if (open != g_stashOpen) {
             g_stashOpen = open;
             logf("共享仓库%s → 面板%s", open ? "已打开" : "已关闭", open ? "不可用" : "可用");
@@ -1273,10 +1223,10 @@ static void hkUpdate(void* engine, int unk) {
 
     // 世界是否已加载（选人/主菜单为 0）——面板只在世界里可用。
     // 加载过程中 GetMainPlayer 会短暂非空，必须防抖，否则会在加载中途暂停、把加载卡住。
-    if (p_getMainPlayer) {
+    if (game::api().getMainPlayer) {
         static int aliveFrames = 0;
         static int deadFrames = 0;
-        if (p_getMainPlayer(engine)) {
+        if (game::api().getMainPlayer(engine)) {
             if (aliveFrames < 1000) aliveFrames++;
             deadFrames = 0;
         } else {
@@ -1442,8 +1392,8 @@ static void hkSoundUnPause(void* self) {
 static void applyAudioPause(bool pause) {
     if (!g_soundManager) return;
     if (pause) {
-        if (!g_audioPausedByUs && p_soundPause) {
-            p_soundPause(g_soundManager);
+        if (!g_audioPausedByUs && game::api().soundPause) {
+            game::api().soundPause(g_soundManager);
             g_audioPausedByUs = true;
             logf("面板打开 → 已暂停音频");
         }
@@ -1451,8 +1401,8 @@ static void applyAudioPause(bool pause) {
         if (g_audioPausedByUs) {
             if (o_soundUnPause)
                 o_soundUnPause(g_soundManager);
-            else if (p_soundUnPause)
-                p_soundUnPause(g_soundManager);
+            else if (game::api().soundUnPause)
+                game::api().soundUnPause(g_soundManager);
             g_audioPausedByUs = false;
             logf("面板关闭 → 恢复音频");
         }
@@ -1464,7 +1414,7 @@ static UnpauseGameTimeFn o_unpauseGameTime = nullptr;
 static void hkUnpauseGameTime();
 
 static void updatePauseState() {
-    if (!p_pauseGameTime || !p_unpauseGameTime) return;
+    if (!game::api().pauseGameTime || !game::api().unpauseGameTime) return;
 
     // 防抖：目标状态稳定 600ms 才执行，避免加载/切场景时反复暂停恢复
     static long pendingWant = -1;
@@ -1481,10 +1431,10 @@ static void updatePauseState() {
     const bool want = (target != 0);
 
     if (want) {
-        if (p_getMainPlayer && g_engine && !p_getMainPlayer(g_engine)) return;  // 没世界不碰
-        if (p_isGameTimePaused && p_isGameTimePaused()) return;                // 已经暂停
+        if (game::api().getMainPlayer && g_engine && !game::api().getMainPlayer(g_engine)) return;  // 没世界不碰
+        if (game::api().isGameTimePaused && game::api().isGameTimePaused()) return;                // 已经暂停
         // 面板开着但世界没暂停 —— 不管是被谁恢复的，一律重新暂停（自愈）
-        p_pauseGameTime();
+        game::api().pauseGameTime();
         applyAudioPause(true);
         if (!g_pausedByUs) {
             g_pausedByUs = true;
@@ -1497,7 +1447,7 @@ static void updatePauseState() {
         if (o_unpauseGameTime)
             o_unpauseGameTime();
         else
-            p_unpauseGameTime();
+            game::api().unpauseGameTime();
         g_pausedByUs = false;
         applyAudioPause(false);
         logf("面板关闭 → 恢复游戏时间");
@@ -1515,73 +1465,73 @@ static void hkUnpauseGameTime() {
 }
 bool installHooks() {
     // 函数地址已经由 resolveSymbols() 按 kSymbols 填好，这里只负责装钩子
-    logf("暂停接口: pause=%p unpause=%p isPaused=%p", (void*)p_pauseGameTime,
-         (void*)p_unpauseGameTime, (void*)p_isGameTimePaused);
-    logf("音频接口: update=%p pause=%p unpause=%p", g_soundUpdateFn, (void*)p_soundPause,
-         (void*)p_soundUnPause);
-    if (!p_pauseGameTime) logf("WARN 找不到 Engine.dll，暂停功能不可用");
+    logf("暂停接口: pause=%p unpause=%p isPaused=%p", (void*)game::api().pauseGameTime,
+         (void*)game::api().unpauseGameTime, (void*)game::api().isGameTimePaused);
+    logf("音频接口: update=%p pause=%p unpause=%p", game::api().soundUpdate, (void*)game::api().soundPause,
+         (void*)game::api().soundUnPause);
+    if (!game::api().pauseGameTime) logf("WARN 找不到 Engine.dll，暂停功能不可用");
 
     if (!GetModuleHandleA("Game.dll")) return false;
     if (MH_Initialize() != MH_OK) {
         logf("FATAL MinHook 初始化失败");
         return false;
     }
-    if (!p_addItem || !p_update) {
-        logf("FATAL 钩子目标为空（AddItem=%p Update=%p）", (void*)p_addItem, (void*)p_update);
+    if (!game::api().addItem || !game::api().update) {
+        logf("FATAL 钩子目标为空（AddItem=%p Update=%p）", (void*)game::api().addItem, (void*)game::api().update);
         return false;
     }
 
-    MH_STATUS s1 = MH_CreateHook((void*)p_addItem, (LPVOID)hkAddItem, (LPVOID*)&o_addItem);
-    MH_STATUS s2 = MH_CreateHook((void*)p_update, (LPVOID)hkUpdate, (LPVOID*)&o_update);
+    MH_STATUS s1 = MH_CreateHook((void*)game::api().addItem, (LPVOID)hkAddItem, (LPVOID*)&o_addItem);
+    MH_STATUS s2 = MH_CreateHook((void*)game::api().update, (LPVOID)hkUpdate, (LPVOID*)&o_update);
     logf("MH_CreateHook AddItem=%d Update=%d", (int)s1, (int)s2);
     if (s1 != MH_OK || s2 != MH_OK) return false;
-    MH_STATUS s4 = (p_addItemDrop)
-                       ? MH_CreateHook((void*)p_addItemDrop, (LPVOID)hkAddItemDrop,
+    MH_STATUS s4 = (game::api().addItemDrop)
+                       ? MH_CreateHook((void*)game::api().addItemDrop, (LPVOID)hkAddItemDrop,
                                        (LPVOID*)&o_addItemDrop)
                        : MH_ERROR_NOT_EXECUTABLE;
     // 面板打开期间禁止任何"恢复世界时间"的调用（切出切回等路径）
-    if (p_unpauseGameTime) {
-        if (MH_CreateHook((void*)p_unpauseGameTime, (LPVOID)hkUnpauseGameTime,
+    if (game::api().unpauseGameTime) {
+        if (MH_CreateHook((void*)game::api().unpauseGameTime, (LPVOID)hkUnpauseGameTime,
                           (LPVOID*)&o_unpauseGameTime) == MH_OK) {
-            MH_EnableHook((void*)p_unpauseGameTime);
+            MH_EnableHook((void*)game::api().unpauseGameTime);
             logf("已挂钩 UnpauseGameTime（面板打开期间禁止恢复世界时间）");
         } else {
             logf("WARN UnpauseGameTime 挂钩失败");
         }
     }
-    if (g_soundUpdateFn && MH_CreateHook(g_soundUpdateFn, (LPVOID)hkSoundUpdate, (LPVOID*)&o_soundUpdate) == MH_OK) {
-        MH_EnableHook(g_soundUpdateFn);
+    if (game::api().soundUpdate && MH_CreateHook(game::api().soundUpdate, (LPVOID)hkSoundUpdate, (LPVOID*)&o_soundUpdate) == MH_OK) {
+        MH_EnableHook(game::api().soundUpdate);
         logf("已挂钩 SoundManager::Update（用于取音频实例）");
     }
-    if (p_soundUnPause &&
-        MH_CreateHook((void*)p_soundUnPause, (LPVOID)hkSoundUnPause, (LPVOID*)&o_soundUnPause) == MH_OK) {
-        MH_EnableHook((void*)p_soundUnPause);
+    if (game::api().soundUnPause &&
+        MH_CreateHook((void*)game::api().soundUnPause, (LPVOID)hkSoundUnPause, (LPVOID*)&o_soundUnPause) == MH_OK) {
+        MH_EnableHook((void*)game::api().soundUnPause);
         logf("已挂钩 SoundManager::UnPause（面板打开期间禁止恢复音频）");
     }
 
-    MH_STATUS s3 = (p_setTransferOpen)
-                       ? MH_CreateHook((void*)p_setTransferOpen, (LPVOID)hkSetTransferOpen,
+    MH_STATUS s3 = (game::api().setTransferOpen)
+                       ? MH_CreateHook((void*)game::api().setTransferOpen, (LPVOID)hkSetTransferOpen,
                                        (LPVOID*)&o_setTransferOpen)
                        : MH_ERROR_NOT_EXECUTABLE;
-    if (p_peekMessageA &&
-        MH_CreateHook((void*)p_peekMessageA, (LPVOID)hkPeekMessageA, (LPVOID*)&o_peekMessageA) == MH_OK) {
-        MH_EnableHook((void*)p_peekMessageA);
+    if (game::api().peekMessageA &&
+        MH_CreateHook((void*)game::api().peekMessageA, (LPVOID)hkPeekMessageA, (LPVOID*)&o_peekMessageA) == MH_OK) {
+        MH_EnableHook((void*)game::api().peekMessageA);
         logf("已挂钩 PeekMessageA（队列层拦截面板鼠标消息）");
     } else {
         logf("WARN PeekMessageA 挂钩失败");
     }
-    if (p_getAsyncKeyState &&
-        MH_CreateHook((void*)p_getAsyncKeyState, (LPVOID)hkGetAsyncKeyState,
+    if (game::api().getAsyncKeyState &&
+        MH_CreateHook((void*)game::api().getAsyncKeyState, (LPVOID)hkGetAsyncKeyState,
                       (LPVOID*)&o_getAsyncKeyState) == MH_OK) {
-        MH_EnableHook((void*)p_getAsyncKeyState);
+        MH_EnableHook((void*)game::api().getAsyncKeyState);
         logf("已挂钩 GetAsyncKeyState（面板挡住时屏蔽鼠标按键）");
     } else {
         logf("WARN GetAsyncKeyState 挂钩失败");
     }
-    MH_STATUS e1 = MH_EnableHook((void*)p_addItem);
-    MH_STATUS e2 = MH_EnableHook((void*)p_update);
-    MH_STATUS e3 = (s3 == MH_OK) ? MH_EnableHook((void*)p_setTransferOpen) : s3;
-    MH_STATUS e4 = (s4 == MH_OK) ? MH_EnableHook((void*)p_addItemDrop) : s4;
+    MH_STATUS e1 = MH_EnableHook((void*)game::api().addItem);
+    MH_STATUS e2 = MH_EnableHook((void*)game::api().update);
+    MH_STATUS e3 = (s3 == MH_OK) ? MH_EnableHook((void*)game::api().setTransferOpen) : s3;
+    MH_STATUS e4 = (s4 == MH_OK) ? MH_EnableHook((void*)game::api().addItemDrop) : s4;
     logf("MH_EnableHook AddItem=%d AddItemDrop=%d Update=%d SetTransferOpen=%d", (int)e1, (int)e4,
          (int)e2, (int)e3);
     return e1 == MH_OK && e2 == MH_OK;
