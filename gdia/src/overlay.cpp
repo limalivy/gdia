@@ -16,6 +16,8 @@
 
 #include "arc.h"
 #include "arz.h"
+#include "core/query.h"
+#include "core/text.h"
 #include "icons.h"
 
 #include "imgui.h"
@@ -316,12 +318,6 @@ static void loadIconsOnce() {
 }
 
 // 取一件物品的稀有度（名称行的 textClass），没有就用普通白
-static uint32_t rarityOf(const ItemRecord& r) {
-    for (const auto& l : r.lines) {
-        if ((l.cls >= 2 && l.cls <= 6) || l.cls == 9 || l.cls == 0xD) return l.cls;
-    }
-    return 2;
-}
 
 static int g_selected = -1;   // 当前选中的物品 id（未固定那一栏显示它）
 static int g_pinned = -1;     // 被固定（对比参照）的物品 id；<=0 表示没有固定
@@ -409,22 +405,6 @@ static void drawGameText(const std::string& raw, const ImVec4& base) {
 
 // GD 的文本里内嵌自己的颜色标记（^y、^E、^- 等），面板不做逐段上色，
 // 直接剥掉：整行颜色由 textClass 决定，读起来干净。
-static std::string gdStripColorCodes(const std::string& s) {
-    std::string out;
-    out.reserve(s.size());
-    for (size_t i = 0; i < s.size(); ++i) {
-        if (s[i] == '^' && i + 1 < s.size()) {
-            ++i;
-            continue;
-        }
-        out.push_back(s[i]);
-    }
-    // 去掉首尾空白
-    size_t b = out.find_first_not_of(" \t\r\n");
-    if (b == std::string::npos) return std::string();
-    size_t e = out.find_last_not_of(" \t\r\n");
-    return out.substr(b, e - b + 1);
-}
 
 // GAME::GameTextClass → 颜色（对齐游戏里的稀有度配色）
 static ImVec4 colorForClass(uint32_t cls) {
@@ -444,73 +424,6 @@ static ImVec4 colorForClass(uint32_t cls) {
 
 // ---------------------------------------------------------------- 搜索
 
-static char lowerAscii(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c; }
-
-static bool containsCI(const std::string& hay, const char* needle) {
-    const size_t n = strlen(needle);
-    if (n == 0) return true;
-    if (hay.size() < n) return false;
-    for (size_t i = 0; i + n <= hay.size(); ++i) {
-        size_t k = 0;
-        while (k < n && lowerAscii(hay[i + k]) == lowerAscii(needle[k])) ++k;
-        if (k == n) return true;
-    }
-    return false;
-}
-
-// 类型过滤的取值：baseRecord 里 items/ 之后的第二段目录（swords1h / melee2h / chest ...）。
-// 数据驱动，不维护"路径 → 中文名"的映射表。
-static std::string typeKeyOf(const ItemRecord& it) {
-    static const char kPrefix[] = "records/items/";
-    const std::string& p = it.baseRecord;
-    const size_t a = p.find(kPrefix);
-    if (a == std::string::npos) return std::string("其他");
-    const size_t b = a + sizeof(kPrefix) - 1;
-    const size_t s1 = p.find('/', b);
-    if (s1 == std::string::npos) return p.substr(b);
-    const size_t b2 = s1 + 1;
-    const size_t s2 = p.find('/', b2);
-    if (s2 == std::string::npos) return p.substr(b2);
-    return p.substr(b2, s2 - b2);
-}
-
-// 从一行属性文本里取出"当前数值/数值区间"。
-//   "69-113 物理伤害"        → [69, 113]   （区间：与筛选范围有交集即命中）
-//   "+134% 流血伤害 [131-151]" → [134, 134]  （中括号是浮动范围提示，不算当前值）
-//   "-20% 火焰抗性"          → [-20, -20]   （支持负值：装备可能减属性）
-//   "每秒攻击 1.93 次"        → [1.93, 1.93]（支持小数）
-// 返回 false 表示这一行没有数字（只有文字）。
-static bool parseLineValue(const std::string& s, double& lo, double& hi) {
-    // 中括号及其后面的浮动范围提示不参与比较
-    const size_t cut = s.find('[');
-    const std::string t = (cut == std::string::npos) ? s : s.substr(0, cut);
-
-    size_t i = 0;
-    while (i < t.size() && !(t[i] >= '0' && t[i] <= '9')) ++i;
-    if (i >= t.size()) return false;
-
-    // 首个数字前若紧跟 '-'，视为负值
-    const bool neg = (i > 0 && t[i - 1] == '-');
-
-    size_t j = i;
-    while (j < t.size() && ((t[j] >= '0' && t[j] <= '9') || t[j] == '.')) ++j;
-    double a = atof(t.c_str() + i);
-    if (neg) a = -a;
-
-    // "-数字" 紧跟其后 → 区间（如 69-113）
-    if (j < t.size() && t[j] == '-' && j + 1 < t.size() && t[j + 1] >= '0' && t[j + 1] <= '9') {
-        size_t m = j + 1;
-        while (m < t.size() && ((t[m] >= '0' && t[m] <= '9') || t[m] == '.')) ++m;
-        const double b = atof(t.c_str() + j + 1);
-        lo = (a < b) ? a : b;
-        hi = (a < b) ? b : a;
-        return true;
-    }
-    lo = a;
-    hi = a;
-    return true;
-}
-
 // ---- 搜索状态（对齐 iagd ItemSearchRequest 里我们能支撑的部分）
 static char g_search[160] = "";
 static char g_statName[80] = "";
@@ -526,17 +439,6 @@ static bool g_rar[5] = {true, true, true, true, true};  // 普通/魔法/稀有/
 static int g_levelMin = 1;
 static int g_levelMax = 100;
 static int g_sort = 0;  // 0=等级降序 1=等级升序 2=名称 3=最近入库
-
-// 稀有度 → g_rar 下标
-static int rarityIndex(const ItemRecord& it) {
-    switch (rarityOf(it)) {
-        case 3: return 1;
-        case 4: return 2;
-        case 5: return 3;
-        case 6: return 4;
-        default: return 0;
-    }
-}
 
 // 关键词：空格分词，全部命中才算。范围 = 显示名 + 各条记录路径 + 每一行属性文本
 static bool textMatchesAll(const ItemRecord& it) {
@@ -559,7 +461,7 @@ static bool textMatchesAll(const ItemRecord& it) {
         const char* e = s;
         while (*e && *e != ' ') ++e;
         const std::string tok(s, e - s);
-        if (!containsCI(hay, tok.c_str())) return false;
+        if (!text::containsCI(hay, tok.c_str())) return false;
         s = e;
     }
     return true;
@@ -572,12 +474,12 @@ static bool statMatches(const ItemRecord& it) {
     const bool rangeActive = (g_statMin != kStatMinDefault) || (g_statMax != kStatMaxDefault);
 
     for (const auto& l : it.lines) {
-        const std::string clean = gdStripColorCodes(l.text);
-        if (!containsCI(clean, g_statName)) continue;
+        const std::string clean = text::stripColorCodes(l.text);
+        if (!text::containsCI(clean, g_statName)) continue;
         if (!rangeActive) return true;
 
         double lo = 0, hi = 0;
-        if (!parseLineValue(clean, lo, hi)) continue;   // 这一行没有数字 → 无法比较，跳过
+        if (!query::parseLineValue(clean, lo, hi)) continue;   // 这一行没有数字 → 无法比较，跳过
         // 区间**有交集**即命中：[lo,hi] 与 [下限,上限] 相交
         //   单值时退化为 下限 <= v <= 上限
         if (lo <= (double)g_statMax && hi >= (double)g_statMin) return true;
@@ -682,7 +584,7 @@ static void drawDetailPane(const ItemRecord* it, int side) {
     } else {
         ImVec2 p = ImGui::GetCursorScreenPos();
         ImVec2 q(p.x + 56.0f, p.y + 56.0f);
-        ImU32 col = ImGui::ColorConvertFloat4ToU32(colorForClass(rarityOf(*it)));
+        ImU32 col = ImGui::ColorConvertFloat4ToU32(colorForClass(text::rarityOf(*it)));
         ImDrawList* dl = ImGui::GetWindowDrawList();
         dl->AddRectFilled(p, q, col, 8.0f);
         dl->AddRect(p, q, IM_COL32(0, 0, 0, 140), 8.0f);
@@ -691,7 +593,7 @@ static void drawDetailPane(const ItemRecord* it, int side) {
     }
     ImGui::BeginGroup();
     for (const auto& l : it->lines) {
-        if (gdStripColorCodes(l.text).empty()) {
+        if (text::stripColorCodes(l.text).empty()) {
             ImGui::Spacing();
             continue;
         }
@@ -780,7 +682,7 @@ static void drawPanel() {
     if (g_typesVersion != g_snapVersion) {
         g_types.clear();
         for (const auto& it : items) {
-            std::string k = typeKeyOf(it);
+            std::string k = query::typeKeyOf(it);
             if (std::find(g_types.begin(), g_types.end(), k) == g_types.end()) g_types.push_back(k);
         }
         std::sort(g_types.begin(), g_types.end());
@@ -925,16 +827,16 @@ static void drawPanel() {
         g_view.reserve(items.size());
         for (const auto& it : items) {
             if ((int)it.level < cur.lmin || (int)it.level > cur.lmax) continue;
-            if (!allRar && !g_rar[rarityIndex(it)]) continue;
-            if (cur.type > 0 && typeKeyOf(it) != g_types[(size_t)cur.type - 1]) continue;
+            if (!allRar && !g_rar[query::rarityIndex(it)]) continue;
+            if (cur.type > 0 && query::typeKeyOf(it) != g_types[(size_t)cur.type - 1]) continue;
             if (!textMatchesAll(it)) continue;
             if (!statMatches(it)) continue;
             ViewRow row;
             row.it = &it;
             char label[300];
-            snprintf(label, sizeof(label), "Lv%-3u %s", it.level, gdStripColorCodes(it.name).c_str());
+            snprintf(label, sizeof(label), "Lv%-3u %s", it.level, text::stripColorCodes(it.name).c_str());
             row.label = label;
-            row.color = colorForClass(rarityOf(it));
+            row.color = colorForClass(text::rarityOf(it));
             g_view.push_back(std::move(row));
         }
         if (cur.sort == 0)          // 等级降序

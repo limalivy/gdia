@@ -15,6 +15,7 @@
 #include <memory>
 
 #include "MinHook.h"
+#include "core/text.h"
 #include "icons.h"
 #include "store.h"
 #include <d3d11.h>
@@ -366,24 +367,6 @@ static int g_displayTextSlot = -1;
 static void resolveDisplayTextAddrs(HMODULE game);
 static int findDisplayTextSlot(void* item);
 static void resolveBitmapAddrs(HMODULE game);
-
-static std::string baseName(const std::string& record);
-// 显示名：基础物品 + 词缀位置，例如 "a12_sword2h001 +ao011c_acid_09 +a038d_off_dmg"
-static std::string composeName(const ItemRecord& r) {
-    std::string n = baseName(r.baseRecord);
-    if (!r.prefixRecord.empty()) n += " +" + baseName(r.prefixRecord);
-    if (!r.suffixRecord.empty()) n += " +" + baseName(r.suffixRecord);
-    return n;
-}
-
-static std::string baseName(const std::string& record) {
-    if (record.empty()) return std::string("(空)");
-    size_t slash = record.find_last_of("/\\");
-    std::string base = slash == std::string::npos ? record : record.substr(slash + 1);
-    size_t dot = base.find_last_of('.');
-    if (dot != std::string::npos && dot > 0) base = base.substr(0, dot);
-    return base;
-}
 
 // ---------------------------------------------------------------- 符号
 // 按 kSymbols 走一遍：先按导出名取，取不到才回退表里写的 RVA（没写 RVA 的不猜——猜错就是崩）
@@ -844,10 +827,6 @@ static int findDisplayTextSlot(void* item) {
     return findVtableSlot(item, g_displayTextAddrs, g_displayTextCount);
 }
 
-static bool isNameClass(uint32_t cls) {
-    return (cls >= 2 && cls <= 6) || cls == 9 || cls == 0xD;
-}
-
 // 调游戏自己的 GetUIDisplayText —— 名称/属性/词缀都是游戏按当前语言生成的，
 // 我们只负责存字符串，不做任何语言表或资源映射。
 // quiet：批量重建时上千件不能每件都写日志（logf 逐行 flush，会拖慢游戏线程）。
@@ -1007,9 +986,9 @@ static bool captureItem(void* item) {
         r.bitmapName = readMsvcString(nm);
     }
     fillDisplayText(item, r);
-    r.name = composeName(r);
+    r.name = text::composeName(r);
     for (const auto& l : r.lines) {
-        if (isNameClass(l.cls)) {
+        if (text::isNameClass(l.cls)) {
             r.name = l.text;
             break;
         }
@@ -1211,9 +1190,9 @@ static bool refreshOne(uint32_t id) {
         logf("REFRESH 失败 id=%u base=%s：游戏没给文本", id, old.baseRecord.c_str());
         return false;
     }
-    nr.name = composeName(nr);
+    nr.name = text::composeName(nr);
     for (const auto& l : nr.lines)
-        if (isNameClass(l.cls)) {
+        if (text::isNameClass(l.cls)) {
             nr.name = l.text;
             break;
         }

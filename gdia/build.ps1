@@ -2,7 +2,8 @@
 #   .\build.ps1
 param(
     [string]$Compiler = 'C:\ProgramData\mingw64\mingw64\bin\g++.exe',
-    [string]$Gcc      = 'C:\ProgramData\mingw64\mingw64\bin\gcc.exe'
+    [string]$Gcc      = 'C:\ProgramData\mingw64\mingw64\bin\gcc.exe',
+    [switch]$Test     # 额外编译并运行 core 层离线单测
 )
 
 $ErrorActionPreference = 'Stop'
@@ -46,6 +47,8 @@ $sources = @(
     (Join-Path $root 'src\overlay.cpp'),
     (Join-Path $root 'src\store.cpp'),
     (Join-Path $root 'src\icons.cpp'),
+    (Join-Path $root 'src\core\text.cpp'),
+    (Join-Path $root 'src\core\query.cpp'),
     (Join-Path $root 'src\arc.cpp'),
     (Join-Path $root 'src\arz.cpp'),
     (Join-Path $imgui 'imgui.cpp'),
@@ -60,6 +63,14 @@ $flags = @(
     '-std=c++17', '-O2', '-DNDEBUG', '-Wall', '-Wno-unused-parameter',
     "-I$imgui", "-I$imguiBackends", "-I$root\.build\minhook-1.3.3\include", "-I$root\src", "-I$sqliteDir"
 )
+
+# ---------- 架构门禁：core 层必须与平台/UI 无关
+$coreFiles = @(Get-ChildItem (Join-Path $root 'src\core') -File -Include *.cpp, *.h -Recurse)
+$leak = $coreFiles | Select-String -Pattern '#\s*include\s*[<"](windows|d3d11|dxgi|imgui|sqlite3|MinHook)'
+if ($leak) {
+    $leak | ForEach-Object { Write-Host "core 越层：$($_.Path):$($_.LineNumber) $($_.Line.Trim())" }
+    throw 'core 层禁止依赖平台/UI/游戏头'
+}
 
 Write-Host "== 编译 GDIA.dll =="
 & $Compiler @flags -shared -static -static-libgcc -static-libstdc++ `
@@ -80,3 +91,15 @@ if ($LASTEXITCODE -ne 0) { throw "winmm.dll 编译失败" }
 
 $proxy = Get-Item (Join-Path $build 'winmm.dll')
 Write-Host ("winmm.dll {0:N0} bytes  {1}" -f $proxy.Length, $proxy.LastWriteTime)
+
+# ---------- 4) core 层离线单测（不需要游戏）
+if ($Test) {
+    Write-Host "== 运行 core 单测 =="
+    $testExe = Join-Path $build 'gdia_tests.exe'
+    & $Compiler @flags -static -static-libgcc -static-libstdc++ `
+        -o $testExe (Join-Path $root 'tests\main.cpp') `
+        (Join-Path $root 'src\core\text.cpp') (Join-Path $root 'src\core\query.cpp')
+    if ($LASTEXITCODE -ne 0) { throw "单测编译失败" }
+    & $testExe
+    if ($LASTEXITCODE -ne 0) { throw "单测未通过" }
+}
