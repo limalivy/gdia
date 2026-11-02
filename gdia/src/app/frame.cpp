@@ -1,0 +1,76 @@
+// 游戏线程的每帧管线。钩子（game/hooks.cpp）只负责转交，顺序都在这里。
+#include "app/frame.h"
+
+#include <windows.h>
+
+#include "core/library.h"
+#include "game/api.h"
+#include "game/bridge.h"
+#include "game/hooks.h"
+#include "gdia.h"
+
+namespace gdia {
+namespace app {
+namespace {
+
+bool g_updateLogged = false;
+
+}  // namespace
+
+void onGameFrame(void* engine) {
+    if (!g_engine) {
+        g_engine = engine;
+        logf("GameEngine = %p", engine);
+    }
+    if (!g_updateLogged) {
+        g_updateLogged = true;
+        InterlockedExchange(&g_updateTid, (long)GetCurrentThreadId());
+        logf("Update 钩子生效（engine=%p 仓库页数=%zu 线程=%ld）", engine, sackCount(), (long)g_updateTid);
+    }
+
+    // 仓库是否打开：用游戏自己的查询（权威），每帧刷新
+    if (game::api().isTransferOpen) {
+        const long open = game::api().isTransferOpen(engine) ? 1 : 0;
+        if (open != g_stashOpen) {
+            g_stashOpen = open;
+            logf("共享仓库%s → 面板%s", open ? "已打开" : "已关闭", open ? "不可用" : "可用");
+        }
+    }
+
+    // 世界是否已加载（选人/主菜单为 0）——面板只在世界里可用。
+    // 加载过程中 GetMainPlayer 会短暂非空，必须防抖，否则会在加载中途暂停、把加载卡住。
+    if (game::api().getMainPlayer) {
+        static int aliveFrames = 0;
+        static int deadFrames = 0;
+        if (game::api().getMainPlayer(engine)) {
+            if (aliveFrames < 1000) aliveFrames++;
+            deadFrames = 0;
+        } else {
+            if (deadFrames < 1000) deadFrames++;
+            aliveFrames = 0;
+        }
+        long alive = g_worldAlive;
+        if (!alive && aliveFrames >= 30) alive = 1;        // 连续 30 帧（约 0.5s）
+        else if (alive && deadFrames >= 30) alive = 0;
+        if (alive != g_worldAlive) {
+            g_worldAlive = alive;
+            logf("世界%s → 面板%s", alive ? "已加载" : "已退出", alive ? "可用" : "不可用（自动收起）");
+        }
+    }
+
+    static int frame = 0;
+    if ((++frame % 1800) == 0)
+        logf("tick frame=%d sacks=%zu captured=%ld pending=%zu", frame, sackCount(), g_captured,
+             pendingInsertCount());
+    runAutoRequest();
+    updatePauseState();
+    runRefreshTest(g_worldAlive != 0);
+    pollDataStamp();
+    startRefresh();
+    stepRefresh();
+    runIconProbe();
+    processInserts();
+}
+
+}  // namespace app
+}  // namespace gdia

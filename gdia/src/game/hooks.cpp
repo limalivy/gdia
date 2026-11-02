@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "app/frame.h"
 #include "MinHook.h"
 #include "core/library.h"
 #include "game/api.h"
@@ -19,7 +20,7 @@ static AddItemDropFn o_addItemDrop = nullptr;
 static UpdateFn o_update = nullptr;
 static SetTransferOpenFn o_setTransferOpen = nullptr;
 
-static void updatePauseState();   // 实现在本文件末尾
+void updatePauseState();   // 实现在本文件末尾
 
 bool callOriginalAddItem(void* sack, const void* pos, void* item, bool skipSound) {
     return o_addItem(sack, pos, item, skipSound);
@@ -36,61 +37,8 @@ static bool hkAddItemDrop(void* sack, void* item, bool findPosition, bool skipSo
     return o_addItemDrop(sack, item, findPosition, skipSound);
 }
 
-static bool g_updateLogged = false;
-
 static void hkUpdate(void* engine, int unk) {
-    if (!g_engine) {
-        g_engine = engine;
-        logf("GameEngine = %p", engine);
-    }
-    if (!g_updateLogged) {
-        g_updateLogged = true;
-        InterlockedExchange(&g_updateTid, (long)GetCurrentThreadId());
-        logf("Update 钩子生效（engine=%p 仓库页数=%zu 线程=%ld）", engine, sackCount(),
-             (long)g_updateTid);
-    }
-    // 仓库是否打开：用游戏自己的查询（权威），每帧刷新
-    if (game::api().isTransferOpen) {
-        const long open = game::api().isTransferOpen(engine) ? 1 : 0;
-        if (open != g_stashOpen) {
-            g_stashOpen = open;
-            logf("共享仓库%s → 面板%s", open ? "已打开" : "已关闭", open ? "不可用" : "可用");
-        }
-    }
-
-    // 世界是否已加载（选人/主菜单为 0）——面板只在世界里可用。
-    // 加载过程中 GetMainPlayer 会短暂非空，必须防抖，否则会在加载中途暂停、把加载卡住。
-    if (game::api().getMainPlayer) {
-        static int aliveFrames = 0;
-        static int deadFrames = 0;
-        if (game::api().getMainPlayer(engine)) {
-            if (aliveFrames < 1000) aliveFrames++;
-            deadFrames = 0;
-        } else {
-            if (deadFrames < 1000) deadFrames++;
-            aliveFrames = 0;
-        }
-        long alive = g_worldAlive;
-        if (!alive && aliveFrames >= 30) alive = 1;        // 连续 30 帧（约 0.5s）
-        else if (alive && deadFrames >= 30) alive = 0;
-        if (alive != g_worldAlive) {
-            g_worldAlive = alive;
-            logf("世界%s → 面板%s", alive ? "已加载" : "已退出", alive ? "可用" : "不可用（自动收起）");
-        }
-    }
-
-    static int frame = 0;
-    if ((++frame % 1800) == 0)
-        logf("tick frame=%d sacks=%zu captured=%ld pending=%zu", frame, sackCount(), g_captured,
-             pendingInsertCount());
-    runAutoRequest();
-    updatePauseState();
-    runRefreshTest(g_worldAlive != 0);
-    pollDataStamp();
-    startRefresh();
-    stepRefresh();
-    runIconProbe();
-    processInserts();
+    app::onGameFrame(engine);
     o_update(engine, unk);
 }
 
@@ -234,7 +182,7 @@ static void applyAudioPause(bool pause) {
 static UnpauseGameTimeFn o_unpauseGameTime = nullptr;
 static void hkUnpauseGameTime();
 
-static void updatePauseState() {
+void updatePauseState() {
     if (!game::api().pauseGameTime || !game::api().unpauseGameTime) return;
 
     // 防抖：目标状态稳定 600ms 才执行，避免加载/切场景时反复暂停恢复
