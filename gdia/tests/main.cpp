@@ -5,6 +5,7 @@
 #include <string>
 
 #include "core/item.h"
+#include "core/panel_model.h"
 #include "core/query.h"
 #include "core/text.h"
 
@@ -96,11 +97,87 @@ void testQuery() {
     CHECK(gdia::query::rarityIndex(legendary) == 4);
 }
 
+void testPanelModel() {
+    std::vector<gdia::ItemRecord> items(3);
+    items[0].id = 1;
+    items[0].level = 100;
+    items[0].baseRecord = "records/items/gearweapons/swords1h/a.dbr";
+    items[0].name = "剑";
+    items[0].lines = {{6, "剑"}, {2, "69-113 物理伤害"}};
+    items[1].id = 2;
+    items[1].level = 10;
+    items[1].baseRecord = "records/items/geararmor/chest/b.dbr";
+    items[1].name = "甲";
+    items[1].lines = {{3, "甲"}, {2, "-20% 火焰抗性"}};
+    items[2].id = 3;
+    items[2].level = 50;
+    items[2].baseRecord = "records/items/gearweapons/swords1h/c.dbr";
+    items[2].name = "Sword";
+    items[2].lines = {{4, "Sword"}, {2, "134% 流血伤害 [131-151]"}};
+
+    std::vector<std::string> types;
+    gdia::panel::buildTypes(items, types);
+    CHECK(types.size() == 2 && types[0] == "chest" && types[1] == "swords1h");
+
+    gdia::panel::Query q;
+    auto rows = gdia::panel::compute(items, types, q);
+    CHECK(rows.size() == 3);
+    CHECK(rows[0].it->id == 1 && rows[1].it->id == 3 && rows[2].it->id == 2);   // 等级降序
+    CHECK(rows[0].label == "Lv100 剑");
+    CHECK(rows[0].rarityClass == 6);
+
+    q.search = "SWORD";   // 大小写不敏感；命中 name 与 baseRecord（swords1h 也算）
+    rows = gdia::panel::compute(items, types, q);
+    CHECK(rows.size() == 2 && rows[0].it->id == 1 && rows[1].it->id == 3);
+
+    q.search = "";
+    q.levelMin = 40;
+    q.levelMax = 100;
+    rows = gdia::panel::compute(items, types, q);
+    CHECK(rows.size() == 2);
+
+    q.levelMin = 1;
+    q.levelMax = 100;
+    q.rar[4] = false;   // 排除传奇
+    rows = gdia::panel::compute(items, types, q);
+    CHECK(rows.size() == 2);
+
+    q.rar[4] = true;
+    q.type = 2;   // "全部" 是 0，>0 才是 types 下标+1
+    rows = gdia::panel::compute(items, types, q);
+    CHECK(rows.size() == 2);
+
+    q.type = 0;
+    q.statName = "物理伤害";
+    q.statMin = 100;
+    q.statMax = gdia::panel::kStatMaxDefault;
+    rows = gdia::panel::compute(items, types, q);
+    CHECK(rows.size() == 1 && rows[0].it->id == 1);   // 69-113 与 100+ 有交集
+
+    q.statMin = 200;
+    rows = gdia::panel::compute(items, types, q);
+    CHECK(rows.empty());
+
+    q.statName = "火焰抗性";
+    q.statMin = gdia::panel::kStatMinDefault;
+    q.statMax = -15;
+    rows = gdia::panel::compute(items, types, q);
+    CHECK(rows.size() == 1 && rows[0].it->id == 2);   // -20 落在 (-inf, -15]
+
+    q.sort = 2;   // 名称升序：Sword / 剑 / 甲（UTF-8 字节序）
+    q.statName = "";
+    q.statMin = gdia::panel::kStatMinDefault;
+    q.statMax = gdia::panel::kStatMaxDefault;
+    rows = gdia::panel::compute(items, types, q);
+    CHECK(rows.size() == 3 && rows[0].it->id == 3);
+}
+
 }  // namespace
 
 int main() {
     testText();
     testQuery();
+    testPanelModel();
     std::printf("core 测试：%d 通过，%d 失败\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

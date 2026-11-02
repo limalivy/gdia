@@ -55,8 +55,8 @@ char lowerAscii(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') 
 
 }  // namespace
 
-bool containsCI(const std::string& hay, const char* needle) {
-    const size_t n = strlen(needle);
+bool containsCI(const std::string& hay, std::string_view needle) {
+    const size_t n = needle.size();
     if (n == 0) return true;
     if (hay.size() < n) return false;
     for (size_t i = 0; i + n <= hay.size(); ++i) {

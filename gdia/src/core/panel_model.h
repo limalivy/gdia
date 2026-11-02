@@ -1,0 +1,44 @@
+#pragma once
+// 面板的“视图模型”：把库存 + 筛选条件算成一份只读的行列表。
+// 纯函数，不碰 ImGui/全局状态；UI 只负责画 rows 和收集动作。
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "core/item.h"
+
+namespace gdia {
+namespace panel {
+
+// 数值筛选的默认边界：任一侧仍等于默认值 → 该侧不启用
+constexpr int kStatMinDefault = -999999;
+constexpr int kStatMaxDefault = 999999;
+
+// 影响筛选结果的输入（string_view 指向 UI 的输入缓冲区，不拷贝）
+struct Query {
+    std::string_view search;
+    std::string_view statName;
+    int statMin = kStatMinDefault;   // 默认值 = 不启用该侧边界
+    int statMax = kStatMaxDefault;
+    int type = 0;            // 0=全部，>0 为 types 下标+1
+    bool rar[5] = {true, true, true, true, true};   // 普通/魔法/稀有/史诗/传奇
+    int levelMin = 1;
+    int levelMax = 100;
+    int sort = 0;            // 0=等级降序 1=等级升序 2=名称 3=最近入库
+};
+
+struct Row {
+    const ItemRecord* it = nullptr;
+    std::string label;       // "Lv94 名称"：预生成，列表里不再拼串
+    uint32_t rarityClass = 2;   // 颜色由 UI 按它映射
+};
+
+// 类型下拉的取值：由 baseRecord 推导，排序后去重（调用方按数据版本缓存）
+void buildTypes(const std::vector<ItemRecord>& items, std::vector<std::string>& out);
+
+// 纯函数：按筛选条件与排序生成行列表
+std::vector<Row> compute(const std::vector<ItemRecord>& items,
+                         const std::vector<std::string>& types, const Query& q);
+
+}  // namespace panel
+}  // namespace gdia
