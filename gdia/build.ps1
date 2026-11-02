@@ -47,6 +47,7 @@ $sources = @(
     (Join-Path $root 'src\game\hooks.cpp'),
     (Join-Path $root 'src\app\state.cpp'),
     (Join-Path $root 'src\ui\overlay.cpp'),
+    (Join-Path $root 'src\ui\panel.cpp'),
     (Join-Path $root 'src\platform\log.cpp'),
     (Join-Path $root 'src\platform\paths.cpp'),
     (Join-Path $root 'src\platform\store.cpp'),
