@@ -50,6 +50,7 @@ $sources = @(
     (Join-Path $root 'src\core\text.cpp'),
     (Join-Path $root 'src\core\query.cpp'),
     (Join-Path $root 'src\core\panel_model.cpp'),
+    (Join-Path $root 'src\core\library.cpp'),
     (Join-Path $root 'src\arc.cpp'),
     (Join-Path $root 'src\arz.cpp'),
     (Join-Path $imgui 'imgui.cpp'),

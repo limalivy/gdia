@@ -15,9 +15,10 @@
 #include <memory>
 
 #include "MinHook.h"
+#include "core/library.h"
+#include "core/store_port.h"
 #include "core/text.h"
 #include "icons.h"
-#include "store.h"
 #include <d3d11.h>
 
 namespace gdia {
@@ -544,17 +545,9 @@ static void* intakeSack() {
 
 // ---------------------------------------------------------------- 存储
 static std::string g_storeDir;
-static std::mutex g_mutex;
-static std::vector<ItemRecord> g_records;
-static std::deque<uint32_t> g_pending;
 
-// 只读快照（面板用）：数据突变时只把版本 +1（O(1)，游戏线程不拷贝），
-// 渲染线程发现版本变了才真的拷一份，之后每帧只做一次原子读。
-static std::atomic<uint64_t> g_dataVersion{0};
-static std::shared_ptr<const std::vector<ItemRecord>> g_published;
-static uint64_t g_publishedVersion = 0;   // g_published 对应的版本（持 g_mutex 写）
-
-static void bumpDataVersion() { g_dataVersion.fetch_add(1, std::memory_order_release); }
+// 库存与只读快照都在 core::lib（core/library.cpp）；这里只做日志与游戏侧编排。
+static void bumpDataVersion() { lib::bumpVersion(); }
 
 // ---------------------------------------------------------------- 数据指纹
 // 装备的数值来自 ARZ 里的 dbr，名称/属性行的文字来自 resources\Text_*.arc。
@@ -702,15 +695,9 @@ void initStore() {
     ensureDir(g_storeDir + "\\icons");
     icons::init(g_storeDir);
 
-    // 装备本体（单文件、定长块、每块 CRC）
-    storeInit(g_storeDir);
-    storeLoadAll(g_records);
-    std::sort(g_records.begin(), g_records.end(),
-              [](const ItemRecord& a, const ItemRecord& b) { return a.id < b.id; });
-
-    // 描述缓存（SQLite，可重建）：填 name / 文本行 / level / bitmap，同时取出它对应的数据指纹
-    std::string descStamp;
-    descFill(g_records, descStamp);
+    // 装备本体（单文件、定长块、每块 CRC）+ 描述缓存（SQLite，可重建）：都由 core::lib 打开
+    const lib::InitResult loaded = lib::init(g_storeDir);
+    const std::string& descStamp = loaded.descStamp;
 
     // store_test.txt：自检 items.gsv 的追加 / 读回 / 删除（一次性，跑完自动删标记）
     if (GetFileAttributesA((g_storeDir + "\\store_test.txt").c_str()) != INVALID_FILE_ATTRIBUTES) {
@@ -757,8 +744,8 @@ void initStore() {
     } else {
         const std::string cur = buildDataStamp();
         g_dataStampSaved = descStamp;
-        if (g_records.empty() || descStamp.empty()) {
-            g_dataChanged = g_records.empty() ? 0 : 1;
+        if (lib::count() == 0 || descStamp.empty()) {
+            g_dataChanged = lib::count() == 0 ? 0 : 1;
             if (g_dataChanged) logf("数据指纹：描述缓存缺失，面板会提示「刷新缓存」");
         } else {
             g_dataChanged = (descStamp != cur) ? 1 : 0;
@@ -772,7 +759,7 @@ void initStore() {
     }
 
     logf("store: %s，已载入 %zu 件（本体 %s / 描述 %s），自动测试=%s", g_storeDir.c_str(),
-         g_records.size(), storePath().c_str(), descStamp.empty() ? "缺失" : "就绪",
+         loaded.loaded, storePath().c_str(), descStamp.empty() ? "缺失" : "就绪",
          g_forceTest ? "开（忽略仓库打开门槛）" : "关");
 }
 
@@ -994,17 +981,13 @@ static bool captureItem(void* item) {
         }
     }
 
-    // 本体落到 items.gsv（id 由存储层单调分配）；写失败就把物品让回游戏
-    if (storeAppend(r) == 0) {
+    // 本体 + 描述一起落盘（id 由存储层单调分配）；写失败就把物品让回游戏。
+    // 指纹用“当前游戏数据”：这批文本就是按它生成的，两边的朝代必须一致。
+    if (!lib::add(r, buildDataStamp())) {
         logf("CAPTURE 跳过：存储写入失败，物品留在仓库");
         return false;
     }
     grabIcon(item, r.id);
-    {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        g_records.push_back(r);
-        bumpDataVersion();
-    }
     InterlockedIncrement(&g_captured);
     logf("CAPTURE id=%u itemId=%u lv=%u base=%s", r.id, r.itemId, r.level, r.baseRecord.c_str());
     logf("       prefix=%s suffix=%s modifier=%s", r.prefixRecord.c_str(), r.suffixRecord.c_str(),
@@ -1030,11 +1013,6 @@ static bool hkAddItemDrop(void* sack, void* item, bool findPosition, bool skipSo
 }
 
 static uint64_t g_lastInsertMs = 0;
-
-static void dropPending(uint32_t id) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    if (!g_pending.empty() && g_pending.front() == id) g_pending.pop_front();
-}
 
 // 从 ItemRecord 重建 ItemReplicaInfo：只填 iagd 的 Deserialize 会填的字段，
 // id 留 0、stackSize 强制 1（游戏自己的构造也置 1），其余清零。
@@ -1068,21 +1046,13 @@ static void processInserts() {
     if (now - g_lastInsertMs < 1000) return;
 
     uint32_t id = 0;
-    {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        if (g_pending.empty()) return;
-        id = g_pending.front();
-    }
+    if (!lib::pendingFront(id)) return;
 
     ItemRecord r;
-    bool found = false;
-    {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        for (const auto& x : g_records) {
-            if (x.id == id) { r = x; found = true; break; }
-        }
+    if (!lib::read(id, r)) {
+        lib::pendingDrop(id);
+        return;
     }
-    if (!found) { dropPending(id); return; }
 
     void* sack = intakeSack();
     if (!sack) { logf("INSERT 跳过：拿不到仓库页指针"); return; }
@@ -1095,7 +1065,7 @@ static void processInserts() {
     logf("INSERT[2/4] CreateItem -> %p", item);
     if (!item) {
         logf("INSERT 失败：CreateItem 返回空");
-        dropPending(id);
+        lib::pendingDrop(id);
         g_lastInsertMs = now;
         return;
     }
@@ -1119,21 +1089,13 @@ static void processInserts() {
         return;
     }
 
-    if (!storeRemove(id)) {   // 块没清掉：磁盘上这件还在，不能装作取回完成
-        dropPending(id);      // 取回已经在游戏里生效，再试会造出第二件
+    if (!lib::remove(id)) {   // 块没清掉：磁盘上这件还在，不能装作取回完成
+        lib::pendingDrop(id);   // 取回已经在游戏里生效，再试会造出第二件
         logf("INSERT 警告 id=%u：items.gsv 清块失败，记录与图标保留", id);
         logf("      这件已经进了仓库，但库里还占着一块；重启后它会再出现一次，需要手动处理");
         return;
     }
     icons::onRemoved(id);   // 删 .icon + 排队释放 GPU 纹理（唯一出口）
-    {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        g_records.erase(std::remove_if(g_records.begin(), g_records.end(),
-                                       [id](const ItemRecord& x) { return x.id == id; }),
-                        g_records.end());
-        if (!g_pending.empty() && g_pending.front() == id) g_pending.pop_front();
-        bumpDataVersion();
-    }
     InterlockedIncrement(&g_returned);
     logf("INSERT ok id=%u base=%s item=%p sack=%p", id, r.baseRecord.c_str(), item, sack);
 }
@@ -1161,17 +1123,7 @@ static size_t g_refreshIdx = 0;
 // 造出来的 Item* 用完就不管了（不析构，原因见本节开头与 gdia/README.md）。
 static bool refreshOne(uint32_t id) {
     ItemRecord old;
-    {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        bool found = false;
-        for (const auto& r : g_records)
-            if (r.id == id) {
-                old = r;
-                found = true;
-                break;
-            }
-        if (!found) return true;   // 刷新期间被取回 → 跳过，不算失败
-    }
+    if (!lib::read(id, old)) return true;   // 刷新期间被取回 → 跳过，不算失败
 
     Replica rep = {};
     buildReplica(old, rep);
@@ -1197,14 +1149,7 @@ static bool refreshOne(uint32_t id) {
             break;
         }
     // 文本只进内存；整库重建在 stepRefresh 收尾时统一写 items.desc.db
-    {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        for (auto& r : g_records)
-            if (r.id == id) {
-                r = nr;
-                break;
-            }
-    }
+    lib::replaceInMemory(id, nr);
     return true;
 }
 
@@ -1215,14 +1160,11 @@ static void startRefresh() {
         logf("REFRESH 跳过：还没进世界");
         return;
     }
-    std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_records.empty()) {
+    if (lib::count() == 0) {
         logf("REFRESH 跳过：库里没有装备");
         return;
     }
-    g_refreshIds.clear();
-    g_refreshIds.reserve(g_records.size());
-    for (const auto& r : g_records) g_refreshIds.push_back(r.id);
+    g_refreshIds = lib::ids();
     g_refreshIdx = 0;
     g_refreshDone = 0;
     g_refreshFailed = 0;
@@ -1254,11 +1196,7 @@ static void stepRefresh() {
     if (g_refreshFailed == 0) {
         // 整库重建描述缓存（临时文件 + 原子替换），装备本体一个字节都不动
         const std::string cur = buildDataStamp();
-        std::vector<ItemRecord> all;
-        {
-            std::lock_guard<std::mutex> lock(g_mutex);
-            all = g_records;
-        }
+        std::vector<ItemRecord> all = lib::all();
         const unsigned long long t0 = GetTickCount64();
         if (descRebuild(all, cur)) {
             g_dataStampSaved = cur;
@@ -1292,12 +1230,12 @@ static void runIconProbe() {
 
     ItemRecord r;
     {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        if (g_records.empty()) {
+        const std::vector<uint32_t> all = lib::ids();
+        if (all.empty()) {
             logf("ICON 探测：库里没有物品，跳过");
             return;
         }
-        r = g_records.front();
+        if (!lib::read(all.front(), r)) return;
     }
     Replica rep = {};
     buildReplica(r, rep);
@@ -1360,11 +1298,11 @@ static void hkUpdate(void* engine, int unk) {
              pendingInsertCount());
     if (g_forceTest && !g_autoRequested && (GetTickCount64() - g_startMs) > 6000) {
         g_autoRequested = true;
-        std::lock_guard<std::mutex> lock(g_mutex);
-        if (!g_records.empty()) {
-            uint32_t firstId = g_records.front().id;
+        const std::vector<uint32_t> all = lib::ids();
+        if (!all.empty()) {
+            const uint32_t firstId = all.front();
             logf("[自动测试] 直接请求取回 id=%u（不经过面板点击）", firstId);
-            g_pending.push_back(firstId);
+            lib::enqueueInsert(firstId);
         } else {
             logf("[自动测试] 库里没有物品，跳过");
         }
@@ -1652,37 +1590,21 @@ bool installHooks() {
 // ---------------------------------------------------------------- 面板接口
 std::string storeDir() { return g_storeDir; }
 
-std::vector<ItemRecord> snapshot() {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    return g_records;
-}
+std::vector<ItemRecord> snapshot() { return lib::all(); }
 
-uint64_t dataVersion() { return g_dataVersion.load(std::memory_order_acquire); }
+uint64_t dataVersion() { return lib::version(); }
 
 std::shared_ptr<const std::vector<ItemRecord>> snapshotShared(uint64_t* version) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    const uint64_t v = g_dataVersion.load(std::memory_order_relaxed);
-    if (!g_published || g_publishedVersion != v) {
-        // 全量拷贝只在这里发生：数据变化后的第一帧付一次（1200 件约 3ms）
-        g_published = std::make_shared<const std::vector<ItemRecord>>(g_records);
-        g_publishedVersion = v;
-    }
-    if (version) *version = v;
-    return g_published;
+    return lib::snapshot(version);
 }
 
 void requestInsert(uint32_t id) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    for (uint32_t v : g_pending)
-        if (v == id) return;
-    g_pending.push_back(id);
-    logf("请求取回 id=%u（队列 %zu）", id, g_pending.size());
+    if (lib::pendingContains(id)) return;
+    lib::enqueueInsert(id);
+    logf("请求取回 id=%u（队列 %zu）", id, lib::pendingCount());
 }
 
-size_t pendingInsertCount() {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    return g_pending.size();
-}
+size_t pendingInsertCount() { return lib::pendingCount(); }
 
 bool dataChanged() { return g_dataChanged != 0; }
 bool refreshBusy() { return g_refreshBusy != 0; }

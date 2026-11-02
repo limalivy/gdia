@@ -1,6 +1,6 @@
 // 装备存储实现：items.gsv（定长块 + 每块 CRC）+ items.desc.db（SQLite 描述缓存）。
 // 规范见 docs/store-format.md，改格式前先读那一份。
-#include "store.h"
+#include "core/store_port.h"
 
 #include <windows.h>
 #include <sqlite3.h>
@@ -250,6 +250,16 @@ bool exec(sqlite3* db, const char* sql) {
         return false;
     }
     return true;
+}
+
+// 单参数（id）的 DELETE/UPDATE，省掉每处重复的 prepare/bind/step
+bool execId(sqlite3* db, const char* sql, uint32_t id) {
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_int64(st, 1, id);
+    const bool ok = sqlite3_step(st) == SQLITE_DONE;
+    sqlite3_finalize(st);
+    return ok;
 }
 
 }  // namespace
@@ -560,6 +570,95 @@ bool descRebuild(const std::vector<ItemRecord>& items, const std::string& stamp)
     }
     logf("DESC 已重建：%zu 件", items.size());
     return true;
+}
+
+// 捕获时增量写一条：本体（items.gsv）与描述（items.desc.db）必须同一次操作里落盘，
+// 否则重启后新装备没有名称/属性，而且指纹不变、面板也不会提示刷新。
+// 同时把当前数据指纹写进 meta：这批文本就是按当前游戏数据生成的。
+bool descUpsert(const ItemRecord& r, const std::string& stamp) {
+    if (g_descFile.empty()) return false;
+    sqlite3* db = nullptr;
+    if (sqlite3_open_v2(g_descFile.c_str(), &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) !=
+        SQLITE_OK) {
+        logf("DESC 增量写打不开：%s", g_descFile.c_str());
+        if (db) sqlite3_close(db);
+        return false;
+    }
+    exec(db, "PRAGMA journal_mode=OFF");
+    exec(db, "PRAGMA synchronous=OFF");
+    exec(db, "CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)");
+    exec(db, "CREATE TABLE IF NOT EXISTS item_desc(id INTEGER PRIMARY KEY, name TEXT, rarity INTEGER, "
+             "level_req INTEGER, bitmap TEXT)");
+    exec(db, "CREATE TABLE IF NOT EXISTS item_line(item_id INTEGER, ord INTEGER, cls INTEGER, text TEXT, "
+             "PRIMARY KEY(item_id, ord))");
+
+    bool ok = exec(db, "BEGIN");
+    if (ok) ok = execId(db, "DELETE FROM item_desc WHERE id=?", r.id);
+    if (ok) ok = execId(db, "DELETE FROM item_line WHERE item_id=?", r.id);
+
+    if (ok) {
+        sqlite3_stmt* si = nullptr;
+        ok = sqlite3_prepare_v2(db, "INSERT INTO item_desc(id,name,rarity,level_req,bitmap) "
+                                    "VALUES(?,?,?,?,?)",
+                                -1, &si, nullptr) == SQLITE_OK;
+        if (ok) {
+            sqlite3_bind_int64(si, 1, r.id);
+            sqlite3_bind_text(si, 2, r.name.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int(si, 3, 0);
+            sqlite3_bind_int64(si, 4, r.level);
+            sqlite3_bind_text(si, 5, r.bitmapName.c_str(), -1, SQLITE_TRANSIENT);
+            ok = sqlite3_step(si) == SQLITE_DONE;
+        }
+        sqlite3_finalize(si);
+    }
+    if (ok) {
+        sqlite3_stmt* sl = nullptr;
+        ok = sqlite3_prepare_v2(db, "INSERT INTO item_line(item_id,ord,cls,text) VALUES(?,?,?,?)", -1, &sl,
+                                nullptr) == SQLITE_OK;
+        if (ok) {
+            for (size_t i = 0; i < r.lines.size() && ok; ++i) {
+                sqlite3_bind_int64(sl, 1, r.id);
+                sqlite3_bind_int64(sl, 2, (sqlite3_int64)i);
+                sqlite3_bind_int64(sl, 3, r.lines[i].cls);
+                sqlite3_bind_text(sl, 4, r.lines[i].text.c_str(), -1, SQLITE_TRANSIENT);
+                ok = sqlite3_step(sl) == SQLITE_DONE;
+                sqlite3_reset(sl);
+            }
+        }
+        sqlite3_finalize(sl);
+    }
+    if (ok) {
+        sqlite3_stmt* sm = nullptr;
+        ok = sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO meta(k,v) VALUES('data_stamp',?)", -1, &sm,
+                                nullptr) == SQLITE_OK;
+        if (ok) {
+            sqlite3_bind_text(sm, 1, stamp.c_str(), -1, SQLITE_TRANSIENT);
+            ok = sqlite3_step(sm) == SQLITE_DONE;
+        }
+        sqlite3_finalize(sm);
+    }
+
+    exec(db, ok ? "COMMIT" : "ROLLBACK");
+    sqlite3_close(db);
+    if (!ok) logf("DESC 增量写失败 id=%u（装备本体已存，刷新缓存可重建）", r.id);
+    return ok;
+}
+
+// 取回时删掉该 id 的描述行；描述库不存在就当作没东西要删
+bool descDelete(uint32_t id) {
+    if (g_descFile.empty()) return true;
+    sqlite3* db = nullptr;
+    if (sqlite3_open_v2(g_descFile.c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) {
+        if (db) sqlite3_close(db);
+        return true;
+    }
+    exec(db, "BEGIN");
+    bool ok = execId(db, "DELETE FROM item_desc WHERE id=?", id);
+    if (ok) ok = execId(db, "DELETE FROM item_line WHERE item_id=?", id);
+    exec(db, ok ? "COMMIT" : "ROLLBACK");
+    sqlite3_close(db);
+    if (!ok) logf("DESC 删除失败 id=%u（下次重建会清掉）", id);
+    return ok;
 }
 
 }  // namespace gdia
