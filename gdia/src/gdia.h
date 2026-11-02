@@ -13,12 +13,9 @@
 #include <vector>
 
 #include "core/item.h"
+#include "platform/log.h"
 
 namespace gdia {
-
-// ---- 日志
-void logInit();
-void logf(const char* fmt, ...);
 
 // ---- 初始化
 bool preflight();       // 版本指纹 + 符号/地址自检：不通过就完全不注入
