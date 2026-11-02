@@ -132,10 +132,11 @@ iagd 的两个核心动作，在 `Game.dll` 里都是**导出符号**（不是 R
 src/
 ├─ core/       纯函数与数据：item / text / query / panel_model / library / store_port
 │              禁止 include windows.h / d3d11.h / imgui.h（build.ps1 有门禁）
-├─ game/       游戏适配：api.h（函数指针表）、replica.h（ItemReplicaInfo 布局）
-├─ app/        组合根与帧管线（迁移中）
-├─ ui/         ImGui 面板、dxgi Present 钩子、输入法（迁移中）
-└─ platform/   文件 / SQLite / 资源包 / 图标（迁移中）
+├─ game/       api.h（函数指针表）、replica.h（ItemReplicaInfo 布局）、symbols（符号表+预检）
+│              runtime.cpp（捕获/取回/刷新/钩子，待继续拆分）
+├─ app/        main.cpp（组合根：日志 → initStore → 预检 → 钩子 → overlay）
+├─ ui/         overlay.cpp（dxgi Present + ImGui 面板 + 输入法，待继续拆分）
+└─ platform/   log / paths / store / icons / arc / arz
 ```
 
 依赖只能向下：`ui → core`、`game → core`、`platform → core`；`app` 是唯一允许同时 include 四层的地方。
@@ -148,4 +149,4 @@ src/
 - **离线单测**：`build.ps1 -Test` 跑 `tests/main.cpp`（core 纯函数 + MSVC 字符串往返），不需要游戏。
 - **线程模型观测**：日志新增 `THREAD Present=… Update=…`，用实机一局就能确认两者是否同线程。
 
-剩余（未完成）：`gdia.cpp` / `overlay.cpp` 仍是两个大文件，后续按 `game/{symbols,hooks,items}` 与 `ui/{present,panel,ime,input}` 拆开，并把会话状态机收进 `app/frame`。
+剩余（未完成）：`game/runtime.cpp` 与 `ui/overlay.cpp` 仍是两个大文件，后续按 `game/{bridge,hooks}` 与 `ui/{present,panel,ime,input}` 拆开，并把会话状态机收进 `app/frame`（用 Phase 取代十几个全局状态位）。
