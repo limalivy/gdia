@@ -2,12 +2,14 @@
 // 由 build.ps1 -Test 编译并运行（退出码非 0 即失败）。
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 
 #include "core/item.h"
 #include "core/panel_model.h"
 #include "core/query.h"
 #include "core/text.h"
+#include "game/replica.h"
 
 namespace {
 
@@ -25,7 +27,7 @@ void check(bool cond, const char* expr, int line) {
 
 #define CHECK(cond) check((cond), #cond, __LINE__)
 
-bool near(double a, double b) { return std::fabs(a - b) < 1e-9; }
+bool almostEqual(double a, double b) { return std::fabs(a - b) < 1e-9; }
 
 void testText() {
     CHECK(gdia::text::baseName("records/items/gearweapons/melee2h/a12_sword2h001.dbr") ==
@@ -68,11 +70,11 @@ void testQuery() {
     using gdia::query::parseLineValue;
     double lo = 0, hi = 0;
 
-    CHECK(parseLineValue("69-113 物理伤害", lo, hi) && near(lo, 69) && near(hi, 113));
-    CHECK(parseLineValue("+134% 流血伤害 [131-151]", lo, hi) && near(lo, 134) && near(hi, 134));
-    CHECK(parseLineValue("-20% 火焰抗性", lo, hi) && near(lo, -20) && near(hi, -20));
-    CHECK(parseLineValue("每秒攻击 1.93 次", lo, hi) && near(lo, 1.93) && near(hi, 1.93));
-    CHECK(parseLineValue("需要玩家等级：90", lo, hi) && near(lo, 90) && near(hi, 90));
+    CHECK(parseLineValue("69-113 物理伤害", lo, hi) && almostEqual(lo, 69) && almostEqual(hi, 113));
+    CHECK(parseLineValue("+134% 流血伤害 [131-151]", lo, hi) && almostEqual(lo, 134) && almostEqual(hi, 134));
+    CHECK(parseLineValue("-20% 火焰抗性", lo, hi) && almostEqual(lo, -20) && almostEqual(hi, -20));
+    CHECK(parseLineValue("每秒攻击 1.93 次", lo, hi) && almostEqual(lo, 1.93) && almostEqual(hi, 1.93));
+    CHECK(parseLineValue("需要玩家等级：90", lo, hi) && almostEqual(lo, 90) && almostEqual(hi, 90));
     CHECK(!parseLineValue("没有数字", lo, hi));
 
     gdia::ItemRecord r;
@@ -172,12 +174,34 @@ void testPanelModel() {
     CHECK(rows.size() == 3 && rows[0].it->id == 3);
 }
 
+void testReplica() {
+    // MSVC std::string 的内联/堆两条路径：读回来必须一致
+    gdia::MsvcString s{};
+    gdia::writeMsvcString(s, "short");
+    CHECK(s.size == 5 && s.cap == 15);
+    CHECK(gdia::readMsvcString(s) == "short");
+
+    const std::string longName(40, 'x');
+    gdia::writeMsvcString(s, longName);
+    CHECK(s.size == 40 && s.cap == 40);
+    CHECK(gdia::readMsvcString(s) == longName);
+    std::free(s.ptr);   // 测试自己释放；生产代码故意不释放（见 README）
+
+    gdia::MsvcWString w{};
+    w.size = 3;
+    w.buf[0] = L'a';
+    w.buf[1] = L'b';
+    w.buf[2] = L'c';
+    CHECK(gdia::toUtf8(w) == "abc");
+}
+
 }  // namespace
 
 int main() {
     testText();
     testQuery();
     testPanelModel();
+    testReplica();
     std::printf("core 测试：%d 通过，%d 失败\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
