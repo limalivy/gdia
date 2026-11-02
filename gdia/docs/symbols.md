@@ -20,7 +20,7 @@ GDIA 不靠偏移量工作，靠 **Game.dll / Engine.dll 的导出修饰名**（
 
 ## 1. 要改的两处
 
-都在 `gdia/src/gdia.cpp`：
+都在 `gdia/src/game/symbols.cpp`：
 
 ```cpp
 const KnownModule kKnownModules[] = {

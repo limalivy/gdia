@@ -135,7 +135,7 @@ src/
 ├─ game/       api.h（函数指针表）、replica.h（ItemReplicaInfo 布局）、symbols（符号表+预检）
 │              bridge.cpp（捕获/取回/刷新/图标/查询）、hooks.cpp（钩子、暂停音频、安装）
 ├─ app/        main.cpp（组合根）、state.cpp（两侧共享的运行时标志）
-├─ ui/         overlay.cpp（dxgi Present + 输入/输入法 + 提示）、panel.cpp（纯绘制）
+├─ ui/         present（dxgi 钩子/设备丢失）、panel（纯绘制）、ime（IMM32）、input（窗口过程/队列输入）、toast
 └─ platform/   log / paths / store / icons / arc / arz
 ```
 
@@ -151,4 +151,4 @@ src/
 - **离线单测**：`build.ps1 -Test` 跑 `tests/main.cpp`（core 纯函数 + 会话状态机 + MSVC 字符串往返），不需要游戏。
 - **线程模型观测**：日志新增 `THREAD Present=… Update=…`，用实机一局就能确认两者是否同线程。
 
-剩余（未完成）：`ui/overlay.cpp` 仍混着 Present 钩子、窗口过程、输入法与 toast，后续按 `ui/{present,ime,input,toast}` 拆开；`app/frame`（把每帧顺序收进一个 `onGameFrame`）尚未抽出，目前仍在 `game/hooks.cpp` 的 `hkUpdate` 里。
+剩余（未完成）：`gdia.h` 仍是跨层声明的汇总（面板侧全局标志属历史包袱）；`app/frame` 里仍直接调 `game/bridge` 的用例函数，后续要改成“命令 + 队列”的形态，视图只上报动作。
