@@ -15,12 +15,12 @@
 #include <string_view>
 #include <vector>
 
-#include "arc.h"
-#include "arz.h"
+#include "platform/arc.h"
+#include "platform/arz.h"
 #include "core/panel_model.h"
 #include "core/query.h"
 #include "core/text.h"
-#include "icons.h"
+#include "platform/icons.h"
 
 #include "imgui.h"
 #include "imgui_impl_dx11.h"
