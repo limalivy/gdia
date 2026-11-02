@@ -2,7 +2,7 @@
 // 从 overlay.cpp 搬过来，并补上原来缺的两件事：
 //   1) 取回时释放 GPU 纹理（以前只删文件，SRV 留到进程退出）
 //   2) 待处理队列有上限，设备丢失/overlay 没跑时不会无限增长
-#include "icons.h"
+#include "platform/icons.h"
 
 #include <d3d11.h>
 #include <windows.h>
@@ -14,8 +14,8 @@
 #include <mutex>
 #include <vector>
 
-#include "arc.h"
-#include "arz.h"
+#include "platform/arc.h"
+#include "platform/arz.h"
 
 namespace gdia {
 namespace icons {

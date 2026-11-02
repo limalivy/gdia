@@ -21,7 +21,7 @@
 #include "game/api.h"
 #include "game/replica.h"
 #include "game/symbols.h"
-#include "icons.h"
+#include "platform/icons.h"
 #include <d3d11.h>
 
 namespace gdia {

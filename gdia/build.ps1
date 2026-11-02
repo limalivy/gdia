@@ -42,18 +42,18 @@ if (-not (Test-Path $sqliteObj) -or (Get-Item (Join-Path $sqliteDir 'sqlite3.c')
 }
 
 $sources = @(
-    (Join-Path $root 'src\dllmain.cpp'),
+    (Join-Path $root 'src\app\main.cpp'),
     (Join-Path $root 'src\gdia.cpp'),
     (Join-Path $root 'src\overlay.cpp'),
-    (Join-Path $root 'src\store.cpp'),
-    (Join-Path $root 'src\icons.cpp'),
+    (Join-Path $root 'src\platform\store.cpp'),
+    (Join-Path $root 'src\platform\icons.cpp'),
     (Join-Path $root 'src\core\text.cpp'),
     (Join-Path $root 'src\core\query.cpp'),
     (Join-Path $root 'src\core\panel_model.cpp'),
     (Join-Path $root 'src\core\library.cpp'),
     (Join-Path $root 'src\game\symbols.cpp'),
-    (Join-Path $root 'src\arc.cpp'),
-    (Join-Path $root 'src\arz.cpp'),
+    (Join-Path $root 'src\platform\arc.cpp'),
+    (Join-Path $root 'src\platform\arz.cpp'),
     (Join-Path $imgui 'imgui.cpp'),
     (Join-Path $imgui 'imgui_draw.cpp'),
     (Join-Path $imgui 'imgui_tables.cpp'),

@@ -1,7 +1,7 @@
 // database.arz 解析：ARZ v3 头(24B) + 记录表 + 字符串表，每条记录体是 LZ4 压缩的
 // 「字段组」流：{short type, short numEntries, u32 字段名在字符串表的索引, values[numEntries]}
 // type 1 = float，type 2 = 字符串索引，其它 = int。物品贴图名就是 type 2 的 bitmap 字段。
-#include "arz.h"
+#include "platform/arz.h"
 
 #include <windows.h>
 
@@ -10,7 +10,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "arc.h"
+#include "platform/arc.h"
 
 namespace gdia {
 namespace arz {

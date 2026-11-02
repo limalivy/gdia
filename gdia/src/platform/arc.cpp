@@ -1,6 +1,6 @@
 // .arc 资源包 + .tex 贴图解析（移植自 iagd 的 Parser/Arc，用 C++ 重写）
 // 支持多包：base resources + gdx1/2/3 的 resources（DLC 会覆盖基础包的同名文件）
-#include "arc.h"
+#include "platform/arc.h"
 
 #include <cstdio>
 #include <share.h>
