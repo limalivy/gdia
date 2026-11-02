@@ -22,7 +22,11 @@
 #include "core/query.h"
 #include "core/text.h"
 #include "platform/icons.h"
+#include "ui/ime.h"
+#include "ui/input.h"
+#include "ui/internal.h"
 #include "ui/panel.h"
+#include "ui/toast.h"
 
 #include "imgui.h"
 #include "imgui_impl_dx11.h"
@@ -52,162 +56,21 @@ static ID3D11Device* g_device = nullptr;
 static ID3D11DeviceContext* g_context = nullptr;
 static ID3D11RenderTargetView* g_rtv = nullptr;
 static bool g_initTried = false;
-static bool g_ready = false;
+bool g_ready = false;
 static bool g_disabled = false;          // 设备丢失后永久停手，绝不再碰 D3D
 static ID3D11Texture2D* g_bb = nullptr;  // 当前 RTV 对应的后缓冲，用于识别交换链重建
-static bool g_visible = false;      // 实际是否绘制（默认静默）
+bool g_visible = false;      // 实际是否绘制（默认静默）
 static bool g_cjk = false;
+static volatile long g_exclusiveFs = 0;   // 交换链是否独占全屏（仅用于日志）
 
 static unsigned g_frame = 0;
-static ULONGLONG g_toastUntil = 0;  // 注入成功提示的结束时刻（0 = 不显示）
-static bool g_toastLogged = false;
-static HWND g_hwnd = nullptr;
-static WNDPROC g_origWndProc = nullptr;
+HWND g_hwnd = nullptr;
+WNDPROC g_origWndProc = nullptr;
 
 
 
 // 只在面板可见且 ImGui 想要输入时吞消息，其余全部原样转发给游戏
 // 判断某个点是否在面板矩形内（矩形是客户区坐标）
-static bool pointInPanel(int x, int y) {
-    return x >= g_panelRect.left && x < g_panelRect.right && y >= g_panelRect.top &&
-           y < g_panelRect.bottom;
-}
-
-// ---------------------------------------------------------------- IMM32 自绘输入法 UI
-// 照 SDL3 的成熟做法（src/video/windows/SDL_windowskeyboard.c）：
-//   * WM_IME_SETCONTEXT 里清掉 ISC_SHOWUI* 标志 → 系统不弹组合/候选窗口（正规通道，无跨进程窗口操作）
-//   * WM_IME_STARTCOMPOSITION 仍要 trap，Windows 清标志后也可能弹组合对话框
-//   * WM_IME_COMPOSITION 里自己读 GCS_COMPSTR / GCS_RESULTSTR
-//   * 候选用 ImmGetCandidateListW 自取，画在面板里
-static std::wstring g_comp;                 // 组合串（拼音）
-static std::vector<std::wstring> g_cands;   // 候选词
-static int g_candSel = 0;
-
-static std::wstring imeStr(HIMC ctx, DWORD what) {
-    const LONG n = ::ImmGetCompositionStringW(ctx, what, nullptr, 0);
-    if (n <= 0) return std::wstring();
-    std::wstring s((size_t)n / sizeof(wchar_t), L'\0');
-    ::ImmGetCompositionStringW(ctx, what, &s[0], n);
-    return s;
-}
-
-// 输入法状态：0=未知 1=关闭 2=英文 3=中文（纯 IMM32 查询）
-static int imeStateLocal() {
-    if (!g_hwnd) return 0;
-    HIMC ctx = ::ImmGetContext(g_hwnd);
-    if (!ctx) return 0;
-    const BOOL open = ::ImmGetOpenStatus(ctx);
-    DWORD conv = 0, sent = 0;
-    ::ImmGetConversionStatus(ctx, &conv, &sent);
-    ::ImmReleaseContext(g_hwnd, ctx);
-    if (!open) return 1;
-    if (conv & IME_CMODE_NATIVE) return 3;
-    return 2;
-}
-static void imeReadCandidates(HWND hwnd) {
-    g_cands.clear();
-    HIMC ctx = ::ImmGetContext(hwnd);
-    if (!ctx) return;
-    const DWORD bytes = ::ImmGetCandidateListW(ctx, 0, nullptr, 0);
-    if (bytes > 0) {
-        std::vector<char> buf(bytes, 0);
-        LPCANDIDATELIST list = (LPCANDIDATELIST)buf.data();
-        if (::ImmGetCandidateListW(ctx, 0, list, bytes) > 0) {
-            g_candSel = (int)list->dwSelection;
-            for (DWORD i = 0; i < list->dwCount && i < 9; ++i) {
-                if (list->dwOffset[i] >= bytes) break;
-                g_cands.push_back(std::wstring((const wchar_t*)(buf.data() + list->dwOffset[i])));
-            }
-        }
-    }
-    ::ImmReleaseContext(hwnd, ctx);
-}
-// 清空自绘输入法状态。若输入法仍在组合，主动取消（CPS_CANCEL）：
-// 我们在 WM_IME_STARTCOMPOSITION 里返回了 1（接管了组合 UI），面板一关就必须收尾，
-// 否则组合会残留在游戏一侧，且下次打开面板会显示上一次的残留候选。
-static void imeReset(HWND hwnd) {
-    const bool wasComposing = !g_comp.empty() || !g_cands.empty();
-    g_comp.clear();
-    g_cands.clear();
-    g_candSel = 0;
-    if (wasComposing && hwnd) {
-        HIMC ctx = ::ImmGetContext(hwnd);
-        if (ctx) {
-            ::ImmNotifyIME(ctx, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
-            ::ImmReleaseContext(hwnd, ctx);
-        }
-    }
-}
-
-static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (g_ready && g_visible) {
-        // ---- 自绘输入法 UI：告诉系统不要弹出组合/候选窗口（SDL3 同款做法）
-        if (msg == WM_IME_SETCONTEXT) {
-            const LPARAM masked =
-                lp & ~(LPARAM)(ISC_SHOWUICOMPOSITIONWINDOW | ISC_SHOWUIALLCANDIDATEWINDOW);
-            return CallWindowProcW(g_origWndProc, hwnd, msg, wp, masked);
-        }
-        if (msg == WM_IME_STARTCOMPOSITION) {
-            g_comp.clear();
-            g_cands.clear();
-            return 1;   // 拦住：Windows 清标志后仍可能弹组合对话框
-        }
-        if (msg == WM_IME_COMPOSITION) {
-            HIMC ctx = ::ImmGetContext(hwnd);
-            if (ctx) {
-                if (lp & GCS_RESULTSTR) {
-                    const std::wstring done = imeStr(ctx, GCS_RESULTSTR);
-                    if (!done.empty()) {
-                        ImGuiIO& ioo = ImGui::GetIO();
-                        for (wchar_t c : done) ioo.AddInputCharacterUTF16((ImWchar16)c);
-                    }
-                    g_comp.clear();
-                    g_cands.clear();
-                }
-                if (lp & GCS_COMPSTR) g_comp = imeStr(ctx, GCS_COMPSTR);
-                ::ImmReleaseContext(hwnd, ctx);
-            }
-            return 1;
-        }
-        if (msg == WM_IME_ENDCOMPOSITION) {
-            g_comp.clear();
-            g_cands.clear();
-            return 1;
-        }
-        if (msg == WM_IME_NOTIFY) {
-            imeReadCandidates(hwnd);
-            return 1;
-        }
-
-        ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp);
-        ImGuiIO& io = ImGui::GetIO();
-
-        if (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) {
-            // 滚轮用屏幕坐标，其它用客户区坐标
-            int x = (int)(short)LOWORD(lp);
-            int y = (int)(short)HIWORD(lp);
-            if (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL) {
-                POINT pt = {x, y};
-                ScreenToClient(hwnd, &pt);
-                x = pt.x;
-                y = pt.y;
-            }
-            // 只要指针在面板上，一律不往游戏那边传（避免拖动角色/触发技能）
-            if (io.WantCaptureMouse || pointInPanel(x, y)) return 1;
-        }
-        // 面板开着时 ESC 不传给游戏
-        if (g_visible && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && wp == VK_ESCAPE) {
-            g_requestClosePanel = 1;
-            return 1;
-        }
-        if (io.WantCaptureKeyboard &&
-            (msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_CHAR || msg == WM_SYSKEYDOWN ||
-             msg == WM_SYSKEYUP))
-            return 1;
-    }
-    return CallWindowProcW(g_origWndProc, hwnd, msg, wp, lp);
-}
-
 static void loadFont(ImGuiIO& io) {
     const char* msyh = "C:\\Windows\\Fonts\\msyh.ttc";
     if (GetFileAttributesA(msyh) != INVALID_FILE_ATTRIBUTES) {
@@ -258,8 +121,7 @@ static void initGraphics(IDXGISwapChain* sc) {
         // 也不让 ImGui 调 SetCursor 去改/藏系统光标（游戏自己管）。
         io.MouseDrawCursor = false;
         io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NoMouseCursorChange;
-        g_origWndProc =
-            (WNDPROC)SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, (LONG_PTR)wndProc);
+        g_origWndProc = input::install(g_hwnd);
         logf("OVERLAY 输入已接管 hwnd=%p（原 WndProc=%p）", (void*)g_hwnd, (void*)g_origWndProc);
     } else {
         logf("OVERLAY 拿不到窗口句柄，面板只能看不能点");
@@ -270,7 +132,7 @@ static void initGraphics(IDXGISwapChain* sc) {
         return;
     }
     g_ready = true;
-    g_toastUntil = GetTickCount64() + 6000;  // 注入成功提示：6 秒
+    toast::showFor(6000);  // 注入成功提示：6 秒
 
     DWORD pid = 0;
     const DWORD winThread = g_hwnd ? GetWindowThreadProcessId(g_hwnd, &pid) : 0;
@@ -325,100 +187,6 @@ static void loadIconsOnce() {
 static int g_selected = -1;   // 当前选中的物品 id（未固定那一栏显示它）
 static int g_pinned = -1;     // 被固定（对比参照）的物品 id；<=0 表示没有固定
 static int g_pinnedSide = -1; // 固定件所在栏：0=左 1=右
-
-// ---------------------------------------------------------------- 字符输入
-static volatile long g_exclusiveFs = 0;   // 交换链是否独占全屏（仅用于面板提示）
-
-static std::string g_pendingBytes;
-static uint64_t g_pendingAt = 0;
-
-// 系统 ANSI 代码页是否双字节（936/950/932…）
-static bool acpIsDbcs() {
-    static int cached = -1;
-    if (cached < 0) {
-        CPINFO info = {};
-        cached = (GetCPInfo(GetACP(), &info) && info.MaxCharSize > 1) ? 1 : 0;
-    }
-    return cached != 0;
-}
-
-// 输入法按当前代码页**逐字节**投递（GBK 一个字拆成两条消息），所以要攒够再解码。
-// 注意顺序：先看是否在等尾字节，再判断是不是新的前导字节 —— GBK 尾字节范围是 0x40–0xFE，
-// IsDBCSLeadByteEx 对尾字节也返回真，顺序反了会把每对字节当成两个前导字节。
-static void feedInputChar(HWND hwnd, unsigned int wp) {
-    ImGuiIO& io = ImGui::GetIO();
-    if (wp > 0xFF) {   // 已经是完整码位
-        io.AddInputCharacterUTF16((ImWchar16)(wp & 0xFFFF));
-        return;
-    }
-    // 组合（拼音）阶段的 ASCII 是按键回显，不是提交的文本
-    if (imeComposing() && wp >= 0x20 && wp < 0x7F) return;
-
-    const char b = (char)wp;
-    const uint64_t now = GetTickCount64();
-    if (!g_pendingBytes.empty() && now - g_pendingAt > 300) g_pendingBytes.clear();
-
-    std::string bytes;
-    if (!g_pendingBytes.empty()) {
-        bytes = g_pendingBytes;
-        bytes.push_back(b);
-        g_pendingBytes.clear();
-    } else if (acpIsDbcs() && IsDBCSLeadByteEx(GetACP(), (BYTE)b)) {
-        g_pendingBytes.assign(1, b);
-        g_pendingAt = now;
-        return;
-    } else {
-        bytes.assign(1, b);
-    }
-
-    wchar_t wbuf[8] = {};
-    int n = MultiByteToWideChar(GetACP(), 0, bytes.data(), (int)bytes.size(), wbuf, 8);
-    if (n == 0 && bytes.size() > 1) n = MultiByteToWideChar(GetACP(), 0, &b, 1, wbuf, 8);
-    for (int i = 0; i < n; ++i) io.AddInputCharacterUTF16((ImWchar16)wbuf[i]);
-}
-
-static std::string w2u(const std::wstring& w) {
-    if (w.empty()) return std::string();
-    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
-    if (n <= 0) return std::string();
-    std::string o((size_t)n, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &o[0], n, nullptr, nullptr);
-    return o;
-}
-
-// 注入成功提示：直接画在游戏自己的 swapchain 上，不创建窗口 →
-// 不会切出全屏、不抢焦点、不吃鼠标键盘；面板打开时让位。
-static void drawToast(double t) {
-    ImGuiIO& io = ImGui::GetIO();
-    const double fadeIn = t < 0.25 ? t / 0.25 : 1.0;
-    const double fadeOut = t > 5.2 ? (6.0 - t) / 0.8 : 1.0;
-    double a = fadeIn * fadeOut;
-    if (a < 0.0) a = 0.0;
-    if (a > 1.0) a = 1.0;
-    const float alpha = (float)a;
-
-    if (!g_toastLogged) {
-        g_toastLogged = true;
-        logf("TOAST 注入成功提示（exclusive=%ld 尺寸 %.0fx%.0f）", (long)g_exclusiveFs, io.DisplaySize.x,
-             io.DisplaySize.y);
-    }
-
-    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.06f), ImGuiCond_Always,
-                            ImVec2(0.5f, 0.0f));
-    ImGui::SetNextWindowBgAlpha(0.80f * alpha);
-    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16.0f, 10.0f));
-    ImGui::Begin("##gdia_toast", nullptr,
-                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
-                     ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
-                     ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing);
-    ImGui::TextUnformatted("GDIA 注入成功");
-    ImGui::TextDisabled("F8 打开物品仓库（游戏内、共享仓库关闭时可用）");
-    ImGui::End();
-    ImGui::PopStyleVar(4);
-}
 
 // ---------------------------------------------------------------- 每帧
 static void drawFrame(IDXGISwapChain* sc) {
@@ -482,7 +250,7 @@ static void drawFrame(IDXGISwapChain* sc) {
 
         // 面板可见性切换：收起时取消残留组合并清状态；打开时也清一次，避免显示旧内容
         if (wasVisible != g_visible) {
-            imeReset(g_hwnd);
+            ime::reset(g_hwnd);
             if (!g_visible) logf("面板收起 → 已清理输入法状态");
         }
     }
@@ -517,10 +285,10 @@ static void drawFrame(IDXGISwapChain* sc) {
     ImGui::NewFrame();
     if (g_frame == 0) logf("FRAME 首帧已渲染（exclusive=%ld）", (long)g_exclusiveFs);
     if (g_visible) {
-        g_toastUntil = 0;  // 面板打开过就不再提示
+        toast::cancel();  // 面板打开过就不再提示
         drawPanel(&g_visible);
-    } else if (g_toastUntil && GetTickCount64() < g_toastUntil) {
-        drawToast((double)(GetTickCount64() - (g_toastUntil - 6000)) / 1000.0);
+    } else {
+        toast::drawIfDue((long)g_exclusiveFs);
     }
     ImGui::Render();
 
@@ -621,19 +389,6 @@ static void* patchSlot(void** vtbl, UINT index, void* hook, const char* name) {
     VirtualProtect(&vtbl[index], sizeof(void*), oldProtect, &ignored);
     logf("OVERLAY 已挂钩 vtable[%u] %s（原 %p）", index, name, original);
     return original;
-}
-void feedMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (!g_ready) return;
-
-
-    // WM_CHAR 不交给后端：它会按 ANSI 窗口把 wParam 截成单字节（ASCII 正常、中文变 ?）
-    if (msg == WM_CHAR || msg == WM_IME_CHAR) {
-        // 刚由组合串提交过 → 这批字节是同一批文本，跳过以免重复
-
-        feedInputChar(hwnd, (unsigned int)wp);
-        return;
-    }
-    ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp);
 }
 
 void install() {
