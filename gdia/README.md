@@ -182,11 +182,11 @@ Steam 会往游戏进程里注入 `steamclient64.dll` / `gameoverlayrenderer64.d
 gdia/
 ├─ DESIGN.md              设计文档：符号表、架构、分层、线程模型、踩坑记录、风险
 ├─ docs/steam-auto-inject.md  Steam 启动自动注入的方案与实测记录
-├─ src/core/              纯函数与数据（item / text / query / panel_model / library）
-├─ src/game/              游戏适配（api / replica / symbols / runtime：捕获·取回·钩子）
-├─ src/ui/                dxgi Present 钩子 + ImGui 面板 + 输入法
+├─ src/core/              纯函数与数据（item / text / query / panel_model / session / library）
+├─ src/game/              游戏适配（api / replica / symbols / bridge / hooks）
+├─ src/ui/                dxgi Present 钩子与输入法（overlay）+ ImGui 面板（panel）
 ├─ src/platform/          文件与资源（log / paths / store / icons / arc / arz）
-├─ src/app/               入口（初始化全部在独立线程；早期注入时等 15 秒稳定期）
+├─ src/app/               入口与共享运行时状态（main / state）
 ├─ src/proxy/             winmm 代理（Steam 启动自动注入）+ 180 个导出转发
 ├─ src/gdia.h             共享声明（跨层接口 + 面板侧全局状态）
 ├─ tests/                 core 层离线单测（build.ps1 -Test）

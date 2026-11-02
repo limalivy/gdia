@@ -130,12 +130,12 @@ iagd 的两个核心动作，在 `Game.dll` 里都是**导出符号**（不是 R
 
 ```
 src/
-├─ core/       纯函数与数据：item / text / query / panel_model / library / store_port
+├─ core/       纯函数与数据：item / text / query / panel_model / session / library / store_port
 │              禁止 include windows.h / d3d11.h / imgui.h（build.ps1 有门禁）
 ├─ game/       api.h（函数指针表）、replica.h（ItemReplicaInfo 布局）、symbols（符号表+预检）
-│              runtime.cpp（捕获/取回/刷新/钩子，待继续拆分）
-├─ app/        main.cpp（组合根：日志 → initStore → 预检 → 钩子 → overlay）
-├─ ui/         overlay.cpp（dxgi Present + ImGui 面板 + 输入法，待继续拆分）
+│              bridge.cpp（捕获/取回/刷新/图标/查询）、hooks.cpp（钩子、暂停音频、安装）
+├─ app/        main.cpp（组合根）、state.cpp（两侧共享的运行时标志）
+├─ ui/         overlay.cpp（dxgi Present + 输入/输入法 + 提示）、panel.cpp（纯绘制）
 └─ platform/   log / paths / store / icons / arc / arz
 ```
 
@@ -143,10 +143,12 @@ src/
 
 配套改动：
 
-- **库存单一 owner**：`core::lib` 持有装备集合、版本号、只读快照、取回队列；`gdia.cpp` 里的 `g_records/g_pending/g_mutex` 已删除。
+- **库存单一 owner**：`core::lib` 持有装备集合、版本号、只读快照、取回队列；原 `g_records/g_pending/g_mutex` 已删除。
 - **本体与描述一起写**：捕获一件时 `items.gsv` 与 `items.desc.db` 同时落盘（之前 desc 只在「刷新缓存」写，重启后新装备没有名称/属性）。
 - **游戏函数单一入口**：`game::api()` 替换了原来 23 个 `p_*` 全局，`kSymbols` 直接往表里填。
-- **离线单测**：`build.ps1 -Test` 跑 `tests/main.cpp`（core 纯函数 + MSVC 字符串往返），不需要游戏。
+- **钩子只做最短路径**：`hooks.cpp` 判定后转交 `bridge.cpp`（`tryCapture` / `processInserts` …），自己不再写业务。
+- **会话状态机**：可见性/暂停/F8/ESC 由 `core/session::step()` 纯函数决定，`overlay` 只把按键和世界状态喂进去。
+- **离线单测**：`build.ps1 -Test` 跑 `tests/main.cpp`（core 纯函数 + 会话状态机 + MSVC 字符串往返），不需要游戏。
 - **线程模型观测**：日志新增 `THREAD Present=… Update=…`，用实机一局就能确认两者是否同线程。
 
-剩余（未完成）：`game/runtime.cpp` 与 `ui/overlay.cpp` 仍是两个大文件，后续按 `game/{bridge,hooks}` 与 `ui/{present,panel,ime,input}` 拆开，并把会话状态机收进 `app/frame`（用 Phase 取代十几个全局状态位）。
+剩余（未完成）：`ui/overlay.cpp` 仍混着 Present 钩子、窗口过程、输入法与 toast，后续按 `ui/{present,ime,input,toast}` 拆开；`app/frame`（把每帧顺序收进一个 `onGameFrame`）尚未抽出，目前仍在 `game/hooks.cpp` 的 `hkUpdate` 里。
