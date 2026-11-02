@@ -161,7 +161,7 @@ Steam 会往游戏进程里注入 `steamclient64.dll` / `gameoverlayrenderer64.d
 4. **输入层**：`user32!PeekMessageA` / `GetAsyncKeyState` 能解析且地址合法；
 5. **swapchain vtable**：槽位必须指向 `dxgi.dll` 才改。
 
-游戏更新后：改 `gdia.cpp` 里的 `kKnownModules`（文件大小/PE 时间戳）和 `kSymbols`（符号表：模块/修饰名/回退 RVA/必需性/落点都在一行），重编译安装即可。预检失败时 `%TEMP%\gdia.log` 会写清楚是哪一项、期望值和实际值，例如：
+游戏更新后：改 `game/symbols.cpp` 里的 `kKnownModules`（文件大小/PE 时间戳）和 `kSymbols`（符号表：模块/修饰名/回退 RVA/必需性/落点都在一行），重编译安装即可。预检失败时 `%TEMP%\gdia.log` 会写清楚是哪一项、期望值和实际值，例如：
 
 ```
 预检失败：Game.dll 不是已适配版本（size 11385856，期望 11385856；stamp 0x6AC7F64B，期望 0x6AC7F64C）
