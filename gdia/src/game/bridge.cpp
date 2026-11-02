@@ -1,64 +1,47 @@
-// GDIA 核心：符号解析、inline hook、物品捕获 / 回填、落盘。
-//
-// 关键点：ItemReplicaInfo（0x190）里带 std::string（MSVC 布局：16 字节内联缓冲 +
-// size + capacity，32 字节/个）。长串（所有 records/... 路径）走堆指针，
-// 所以不能整块 memcpy 存盘——必须把 10 个字符串单独序列化，回填时用自己分配的
-// MSVC 兼容串重建结构体。布局来自 iagd 的 GrimTypes.h（GD 1.3.0.8）。
-#include "gdia.h"
+// 游戏侧用例：捕获 / 取回 / 刷新缓存 / 图标 / 数据指纹 / 面板查询接口。
+// 只有这里会调用 game::api() 完成“把物品写回游戏”的操作。
+#include "game/bridge.h"
+
+#include <windows.h>
 
 #include <algorithm>
 #include <atomic>
-#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <string>
+#include <vector>
 
-#include "MinHook.h"
+#include <d3d11.h>
+
 #include "core/library.h"
 #include "core/store_port.h"
 #include "core/text.h"
 #include "game/api.h"
+#include "game/hooks.h"
 #include "game/replica.h"
 #include "game/symbols.h"
-#include "platform/paths.h"
+#include "gdia.h"
 #include "platform/icons.h"
-#include <d3d11.h>
+#include "platform/paths.h"
 
 namespace gdia {
+namespace {
 
-volatile long g_panelBlockInput = 0;
-volatile long g_wantPause = 0;
-volatile long g_worldAlive = 0;
-volatile long g_panelVisible = 0;
-volatile long g_requestClosePanel = 0;
-RECT g_panelRect = {0, 0, 0, 0};
+static bool g_inserting = false;   // 取回时抑制捕获（见 processInserts）
 
-volatile long g_captured = 0;
-volatile long g_updateTid = 0;
-volatile long g_returned = 0;
-void* g_engine = nullptr;
-
-// 跳板：MinHook 填，钩子里调原函数
-static AddItemFn o_addItem = nullptr;
-static AddItemDropFn o_addItemDrop = nullptr;
-static UpdateFn o_update = nullptr;
-static SetTransferOpenFn o_setTransferOpen = nullptr;
-
-
-static bool g_inserting = false;
-static void updatePauseState();   // 前置声明（实现放在 installHooks 之前）
-volatile long g_stashOpen = 0;   // 共享仓库是否打开，每帧用 IsTransferOpen() 刷新
-static bool g_forceTest = false;            // autotest.txt 存在时为真：忽略"仓库打开"门槛
-static bool g_iconProbe = false;            // icon_probe.txt 存在时：用合成物品验证图标路径
-static bool g_refreshTest = false;          // refresh_test.txt 存在时：进世界后自动触发一次重建
+// 测试开关（%LOCALAPPDATA%\GDIA 下的标记文件），initStore 时读取
+static bool g_forceTest = false;            // autotest.txt：忽略"仓库打开"门槛
+static bool g_iconProbe = false;            // icon_probe.txt：用合成物品验证图标路径
+static bool g_refreshTest = false;          // refresh_test.txt：进世界后自动触发一次重建
 static bool g_refreshTestFired = false;
 static bool g_autoRequested = false;
 static uint64_t g_startMs = 0;
 
+}  // namespace
 
-// ---------------------------------------------------------------- 符号 / 预检
-// 实现在 game/symbols.cpp；gdia.h 保留这两个名字给 app 层调用。
+// 符号 / 预检（实现都在 game/symbols.cpp；gdia.h 保留这两个名字给 app 层）
 bool resolveSymbols() { return game::resolveSymbols(); }
 bool preflight() { return game::preflight(); }
 
@@ -93,7 +76,7 @@ static std::string g_dataStampSaved;     // 库里的文本对应的指纹（dat
 static volatile int g_dataChanged = 0;   // 磁盘数据 ≠ 库文本 → 面板提示「刷新缓存」
 // 每 2 秒对一次（游戏线程调用，纯文件属性查询，不碰游戏 API）
 static unsigned long long g_stampNextMs = 0;
-static void pollDataStamp() {
+void pollDataStamp() {
     if (platform::gameRoot().empty() || refreshBusy()) return;
     const unsigned long long now = GetTickCount64();
     if (now < g_stampNextMs) return;
@@ -354,22 +337,6 @@ static bool captureItem(void* item) {
     return true;
 }
 
-// ---------------------------------------------------------------- 钩子
-static bool hkAddItem(void* sack, const void* pos, void* item, bool skipSound) {
-    if (!g_inserting && item && sack && sack == intakeSack()) {
-        if (captureItem(item)) return true;
-    }
-    return o_addItem(sack, pos, item, skipSound);
-}
-
-// 另一个重载：AddItem(Item*, bool findPosition, bool skipSound) —— 拖放/未指定坐标时走这里
-static bool hkAddItemDrop(void* sack, void* item, bool findPosition, bool skipSound) {
-    if (!g_inserting && item && sack && sack == intakeSack()) {
-        if (captureItem(item)) return true;
-    }
-    return o_addItemDrop(sack, item, findPosition, skipSound);
-}
-
 static uint64_t g_lastInsertMs = 0;
 
 // 从 ItemRecord 重建 ItemReplicaInfo：只填 iagd 的 Deserialize 会填的字段，
@@ -395,7 +362,7 @@ static void buildReplica(const ItemRecord& r, Replica& rep) {
     writeMsvcString(rep.ascendant2, r.ascendant2);
 }
 
-static void processInserts() {
+void processInserts() {
     if (!g_engine) return;
     if (refreshBusy()) return;   // 重建期间不取回：库和面板列表都在改写中
     if (!g_stashOpen && !g_forceTest) return;
@@ -438,7 +405,7 @@ static void processInserts() {
     }
 
     g_inserting = true;
-    bool added = o_addItem(sack, pos, item, false);
+    bool added = callOriginalAddItem(sack, pos, item, false);
     g_inserting = false;
     g_lastInsertMs = now;
     logf("INSERT[4/4] AddItem -> %d", added ? 1 : 0);
@@ -511,7 +478,7 @@ static bool refreshOne(uint32_t id) {
     return true;
 }
 
-static void startRefresh() {
+void startRefresh() {
     if (!g_refreshReq || g_refreshBusy) return;
     g_refreshReq = 0;
     if (!game::api().createItem || !game::api().getMainPlayer || !g_engine || !game::api().getMainPlayer(g_engine)) {
@@ -532,7 +499,7 @@ static void startRefresh() {
     logf("REFRESH 开始：%ld 件", g_refreshTotal);
 }
 
-static void stepRefresh() {
+void stepRefresh() {
     if (!g_refreshBusy) return;
     LARGE_INTEGER freq, t0, t1;
     QueryPerformanceFrequency(&freq);
@@ -576,7 +543,7 @@ static void stepRefresh() {
 static bool g_probeTriedMenu = false;
 static bool g_probeTriedWorld = false;
 
-static void runIconProbe() {
+void runIconProbe() {
     if (!g_iconProbe || !g_engine || !game::api().createItem) return;
     bool alive = game::api().getMainPlayer && game::api().getMainPlayer(g_engine) != nullptr;
     if (alive ? g_probeTriedWorld : g_probeTriedMenu) return;
@@ -609,344 +576,6 @@ static void runIconProbe() {
     }
     logf("ICON 探测：完成（临时物品不销毁）");
 }
-static bool g_updateLogged = false;
-
-static void hkUpdate(void* engine, int unk) {
-    if (!g_engine) {
-        g_engine = engine;
-        logf("GameEngine = %p", engine);
-    }
-    if (!g_updateLogged) {
-        g_updateLogged = true;
-        InterlockedExchange(&g_updateTid, (long)GetCurrentThreadId());
-        logf("Update 钩子生效（engine=%p 仓库页数=%zu 线程=%ld）", engine, transferSackCount(),
-             (long)g_updateTid);
-    }
-    // 仓库是否打开：用游戏自己的查询（权威），每帧刷新
-    if (game::api().isTransferOpen) {
-        const long open = game::api().isTransferOpen(engine) ? 1 : 0;
-        if (open != g_stashOpen) {
-            g_stashOpen = open;
-            logf("共享仓库%s → 面板%s", open ? "已打开" : "已关闭", open ? "不可用" : "可用");
-        }
-    }
-
-    // 世界是否已加载（选人/主菜单为 0）——面板只在世界里可用。
-    // 加载过程中 GetMainPlayer 会短暂非空，必须防抖，否则会在加载中途暂停、把加载卡住。
-    if (game::api().getMainPlayer) {
-        static int aliveFrames = 0;
-        static int deadFrames = 0;
-        if (game::api().getMainPlayer(engine)) {
-            if (aliveFrames < 1000) aliveFrames++;
-            deadFrames = 0;
-        } else {
-            if (deadFrames < 1000) deadFrames++;
-            aliveFrames = 0;
-        }
-        long alive = g_worldAlive;
-        if (!alive && aliveFrames >= 30) alive = 1;        // 连续 30 帧（约 0.5s）
-        else if (alive && deadFrames >= 30) alive = 0;
-        if (alive != g_worldAlive) {
-            g_worldAlive = alive;
-            logf("世界%s → 面板%s", alive ? "已加载" : "已退出", alive ? "可用" : "不可用（自动收起）");
-        }
-    }
-
-    static int frame = 0;
-    if ((++frame % 1800) == 0)
-        logf("tick frame=%d sacks=%zu captured=%ld pending=%zu", frame, transferSackCount(), g_captured,
-             pendingInsertCount());
-    if (g_forceTest && !g_autoRequested && (GetTickCount64() - g_startMs) > 6000) {
-        g_autoRequested = true;
-        const std::vector<uint32_t> all = lib::ids();
-        if (!all.empty()) {
-            const uint32_t firstId = all.front();
-            logf("[自动测试] 直接请求取回 id=%u（不经过面板点击）", firstId);
-            lib::enqueueInsert(firstId);
-        } else {
-            logf("[自动测试] 库里没有物品，跳过");
-        }
-    }
-    updatePauseState();
-    if (g_refreshTest && !g_refreshTestFired && g_worldAlive &&
-        (GetTickCount64() - g_startMs) > 6000) {
-        g_refreshTestFired = true;
-        DeleteFileA((g_storeDir + "\\refresh_test.txt").c_str());
-        logf("[自动测试] 触发「刷新缓存」");
-        requestRefresh();
-    }
-    pollDataStamp();
-    startRefresh();
-    stepRefresh();
-    runIconProbe();
-    processInserts();
-    o_update(engine, unk);
-}
-
-static void hkSetTransferOpen(void* engine, bool open) {
-    // 状态以每帧的 IsTransferOpen() 查询为准，这里只留日志便于排查
-    logf("SetTransferOpen(%s)", open ? "true" : "false");
-    o_setTransferOpen(engine, open);
-}
-
-// 游戏通过轮询 GetAsyncKeyState 读鼠标按键（exe 和 Game.dll 都导入），
-// 所以在窗口过程里吞消息不够，必须把轮询结果也改成"没按"。
-static GetAsyncKeyStateFn o_getAsyncKeyState = nullptr;
-
-static SHORT WINAPI hkGetAsyncKeyState(int vk) {
-    // 面板开着时 ESC 也不让游戏看到（否则它会自己切暂停/弹菜单）
-    if (g_panelVisible && vk == VK_ESCAPE) {
-        g_requestClosePanel = 1;
-        return 0;
-    }
-    if (g_panelBlockInput) {
-        switch (vk) {
-            case VK_LBUTTON:
-            case VK_RBUTTON:
-            case VK_MBUTTON:
-            case VK_XBUTTON1:
-            case VK_XBUTTON2:
-                return 0;   // 面板上的点击不传给游戏
-            default:
-                break;
-        }
-    }
-    return o_getAsyncKeyState(vk);
-}
-
-// 游戏的消息泵（Engine.dll 导入 PeekMessageA）直接从队列取消息，不走窗口过程。
-// 所以在队列层过滤：面板上的鼠标消息从队列里吃掉，再手动喂给 ImGui。
-static PeekMessageAFn o_peekMessageA = nullptr;
-
-static bool isMouseMessage(UINT m) { return m >= WM_MOUSEFIRST && m <= WM_MOUSELAST; }
-
-// 输入法正在组合（拼音阶段）。组合期间不要再代翻译，否则拼音按键会被额外转成拉丁字符，
-// 和最终提交的汉字一起进输入框（这就是"偶发乱码/多出几个字母"的来源）。
-// 带 10 秒超时：万一 WM_IME_ENDCOMPOSITION 没送到，也不会永久卡死键盘输入。
-uint64_t g_imeComposeUntil = 0;
-bool imeComposing() {
-    return g_imeComposeUntil && GetTickCount64() < g_imeComposeUntil;
-}
-
-
-static BOOL WINAPI hkPeekMessageA(LPMSG msg, HWND hwnd, UINT min, UINT max, UINT remove) {
-    for (int guard = 0; guard < 256; ++guard) {
-        const BOOL got = o_peekMessageA(msg, hwnd, min, max, remove);
-        if (!got) return got;
-        if (!msg) return got;
-
-        if (!g_panelBlockInput || !(remove & PM_REMOVE)) return got;
-        // 面板开着时截获 ESC：请求收起面板，且不让游戏看到（避免弹出游戏菜单）
-        if (g_panelVisible &&
-            (msg->message == WM_KEYDOWN || msg->message == WM_SYSKEYDOWN || msg->message == WM_KEYUP ||
-             msg->message == WM_SYSKEYUP) &&
-            msg->wParam == VK_ESCAPE) {
-            g_requestClosePanel = 1;
-            continue;
-        }
-        // 面板开着时，键盘消息也走这里喂给 ImGui（窗口过程可能已被游戏换回，靠它收不到键盘），
-        // 并且吞掉，避免在面板里打字触发游戏热键。
-
-
-        if (g_panelVisible &&
-            (msg->message == WM_CHAR || msg->message == WM_IME_CHAR /*0x0286*/ ||
-             msg->message == WM_KEYDOWN || msg->message == WM_KEYUP || msg->message == WM_SYSKEYDOWN ||
-             msg->message == WM_SYSKEYUP)) {
-            // 游戏的消息泵不做 TranslateMessage，WM_KEYDOWN 不会变成 WM_CHAR，
-            // 面板里就打不出字。这里自己补一次翻译，产生的 WM_CHAR 会在下一轮被我们捞到。
-            if (msg->message == WM_IME_STARTCOMPOSITION) g_imeComposeUntil = GetTickCount64() + 10000;
-            if (msg->message == WM_IME_ENDCOMPOSITION) g_imeComposeUntil = 0;
-            // 始终翻译：输入法提交的字符要靠它变成 WM_CHAR（跳过会导致中文完全打不出来）
-            if (msg->message == WM_KEYDOWN || msg->message == WM_SYSKEYDOWN) TranslateMessage(msg);
-            if (msg->message == WM_IME_CHAR)
-                overlay::feedMessage(msg->hwnd, WM_CHAR, msg->wParam, msg->lParam);
-            overlay::feedMessage(msg->hwnd, msg->message, msg->wParam, msg->lParam);
-            continue;
-        }
-        if (!isMouseMessage(msg->message)) return got;
-
-        // 面板区域的鼠标消息：喂给 ImGui，然后继续取（等于丢弃）
-        overlay::feedMessage(msg->hwnd, msg->message, msg->wParam, msg->lParam);
-        static int swallowed = 0;
-        if ((++swallowed % 20) == 1) logf("PeekMessage 已吞掉面板鼠标消息 %d 条（msg=0x%04X）", swallowed, msg->message);
-    }
-    return o_peekMessageA(msg, hwnd, min, max, remove);
-}
-
-// 引擎自己的 DirectInput.dll 和 Widget.dll 走的是 GetCursorPos / GetKeyState / GetKeyboardState，
-// 不是 GetAsyncKeyState。这三个必须一起封，否则"位置+按下"会从它们漏给游戏。
-// ---- 面板打开时暂停游戏时间（和 ESC 菜单同一个机制：世界停住、不会自动存档）
-// 函数地址在 kSymbols 里统一解析，这里只留状态
-static bool g_pausedByUs = false;
-
-// ---- 音频：SoundManager 是成员函数，先钩每帧调用的 Update 拿到实例
-static SoundUpdateFn o_soundUpdate = nullptr;
-static SoundPauseFn o_soundUnPause = nullptr;   // UnPause 的跳板
-static void* g_soundManager = nullptr;
-static bool g_audioPausedByUs = false;
-
-static void hkSoundUpdate(void* self, int a, const void* frustum) {
-    g_soundManager = self;   // 每帧刷新，保持有效
-    o_soundUpdate(self, a, frustum);
-}
-
-static void hkSoundUnPause(void* self) {
-    if (g_wantPause) {
-        static unsigned n = 0;
-        if ((++n % 20) == 1) logf("拦下 SoundManager::UnPause（面板打开中，累计 %u 次）", n);
-        return;
-    }
-    if (o_soundUnPause) o_soundUnPause(self);
-}
-
-static void applyAudioPause(bool pause) {
-    if (!g_soundManager) return;
-    if (pause) {
-        if (!g_audioPausedByUs && game::api().soundPause) {
-            game::api().soundPause(g_soundManager);
-            g_audioPausedByUs = true;
-            logf("面板打开 → 已暂停音频");
-        }
-    } else {
-        if (g_audioPausedByUs) {
-            if (o_soundUnPause)
-                o_soundUnPause(g_soundManager);
-            else if (game::api().soundUnPause)
-                game::api().soundUnPause(g_soundManager);
-            g_audioPausedByUs = false;
-            logf("面板关闭 → 恢复音频");
-        }
-    }
-}
-
-// 面板打开期间，任何来源（切出切回、菜单、其它逻辑）对 UnpauseGameTime 的调用都吞掉
-static UnpauseGameTimeFn o_unpauseGameTime = nullptr;
-static void hkUnpauseGameTime();
-
-static void updatePauseState() {
-    if (!game::api().pauseGameTime || !game::api().unpauseGameTime) return;
-
-    // 防抖：目标状态稳定 600ms 才执行，避免加载/切场景时反复暂停恢复
-    static long pendingWant = -1;
-    static uint64_t pendingSince = 0;
-    const long target = (g_wantPause != 0) ? 1 : 0;
-    const uint64_t now = GetTickCount64();
-    if (target != pendingWant) {
-        pendingWant = target;
-        pendingSince = now;
-        return;
-    }
-    if (now - pendingSince < 600) return;
-
-    const bool want = (target != 0);
-
-    if (want) {
-        if (game::api().getMainPlayer && g_engine && !game::api().getMainPlayer(g_engine)) return;  // 没世界不碰
-        if (game::api().isGameTimePaused && game::api().isGameTimePaused()) return;                // 已经暂停
-        // 面板开着但世界没暂停 —— 不管是被谁恢复的，一律重新暂停（自愈）
-        game::api().pauseGameTime();
-        applyAudioPause(true);
-        if (!g_pausedByUs) {
-            g_pausedByUs = true;
-            logf("面板打开 → 已暂停游戏时间（角色停止、不会自动存档）");
-        } else {
-            logf("检测到世界时间被恢复 → 重新暂停（面板仍打开）");
-        }
-    } else if (g_pausedByUs) {
-        // 只有"是我们暂停的"才由我们恢复；且直接调原始函数，绕过下面的拦截钩子
-        if (o_unpauseGameTime)
-            o_unpauseGameTime();
-        else
-            game::api().unpauseGameTime();
-        g_pausedByUs = false;
-        applyAudioPause(false);
-        logf("面板关闭 → 恢复游戏时间");
-    }
-}
-
-static void hkUnpauseGameTime() {
-    if (g_wantPause) {
-        static unsigned swallowed = 0;
-        if ((++swallowed % 20) == 1)
-            logf("拦下 UnpauseGameTime（面板打开中，累计 %u 次）", swallowed);
-        return;
-    }
-    if (o_unpauseGameTime) o_unpauseGameTime();
-}
-bool installHooks() {
-    // 函数地址已经由 resolveSymbols() 按 kSymbols 填好，这里只负责装钩子
-    logf("暂停接口: pause=%p unpause=%p isPaused=%p", (void*)game::api().pauseGameTime,
-         (void*)game::api().unpauseGameTime, (void*)game::api().isGameTimePaused);
-    logf("音频接口: update=%p pause=%p unpause=%p", game::api().soundUpdate, (void*)game::api().soundPause,
-         (void*)game::api().soundUnPause);
-    if (!game::api().pauseGameTime) logf("WARN 找不到 Engine.dll，暂停功能不可用");
-
-    if (!GetModuleHandleA("Game.dll")) return false;
-    if (MH_Initialize() != MH_OK) {
-        logf("FATAL MinHook 初始化失败");
-        return false;
-    }
-    if (!game::api().addItem || !game::api().update) {
-        logf("FATAL 钩子目标为空（AddItem=%p Update=%p）", (void*)game::api().addItem, (void*)game::api().update);
-        return false;
-    }
-
-    MH_STATUS s1 = MH_CreateHook((void*)game::api().addItem, (LPVOID)hkAddItem, (LPVOID*)&o_addItem);
-    MH_STATUS s2 = MH_CreateHook((void*)game::api().update, (LPVOID)hkUpdate, (LPVOID*)&o_update);
-    logf("MH_CreateHook AddItem=%d Update=%d", (int)s1, (int)s2);
-    if (s1 != MH_OK || s2 != MH_OK) return false;
-    MH_STATUS s4 = (game::api().addItemDrop)
-                       ? MH_CreateHook((void*)game::api().addItemDrop, (LPVOID)hkAddItemDrop,
-                                       (LPVOID*)&o_addItemDrop)
-                       : MH_ERROR_NOT_EXECUTABLE;
-    // 面板打开期间禁止任何"恢复世界时间"的调用（切出切回等路径）
-    if (game::api().unpauseGameTime) {
-        if (MH_CreateHook((void*)game::api().unpauseGameTime, (LPVOID)hkUnpauseGameTime,
-                          (LPVOID*)&o_unpauseGameTime) == MH_OK) {
-            MH_EnableHook((void*)game::api().unpauseGameTime);
-            logf("已挂钩 UnpauseGameTime（面板打开期间禁止恢复世界时间）");
-        } else {
-            logf("WARN UnpauseGameTime 挂钩失败");
-        }
-    }
-    if (game::api().soundUpdate && MH_CreateHook(game::api().soundUpdate, (LPVOID)hkSoundUpdate, (LPVOID*)&o_soundUpdate) == MH_OK) {
-        MH_EnableHook(game::api().soundUpdate);
-        logf("已挂钩 SoundManager::Update（用于取音频实例）");
-    }
-    if (game::api().soundUnPause &&
-        MH_CreateHook((void*)game::api().soundUnPause, (LPVOID)hkSoundUnPause, (LPVOID*)&o_soundUnPause) == MH_OK) {
-        MH_EnableHook((void*)game::api().soundUnPause);
-        logf("已挂钩 SoundManager::UnPause（面板打开期间禁止恢复音频）");
-    }
-
-    MH_STATUS s3 = (game::api().setTransferOpen)
-                       ? MH_CreateHook((void*)game::api().setTransferOpen, (LPVOID)hkSetTransferOpen,
-                                       (LPVOID*)&o_setTransferOpen)
-                       : MH_ERROR_NOT_EXECUTABLE;
-    if (game::api().peekMessageA &&
-        MH_CreateHook((void*)game::api().peekMessageA, (LPVOID)hkPeekMessageA, (LPVOID*)&o_peekMessageA) == MH_OK) {
-        MH_EnableHook((void*)game::api().peekMessageA);
-        logf("已挂钩 PeekMessageA（队列层拦截面板鼠标消息）");
-    } else {
-        logf("WARN PeekMessageA 挂钩失败");
-    }
-    if (game::api().getAsyncKeyState &&
-        MH_CreateHook((void*)game::api().getAsyncKeyState, (LPVOID)hkGetAsyncKeyState,
-                      (LPVOID*)&o_getAsyncKeyState) == MH_OK) {
-        MH_EnableHook((void*)game::api().getAsyncKeyState);
-        logf("已挂钩 GetAsyncKeyState（面板挡住时屏蔽鼠标按键）");
-    } else {
-        logf("WARN GetAsyncKeyState 挂钩失败");
-    }
-    MH_STATUS e1 = MH_EnableHook((void*)game::api().addItem);
-    MH_STATUS e2 = MH_EnableHook((void*)game::api().update);
-    MH_STATUS e3 = (s3 == MH_OK) ? MH_EnableHook((void*)game::api().setTransferOpen) : s3;
-    MH_STATUS e4 = (s4 == MH_OK) ? MH_EnableHook((void*)game::api().addItemDrop) : s4;
-    logf("MH_EnableHook AddItem=%d AddItemDrop=%d Update=%d SetTransferOpen=%d", (int)e1, (int)e4,
-         (int)e2, (int)e3);
-    return e1 == MH_OK && e2 == MH_OK;
-}
-
 // ---------------------------------------------------------------- 面板接口
 std::string storeDir() { return g_storeDir; }
 
@@ -976,4 +605,38 @@ void requestRefresh() {
     if (!g_refreshBusy) g_refreshReq = 1;
 }
 
+
+// ---------------------------------------------------------------- 钩子侧入口
+// 只在收货页捕获；g_inserting 期间（我们自己往仓库里放）不拦。
+bool tryCapture(void* sack, void* item) {
+    if (g_inserting || !item || !sack) return false;
+    if (sack != intakeSack()) return false;
+    return captureItem(item);
+}
+
+size_t sackCount() { return transferSackCount(); }
+
+// 测试开关：autotest.txt 存在时，进世界 6 秒后自动取回第一件（无人值守验证）
+void runAutoRequest() {
+    if (!g_forceTest || g_autoRequested || (GetTickCount64() - g_startMs) <= 6000) return;
+    g_autoRequested = true;
+    const std::vector<uint32_t> all = lib::ids();
+    if (!all.empty()) {
+        const uint32_t firstId = all.front();
+        logf("[自动测试] 直接请求取回 id=%u（不经过面板点击）", firstId);
+        lib::enqueueInsert(firstId);
+    } else {
+        logf("[自动测试] 库里没有物品，跳过");
+    }
+}
+
+// refresh_test.txt 存在时，进世界 6 秒后自动触发一次「刷新缓存」
+void runRefreshTest(bool worldAlive) {
+    if (!g_refreshTest || g_refreshTestFired || !worldAlive) return;
+    if ((GetTickCount64() - g_startMs) <= 6000) return;
+    g_refreshTestFired = true;
+    DeleteFileA((g_storeDir + "\\refresh_test.txt").c_str());
+    logf("[自动测试] 触发「刷新缓存」");
+    requestRefresh();
+}
 }  // namespace gdia
