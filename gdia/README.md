@@ -107,6 +107,7 @@ gdx2 / gdx3\database\*.arz
 ```powershell
 cd <repo-root>
 .\build.ps1          # 需要 MinGW-w64 g++（路径可用 -Compiler 覆盖）
+.\build.ps1 -Test    # 额外编译并运行 core 层离线单测（不需要游戏）
 # 先启动 Grim Dawn 并进入角色，然后：
 .\run.ps1
 ```

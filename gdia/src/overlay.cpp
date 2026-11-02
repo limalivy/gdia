@@ -901,6 +901,21 @@ static void drawFrame(IDXGISwapChain* sc) {
     }
     if (!g_ready || g_disabled) return;
 
+    // 线程模型校验（一次）：Update 与 Present 同线程，输入才能直接喂给 ImGui。
+    // 这条日志就是答案——不同线程时下面所有“跨线程读写”的假设都不成立。
+    {
+        static bool checked = false;
+        if (!checked && g_updateTid != 0 && g_frame > 0) {
+            checked = true;
+            const unsigned long t = (unsigned long)GetCurrentThreadId();
+            const unsigned long u = (unsigned long)g_updateTid;
+            if (t == u)
+                logf("THREAD Present=%lu Update=%lu（同线程：输入可直接喂 ImGui）", t, u);
+            else
+                logf("THREAD 警告 Present=%lu ≠ Update=%lu（跨线程：输入/面板矩形有竞态）", t, u);
+        }
+    }
+
     // ESC：收起面板（游戏菜单不弹出）。重建期间不收，进度要一直看得见
     if (g_requestClosePanel) {
         g_requestClosePanel = 0;

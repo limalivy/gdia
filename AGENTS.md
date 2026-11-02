@@ -20,10 +20,12 @@
 ```powershell
 cd gdia
 .\build.ps1          # 产出 build\GDIA.dll + build\winmm.dll
+.\build.ps1 -Test    # 额外编译并运行 core 层离线单测（不需要游戏）
 ```
 
 - 用 **pwsh 7** 跑脚本（Windows PowerShell 5.1 会把无 BOM 的 UTF-8 中文脚本读坏）
 - 游戏运行时锁住 `%LOCALAPPDATA%\GDIA\GDIA.dll`：先退游戏再编译/安装
+- 分层约定见 `gdia/DESIGN.md`「八、代码分层」：`core/` 禁止 include 平台/UI 头，`build.ps1` 会拦
 
 ## 安装 / 卸载（自动注入，推荐）
 

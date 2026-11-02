@@ -125,3 +125,27 @@ iagd 的两个核心动作，在 `Game.dll` 里都是**导出符号**（不是 R
 - D3D11 自绘：`overlay/` 的 demo 已在 testhost 上跑通，中文字体正常。
 - MinHook：MinGW 编译 + 运行时 hook/disable 验证通过。
 - 符号：上表 10 个全部在 `game_exports.txt` 里，`GetProcAddress` 可直接取址（无需特征码）。
+
+## 八、代码分层（2026-11 重构）
+
+```
+src/
+├─ core/       纯函数与数据：item / text / query / panel_model / library / store_port
+│              禁止 include windows.h / d3d11.h / imgui.h（build.ps1 有门禁）
+├─ game/       游戏适配：api.h（函数指针表）、replica.h（ItemReplicaInfo 布局）
+├─ app/        组合根与帧管线（迁移中）
+├─ ui/         ImGui 面板、dxgi Present 钩子、输入法（迁移中）
+└─ platform/   文件 / SQLite / 资源包 / 图标（迁移中）
+```
+
+依赖只能向下：`ui → core`、`game → core`、`platform → core`；`app` 是唯一允许同时 include 四层的地方。
+
+配套改动：
+
+- **库存单一 owner**：`core::lib` 持有装备集合、版本号、只读快照、取回队列；`gdia.cpp` 里的 `g_records/g_pending/g_mutex` 已删除。
+- **本体与描述一起写**：捕获一件时 `items.gsv` 与 `items.desc.db` 同时落盘（之前 desc 只在「刷新缓存」写，重启后新装备没有名称/属性）。
+- **游戏函数单一入口**：`game::api()` 替换了原来 23 个 `p_*` 全局，`kSymbols` 直接往表里填。
+- **离线单测**：`build.ps1 -Test` 跑 `tests/main.cpp`（core 纯函数 + MSVC 字符串往返），不需要游戏。
+- **线程模型观测**：日志新增 `THREAD Present=… Update=…`，用实机一局就能确认两者是否同线程。
+
+剩余（未完成）：`gdia.cpp` / `overlay.cpp` 仍是两个大文件，后续按 `game/{symbols,hooks,items}` 与 `ui/{present,panel,ime,input}` 拆开，并把会话状态机收进 `app/frame`。

@@ -5,7 +5,7 @@
 | 文件 | 内容 | 写入时机 | 损坏后果 |
 |---|---|---|---|
 | `%LOCALAPPDATA%\GDIA\items.gsv` | 装备本体（只含还原必需 + iagd 字段） | 入库、取回 | 按块隔离，最多丢一件 |
-| `%LOCALAPPDATA%\GDIA\items.desc.db` | 名称/属性文本/图标名（SQLite） | 只在「刷新缓存」 | 空库，刷新即重建 |
+| `%LOCALAPPDATA%\GDIA\items.desc.db` | 名称/属性文本/图标名（SQLite） | 捕获时增量写一条；「刷新缓存」全量重建 | 空库/缺行，刷新即重建 |
 
 装备描述（名称、属性行）会随游戏补丁、汉化包变化，所以**永远不写进 `items.gsv`**；刷新缓存只重写 `items.desc.db`，装备本体一个字节都不动。
 
@@ -101,6 +101,8 @@ CREATE TABLE item_line(
 );
 ```
 
+- **增量写**：捕获一件时，`items.gsv` 写块与 `items.desc.db` 的 `item_desc`/`item_line` 行在同一次捕获里一起落盘（同时更新 `meta.data_stamp`）。否则重启后新装备没有名称/属性，而指纹不变、面板也不会提示刷新。
+- **删除**：取回时删掉该 id 的描述行；删不掉也只是残留，下次全量重建会清掉。
 - **重建**：写 `items.desc.db.tmp`（`journal_mode=OFF, synchronous=OFF`，单事务批量插入）→ 关闭 → `MoveFileEx(..., MOVEFILE_REPLACE_EXISTING)` 原子替换。
 - **加载**：只读打开，两条 SELECT 一次性读进内存；任何 SQL 错误都视为「缓存不可用」→ 空描述，其它功能照常。
 - **过期判定**：`meta.data_stamp` 与当前游戏数据指纹不一致（或缺库）→ 面板显示「游戏数据已更新」，提示刷新缓存。
