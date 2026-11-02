@@ -8,6 +8,7 @@
 #include "core/item.h"
 #include "core/panel_model.h"
 #include "core/query.h"
+#include "core/session.h"
 #include "core/text.h"
 #include "game/replica.h"
 
@@ -195,6 +196,48 @@ void testReplica() {
     CHECK(gdia::toUtf8(w) == "abc");
 }
 
+void testSession() {
+    using gdia::session::State;
+    using gdia::session::World;
+    using gdia::session::step;
+
+    World inWorld;
+    inWorld.engineReady = true;
+    inWorld.playerAlive = true;
+
+    State s;
+    s = step(s, inWorld, true, false);   // F8 开
+    CHECK(s.wanted && s.visible && s.paused);
+
+    s = step(s, inWorld, true, false);   // F8 关
+    CHECK(!s.wanted && !s.visible && !s.paused);
+
+    World menu;   // 主菜单：不在世界里 → F8 无效、面板隐藏（意图保留）
+    menu.engineReady = true;
+    s = step(State{true, true, true}, menu, true, false);
+    CHECK(s.wanted && !s.visible);
+
+    // 仓库打开：面板强制隐藏，但用户意图保留；仓库关掉后自动回来
+    World stash = inWorld;
+    stash.stashOpen = true;
+    s = step(State{true, true, true}, stash, false, false);
+    CHECK(s.wanted && !s.visible);
+    s = step(s, inWorld, false, false);
+    CHECK(s.visible);
+
+    // 重建期间：ESC 与 F8 都无效
+    World busy = inWorld;
+    busy.refreshBusy = true;
+    s = step(State{true, true, true}, busy, false, true);
+    CHECK(s.wanted);
+    s = step(State{}, busy, true, false);
+    CHECK(!s.wanted);
+
+    // 正常 ESC 收起
+    s = step(State{true, true, true}, inWorld, false, true);
+    CHECK(!s.wanted && !s.visible && !s.paused);
+}
+
 }  // namespace
 
 int main() {
@@ -202,6 +245,7 @@ int main() {
     testQuery();
     testPanelModel();
     testReplica();
+    testSession();
     std::printf("core 测试：%d 通过，%d 失败\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
