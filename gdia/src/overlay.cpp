@@ -12,10 +12,12 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "arc.h"
 #include "arz.h"
+#include "core/panel_model.h"
 #include "core/query.h"
 #include "core/text.h"
 #include "icons.h"
@@ -427,8 +429,8 @@ static ImVec4 colorForClass(uint32_t cls) {
 // ---- 搜索状态（对齐 iagd ItemSearchRequest 里我们能支撑的部分）
 static char g_search[160] = "";
 static char g_statName[80] = "";
-static const int kStatMinDefault = -999999;   // 下限默认值（不启用数值过滤）
-static const int kStatMaxDefault = 999999;    // 上限默认值
+static const int kStatMinDefault = panel::kStatMinDefault;   // 下限默认值（不启用数值过滤）
+static const int kStatMaxDefault = panel::kStatMaxDefault;   // 上限默认值
 static int g_statMin = kStatMinDefault;
 static int g_statMax = kStatMaxDefault;
 // 界面显示用：空 = 用默认值（不启用该侧边界）
@@ -440,52 +442,6 @@ static int g_levelMin = 1;
 static int g_levelMax = 100;
 static int g_sort = 0;  // 0=等级降序 1=等级升序 2=名称 3=最近入库
 
-// 关键词：空格分词，全部命中才算。范围 = 显示名 + 各条记录路径 + 每一行属性文本
-static bool textMatchesAll(const ItemRecord& it) {
-    if (!g_search[0]) return true;
-    std::string hay = it.name;
-    hay += '\n';
-    hay += it.baseRecord;
-    hay += '\n';
-    hay += it.prefixRecord;
-    hay += '\n';
-    hay += it.suffixRecord;
-    hay += '\n';
-    for (const auto& l : it.lines) {
-        hay += l.text;
-        hay += '\n';
-    }
-    for (const char* s = g_search; *s;) {
-        while (*s == ' ') ++s;
-        if (!*s) break;
-        const char* e = s;
-        while (*e && *e != ' ') ++e;
-        const std::string tok(s, e - s);
-        if (!text::containsCI(hay, tok.c_str())) return false;
-        s = e;
-    }
-    return true;
-}
-
-// 属性数值门槛：同一行既要含关键词，数值又要 ≥ g_statMin（g_statMin<=0 时只看关键词）
-static bool statMatches(const ItemRecord& it) {
-    if (!g_statName[0]) return true;
-    // 上下限仍是默认值 → 不做数值过滤，只按关键词
-    const bool rangeActive = (g_statMin != kStatMinDefault) || (g_statMax != kStatMaxDefault);
-
-    for (const auto& l : it.lines) {
-        const std::string clean = text::stripColorCodes(l.text);
-        if (!text::containsCI(clean, g_statName)) continue;
-        if (!rangeActive) return true;
-
-        double lo = 0, hi = 0;
-        if (!query::parseLineValue(clean, lo, hi)) continue;   // 这一行没有数字 → 无法比较，跳过
-        // 区间**有交集**即命中：[lo,hi] 与 [下限,上限] 相交
-        //   单值时退化为 下限 <= v <= 上限
-        if (lo <= (double)g_statMax && hi >= (double)g_statMin) return true;
-    }
-    return false;
-}
 // ---------------------------------------------------------------- 字符输入
 static volatile long g_exclusiveFs = 0;   // 交换链是否独占全屏（仅用于面板提示）
 
@@ -612,13 +568,6 @@ static uint64_t g_snapVersion = 0;
 static std::vector<std::string> g_types;   // 由 baseRecord 推导的类型表（无映射表）
 static uint64_t g_typesVersion = 0;
 
-struct ViewRow {
-    const ItemRecord* it = nullptr;
-    std::string label;   // "Lv94 名称"：预生成，列表里不再拼串
-    ImVec4 color;
-};
-
-// 影响筛选结果的输入；全字段比较，任何一项变了才重算视图
 struct FilterKey {
     char search[160];
     char stat[80];
@@ -630,7 +579,7 @@ struct FilterKey {
                memcmp(stat, o.stat, sizeof(stat)) == 0 && memcmp(rar, o.rar, sizeof(rar)) == 0;
     }
 };
-static std::vector<ViewRow> g_view;
+static std::vector<panel::Row> g_view;
 static FilterKey g_viewKey;
 static uint64_t g_viewVersion = 0;
 static bool g_viewValid = false;
@@ -680,12 +629,7 @@ static void drawPanel() {
 
     // 类型表：从库存的记录路径动态收集（无映射表）；跟着数据版本重算
     if (g_typesVersion != g_snapVersion) {
-        g_types.clear();
-        for (const auto& it : items) {
-            std::string k = query::typeKeyOf(it);
-            if (std::find(g_types.begin(), g_types.end(), k) == g_types.end()) g_types.push_back(k);
-        }
-        std::sort(g_types.begin(), g_types.end());
+        panel::buildTypes(items, g_types);
         g_typesVersion = g_snapVersion;
     }
 
@@ -806,7 +750,7 @@ static void drawPanel() {
     }
     if (busy) ImGui::EndDisabled();
 
-    // 筛选条件：任何一项变了才重算视图（命中时本帧零分配，标签和颜色上次已算好）
+    // 筛选条件：任何一项变了才重算视图（命中时本帧零分配，标签上次已算好）
     FilterKey cur = {};
     memcpy(cur.search, g_search, sizeof(cur.search));
     memcpy(cur.stat, g_statName, sizeof(cur.stat));
@@ -819,42 +763,17 @@ static void drawPanel() {
     for (int i = 0; i < 5; ++i) cur.rar[i] = g_rar[i];
 
     if (!g_viewValid || g_viewVersion != g_snapVersion || !(cur == g_viewKey)) {
-        bool allRar = true;
-        for (bool b : g_rar)
-            if (!b) allRar = false;
-
-        g_view.clear();
-        g_view.reserve(items.size());
-        for (const auto& it : items) {
-            if ((int)it.level < cur.lmin || (int)it.level > cur.lmax) continue;
-            if (!allRar && !g_rar[query::rarityIndex(it)]) continue;
-            if (cur.type > 0 && query::typeKeyOf(it) != g_types[(size_t)cur.type - 1]) continue;
-            if (!textMatchesAll(it)) continue;
-            if (!statMatches(it)) continue;
-            ViewRow row;
-            row.it = &it;
-            char label[300];
-            snprintf(label, sizeof(label), "Lv%-3u %s", it.level, text::stripColorCodes(it.name).c_str());
-            row.label = label;
-            row.color = colorForClass(text::rarityOf(it));
-            g_view.push_back(std::move(row));
-        }
-        if (cur.sort == 0)          // 等级降序
-            std::sort(g_view.begin(), g_view.end(), [](const ViewRow& a, const ViewRow& b) {
-                if (a.it->level != b.it->level) return a.it->level > b.it->level;
-                return a.it->id > b.it->id;
-            });
-        else if (cur.sort == 1)     // 等级升序
-            std::sort(g_view.begin(), g_view.end(), [](const ViewRow& a, const ViewRow& b) {
-                if (a.it->level != b.it->level) return a.it->level < b.it->level;
-                return a.it->id > b.it->id;
-            });
-        else if (cur.sort == 2)     // 名称
-            std::sort(g_view.begin(), g_view.end(),
-                      [](const ViewRow& a, const ViewRow& b) { return a.it->name < b.it->name; });
-        else                        // 最近入库
-            std::sort(g_view.begin(), g_view.end(),
-                      [](const ViewRow& a, const ViewRow& b) { return a.it->id > b.it->id; });
+        panel::Query q;
+        q.search = std::string_view(g_search);
+        q.statName = std::string_view(g_statName);
+        q.statMin = g_statMin;
+        q.statMax = g_statMax;
+        q.type = g_typeFilter;
+        for (int i = 0; i < 5; ++i) q.rar[i] = g_rar[i];
+        q.levelMin = g_levelMin;
+        q.levelMax = g_levelMax;
+        q.sort = g_sort;
+        g_view = panel::compute(items, g_types, q);
 
         g_viewKey = cur;
         g_viewVersion = g_snapVersion;
@@ -902,7 +821,7 @@ static void drawPanel() {
                 pinnedLabel = row.label + "  [已固定]";
                 label = pinnedLabel.c_str();
             }
-            ImGui::PushStyleColor(ImGuiCol_Text, row.color);
+            ImGui::PushStyleColor(ImGuiCol_Text, colorForClass(row.rarityClass));
             if (ImGui::Selectable(label, g_selected == (int)it->id)) {
                 // 点中的是固定件 → 忽略（不会取消固定、也不切换另一栏）
                 if (g_pinned != (int)it->id) g_selected = (int)it->id;

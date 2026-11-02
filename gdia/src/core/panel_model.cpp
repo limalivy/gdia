@@ -1,0 +1,126 @@
+#include "core/panel_model.h"
+
+#include <algorithm>
+#include <cstdio>
+
+#include "core/query.h"
+#include "core/text.h"
+
+namespace gdia {
+namespace panel {
+namespace {
+
+// 关键词：空格分词，全部命中才算。范围 = 显示名 + 各条记录路径 + 每一行属性文本
+bool textMatches(const ItemRecord& it, const Query& q) {
+    if (q.search.empty()) return true;
+    std::string hay = it.name;
+    hay += '\n';
+    hay += it.baseRecord;
+    hay += '\n';
+    hay += it.prefixRecord;
+    hay += '\n';
+    hay += it.suffixRecord;
+    hay += '\n';
+    for (const auto& l : it.lines) {
+        hay += l.text;
+        hay += '\n';
+    }
+    const char* s = q.search.data();
+    const char* end = s + q.search.size();
+    while (s < end) {
+        while (s < end && *s == ' ') ++s;
+        if (s >= end) break;
+        const char* e = s;
+        while (e < end && *e != ' ') ++e;
+        const std::string tok(s, e - s);
+        if (!text::containsCI(hay, tok)) return false;
+        s = e;
+    }
+    return true;
+}
+
+// 属性数值门槛：同一行既要含关键词，数值又要落在 [statMin, statMax] 内（区间有交集即命中）
+bool statMatches(const ItemRecord& it, const Query& q) {
+    if (q.statName.empty()) return true;
+    // 上下限仍是默认值 → 不做数值过滤，只按关键词
+    const bool rangeActive = (q.statMin != kStatMinDefault) || (q.statMax != kStatMaxDefault);
+
+    for (const auto& l : it.lines) {
+        const std::string clean = text::stripColorCodes(l.text);
+        if (!text::containsCI(clean, q.statName)) continue;
+        if (!rangeActive) return true;
+
+        double lo = 0, hi = 0;
+        if (!query::parseLineValue(clean, lo, hi)) continue;   // 这一行没有数字 → 无法比较，跳过
+        // 区间**有交集**即命中：[lo,hi] 与 [下限,上限] 相交
+        //   单值时退化为 下限 <= v <= 上限
+        if (lo <= (double)q.statMax && hi >= (double)q.statMin) return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+void buildTypes(const std::vector<ItemRecord>& items, std::vector<std::string>& out) {
+    out.clear();
+    for (const auto& it : items) {
+        std::string k = query::typeKeyOf(it);
+        if (std::find(out.begin(), out.end(), k) == out.end()) out.push_back(k);
+    }
+    std::sort(out.begin(), out.end());
+}
+
+std::vector<Row> compute(const std::vector<ItemRecord>& items,
+                         const std::vector<std::string>& types, const Query& q) {
+    std::vector<Row> rows;
+    rows.reserve(items.size());
+
+    bool allRar = true;
+    for (bool b : q.rar)
+        if (!b) allRar = false;
+
+    for (const auto& it : items) {
+        if ((int)it.level < q.levelMin || (int)it.level > q.levelMax) continue;
+        if (!allRar && !q.rar[query::rarityIndex(it)]) continue;
+        if (q.type > 0 && (size_t)q.type <= types.size() &&
+            query::typeKeyOf(it) != types[(size_t)q.type - 1])
+            continue;
+        if (!textMatches(it, q)) continue;
+        if (!statMatches(it, q)) continue;
+
+        Row row;
+        row.it = &it;
+        char label[300];
+        snprintf(label, sizeof(label), "Lv%-3u %s", it.level, text::stripColorCodes(it.name).c_str());
+        row.label = label;
+        row.rarityClass = text::rarityOf(it);
+        rows.push_back(std::move(row));
+    }
+
+    switch (q.sort) {
+        case 0:   // 等级降序
+            std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+                if (a.it->level != b.it->level) return a.it->level > b.it->level;
+                return a.it->id > b.it->id;
+            });
+            break;
+        case 1:   // 等级升序
+            std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+                if (a.it->level != b.it->level) return a.it->level < b.it->level;
+                return a.it->id > b.it->id;
+            });
+            break;
+        case 2:   // 名称
+            std::sort(rows.begin(), rows.end(),
+                      [](const Row& a, const Row& b) { return a.it->name < b.it->name; });
+            break;
+        default:   // 最近入库
+            std::sort(rows.begin(), rows.end(),
+                      [](const Row& a, const Row& b) { return a.it->id > b.it->id; });
+            break;
+    }
+    return rows;
+}
+
+}  // namespace panel
+}  // namespace gdia

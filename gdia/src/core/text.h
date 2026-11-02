@@ -3,6 +3,7 @@
 // 纯函数，不碰游戏/平台/UI。
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 #include "core/item.h"
 
@@ -24,8 +25,8 @@ uint32_t rarityOf(const ItemRecord& r);
 // 剥掉 GD 内嵌的 ^X 颜色码并去掉首尾空白
 std::string stripColorCodes(const std::string& s);
 
-// 大小写不敏感的 contains（needle 为 C 串；空串恒真）
-bool containsCI(const std::string& hay, const char* needle);
+// 大小写不敏感的 contains（空串恒真）
+bool containsCI(const std::string& hay, std::string_view needle);
 
 }  // namespace text
 }  // namespace gdia
