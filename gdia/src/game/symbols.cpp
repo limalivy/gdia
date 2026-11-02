@@ -1,0 +1,347 @@
+// 符号表 + 预检 + vtable 探测。改游戏版本时，这个文件和 replica.h 是主要落点。
+#include "game/symbols.h"
+
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "gdia.h"
+#include "game/api.h"
+
+namespace gdia {
+namespace game {
+namespace {
+
+// 19 个 GetUIDisplayText 实现（同一签名）。运行时在活对象的 vtable 里匹配，
+// 不硬编码槽号、也不依赖 vftable 导出——游戏更新后只要导出名还在就继续工作。
+const char* kDisplayTextExports[] = {
+    "?GetUIDisplayText@Item@GAME@@UEBAXPEBVCharacter@2@AEAV?$vector@UGameTextLine@GAME@@@mem@@_N@Z",
+    "?GetUIDisplayText@ItemArtifact@GAME@@UEBAXPEBVCharacter@2@AEAV?$vector@UGameTextLine@GAME@@@mem@@_N@Z",
+    "?GetUIDisplayText@ItemArtifactFormula@GAME@@UEBAXPEBVCharacter@2@AEAV?$vector@UGameTextLine@GAME@@@mem@@_N@Z",
+    "?GetUIDisplayText@ItemAttributeReset@GAME@@UEBAXPEBVCharacter@2@AEAV?$vector@UGameTextLine@GAME@@@mem@@_N@Z",
+    "?GetUIDisplayText@ItemDevotionReset@GAME@@UEBAXPEBVCharacter@2@AEAV?$vector@UGameTextLine@GAME@@@mem@@_N@Z",
+    "?GetUIDisplayText@ItemDifficultyUnlock@GAME@@UEBAXPEBVCharacter@2@AEAV?$vector@UGameTextLine@GAME@@@mem@@_N@Z",
+    "?GetUIDisplayText@ItemEnchantment@GAME@@UEBAXPEBVCharacter@2@AEAV?$vector@UGameTextLine@GAME@@@mem@@_N@Z",
+    "?GetUIDisplayText@ItemEquipment@GAME@@UEBAXPEBVCharacter@2@AEAV?$vector@UGameTextLine@GAME@@@mem@@_N@Z",
+    "?GetUIDisplayText@ItemFactionBooster@GAME@@UEBAXPEBVCharacter@2@AEAV?$vector@UGameTextLine@GAME@@@mem@@_N@Z",
+    "?GetUIDisplayText@ItemFactionWarrant@GAME@@UEBAXPEBVCharacter@2@AEAV?$vector@UGameTextLine@GAME@@@mem@@_N@Z",
+    "?GetUIDisplayText@ItemNote@GAME@@UEBAXPEBVCharacter@2@AEAV?$vector@UGameTextLine@GAME@@@mem@@_N@Z",
+    "?GetUIDisplayText@ItemRelic@GAME@@UEBAXPEBVCharacter@2@AEAV?$vector@UGameTextLine@GAME@@@mem@@_N@Z",
+    "?GetUIDisplayText@ItemTransmuter@GAME@@UEBAXPEBVCharacter@2@AEAV?$vector@UGameTextLine@GAME@@@mem@@_N@Z",
+    "?GetUIDisplayText@ItemTransmuterSet@GAME@@UEBAXPEBVCharacter@2@AEAV?$vector@UGameTextLine@GAME@@@mem@@_N@Z",
+    "?GetUIDisplayText@OneShot_Dye@GAME@@UEBAXPEBVCharacter@2@AEAV?$vector@UGameTextLine@GAME@@@mem@@_N@Z",
+    "?GetUIDisplayText@OneShot_Potion@GAME@@UEBAXPEBVCharacter@2@AEAV?$vector@UGameTextLine@GAME@@@mem@@_N@Z",
+    "?GetUIDisplayText@OneShot_Scroll@GAME@@UEBAXPEBVCharacter@2@AEAV?$vector@UGameTextLine@GAME@@@mem@@_N@Z",
+    "?GetUIDisplayText@OneShot_SkillUnlock@GAME@@UEBAXPEBVCharacter@2@AEAV?$vector@UGameTextLine@GAME@@@mem@@_N@Z",
+    "?GetUIDisplayText@QuestItem@GAME@@UEBAXPEBVCharacter@2@AEAV?$vector@UGameTextLine@GAME@@@mem@@_N@Z",
+};
+// GetBitmap 同样是虚函数：基类那份返回空，必须走对象自己的实现
+const char* kBitmapExports[] = {
+    "?GetBitmap@Item@GAME@@UEBAPEBVGraphicsTexture@2@XZ",
+    "?GetBitmap@ItemArtifact@GAME@@UEBAPEBVGraphicsTexture@2@XZ",
+    "?GetBitmap@ItemArtifactFormula@GAME@@MEBAPEBVGraphicsTexture@2@XZ",
+    "?GetBitmap@ItemAttributeReset@GAME@@UEBAPEBVGraphicsTexture@2@XZ",
+    "?GetBitmap@ItemDevotionReset@GAME@@UEBAPEBVGraphicsTexture@2@XZ",
+    "?GetBitmap@ItemDifficultyUnlock@GAME@@UEBAPEBVGraphicsTexture@2@XZ",
+    "?GetBitmap@ItemEnchantment@GAME@@UEBAPEBVGraphicsTexture@2@XZ",
+    "?GetBitmap@ItemEquipment@GAME@@UEBAPEBVGraphicsTexture@2@XZ",
+    "?GetBitmap@ItemFactionBooster@GAME@@UEBAPEBVGraphicsTexture@2@XZ",
+    "?GetBitmap@ItemNote@GAME@@UEBAPEBVGraphicsTexture@2@XZ",
+    "?GetBitmap@ItemRelic@GAME@@UEBAPEBVGraphicsTexture@2@XZ",
+    "?GetBitmap@ItemTransmuter@GAME@@UEBAPEBVGraphicsTexture@2@XZ",
+    "?GetBitmap@ItemTransmuterSet@GAME@@UEBAPEBVGraphicsTexture@2@XZ",
+    "?GetBitmap@OneShot@GAME@@UEBAPEBVGraphicsTexture@2@XZ",
+    "?GetBitmap@QuestItem@GAME@@UEBAPEBVGraphicsTexture@2@XZ",
+};
+void* g_bitmapAddrs[32];
+const char* g_bitmapNames[32];
+int g_bitmapCount = 0;
+
+void* g_displayTextAddrs[32];
+int g_displayTextCount = 0;
+
+// 从修饰名里抠出类名：?GetBitmap@ItemEquipment@GAME@@...
+std::string classNameOf(const char* mangled) {
+    const char* at = strchr(mangled, '@');
+    if (!at) return std::string();
+    const char* end = strchr(at + 1, '@');
+    if (!end) return std::string();
+    return std::string(at + 1, end - at - 1);
+}
+
+// 在活对象的 vtable 里找出哪一个槽位命中给定的实现地址集合
+int findVtableSlot(void* obj, void** addrs, int count) {
+    if (!obj || count <= 0) return -1;
+    void** vt = *(void***)obj;
+    if (!vt) return -1;
+    for (int i = 0; i < 256; ++i)
+        for (int k = 0; k < count; ++k)
+            if (vt[i] == addrs[k]) return i;
+    return -1;
+}
+
+void resolveBitmapAddrs(HMODULE game) {
+    g_bitmapCount = 0;
+    for (const char* name : kBitmapExports) {
+        if (void* p = (void*)GetProcAddress(game, name)) {
+            if (g_bitmapCount < 32) {
+                g_bitmapAddrs[g_bitmapCount] = p;
+                static std::vector<std::string> names;   // 保证字符串生命周期
+                names.push_back(classNameOf(name));
+                g_bitmapNames[g_bitmapCount] = names.back().c_str();
+                ++g_bitmapCount;
+            }
+        }
+    }
+    logf("icon: 解析到 %d 个 GetBitmap 实现", g_bitmapCount);
+}
+
+void resolveDisplayTextAddrs(HMODULE game) {
+    g_displayTextCount = 0;
+    for (const char* name : kDisplayTextExports) {
+        if (void* p = (void*)GetProcAddress(game, name)) {
+            if (g_displayTextCount < 32) g_displayTextAddrs[g_displayTextCount++] = p;
+        }
+    }
+    logf("display-text: 解析到 %d 个 GetUIDisplayText 实现", g_displayTextCount);
+}
+
+}  // namespace
+
+// 符号表。slot 是 void**：GetProcAddress 本身就返回 void*，C++ 不允许 void* 隐式转成
+// 函数指针，所以统一按地址写回（Win64 上函数指针与数据指针同宽）。
+// rva = 导出名万一没了时的回退地址（0 表示不猜）；required = 缺了就不注入。
+static const SymDef kSymbols[] = {
+    // ---- 捕获 / 取回：整条链少一环功能就废，全部必需
+    {"Game.dll", "?GetItemReplicaInfo@Item@GAME@@UEBAXAEAUItemReplicaInfo@2@@Z",
+     0x3244D0, true, (void**)&api().getReplica},
+    {"Game.dll", "?CreateItem@Item@GAME@@SAPEAV12@AEBUItemReplicaInfo@2@@Z",
+     0x324120, true, (void**)&api().createItem},
+    {"Game.dll", "?AddItemAndReturnPoint@InventorySack@GAME@@QEAA?AVVec2@2@PEAVItem@2@@Z",
+     0x3215B0, true, (void**)&api().addItemAtPoint},
+    {"Game.dll",
+     "?GetPlayerTransfer@GameEngine@GAME@@QEAAAEAV?$vector@PEAVInventorySack@GAME@@@mem@@XZ",
+     0x2DF480, true, (void**)&api().getPlayerTransfer},
+    {"Game.dll", "?IsTransferOpen@GameEngine@GAME@@QEBA_NXZ", 0x2F52B0, true,
+     (void**)&api().isTransferOpen},
+    {"Game.dll", "?FindNextPosition@InventorySack@GAME@@IEBA_NPEBVItem@2@AEAVRect@2@_N@Z",
+     0x321D60, true, (void**)&api().findNextPosition},
+    {"Game.dll", "?GetMainPlayer@GameEngine@GAME@@QEBAPEAVPlayer@2@XZ", 0x2EBB70, true,
+     (void**)&api().getMainPlayer},
+    {"Game.dll", "?GetItemLevel@Item@GAME@@QEBAIXZ", 0x2633C0, true, (void**)&api().getItemLevel},
+
+    // ---- 钩子目标（AddItem 两个重载 + 每帧 Update + 仓库开关）
+    {"Game.dll", "?AddItem@InventorySack@GAME@@QEAA_NAEBVVec2@2@PEAVItem@2@_N@Z",
+     0x31FED0, true, (void**)&api().addItem},
+    {"Game.dll", "?AddItem@InventorySack@GAME@@QEAA_NPEAVItem@2@_N1@Z",
+     0x3216E0, true, (void**)&api().addItemDrop},
+    {"Game.dll", "?Update@GameEngine@GAME@@QEAAXH@Z", 0x2D54B0, true, (void**)&api().update},
+    {"Game.dll", "?SetTransferOpen@GameEngine@GAME@@QEAAX_N@Z", 0x2F52C0, true,
+     (void**)&api().setTransferOpen},
+
+    // ---- 图标：缺了只是没图（还有 ARZ 兜底），不影响存取 —— 所以不设 required
+    {"Game.dll",
+     "?GetBitmapName@Item@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z",
+     0x15880, false, (void**)&api().getBitmapName},
+    {"Game.dll", "?GetTexture@GraphicsTexture@GAME@@QEBAPEBVRenderTexture@2@XZ", 0, false,
+     (void**)&api().gtGetTexture},
+    {"Game.dll", "?GetIsReadyToUse@GraphicsTexture@GAME@@QEBA_NXZ", 0, false,
+     (void**)&api().gtReady},
+
+    // ---- Engine.dll：暂停 + 音频（暂停是面板能安全停留的前提）
+    {"Engine.dll", "?PauseGameTime@GAME@@YAXXZ", 0x1E9630, true, (void**)&api().pauseGameTime},
+    {"Engine.dll", "?UnpauseGameTime@GAME@@YAXXZ", 0x1E9650, true, (void**)&api().unpauseGameTime},
+    {"Engine.dll", "?IsGameTimePaused@GAME@@YA_NXZ", 0x1E9760, true, (void**)&api().isGameTimePaused},
+    {"Engine.dll", "?Update@SoundManager@GAME@@QEAAXHPEBVWorldFrustum@2@@Z", 0, false,
+     (void**)&api().soundUpdate},
+    {"Engine.dll", "?Pause@SoundManager@GAME@@QEAAXXZ", 0, false, (void**)&api().soundPause},
+    {"Engine.dll", "?UnPause@SoundManager@GAME@@QEAAXXZ", 0, false, (void**)&api().soundUnPause},
+
+    // ---- 输入：和游戏版本无关，但要确认能挂
+    {"user32.dll", "PeekMessageA", 0, true, (void**)&api().peekMessageA},
+    {"user32.dll", "GetAsyncKeyState", 0, true, (void**)&api().getAsyncKeyState},
+};
+
+int displayTextSlot(void* item) {
+    static int cached = -1;
+    if (cached >= 0) return cached;
+    const int slot = findVtableSlot(item, g_displayTextAddrs, g_displayTextCount);
+    if (slot >= 0) {
+        cached = slot;
+        logf("display-text: vtable 槽位 = %d", slot);
+    }
+    return slot;
+}
+
+int bitmapSlot(void* item) {
+    static int cached = -1;
+    if (cached >= 0) return cached;
+    const int slot = findVtableSlot(item, g_bitmapAddrs, g_bitmapCount);
+    if (slot < 0) {
+        logf("icon: vtable 里没找到 GetBitmap 槽位");
+        return -1;
+    }
+    cached = slot;
+    void** vt = *(void***)item;
+    const char* cls = "(?)";
+    for (int k = 0; k < g_bitmapCount; ++k)
+        if (vt[slot] == g_bitmapAddrs[k]) cls = g_bitmapNames[k];
+    logf("icon: GetBitmap vtable 槽位 = %d（实现来自 %s::GetBitmap）", slot, cls);
+    return slot;
+}
+
+// ---------------------------------------------------------------- 解析 / 预检
+// 先按导出名取，取不到才回退表里写的 RVA（没写 RVA 的不猜——猜错就是崩）
+bool resolveSymbols() {
+    HMODULE game = GetModuleHandleA("Game.dll");
+    if (!game) {
+        logf("FATAL 加载不到 Game.dll");
+        return false;
+    }
+    logf("Game.dll base = %p", (void*)game);
+    for (const SymDef& s : kSymbols) {
+        HMODULE mod = GetModuleHandleA(s.module);
+        if (!mod) continue;
+        void* fn = reinterpret_cast<void*>(GetProcAddress(mod, s.name));
+        if (!fn && s.rva) {
+            fn = reinterpret_cast<uint8_t*>(mod) + s.rva;
+            logf("WARN 符号缺失 %s!%s，回退 RVA 0x%05X -> %p", s.module, s.name, s.rva, fn);
+        }
+        if (fn && s.slot) *s.slot = fn;
+    }
+    resolveDisplayTextAddrs(game);
+    resolveBitmapAddrs(game);
+    logf("symbols ok: replica=%p create=%p addAtPoint=%p transfer=%p", (void*)api().getReplica,
+         (void*)api().createItem, (void*)api().addItemAtPoint, (void*)api().getPlayerTransfer);
+    return api().getReplica && api().createItem && api().addItemAtPoint && api().getPlayerTransfer;
+}
+
+// 游戏更新后符号/布局一旦对不上，就"不注入"：宁可没有面板，也不要拿着过期地址去调游戏函数把游戏搞崩。
+// 游戏更新后需要同步改这里的指纹（文件大小 + PE 链接时间戳）和符号表。
+namespace {
+
+struct KnownModule {
+    const char* name;
+    unsigned long long size;
+    DWORD stamp;
+};
+
+// 已适配版本：1.3.1.1（x64，2026-10-09 构建）
+const KnownModule kKnownModules[] = {
+    {"Game.dll", 11385856ULL, 0x6AC7F64B},
+    {"Engine.dll", 4485632ULL, 0x6AC7F5F7},
+};
+
+bool readPeStamp(HMODULE mod, unsigned long long* size, DWORD* stamp) {
+    char path[MAX_PATH] = {};
+    if (!mod || !GetModuleFileNameA(mod, path, MAX_PATH)) return false;
+    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    IMAGE_DOS_HEADER dos = {};
+    DWORD got = 0;
+    bool ok = false;
+    if (ReadFile(h, &dos, sizeof(dos), &got, nullptr) && got == sizeof(dos) &&
+        dos.e_magic == IMAGE_DOS_SIGNATURE) {
+        LARGE_INTEGER off = {};
+        off.QuadPart = dos.e_lfanew;
+        if (SetFilePointerEx(h, off, nullptr, FILE_BEGIN)) {
+            DWORD sig = 0;
+            if (ReadFile(h, &sig, sizeof(sig), &got, nullptr) && got == sizeof(sig) &&
+                sig == IMAGE_NT_SIGNATURE) {
+                IMAGE_FILE_HEADER fh = {};
+                if (ReadFile(h, &fh, sizeof(fh), &got, nullptr) && got == sizeof(fh)) {
+                    LARGE_INTEGER sz = {};
+                    GetFileSizeEx(h, &sz);
+                    *size = (unsigned long long)sz.QuadPart;
+                    *stamp = fh.TimeDateStamp;
+                    ok = true;
+                }
+            }
+        }
+    }
+    CloseHandle(h);
+    return ok;
+}
+
+// 地址必须落在该模块里、可执行、且不像填充/空洞
+bool addressSane(HMODULE mod, const void* p, const char* what) {
+    if (!mod || !p) return false;
+    MEMORY_BASIC_INFORMATION mbi = {};
+    if (!VirtualQuery(p, &mbi, sizeof(mbi))) return false;
+    if (mbi.State != MEM_COMMIT || mbi.AllocationBase != (void*)mod) {
+        logf("预检：%s 地址不在模块内（%p）", what, p);
+        return false;
+    }
+    const DWORD prot = mbi.Protect & 0xFF;
+    if (prot != PAGE_EXECUTE && prot != PAGE_EXECUTE_READ && prot != PAGE_EXECUTE_READWRITE &&
+        prot != PAGE_EXECUTE_WRITECOPY) {
+        logf("预检：%s 不在可执行页（prot=0x%lX）", what, (unsigned long)mbi.Protect);
+        return false;
+    }
+    const unsigned char b = *(const unsigned char*)p;
+    if (b == 0xCC || b == 0x00) {
+        logf("预检：%s 首字节 0x%02X，疑似指错位置", what, b);
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+bool preflight() {
+    int fails = 0;
+    int optionalMissing = 0;
+
+    // 1) 版本指纹：不是已适配的构建就直接放弃
+    for (const KnownModule& km : kKnownModules) {
+        unsigned long long size = 0;
+        DWORD stamp = 0;
+        if (!readPeStamp(GetModuleHandleA(km.name), &size, &stamp)) {
+            logf("预检失败：读不到 %s", km.name);
+            ++fails;
+            continue;
+        }
+        if (size != km.size || stamp != km.stamp) {
+            logf("预检失败：%s 不是已适配版本（size %llu，期望 %llu；stamp 0x%08lX，期望 0x%08lX）", km.name,
+                 size, km.size, (unsigned long)stamp, (unsigned long)km.stamp);
+            ++fails;
+        }
+    }
+
+    // 2) 符号：走 resolveSymbols 用的同一张表——必需的全在，且地址看起来是函数
+    for (const SymDef& s : kSymbols) {
+        HMODULE mod = GetModuleHandleA(s.module);
+        void* p = mod ? (void*)GetProcAddress(mod, s.name) : nullptr;
+        if (!p) {
+            if (s.required) {
+                logf("预检失败：缺符号 %s!%s", s.module, s.name);
+                ++fails;
+            } else {
+                ++optionalMissing;
+            }
+            continue;
+        }
+        if (!addressSane(mod, p, s.name)) ++fails;
+    }
+
+    // 3) 物品文本实现（本地化文本全靠它）
+    HMODULE game = GetModuleHandleA("Game.dll");
+    int textImpls = 0;
+    for (const char* n : kDisplayTextExports)
+        if (game && GetProcAddress(game, n)) ++textImpls;
+    if (textImpls <= 0) {
+        logf("预检失败：GetUIDisplayText 实现一个都没解析到");
+        ++fails;
+    }
+
+    if (fails) {
+        logf("预检失败 %d 项（可选缺失 %d）→ 不装钩子、不建 overlay，游戏不受影响", fails, optionalMissing);
+        return false;
+    }
+    logf("预检通过：版本指纹匹配，必需符号齐全，可选缺失 %d", optionalMissing);
+    return true;
+}
+
+}  // namespace game
+}  // namespace gdia
