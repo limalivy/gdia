@@ -21,6 +21,7 @@
 #include "game/api.h"
 #include "game/replica.h"
 #include "game/symbols.h"
+#include "platform/paths.h"
 #include "platform/icons.h"
 #include <d3d11.h>
 
@@ -37,34 +38,6 @@ volatile long g_captured = 0;
 volatile long g_updateTid = 0;
 volatile long g_returned = 0;
 void* g_engine = nullptr;
-
-// ---------------------------------------------------------------- 日志
-static FILE* g_log = nullptr;
-static CRITICAL_SECTION g_logLock;
-
-void logInit() {
-    InitializeCriticalSection(&g_logLock);
-    char tmp[MAX_PATH] = {};
-    if (!GetTempPathA(MAX_PATH, tmp)) return;
-    char path[MAX_PATH] = {};
-    snprintf(path, sizeof(path), "%sgdia.log", tmp);
-    g_log = fopen(path, "w");
-}
-
-void logf(const char* fmt, ...) {
-    if (!g_log) return;
-    EnterCriticalSection(&g_logLock);
-    SYSTEMTIME st;
-    GetLocalTime(&st);
-    fprintf(g_log, "[%02d:%02d:%02d.%03d] ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
-    va_list ap;
-    va_start(ap, fmt);
-    vfprintf(g_log, fmt, ap);
-    va_end(ap);
-    fputc('\n', g_log);
-    fflush(g_log);
-    LeaveCriticalSection(&g_logLock);
-}
 
 // 跳板：MinHook 填，钩子里调原函数
 static AddItemFn o_addItem = nullptr;
@@ -115,135 +88,22 @@ static std::string g_storeDir;
 static void bumpDataVersion() { lib::bumpVersion(); }
 
 // ---------------------------------------------------------------- 数据指纹
-// 装备的数值来自 ARZ 里的 dbr，名称/属性行的文字来自 resources\Text_*.arc。
-// 这两类文件被更新（游戏补丁、汉化包、Steam 校验重下）后，库里已捕获的文本就过期了。
-// 这里只记「文件大小 + 最后写入时间」：约 30 个文件、几十微秒，不读任何文件内容。
-struct StampFile {
-    std::string rel;
-    unsigned long long size;
-    unsigned long long ftime;
-};
-
-static std::string g_gdRoot;             // 游戏根目录（x64 的上一级）
-static std::string g_dataStampSaved;     // 库里的文本对应的指纹（data_stamp.txt 内容）
+// 指纹的构造在 platform/paths.cpp；这里只保存“库对应的指纹”和“是否变化”。
+static std::string g_dataStampSaved;     // 库里的文本对应的指纹（data_stamp 内容）
 static volatile int g_dataChanged = 0;   // 磁盘数据 ≠ 库文本 → 面板提示「刷新缓存」
-
-static std::string gameRootDir() {
-    char buf[MAX_PATH] = {};
-    const DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
-    if (!n) return std::string();
-    std::string exe(buf, n);
-    size_t p = exe.find_last_of("\\/");
-    if (p == std::string::npos) return std::string();
-    exe.resize(p);   // ...\Grim Dawn\x64
-    p = exe.find_last_of("\\/");
-    if (p == std::string::npos) return std::string();
-    exe.resize(p);   // ...\Grim Dawn
-    return exe;
-}
-
-static void addStampFile(std::vector<StampFile>& out, const std::string& rel) {
-    StampFile f;
-    f.rel = rel;
-    f.size = 0;
-    f.ftime = 0;
-    WIN32_FILE_ATTRIBUTE_DATA ad = {};
-    if (GetFileAttributesExA((g_gdRoot + "\\" + rel).c_str(), GetFileExInfoStandard, &ad)) {
-        f.size = ((unsigned long long)ad.nFileSizeHigh << 32) | ad.nFileSizeLow;
-        f.ftime = ((unsigned long long)ad.ftLastWriteTime.dwHighDateTime << 32) |
-                  ad.ftLastWriteTime.dwLowDateTime;
-    }
-    out.push_back(f);
-}
-
-// 通配一批文件：Text_*.arc 这样不写死语言，语言包增减也能覆盖到
-static void addStampGlob(std::vector<StampFile>& out, const std::string& dirRel, const char* pattern) {
-    const std::string dir = g_gdRoot + "\\" + dirRel;
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA((dir + "\\" + pattern).c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) return;
-    do {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        addStampFile(out, dirRel + "\\" + fd.cFileName);
-    } while (FindNextFileA(h, &fd));
-    FindClose(h);
-}
-
-// mods\<名字>\database\*.arz + resources\Text_*.arc（玩 mod 时属性来自这里）
-static void addStampMods(std::vector<StampFile>& out) {
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA((g_gdRoot + "\\mods\\*").c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) return;
-    do {
-        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
-        if (fd.cFileName[0] == '.') continue;
-        const std::string sub = std::string("mods\\") + fd.cFileName;
-        addStampGlob(out, sub + "\\database", "*.arz");
-        addStampGlob(out, sub + "\\resources", "Text_*.arc");
-    } while (FindNextFileA(h, &fd));
-    FindClose(h);
-}
-
-static std::string buildDataStamp() {
-    std::vector<StampFile> v;
-    // 本体 + 资料片 + 试炼场：物品 dbr、词缀 dbr、掉落表都在这些 ARZ 里
-    static const char* kArz[] = {
-        "database\\database.arz",           "gdx1\\database\\GDX1.arz",
-        "gdx2\\database\\GDX2.arz",         "gdx3\\database\\GDX3.arz",
-        "survivalmode1\\database\\SurvivalMode1.arz",
-        "survivalmode2\\database\\SurvivalMode2.arz",
-        "survivalmode3\\database\\SurvivalMode3.arz",
-    };
-    for (const char* rel : kArz) addStampFile(v, rel);
-    addStampGlob(v, "resources", "Text_*.arc");
-    addStampMods(v);
-    // 版本也纳进来：Game.dll 一变就是整个游戏换版，文本同样要重建
-    addStampFile(v, "x64\\Game.dll");
-    addStampFile(v, "x64\\Engine.dll");
-
-    std::sort(v.begin(), v.end(),
-              [](const StampFile& a, const StampFile& b) { return a.rel < b.rel; });
-    std::string s;
-    char line[600];
-    for (const auto& f : v) {
-        snprintf(line, sizeof(line), "%s|%llu|%llu\n", f.rel.c_str(), f.size, f.ftime);
-        s += line;
-    }
-    return s;
-}
-
-// 排查用：打印第一处不同的行（最多 6 行，不做完整 diff）
-static void logStampDiff(const std::string& a, const std::string& b) {
-    auto next = [](const std::string& s, size_t& p) {
-        if (p >= s.size()) return std::string();
-        size_t e = s.find('\n', p);
-        if (e == std::string::npos) e = s.size();
-        std::string r = s.substr(p, e - p);
-        p = e + 1;
-        return r;
-    };
-    size_t pa = 0, pb = 0;
-    for (int shown = 0; shown < 6; ++shown) {
-        const std::string x = next(a, pa);
-        const std::string y = next(b, pb);
-        if (x.empty() && y.empty()) return;
-        if (x != y) logf("  数据变化：%s → %s", x.c_str(), y.c_str());
-    }
-}
-
 // 每 2 秒对一次（游戏线程调用，纯文件属性查询，不碰游戏 API）
 static unsigned long long g_stampNextMs = 0;
 static void pollDataStamp() {
-    if (g_gdRoot.empty() || refreshBusy()) return;
+    if (platform::gameRoot().empty() || refreshBusy()) return;
     const unsigned long long now = GetTickCount64();
     if (now < g_stampNextMs) return;
     g_stampNextMs = now + 2000;
-    const std::string cur = buildDataStamp();
+    const std::string cur = platform::buildDataStamp();
     const int changed = (cur != g_dataStampSaved) ? 1 : 0;
     if (changed != g_dataChanged) {
         g_dataChanged = changed;
         logf("数据指纹%s", changed ? "变化 → 面板提示刷新缓存" : "恢复（与库一致）");
-        if (changed) logStampDiff(g_dataStampSaved, cur);
+        if (changed) platform::logStampDiff(g_dataStampSaved, cur);
     }
 }
 
@@ -303,11 +163,11 @@ void initStore() {
         (GetFileAttributesA((g_storeDir + "\\refresh_test.txt").c_str()) != INVALID_FILE_ATTRIBUTES);
 
     // 数据指纹：以描述缓存里记的为准，缺库/不一致都提示刷新
-    g_gdRoot = gameRootDir();
-    if (g_gdRoot.empty()) {
+    // 游戏根目录由 platform::gameRoot() 惰性解析
+    if (platform::gameRoot().empty()) {
         logf("WARN 取不到游戏根目录，跳过数据指纹");
     } else {
-        const std::string cur = buildDataStamp();
+        const std::string cur = platform::buildDataStamp();
         g_dataStampSaved = descStamp;
         if (lib::count() == 0 || descStamp.empty()) {
             g_dataChanged = lib::count() == 0 ? 0 : 1;
@@ -316,7 +176,7 @@ void initStore() {
             g_dataChanged = (descStamp != cur) ? 1 : 0;
             if (g_dataChanged) {
                 logf("数据指纹与描述缓存不一致：游戏数据更新过，面板会提示「刷新缓存」");
-                logStampDiff(descStamp, cur);
+                platform::logStampDiff(descStamp, cur);
             } else {
                 logf("数据指纹：与描述缓存一致（%zu 项）", std::count(cur.begin(), cur.end(), '\n'));
             }
@@ -481,7 +341,7 @@ static bool captureItem(void* item) {
 
     // 本体 + 描述一起落盘（id 由存储层单调分配）；写失败就把物品让回游戏。
     // 指纹用“当前游戏数据”：这批文本就是按它生成的，两边的朝代必须一致。
-    if (!lib::add(r, buildDataStamp())) {
+    if (!lib::add(r, platform::buildDataStamp())) {
         logf("CAPTURE 跳过：存储写入失败，物品留在仓库");
         return false;
     }
@@ -693,7 +553,7 @@ static void stepRefresh() {
     bumpDataVersion();
     if (g_refreshFailed == 0) {
         // 整库重建描述缓存（临时文件 + 原子替换），装备本体一个字节都不动
-        const std::string cur = buildDataStamp();
+        const std::string cur = platform::buildDataStamp();
         std::vector<ItemRecord> all = lib::all();
         const unsigned long long t0 = GetTickCount64();
         if (descRebuild(all, cur)) {
