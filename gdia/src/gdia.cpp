@@ -33,6 +33,7 @@ volatile long g_requestClosePanel = 0;
 RECT g_panelRect = {0, 0, 0, 0};
 
 volatile long g_captured = 0;
+volatile long g_updateTid = 0;
 volatile long g_returned = 0;
 void* g_engine = nullptr;
 
@@ -1086,7 +1087,9 @@ static void hkUpdate(void* engine, int unk) {
     }
     if (!g_updateLogged) {
         g_updateLogged = true;
-        logf("Update 钩子生效（engine=%p 仓库页数=%zu）", engine, transferSackCount());
+        InterlockedExchange(&g_updateTid, (long)GetCurrentThreadId());
+        logf("Update 钩子生效（engine=%p 仓库页数=%zu 线程=%ld）", engine, transferSackCount(),
+             (long)g_updateTid);
     }
     // 仓库是否打开：用游戏自己的查询（权威），每帧刷新
     if (game::api().isTransferOpen) {

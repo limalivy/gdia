@@ -62,6 +62,7 @@ extern volatile long g_requestClosePanel;  // 队列钩子截到 ESC → 请求�
 extern RECT g_panelRect;   // 客户区坐标
 
 extern volatile long g_captured;
+extern volatile long g_updateTid;   // Update 钩子所在线程（诊断：与 Present 比对）
 extern volatile long g_returned;
 extern void* g_engine;
 
