@@ -44,7 +44,7 @@ if (-not (Test-Path $sqliteObj) -or (Get-Item (Join-Path $sqliteDir 'sqlite3.c')
 $sources = @(
     (Join-Path $root 'src\app\main.cpp'),
     (Join-Path $root 'src\gdia.cpp'),
-    (Join-Path $root 'src\overlay.cpp'),
+    (Join-Path $root 'src\ui\overlay.cpp'),
     (Join-Path $root 'src\platform\store.cpp'),
     (Join-Path $root 'src\platform\icons.cpp'),
     (Join-Path $root 'src\core\text.cpp'),
