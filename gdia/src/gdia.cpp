@@ -17,6 +17,7 @@
 #include "MinHook.h"
 #include "core/library.h"
 #include "game/api.h"
+#include "game/replica.h"
 #include "core/store_port.h"
 #include "core/text.h"
 #include "icons.h"
@@ -140,131 +141,6 @@ static bool g_refreshTest = false;          // refresh_test.txt 存在时：进�
 static bool g_refreshTestFired = false;
 static bool g_autoRequested = false;
 static uint64_t g_startMs = 0;
-
-// ---------------------------------------------------------------- replica 布局
-#pragma pack(push, 8)
-struct MsvcString {   // MSVC std::string = 32 字节
-    union {
-        char buf[16];
-        char* ptr;
-    };
-    size_t size;
-    size_t cap;
-};
-static_assert(sizeof(MsvcString) == 32, "MSVC std::string 应为 32 字节");
-
-// 游戏生成的显示文本（本地化名称/属性/词缀都在这里，我们不维护任何语言表）
-struct MsvcWString {   // MSVC std::wstring = 32 字节（8 个 wchar_t 内联缓冲）
-    union {
-        wchar_t buf[8];
-        wchar_t* ptr;
-    };
-    size_t size;
-    size_t cap;
-};
-static_assert(sizeof(MsvcWString) == 32);
-
-struct GameTextLineW {   // sizeof == 64
-    uint32_t textClass;
-    uint32_t pad;
-    MsvcWString text;
-    bool needsProcessing;
-    uint8_t pad2[7];
-    void* leadingIcon;
-    float iconScale;
-};
-static_assert(sizeof(GameTextLineW) == 64, "GameTextLine 布局不对");
-static_assert(offsetof(GameTextLineW, text) == 8, "GameTextLine.text 偏移");
-static_assert(offsetof(GameTextLineW, leadingIcon) == 48, "GameTextLine.leadingIcon 偏移");
-
-static std::string toUtf8(const MsvcWString& s) {
-    if (s.size == 0 || s.size > 8192) return std::string();
-    const wchar_t* p = (s.size <= 7) ? s.buf : s.ptr;
-    if (!p) return std::string();
-    int n = WideCharToMultiByte(CP_UTF8, 0, p, (int)s.size, nullptr, 0, nullptr, nullptr);
-    if (n <= 0) return std::string();
-    std::string out((size_t)n, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, p, (int)s.size, &out[0], n, nullptr, nullptr);
-    return out;
-}
-
-struct Replica {   // sizeof == 0x190
-    uint32_t id;
-    uint32_t pad0;
-    MsvcString baseRecord;
-    MsvcString prefixRecord;
-    MsvcString suffixRecord;
-    uint32_t seed;
-    uint32_t pad1;
-    MsvcString modifierRecord;
-    MsvcString materiaRecord;
-    MsvcString relicBonus;
-    uint32_t relicSeed;
-    uint32_t pad2;
-    MsvcString enchantmentRecord;
-    uint32_t enchantmentLevel;
-    uint32_t enchantmentSeed;
-    MsvcString transmuteRecord;
-    MsvcString ascendant1;
-    MsvcString ascendant2;
-    uint32_t var1;
-    float velocity[3];
-    uint32_t owner;
-    uint32_t unknownDropData;
-    uint32_t stackSize;
-    uint32_t seedRerolls;
-    uint32_t affixRerolls;
-    uint32_t unknownFoa1;
-    uint32_t unknownFoa2;
-};
-#pragma pack(pop)
-static_assert(sizeof(Replica) == 0x190, "ItemReplicaInfo 布局必须等于 0x190");
-// 逐字段偏移校验（对齐 iagd GrimTypes.h / GD 1.3.0.8）
-static_assert(offsetof(Replica, id) == 0x000, "offset id");
-static_assert(offsetof(Replica, baseRecord) == 0x008, "offset baseRecord");
-static_assert(offsetof(Replica, prefixRecord) == 0x028, "offset prefixRecord");
-static_assert(offsetof(Replica, suffixRecord) == 0x048, "offset suffixRecord");
-static_assert(offsetof(Replica, seed) == 0x068, "offset seed");
-static_assert(offsetof(Replica, modifierRecord) == 0x070, "offset modifierRecord");
-static_assert(offsetof(Replica, materiaRecord) == 0x090, "offset materiaRecord");
-static_assert(offsetof(Replica, relicBonus) == 0x0B0, "offset relicBonus");
-static_assert(offsetof(Replica, relicSeed) == 0x0D0, "offset relicSeed");
-static_assert(offsetof(Replica, enchantmentRecord) == 0x0D8, "offset enchantmentRecord");
-static_assert(offsetof(Replica, enchantmentLevel) == 0x0F8, "offset enchantmentLevel");
-static_assert(offsetof(Replica, transmuteRecord) == 0x100, "offset transmuteRecord");
-static_assert(offsetof(Replica, ascendant1) == 0x120, "offset ascendant1");
-static_assert(offsetof(Replica, ascendant2) == 0x140, "offset ascendant2");
-static_assert(offsetof(Replica, var1) == 0x160, "offset var1");
-static_assert(offsetof(Replica, velocity) == 0x164, "offset velocity");
-static_assert(offsetof(Replica, owner) == 0x170, "offset owner");
-static_assert(offsetof(Replica, stackSize) == 0x178, "offset stackSize");
-static_assert(offsetof(Replica, seedRerolls) == 0x17C, "offset seedRerolls");
-static_assert(offsetof(Replica, unknownFoa2) == 0x188, "offset unknownFoa2");
-
-static std::string readMsvcString(const MsvcString& s) {
-    if (s.size == 0) return std::string();
-    if (s.size > 512) return std::string();   // 防脏数据
-    const char* p = (s.size <= 15) ? s.buf : s.ptr;
-    if (!p) return std::string();
-    return std::string(p, s.size);
-}
-
-static void writeMsvcString(MsvcString& dst, const std::string& v) {
-    memset(&dst, 0, sizeof(dst));
-    if (v.size() <= 15) {
-        if (!v.empty()) memcpy(dst.buf, v.data(), v.size());
-        dst.size = v.size();
-        dst.cap = 15;
-    } else {
-        char* p = (char*)malloc(v.size() + 1);
-        if (!p) return;
-        memcpy(p, v.data(), v.size());
-        p[v.size()] = 0;
-        dst.ptr = p;
-        dst.size = v.size();
-        dst.cap = v.size();
-    }
-}
 
 // 19 个 GetUIDisplayText 实现（同一签名）。运行时在活对象的 vtable 里匹配，
 // 不硬编码槽号、也不依赖 vftable 导出——游戏更新后只要导出名还在就继续工作。
