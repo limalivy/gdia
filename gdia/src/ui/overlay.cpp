@@ -18,6 +18,7 @@
 #include "platform/arc.h"
 #include "platform/arz.h"
 #include "core/panel_model.h"
+#include "core/session.h"
 #include "core/query.h"
 #include "core/text.h"
 #include "platform/icons.h"
@@ -55,7 +56,6 @@ static bool g_ready = false;
 static bool g_disabled = false;          // 设备丢失后永久停手，绝不再碰 D3D
 static ID3D11Texture2D* g_bb = nullptr;  // 当前 RTV 对应的后缓冲，用于识别交换链重建
 static bool g_visible = false;      // 实际是否绘制（默认静默）
-static bool g_panelWanted = false;  // 用户意图（默认关，只有按 F8 才开）
 static bool g_cjk = false;
 
 static unsigned g_frame = 0;
@@ -443,42 +443,49 @@ static void drawFrame(IDXGISwapChain* sc) {
         }
     }
 
-    // ESC：收起面板（游戏菜单不弹出）。重建期间不收，进度要一直看得见
-    if (g_requestClosePanel) {
-        g_requestClosePanel = 0;
-        if (refreshBusy()) {
-            // 忽略
-        } else if (g_panelWanted) {
-            g_panelWanted = false;
-            logf("ESC → 收起面板（游戏菜单不弹出）");
-        }
-    }
-
-    // F8：只有进了世界、且共享仓库没打开才允许切换
+    // ---- 会话状态：可见性 / 暂停 / F8 / ESC 全部由 core/session 的纯函数决定
     {
-        static bool f8Held = false;
-        const bool down = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
-        if (down && !f8Held && g_worldAlive && !refreshBusy()) {
-            if (g_stashOpen) {
-                logf("F8 被忽略：共享仓库打开中（面板保持关闭）");
-            } else {
-                g_panelWanted = !g_panelWanted;
-                logf("F8 → 面板意图=%s", g_panelWanted ? "开" : "关");
+        static session::State s;
+        session::World w;
+        w.engineReady = true;
+        w.playerAlive = g_worldAlive != 0;
+        w.stashOpen = g_stashOpen != 0;
+        w.refreshBusy = refreshBusy();
+
+        // F8：只有进了世界、且共享仓库没打开才允许切换
+        bool toggle = false;
+        {
+            static bool f8Held = false;
+            const bool down = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
+            if (down && !f8Held && w.playerAlive && !w.refreshBusy) {
+                if (w.stashOpen) {
+                    logf("F8 被忽略：共享仓库打开中（面板保持关闭）");
+                } else {
+                    toggle = true;
+                }
             }
+            f8Held = down;
         }
-        f8Held = down;
-    }
+        // ESC：收起面板（游戏菜单不弹出）。重建期间不收，进度要一直看得见
+        const bool close = (g_requestClosePanel != 0);
+        if (close) g_requestClosePanel = 0;
 
-    const bool wasVisible = g_visible;
-    g_visible = g_panelWanted && (g_worldAlive != 0) && (g_stashOpen == 0);
-    g_panelVisible = g_visible ? 1 : 0;
+        const bool wasWanted = s.wanted;
+        s = session::step(s, w, toggle, close);
+        if (toggle) logf("F8 → 面板意图=%s", s.wanted ? "开" : "关");
+        if (close && !w.refreshBusy && wasWanted) logf("ESC → 收起面板（游戏菜单不弹出）");
 
-    // 面板可见性切换：收起时取消残留组合并清状态；打开时也清一次，避免显示旧内容
-    if (wasVisible != g_visible) {
-        imeReset(g_hwnd);
-        if (!g_visible) logf("面板收起 → 已清理输入法状态");
+        const bool wasVisible = g_visible;
+        g_visible = s.visible;
+        g_panelVisible = g_visible ? 1 : 0;
+        g_wantPause = s.paused ? 1 : 0;
+
+        // 面板可见性切换：收起时取消残留组合并清状态；打开时也清一次，避免显示旧内容
+        if (wasVisible != g_visible) {
+            imeReset(g_hwnd);
+            if (!g_visible) logf("面板收起 → 已清理输入法状态");
+        }
     }
-    g_wantPause = (g_visible && g_worldAlive) ? 1 : 0;
 
     loadIconsOnce();
     if (SUCCEEDED(g_device->GetDeviceRemovedReason())) icons::pump(g_device, g_context);
