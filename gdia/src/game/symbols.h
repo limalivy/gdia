@@ -28,6 +28,7 @@ bool preflight();
 // 活对象 vtable 里的槽位（-1 = 没找到）。首次命中后缓存，后续 O(1)。
 int displayTextSlot(void* item);
 int bitmapSlot(void* item);
+int bitmapNameSlot(void* item);
 
 }  // namespace game
 }  // namespace gdia

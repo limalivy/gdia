@@ -35,7 +35,7 @@ const char* kDisplayTextExports[] = {
     "?GetUIDisplayText@OneShot_SkillUnlock@GAME@@UEBAXPEBVCharacter@2@AEAV?$vector@UGameTextLine@GAME@@@mem@@_N@Z",
     "?GetUIDisplayText@QuestItem@GAME@@UEBAXPEBVCharacter@2@AEAV?$vector@UGameTextLine@GAME@@@mem@@_N@Z",
 };
-// GetBitmap 同样是虚函数：基类那份返回空，必须走对象自己的实现
+// GetBitmap / GetBitmapName 同样是虚函数：基类那份返回空，必须走对象自己的实现
 const char* kBitmapExports[] = {
     "?GetBitmap@Item@GAME@@UEBAPEBVGraphicsTexture@2@XZ",
     "?GetBitmap@ItemArtifact@GAME@@UEBAPEBVGraphicsTexture@2@XZ",
@@ -53,9 +53,28 @@ const char* kBitmapExports[] = {
     "?GetBitmap@OneShot@GAME@@UEBAPEBVGraphicsTexture@2@XZ",
     "?GetBitmap@QuestItem@GAME@@UEBAPEBVGraphicsTexture@2@XZ",
 };
+// GetBitmapName 也是按类覆盖的虚函数：直接调 Item 基类那份对装备只会返回空串。
+const char* kBitmapNameExports[] = {
+    "?GetBitmapName@Item@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z",
+    "?GetBitmapName@ItemArtifact@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z",
+    "?GetBitmapName@ItemAttributeReset@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z",
+    "?GetBitmapName@ItemDevotionReset@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z",
+    "?GetBitmapName@ItemDifficultyUnlock@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z",
+    "?GetBitmapName@ItemEnchantment@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z",
+    "?GetBitmapName@ItemEquipment@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z",
+    "?GetBitmapName@ItemFactionBooster@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z",
+    "?GetBitmapName@ItemNote@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z",
+    "?GetBitmapName@ItemRelic@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z",
+    "?GetBitmapName@ItemTransmuter@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z",
+    "?GetBitmapName@ItemTransmuterSet@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z",
+    "?GetBitmapName@OneShot@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z",
+};
 void* g_bitmapAddrs[32];
 const char* g_bitmapNames[32];
 int g_bitmapCount = 0;
+
+void* g_bitmapNameAddrs[32];
+int g_bitmapNameCount = 0;
 
 void* g_displayTextAddrs[32];
 int g_displayTextCount = 0;
@@ -94,6 +113,16 @@ void resolveBitmapAddrs(HMODULE game) {
         }
     }
     logf("icon: 解析到 %d 个 GetBitmap 实现", g_bitmapCount);
+}
+
+void resolveBitmapNameAddrs(HMODULE game) {
+    g_bitmapNameCount = 0;
+    for (const char* name : kBitmapNameExports) {
+        if (void* p = (void*)GetProcAddress(game, name)) {
+            if (g_bitmapNameCount < 32) g_bitmapNameAddrs[g_bitmapNameCount++] = p;
+        }
+    }
+    logf("icon: 解析到 %d 个 GetBitmapName 实现", g_bitmapNameCount);
 }
 
 void resolveDisplayTextAddrs(HMODULE game) {
@@ -143,9 +172,10 @@ static const SymDef kSymbols[] = {
     {"Game.dll",
      "?GetBitmapName@Item@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z",
      0x15880, false, (void**)&api().getBitmapName},
-    {"Game.dll", "?GetTexture@GraphicsTexture@GAME@@QEBAPEBVRenderTexture@2@XZ", 0, false,
+    // 这两个在 Engine.dll，不在 Game.dll（1.3.1.1 x64 实测；放错模块会一直是空指针）
+    {"Engine.dll", "?GetTexture@GraphicsTexture@GAME@@QEBAPEBVRenderTexture@2@XZ", 0, false,
      (void**)&api().gtGetTexture},
-    {"Game.dll", "?GetIsReadyToUse@GraphicsTexture@GAME@@QEBA_NXZ", 0, false,
+    {"Engine.dll", "?GetIsReadyToUse@GraphicsTexture@GAME@@QEBA_NXZ", 0, false,
      (void**)&api().gtReady},
 
     // ---- Engine.dll：暂停 + 音频（暂停是面板能安全停留的前提）
@@ -190,6 +220,19 @@ int bitmapSlot(void* item) {
     return slot;
 }
 
+int bitmapNameSlot(void* item) {
+    static int cached = -1;
+    if (cached >= 0) return cached;
+    const int slot = findVtableSlot(item, g_bitmapNameAddrs, g_bitmapNameCount);
+    if (slot < 0) {
+        logf("icon: vtable 里没找到 GetBitmapName 槽位");
+        return -1;
+    }
+    cached = slot;
+    logf("icon: GetBitmapName vtable 槽位 = %d", slot);
+    return slot;
+}
+
 // ---------------------------------------------------------------- 解析 / 预检
 // 先按导出名取，取不到才回退表里写的 RVA（没写 RVA 的不猜——猜错就是崩）
 bool resolveSymbols() {
@@ -211,6 +254,7 @@ bool resolveSymbols() {
     }
     resolveDisplayTextAddrs(game);
     resolveBitmapAddrs(game);
+    resolveBitmapNameAddrs(game);
     logf("symbols ok: replica=%p create=%p addAtPoint=%p transfer=%p", (void*)api().getReplica,
          (void*)api().createItem, (void*)api().addItemAtPoint, (void*)api().getPlayerTransfer);
     return api().getReplica && api().createItem && api().addItemAtPoint && api().getPlayerTransfer;
