@@ -50,6 +50,31 @@ std::string g_storeFile;
 std::string g_descFile;
 int g_damaged = 0;
 
+// getenv 拿到的是 ANSI（中文系统上是 GBK）路径，SQLite 的 open_v2 只认 UTF-8。
+// 直接传 ANSI 字节会让非 ASCII 用户目录下的描述库全部打不开。
+std::string ansiPathToUtf8(const std::string& s) {
+    if (s.empty()) return s;
+    const int wlen = MultiByteToWideChar(CP_ACP, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    if (wlen <= 0) return s;
+    std::wstring w((size_t)wlen, L'\0');
+    MultiByteToWideChar(CP_ACP, 0, s.c_str(), (int)s.size(), &w[0], wlen);
+    const int ulen = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), wlen, nullptr, 0, nullptr, nullptr);
+    if (ulen <= 0) return s;
+    std::string u((size_t)ulen, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), wlen, &u[0], ulen, nullptr, nullptr);
+    return u;
+}
+
+sqlite3* openDescDb(const std::string& ansiPath, int flags) {
+    const std::string utf8 = ansiPathToUtf8(ansiPath);
+    sqlite3* db = nullptr;
+    if (sqlite3_open_v2(utf8.c_str(), &db, flags, nullptr) != SQLITE_OK) {
+        if (db) sqlite3_close(db);
+        return nullptr;
+    }
+    return db;
+}
+
 // ---------------------------------------------------------------- 基础
 
 uint32_t crc32(const uint8_t* p, size_t n) {
@@ -411,9 +436,8 @@ bool descFill(std::vector<ItemRecord>& items, std::string& stamp) {
     stamp.clear();
     if (items.empty()) return false;
 
-    sqlite3* db = nullptr;
-    if (sqlite3_open_v2(g_descFile.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
-        if (db) sqlite3_close(db);
+    sqlite3* db = openDescDb(g_descFile, SQLITE_OPEN_READONLY);
+    if (!db) {
         logf("DESC 缓存打不开（不影响装备本体，面板会提示刷新）");
         return false;
     }
@@ -494,10 +518,9 @@ bool descRebuild(const std::vector<ItemRecord>& items, const std::string& stamp)
     const std::string tmp = g_descFile + ".tmp";
     DeleteFileA(tmp.c_str());
 
-    sqlite3* db = nullptr;
-    if (sqlite3_open_v2(tmp.c_str(), &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) != SQLITE_OK) {
+    sqlite3* db = openDescDb(tmp, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+    if (!db) {
         logf("DESC 建库失败：%s", tmp.c_str());
-        if (db) sqlite3_close(db);
         return false;
     }
     exec(db, "PRAGMA journal_mode=OFF");
@@ -577,11 +600,9 @@ bool descRebuild(const std::vector<ItemRecord>& items, const std::string& stamp)
 // 同时把当前数据指纹写进 meta：这批文本就是按当前游戏数据生成的。
 bool descUpsert(const ItemRecord& r, const std::string& stamp) {
     if (g_descFile.empty()) return false;
-    sqlite3* db = nullptr;
-    if (sqlite3_open_v2(g_descFile.c_str(), &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) !=
-        SQLITE_OK) {
+    sqlite3* db = openDescDb(g_descFile, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+    if (!db) {
         logf("DESC 增量写打不开：%s", g_descFile.c_str());
-        if (db) sqlite3_close(db);
         return false;
     }
     exec(db, "PRAGMA journal_mode=OFF");
@@ -647,11 +668,8 @@ bool descUpsert(const ItemRecord& r, const std::string& stamp) {
 // 取回时删掉该 id 的描述行；描述库不存在就当作没东西要删
 bool descDelete(uint32_t id) {
     if (g_descFile.empty()) return true;
-    sqlite3* db = nullptr;
-    if (sqlite3_open_v2(g_descFile.c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) {
-        if (db) sqlite3_close(db);
-        return true;
-    }
+    sqlite3* db = openDescDb(g_descFile, SQLITE_OPEN_READWRITE);
+    if (!db) return true;
     exec(db, "BEGIN");
     bool ok = execId(db, "DELETE FROM item_desc WHERE id=?", id);
     if (ok) ok = execId(db, "DELETE FROM item_line WHERE item_id=?", id);

@@ -1,5 +1,5 @@
 // .arc 资源包 + .tex 贴图解析（移植自 iagd 的 Parser/Arc，用 C++ 重写）
-// 支持多包：base resources + gdx1/2/3 的 resources（DLC 会覆盖基础包的同名文件）
+// 支持多包：base resources + 资料片 gdx<数字>\resources（DLC 会覆盖基础包的同名文件）
 #include "platform/arc.h"
 
 #include <cstdio>
@@ -7,6 +7,8 @@
 #include <cstring>
 #include <memory>
 #include <unordered_map>
+
+#include "platform/paths.h"
 
 namespace gdia {
 namespace arc {
@@ -146,9 +148,9 @@ void close() { g_archives.clear(); }
 bool openAll(const std::string& gameDir) {
     close();
     loadArchive(gameDir + "\\resources\\Items.arc");
-    loadArchive(gameDir + "\\gdx1\\resources\\Items.arc");
-    loadArchive(gameDir + "\\gdx2\\resources\\Items.arc");
-    loadArchive(gameDir + "\\gdx3\\resources\\Items.arc");
+    // 资料片目录动态扫描（gdx<数字>，按编号升序），新资料片不用改代码
+    for (const auto& dir : platform::expansionDirs())
+        loadArchive(gameDir + "\\" + dir + "\\resources\\Items.arc");
     return !g_archives.empty();
 }
 

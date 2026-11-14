@@ -72,6 +72,17 @@ static void drawGameText(const std::string& raw, const ImVec4& base) {
     ImVec4 cur = base;
     size_t i = 0;
     bool first = true;
+    auto drawSegment = [&](size_t b, size_t e) {
+        ImGui::PushStyleColor(ImGuiCol_Text, cur);
+        if (first)
+            ImGui::TextUnformatted(raw.c_str() + b, raw.c_str() + e);
+        else {
+            ImGui::SameLine(0.0f, 0.0f);
+            ImGui::TextUnformatted(raw.c_str() + b, raw.c_str() + e);
+        }
+        ImGui::PopStyleColor();
+        first = false;
+    };
     while (i < raw.size()) {
         if (raw[i] == '^' && i + 1 < raw.size()) {
             const char code = raw[i + 1];
@@ -90,17 +101,13 @@ static void drawGameText(const std::string& raw, const ImVec4& base) {
         size_t j = i;
         while (j < raw.size() && raw[j] != '^') ++j;
         if (j > i) {
-            ImGui::PushStyleColor(ImGuiCol_Text, cur);
-            if (first)
-                ImGui::TextUnformatted(raw.c_str() + i, raw.c_str() + j);
-            else {
-                ImGui::SameLine(0.0f, 0.0f);
-                ImGui::TextUnformatted(raw.c_str() + i, raw.c_str() + j);
-            }
-            ImGui::PopStyleColor();
-            first = false;
+            drawSegment(i, j);
+        } else {
+            // 行尾孤立的 '^'（后面没有颜色码）：按普通字符画出来，并且必须前进，
+            // 否则 i 原地打转，Present 钩子永不返回。
+            drawSegment(i, i + 1);
         }
-        i = j;
+        i = (j > i) ? j : i + 1;
     }
     if (first) ImGui::TextUnformatted("");
 }
@@ -263,7 +270,7 @@ void drawPanel(bool* visible) {
                            refreshFailed());
     }
     ImGui::SameLine(0.0f, 20.0f);
-    ImGui::TextDisabled("引擎%s · 收货页 = 共享仓库最后一页 · 点「取回」后关面板并打开共享仓库即写入",
+    ImGui::TextDisabled("引擎%s · 收货页 = 最后一页 · 取回后打开共享仓库，装备放入倒数第二页起",
                         g_engine ? "就绪" : "等待中");
     ImGui::Separator();
 
