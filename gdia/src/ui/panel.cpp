@@ -174,26 +174,45 @@ static void drawDetailPane(const ItemRecord* it, int side) {
     if (ImGui::Button("取回", ImVec2(96, 0))) requestInsert(it->id);
     ImGui::Separator();
 
-    uint32_t iw = 0, ih = 0;
+    uint32_t iw = 0, ih = 0, ow = 0, oh = 0;
     ID3D11ShaderResourceView* iconSrv = icons::srvOf(it->id, &iw, &ih);
+    ID3D11ShaderResourceView* ovlSrv = icons::srvOverlayOf(it->id, &ow, &oh);
+    const ImVec2 imgPos = ImGui::GetCursorScreenPos();
+    float drawW = 56.0f, drawH = 56.0f;
     if (iconSrv) {
         const float maxW = 72.0f, maxH = 96.0f;
         const float w = (float)iw;
         const float h = (float)ih;
         float scale = 1.0f;
         if (w > 0 && h > 0) scale = std::min(maxW / w, maxH / h);
-        ImGui::Image((ImTextureID)(intptr_t)iconSrv, ImVec2(w * scale, h * scale));
-        ImGui::SameLine();
+        drawW = w * scale;
+        drawH = h * scale;
+        ImGui::Image((ImTextureID)(intptr_t)iconSrv, ImVec2(drawW, drawH));
     } else {
-        ImVec2 p = ImGui::GetCursorScreenPos();
-        ImVec2 q(p.x + 56.0f, p.y + 56.0f);
+        ImVec2 q(imgPos.x + drawW, imgPos.y + drawH);
         ImU32 col = ImGui::ColorConvertFloat4ToU32(colorForClass(text::rarityOf(*it)));
         ImDrawList* dl = ImGui::GetWindowDrawList();
-        dl->AddRectFilled(p, q, col, 8.0f);
-        dl->AddRect(p, q, IM_COL32(0, 0, 0, 140), 8.0f);
-        ImGui::Dummy(ImVec2(56.0f, 56.0f));
-        ImGui::SameLine();
+        dl->AddRectFilled(imgPos, q, col, 8.0f);
+        dl->AddRect(imgPos, q, IM_COL32(0, 0, 0, 140), 8.0f);
+        ImGui::Dummy(ImVec2(drawW, drawH));
     }
+    if (ovlSrv) {
+        // 游戏里镶嵌物画在物品格右下角，约占格子 30%（64px 格子实测约 19px）
+        const float cell = std::max(drawW, drawH);
+        const float side = cell * 0.30f;
+        float oW = side, oH = side;
+        if (ow && oh) {   // 保持贴图长宽比
+            if (ow >= oh)
+                oH = side * (float)oh / (float)ow;
+            else
+                oW = side * (float)ow / (float)oh;
+        }
+        const float pad = std::max(1.0f, cell * 0.02f);
+        ImVec2 a(imgPos.x + drawW - oW - pad, imgPos.y + drawH - oH - pad);
+        ImGui::GetWindowDrawList()->AddImage((ImTextureID)(intptr_t)ovlSrv, a,
+                                             ImVec2(a.x + oW, a.y + oH));
+    }
+    ImGui::SameLine();
     ImGui::BeginGroup();
     for (const auto& l : it->lines) {
         if (text::stripColorCodes(l.text).empty()) {

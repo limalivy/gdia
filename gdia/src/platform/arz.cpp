@@ -170,7 +170,10 @@ bool openAll(const std::string& gameDir) {
     return !g_dbs.empty();
 }
 
-std::string bitmapOf(const std::string& recordPath) {
+namespace {
+
+// 读一条记录，返回指定字段的第一个字符串值（type 2）
+std::string stringFieldOf(const std::string& recordPath, const char* field) {
     auto it = g_records.find(recordPath);
     if (it == g_records.end()) return std::string();
     const Db& db = *g_dbs[it->second.db];
@@ -191,13 +194,24 @@ std::string bitmapOf(const std::string& recordPath) {
         const uint32_t nameIdx = rd32(data.data() + off + 4);
         const size_t vals = off + 8;
         if (vals + (size_t)numEntries * 4 > data.size()) break;
-        if (nameIdx < db.strings.size() && db.strings[nameIdx] == "bitmap" && type == 2 && numEntries > 0) {
+        if (nameIdx < db.strings.size() && db.strings[nameIdx] == field && type == 2 &&
+            numEntries > 0) {
             const uint32_t strIdx = rd32(data.data() + vals);
             if (strIdx < db.strings.size()) return db.strings[strIdx];
         }
         off = vals + (size_t)numEntries * 4;
     }
     return std::string();
+}
+
+}  // namespace
+
+std::string bitmapOf(const std::string& recordPath) { return stringFieldOf(recordPath, "bitmap"); }
+
+std::string relicBitmapOf(const std::string& recordPath) {
+    std::string s = stringFieldOf(recordPath, "relicBitmap");
+    if (!s.empty()) return s;
+    return stringFieldOf(recordPath, "shardBitmap");
 }
 
 }  // namespace arz

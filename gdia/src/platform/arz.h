@@ -16,5 +16,9 @@ size_t recordCount();
 // 返回该 record 的 bitmap 字段（例如 "items/gearweapons/melee2h/bitmaps/a12_axe2h001.tex"）
 std::string bitmapOf(const std::string& recordPath);
 
+// 镶嵌物小图：完整镶嵌物取 relicBitmap，碎片取 shardBitmap
+// （对应游戏 ItemRelic::GetBitmap 的选择规则；装备的 materiaRecord 一般已完整）
+std::string relicBitmapOf(const std::string& recordPath);
+
 }  // namespace arz
 }  // namespace gdia
