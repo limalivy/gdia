@@ -5,12 +5,14 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <cstring>
 #include <memory>
 #include <unordered_map>
 #include <vector>
 
 #include "platform/arc.h"
+#include "platform/paths.h"
 
 namespace gdia {
 namespace arz {
@@ -149,9 +151,22 @@ void close() {
 bool openAll(const std::string& gameDir) {
     close();
     loadDb(gameDir + "\\database\\database.arz");
-    loadDb(gameDir + "\\gdx1\\database\\GDX1.arz");
-    loadDb(gameDir + "\\gdx2\\database\\GDX2.arz");
-    loadDb(gameDir + "\\gdx3\\database\\GDX3.arz");
+    // 资料片目录动态扫描（gdx<数字>，按编号升序）；每目录的 *.arz 都加载，文件名不写死
+    for (const auto& dir : platform::expansionDirs()) {
+        const std::string dbDir = gameDir + "\\" + dir + "\\database";
+        std::vector<std::string> files;
+        WIN32_FIND_DATAA fd;
+        HANDLE h = FindFirstFileA((dbDir + "\\*.arz").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            files.push_back(fd.cFileName);
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+        // FindFirstFile 顺序不保证，排序让覆盖顺序稳定
+        std::sort(files.begin(), files.end());
+        for (const auto& name : files) loadDb(dbDir + "\\" + name);
+    }
     return !g_dbs.empty();
 }
 

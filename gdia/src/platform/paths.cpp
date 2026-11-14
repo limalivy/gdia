@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <utility>
 #include <vector>
 
 #include "platform/log.h"
@@ -79,17 +80,47 @@ const std::string& gameRoot() {
     return root;
 }
 
+std::vector<std::string> expansionDirs() {
+    static const std::vector<std::string> dirs = [] {
+        std::vector<std::pair<int, std::string>> found;
+        WIN32_FIND_DATAA fd;
+        HANDLE h = FindFirstFileA((gameRoot() + "\\gdx*").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+                const std::string name = fd.cFileName;
+                // 只认 gdx<数字>：万一有 gdx_backup 之类的目录，不能当资料片加载
+                size_t i = 3;
+                if (i >= name.size() || name[i] < '0' || name[i] > '9') continue;
+                int num = 0;
+                while (i < name.size() && name[i] >= '0' && name[i] <= '9')
+                    num = num * 10 + (name[i++] - '0');
+                if (i != name.size()) continue;
+                found.emplace_back(num, name);
+            } while (FindNextFileA(h, &fd));
+            FindClose(h);
+        }
+        std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) {
+            return a.first != b.first ? a.first < b.first : a.second < b.second;
+        });
+        std::vector<std::string> out;
+        for (const auto& p : found) out.push_back(p.second);
+        return out;
+    }();
+    return dirs;
+}
+
 std::string buildDataStamp() {
     std::vector<StampFile> v;
     // 本体 + 资料片 + 试炼场：物品 dbr、词缀 dbr、掉落表都在这些 ARZ 里
-    static const char* kArz[] = {
-        "database\\database.arz",           "gdx1\\database\\GDX1.arz",
-        "gdx2\\database\\GDX2.arz",         "gdx3\\database\\GDX3.arz",
+    addStampFile(v, "database\\database.arz");
+    for (const auto& dir : expansionDirs()) addStampGlob(v, dir + "\\database", "*.arz");
+    static const char* kSurvival[] = {
         "survivalmode1\\database\\SurvivalMode1.arz",
         "survivalmode2\\database\\SurvivalMode2.arz",
         "survivalmode3\\database\\SurvivalMode3.arz",
     };
-    for (const char* rel : kArz) addStampFile(v, rel);
+    for (const char* rel : kSurvival) addStampFile(v, rel);
     addStampGlob(v, "resources", "Text_*.arc");
     addStampMods(v);
     // 版本也纳进来：Game.dll 一变就是整个游戏换版，文本同样要重建

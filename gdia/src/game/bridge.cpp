@@ -64,6 +64,25 @@ static void* intakeSack() {
     return ((void**)v[0])[n - 1];
 }
 
+// 回填页：最后一页是收货页，放回去会在下次打开该页时被游戏重新 AddItem 钩到，
+// 表现为「取回后装备又回到列表」。从倒数第二页往前找第一页放得下的（iagd 同策略）。
+static void* returnSack(void* item, float pos[4], size_t* pageOut, size_t* pagesOut) {
+    void** v = transferVector();
+    const size_t n = transferSackCount();
+    if (pageOut) *pageOut = 0;
+    if (pagesOut) *pagesOut = n;
+    if (!v || n < 2) return nullptr;
+    for (size_t i = n - 1; i-- > 0;) {
+        void* sack = ((void**)v[0])[i];
+        if (!sack) continue;
+        if (game::api().findNextPosition && game::api().findNextPosition(sack, item, pos, true)) {
+            if (pageOut) *pageOut = i + 1;   // 1-based，仅用于日志
+            return sack;
+        }
+    }
+    return nullptr;
+}
+
 // ---------------------------------------------------------------- 存储
 static std::string g_storeDir;
 
@@ -238,17 +257,33 @@ static void* findSRV(void* renderTexture) {
     return nullptr;
 }
 
+// GetBitmapName 是按类覆盖的虚函数，直接调 Item 基类那份对装备只会返回空串。
+// 这里和 GetBitmap/GetUIDisplayText 一样，按对象自己的 vtable 槽位调用。
+static std::string bitmapNameOf(void* item) {
+    if (!item) return {};
+    const int slot = game::bitmapNameSlot(item);
+    if (slot >= 0) {
+        MsvcString nm = {};
+        typedef void (*NameFn)(void*, MsvcString*);
+        void** vt = *(void***)item;
+        ((NameFn)vt[slot])(item, &nm);
+        return readMsvcString(nm);
+    }
+    if (game::api().getBitmapName) {   // 兜底：基类实现（多数子类返回空）
+        MsvcString nm = {};
+        game::api().getBitmapName(item, &nm);
+        return readMsvcString(nm);
+    }
+    return {};
+}
+
 // 拿图标：优先取游戏贴图对象里的 SRV；无论成功与否，都记下 GetBitmapName，
 // 之后即使物品不在游戏里，也能按名字从 Items.arc 取图（iagd 的做法）。
 static void grabIcon(void* item, uint32_t itemId) {
     char texName[256] = {};
-    if (game::api().getBitmapName) {
-        MsvcString nm = {};
-        game::api().getBitmapName(item, &nm);
-        std::string s = readMsvcString(nm);
-        if (!s.empty()) snprintf(texName, sizeof(texName), "%s", s.c_str());
-        logf("icon: GetBitmapName=\"%s\"", texName[0] ? texName : "(空)");
-    }
+    const std::string s = bitmapNameOf(item);
+    if (!s.empty()) snprintf(texName, sizeof(texName), "%s", s.c_str());
+    logf("icon: GetBitmapName=\"%s\"", texName[0] ? texName : "(空)");
 
     void* srv = nullptr;
     if (game::api().gtGetTexture) {
@@ -299,6 +334,13 @@ static bool captureItem(void* item) {
     r.owner = rep.owner;
     r.unknownDropData = rep.unknownDropData;
     r.stackSize = rep.stackSize;
+    // 堆叠物品（材料/碎片）不能按 1 件回填：CreateItem 的 stackSize=1 是取回路径验证过的，
+    // 直接改大没验证过；入库又只能取回 1 件，等于吞掉其余数量。这里直接不拦，
+    // 让游戏自己完成 AddItem，物品留在仓库里。
+    if (r.stackSize > 1) {
+        logf("CAPTURE 跳过：堆叠物品 stackSize=%u（留在游戏里，不入库）", r.stackSize);
+        return false;
+    }
     r.seedRerolls = rep.seedRerolls;
     r.affixRerolls = rep.affixRerolls;
     r.unknownFoa1 = rep.unknownFoa1;
@@ -308,11 +350,7 @@ static bool captureItem(void* item) {
         logf("CAPTURE 跳过：baseRecord 为空（replica 不完整）");
         return false;
     }
-    if (game::api().getBitmapName) {
-        MsvcString nm = {};
-        game::api().getBitmapName(item, &nm);
-        r.bitmapName = readMsvcString(nm);
-    }
+    r.bitmapName = bitmapNameOf(item);
     fillDisplayText(item, r);
     r.name = text::composeName(r);
     for (const auto& l : r.lines) {
@@ -338,6 +376,11 @@ static bool captureItem(void* item) {
 }
 
 static uint64_t g_lastInsertMs = 0;
+// 取回失败时保留已经 CreateItem 出来的对象，下次重试直接复用：
+// 游戏没有导出销毁接口（红线），每秒重建一个 Item* 会持续泄漏。
+static void* g_pendingItem = nullptr;
+static uint32_t g_pendingItemId = 0;
+static uint64_t g_lastInsertFailLogMs = 0;
 
 // 从 ItemRecord 重建 ItemReplicaInfo：只填 iagd 的 Deserialize 会填的字段，
 // id 留 0、stackSize 强制 1（游戏自己的构造也置 1），其余清零。
@@ -371,35 +414,60 @@ void processInserts() {
     if (now - g_lastInsertMs < 1000) return;
 
     uint32_t id = 0;
-    if (!lib::pendingFront(id)) return;
+    if (!lib::pendingFront(id)) {
+        if (g_pendingItem) logf("INSERT 放弃未插入的旧对象 id=%u（无法销毁）", g_pendingItemId);
+        g_pendingItem = nullptr;
+        g_pendingItemId = 0;
+        return;
+    }
+    if (g_pendingItemId != id) {
+        // 队首换了：上一次没插进去的对象无法销毁，只能放弃引用（红线）
+        if (g_pendingItem) logf("INSERT 放弃未插入的旧对象 id=%u（无法销毁）", g_pendingItemId);
+        g_pendingItem = nullptr;
+        g_pendingItemId = id;
+    }
 
     ItemRecord r;
     if (!lib::read(id, r)) {
         lib::pendingDrop(id);
+        g_pendingItem = nullptr;
+        g_pendingItemId = 0;
         return;
     }
 
-    void* sack = intakeSack();
-    if (!sack) { logf("INSERT 跳过：拿不到仓库页指针"); return; }
-
-    Replica rep = {};
-    buildReplica(r, rep);
-
-    logf("INSERT[1/4] 开始：id=%u base=%s stackSize=1", id, r.baseRecord.c_str());
-    void* item = game::api().createItem(&rep);
-    logf("INSERT[2/4] CreateItem -> %p", item);
+    void* item = g_pendingItem;
     if (!item) {
-        logf("INSERT 失败：CreateItem 返回空");
-        lib::pendingDrop(id);
-        g_lastInsertMs = now;
-        return;
+        Replica rep = {};
+        buildReplica(r, rep);
+
+        logf("INSERT[1/4] 开始：id=%u base=%s stackSize=1", id, r.baseRecord.c_str());
+        item = game::api().createItem(&rep);
+        logf("INSERT[2/4] CreateItem -> %p", item);
+        if (!item) {
+            logf("INSERT 失败：CreateItem 返回空");
+            lib::pendingDrop(id);
+            g_pendingItem = nullptr;
+            g_pendingItemId = 0;
+            g_lastInsertMs = now;
+            return;
+        }
+        g_pendingItem = item;
     }
 
     float pos[4] = {0, 0, 0, 0};
-    bool ok = game::api().findNextPosition && game::api().findNextPosition(sack, item, pos, true);
-    logf("INSERT[3/4] FindNextPosition -> %d  pos=(%.2f,%.2f)", ok ? 1 : 0, pos[0], pos[1]);
-    if (!ok) {
-        logf("INSERT 暂停：仓库页放不下，物品留在库里等下次");
+    size_t page = 0, pages = 0;
+    void* sack = returnSack(item, pos, &page, &pages);
+    logf("INSERT[3/4] FindNextPosition -> %d  page=%zu/%zu pos=(%.2f,%.2f)", sack ? 1 : 0, page, pages,
+         pos[0], pos[1]);
+    if (!sack) {
+        if (now - g_lastInsertFailLogMs > 10000) {
+            g_lastInsertFailLogMs = now;
+            if (pages < 2)
+                logf("INSERT 暂停：共享仓库只有 %zu 页，回填至少需要两页（最后一页是收货页）", pages);
+            else
+                logf("INSERT 暂停：共享仓库前 %zu 页都放不下，物品留在库里等下次（复用同一 Item*）",
+                     pages - 1);
+        }
         g_lastInsertMs = now;
         return;
     }
@@ -410,9 +478,16 @@ void processInserts() {
     g_lastInsertMs = now;
     logf("INSERT[4/4] AddItem -> %d", added ? 1 : 0);
     if (!added) {
-        logf("INSERT 失败：AddItem 拒绝，物品留在库里");
+        if (now - g_lastInsertFailLogMs > 10000) {
+            g_lastInsertFailLogMs = now;
+            logf("INSERT 失败：AddItem 拒绝，物品留在库里（复用同一 Item*）");
+        }
         return;
     }
+
+    // 已经交给游戏，清掉缓存（对象归游戏所有）
+    g_pendingItem = nullptr;
+    g_pendingItemId = 0;
 
     if (!lib::remove(id)) {   // 块没清掉：磁盘上这件还在，不能装作取回完成
         lib::pendingDrop(id);   // 取回已经在游戏里生效，再试会造出第二件

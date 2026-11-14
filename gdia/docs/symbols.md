@@ -160,7 +160,7 @@ OVERLAY 已绘制 600 帧        ← 之后应持续增长
 | 6 | `?IsTransferOpen@GameEngine@GAME@@QEBA_NXZ` | 仓库是否打开（面板门槛） | 面板可能和玩家抢仓库 |
 | 7 | `?FindNextPosition@InventorySack@GAME@@IEBA_NPEBVItem@2@AEAVRect@2@_N@Z` | 找空位 | 取回失败 |
 | 8 | `?GetMainPlayer@GameEngine@GAME@@QEBAPEAVPlayer@2@XZ` | 世界是否加载 / 生成文本需要角色 | 世界判定失效 |
-| 9 | `?GetBitmapName@Item@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z` | 图标名 | 图标缺失（离线图标仍可用） |
+| 9 | `?GetBitmapName@Item@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z` | 图标名（基类实现；实际按 vtable 调子类覆盖） | 运行中图标缺失（离线 ARZ 图标仍可用） |
 | 10 | `?AddItem@InventorySack@GAME@@QEAA_NAEBVVec2@2@PEAVItem@2@_N@Z` | **捕获钩子**（按格放） | 收不到装备 |
 | 11 | `?AddItem@InventorySack@GAME@@QEAA_NPEAVItem@2@_N1@Z` | **捕获钩子**（按指针放） | 收不到装备 |
 | 12 | `?Update@GameEngine@GAME@@QEAAXH@Z` | **每帧状态机钩子** | 面板/输入/暂停全失效 |
@@ -174,7 +174,7 @@ OVERLAY 已绘制 600 帧        ← 之后应持续增长
 | 符号 | 作用 | 缺失后果 |
 |---|---|---|
 | `?GetBitmap@Item@GAME@@UEBAPEBVGraphicsTexture@2@XZ` 及 `kBitmapExports` 里的同类 | 运行时图标路径 | 走离线 ARC 图标 |
-| `?GetTexture@GraphicsTexture@…`、`?GetIsReadyToUse@…`、`?GetWidth@…`、`?GetHeight@…`、`?GetRect@…` | 纹理解码 | 同上 |
+| `Engine.dll` `?GetTexture@GraphicsTexture@…`、`?GetIsReadyToUse@…`、`?GetWidth@…`、`?GetHeight@…`、`?GetRect@…` | 纹理解码（注意在 **Engine.dll**，不在 Game.dll） | 同上 |
 | `Engine.dll` `?Update@SoundManager@…`、`?Pause@SoundManager@…`、`?UnPause@SoundManager@…` | 面板打开时暂停音频 | 仍会暂停世界，只是音频不停 |
 
 > 可选符号**不要**用 RVA 猜：代码里已经改成 `resolveExport()`，找不到就是 `nullptr`，对应功能自动关闭。
@@ -203,7 +203,9 @@ OVERLAY 已绘制 600 帧        ← 之后应持续增长
 
 - **同一个方法有多个重载**：`InventorySack::AddItem` 有两个（`Vec2` 和指针），两个都要勾，漏一个会漏收。
 - **`const` 会进名字**：`QEAA` 和 `QEBA` 是两个名字，别看错。
-- **按类导出的虚函数是一组**：`GetBitmap` / `GetUIDisplayText` 每个 Item 子类一份（`kBitmapExports` / `kDisplayTextExports`）。新增资料片如果加了物品子类，需要在列表里补——但**不要**改 vtable 槽位号：代码是按"导出实现地址"在运行时匹配槽位的，写死槽位必错。
+- **按类导出的虚函数是一组**：`GetBitmap` / `GetBitmapName` / `GetUIDisplayText` 每个 Item 子类一份（`kBitmapExports` / `kBitmapNameExports` / `kDisplayTextExports`）。新增资料片如果加了物品子类，需要在列表里补——但**不要**改 vtable 槽位号：代码是按"导出实现地址"在运行时匹配槽位的，写死槽位必错。
+- **飞升（Ascendant）装备仍是 `ItemEquipment`**：`ascendant1/ascendant2` 只是 replica 字段，图标/文本走现有的 `ItemEquipment` 实现，不需要新符号；真正新增物品子类时再按上一条补列表。
+- **新增资料片目录会被自动扫描**：游戏根下的 `gdx<数字>`（如以后的 `gdx4`）由 `platform::expansionDirs()` 发现，ARC/ARZ 加载和数据指纹都走它，不用改代码；只有新增 Item 子类才需要补导出列表。
 - **不要新增硬编码 RVA**：预检只认导出名；写了 RVA 也不会被使用，还会误导后来人。
 - **指纹对不上时不要绕**：直接改 `kKnownModules` 是**声明"这一版适配过"**，前提是你真的把符号和功能都验过。
 - **改了 `Game.dll`/`Engine.dll` 里任何东西都会变指纹**（包括 Steam 校验后重新下载）。
