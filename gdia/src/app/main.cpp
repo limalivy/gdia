@@ -26,12 +26,16 @@ static DWORD WINAPI worker(LPVOID) {
             now.LowPart = nowFt.dwLowDateTime;
             now.HighPart = nowFt.dwHighDateTime;
             const ULONGLONG upMs = (now.QuadPart - created.QuadPart) / 10000;
-            if (upMs < 5000) {
+            if (upMs < 15000) {
                 gdia::logf("早期注入：进程启动 %llu ms，等到 15 秒再初始化",
                            (unsigned long long)upMs);
-                if (upMs < 15000) Sleep((DWORD)(15000 - upMs));
+                Sleep((DWORD)(15000 - upMs));
                 gdia::logf("早期注入：稳定期结束，开始初始化");
             }
+        } else {
+            // 取不到启动时间也不能赌：红线是“进程启动满 15 秒”，宁可多等
+            gdia::logf("WARN 取不到进程启动时间，按早期注入等待 15 秒");
+            Sleep(15000);
         }
     }
 

@@ -65,8 +65,8 @@ iagd 的两个核心动作，在 `Game.dll` 里都是**导出符号**（不是 R
 2. 判定 `this == GetTransferSack(last)` → `GetItemReplicaInfo` 拷出 0x400 缓冲 → 写 `items\<id>.bin` + `index.jsonl` → **返回 true**（游戏以为放好了，物品实际消失）；
 3. 面板显示已收集物品（帧层：`snapshot()` 拿拷贝）；
 4. 点「取回」→ 请求入队；
-5. `Update` 钩子里（游戏线程）消费请求：`Item::CreateItem(replica)` → `AddItemAndReturnPoint(sack)` → 标记已取回；
-6. `g_inserting` 标志防止 5 里的 AddItem 又被 2 拦截（否则物品原地复活进存储）。
+5. `Update` 钩子里（游戏线程）消费请求：`Item::CreateItem(replica)` → 从**倒数第二页起**找第一个有空位的仓库页 → `AddItem` → 标记已取回；
+6. `g_inserting` 标志防止 5 里的 AddItem 又被 2 拦截（否则物品原地复活进存储）；回填不放最后一页，否则下次打开该页时游戏重新 `AddItem` 也会被 2 钩到。
 
 ## 三、存储格式
 

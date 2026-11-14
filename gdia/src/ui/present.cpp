@@ -67,6 +67,21 @@ static unsigned g_frame = 0;
 HWND g_hwnd = nullptr;
 WNDPROC g_origWndProc = nullptr;
 
+// 设备丢失后永久停手，但必须把面板留下的状态清干净：否则游戏会停在暂停态，
+// 输入还被 hkGetAsyncKeyState / hkPeekMessageA 继续吞掉，玩家只能杀进程。
+static void disableOverlay(const char* why, HRESULT hr) {
+    if (g_disabled) return;
+    logf("OVERLAY 设备丢失 0x%08lX → 永久停手（%s）", (unsigned long)hr, why);
+    g_disabled = true;
+    g_ready = false;
+    g_visible = false;
+    g_panelVisible = 0;
+    g_wantPause = 0;
+    g_panelBlockInput = 0;
+    g_requestClosePanel = 0;
+    ime::reset(g_hwnd);
+}
+
 
 
 // 只在面板可见且 ImGui 想要输入时吞消息，其余全部原样转发给游戏
@@ -318,8 +333,7 @@ static void drawFrame(IDXGISwapChain* sc) {
 
     const HRESULT dr = g_device->GetDeviceRemovedReason();
     if (dr != S_OK) {
-        logf("OVERLAY 设备丢失 0x%08lX → 永久停手", (unsigned long)dr);
-        g_disabled = true;
+        disableOverlay("Present 绘制后设备丢失", dr);
         return;
     }
     if (++g_frame % 600 == 0) logf("OVERLAY 已绘制 %u 帧", g_frame);
@@ -332,8 +346,7 @@ static HRESULT WINAPI hkPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
     if (g_ready && !g_disabled) drawFrame(sc);
     const HRESULT hr = o_present(sc, sync, flags);
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
-        logf("Present 返回 0x%08lX → 永久停手", (unsigned long)hr);
-        g_disabled = true;
+        disableOverlay("Present 返回设备丢失", hr);
     }
     return hr;
 }
@@ -343,8 +356,7 @@ static HRESULT WINAPI hkPresent1(IDXGISwapChain1* sc, UINT sync, const DXGI_PRES
     if (g_ready && !g_disabled) drawFrame(sc);
     const HRESULT hr = o_present1(sc, sync, params);
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
-        logf("Present1 返回 0x%08lX → 永久停手", (unsigned long)hr);
-        g_disabled = true;
+        disableOverlay("Present1 返回设备丢失", hr);
     }
     return hr;
 }
@@ -375,20 +387,23 @@ static bool slotInDxgi(void** vtbl, UINT index) {
     return mbi.AllocationBase == (void*)dxgi;
 }
 
-// 改 vtable 槽位（返回原函数）
-static void* patchSlot(void** vtbl, UINT index, void* hook, const char* name) {
+// 改 vtable 槽位：先把跳板回填给调用方，再把钩子发布到 vtable。
+// 顺序不能反——游戏线程可能在我们改完 vtable、还没给 o_present 赋值时调用 Present，
+// 那一下就会跳到空指针（补丁在 worker 线程执行，Present 在游戏线程）。
+static bool patchSlot(void** vtbl, UINT index, void* hook, const char* name, void** outOriginal) {
     void* original = vtbl[index];
-    if (original == hook) return original;
+    if (original == hook) return false;   // 已经挂过，保留现有跳板
     DWORD oldProtect = 0;
     if (!VirtualProtect(&vtbl[index], sizeof(void*), PAGE_READWRITE, &oldProtect)) {
         logf("OVERLAY WARN VirtualProtect(%s) 失败 err=%lu", name, GetLastError());
-        return original;
+        return false;
     }
-    vtbl[index] = hook;
+    *outOriginal = original;   // 先发布跳板
+    vtbl[index] = hook;        // 再发布钩子
     DWORD ignored = 0;
     VirtualProtect(&vtbl[index], sizeof(void*), oldProtect, &ignored);
     logf("OVERLAY 已挂钩 vtable[%u] %s（原 %p）", index, name, original);
-    return original;
+    return true;
 }
 
 void install() {
@@ -443,12 +458,12 @@ void install() {
         DestroyWindow(hwnd);
         return;
     }
-    o_present = (PresentFn)patchSlot(vtbl, kIdxPresent, (void*)hkPresent, "Present");
-    o_resize = (ResizeFn)patchSlot(vtbl, kIdxResize, (void*)hkResize, "ResizeBuffers");
+    patchSlot(vtbl, kIdxPresent, (void*)hkPresent, "Present", (void**)&o_present);
+    patchSlot(vtbl, kIdxResize, (void*)hkResize, "ResizeBuffers", (void**)&o_resize);
     IDXGISwapChain1* sc1 = nullptr;
     if (SUCCEEDED(sc->QueryInterface(IID_IDXGISwapChain1, (void**)&sc1)) && sc1) {
         if (*(void***)sc1 == vtbl && slotInDxgi(vtbl, kIdxPresent1))
-            o_present1 = (Present1Fn)patchSlot(vtbl, kIdxPresent1, (void*)hkPresent1, "Present1");
+            patchSlot(vtbl, kIdxPresent1, (void*)hkPresent1, "Present1", (void**)&o_present1);
         sc1->Release();
     }
 
