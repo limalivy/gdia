@@ -279,7 +279,7 @@ static std::string bitmapNameOf(void* item) {
 
 // 拿图标：优先取游戏贴图对象里的 SRV；无论成功与否，都记下 GetBitmapName，
 // 之后即使物品不在游戏里，也能按名字从 Items.arc 取图（iagd 的做法）。
-static void grabIcon(void* item, uint32_t itemId) {
+static void grabIcon(void* item, uint32_t itemId, const char* materiaRecord) {
     char texName[256] = {};
     const std::string s = bitmapNameOf(item);
     if (!s.empty()) snprintf(texName, sizeof(texName), "%s", s.c_str());
@@ -303,9 +303,10 @@ static void grabIcon(void* item, uint32_t itemId) {
         }
     }
 
-    if (!srv && !texName[0]) return;
+    if (!srv && !texName[0] && !(materiaRecord && materiaRecord[0])) return;
     logf("icon: 登记 id=%u（srv=%p 贴图名=\"%s\"）", itemId, srv, texName);
-    icons::onCaptured(itemId, srv, texName);   // 复制/上传/落盘由 icons 模块在渲染线程做
+    // 复制/上传/落盘由 icons 模块在渲染线程做；镶嵌物小图由 materiaRecord 离线解析
+    icons::onCaptured(itemId, srv, texName, materiaRecord);
 }
 static bool captureItem(void* item) {
     Replica rep = {};
@@ -366,7 +367,7 @@ static bool captureItem(void* item) {
         logf("CAPTURE 跳过：存储写入失败，物品留在仓库");
         return false;
     }
-    grabIcon(item, r.id);
+    grabIcon(item, r.id, r.materiaRecord.c_str());
     InterlockedIncrement(&g_captured);
     logf("CAPTURE id=%u itemId=%u lv=%u base=%s", r.id, r.itemId, r.level, r.baseRecord.c_str());
     logf("       prefix=%s suffix=%s modifier=%s", r.prefixRecord.c_str(), r.suffixRecord.c_str(),
@@ -642,7 +643,7 @@ void runIconProbe() {
     void* item = game::api().createItem(&rep);
     logf("ICON 探测：CreateItem -> %p (base=%s)", item, r.baseRecord.c_str());
     if (!item) return;
-    grabIcon(item, r.id);   // 真实路径：GetBitmap → RenderTexture → SRV
+    grabIcon(item, r.id, r.materiaRecord.c_str());   // 真实路径：GetBitmap → RenderTexture → SRV
     if (alive) {
         ItemRecord tmp = r;
         tmp.lines.clear();

@@ -44,9 +44,11 @@ struct Job {
     uint32_t id = 0;
     void* srv = nullptr;   // 游戏贴图的 SRV（我们持有 +1 引用，由 adopt 释放）
     char texName[256] = {};
+    char materiaRecord[256] = {};   // 镶嵌物 dbr（空 = 没有镶嵌物）
 };
 
 std::map<uint32_t, IconTex> g_icons;
+std::map<uint32_t, IconTex> g_overlays;   // 镶嵌物小图，按物品 id 索引
 std::vector<Job> g_jobs;
 std::vector<ID3D11ShaderResourceView*> g_release;   // 等渲染线程释放
 std::mutex g_mtx;
@@ -58,11 +60,14 @@ bool g_selfTestDone = false;
 
 const size_t kMaxJobs = 512;
 
-std::string pathOf(uint32_t id) {
+std::string pathOfExt(uint32_t id, const char* ext) {
     char buf[64];
-    snprintf(buf, sizeof(buf), "\\%05u.icon", id);
+    snprintf(buf, sizeof(buf), "\\%05u%s", id, ext);
     return g_dir + buf;
 }
+
+std::string pathOf(uint32_t id) { return pathOfExt(id, ".icon"); }
+std::string overlayPathOf(uint32_t id) { return pathOfExt(id, ".ovl"); }
 
 bool isBCFormat(DXGI_FORMAT f) {
     return f >= DXGI_FORMAT_BC1_TYPELESS && f <= DXGI_FORMAT_BC7_UNORM_SRGB;
@@ -107,8 +112,8 @@ void saveTextureFile(uint32_t id, ID3D11Texture2D* tex) {
     stage->Release();
 }
 
-void saveImageFile(uint32_t id, const arc::TexImage& img) {
-    FILE* f = fopen(pathOf(id).c_str(), "wb");
+void saveImageFile(const std::string& path, const arc::TexImage& img) {
+    FILE* f = fopen(path.c_str(), "wb");
     if (!f) return;
     IconHeader hdr = {};
     memcpy(hdr.magic, "GDII", 4);
@@ -124,7 +129,8 @@ void saveImageFile(uint32_t id, const arc::TexImage& img) {
 }
 
 // 把 .icon 头 + 像素上传成纹理（启动读缓存走这里）
-void upload(uint32_t id, const IconHeader& hdr, const std::vector<uint8_t>& data) {
+void upload(std::map<uint32_t, IconTex>& table, uint32_t id, const IconHeader& hdr,
+            const std::vector<uint8_t>& data) {
     D3D11_TEXTURE2D_DESC d = {};
     d.Width = hdr.width;
     d.Height = hdr.height;
@@ -142,9 +148,9 @@ void upload(uint32_t id, const IconHeader& hdr, const std::vector<uint8_t>& data
     ID3D11ShaderResourceView* view = nullptr;
     if (SUCCEEDED(g_dev->CreateShaderResourceView(tex, nullptr, &view))) {
         std::lock_guard<std::mutex> lk(g_mtx);
-        auto it = g_icons.find(id);
-        if (it != g_icons.end() && it->second.srv) g_release.push_back(it->second.srv);
-        g_icons[id] = IconTex{view, hdr.width, hdr.height};
+        auto it = table.find(id);
+        if (it != table.end() && it->second.srv) g_release.push_back(it->second.srv);
+        table[id] = IconTex{view, hdr.width, hdr.height};
     }
     tex->Release();
 }
@@ -171,38 +177,50 @@ ID3D11ShaderResourceView* textureFromImage(const arc::TexImage& img) {
     return srv;
 }
 
-// 物品不在游戏里时，按贴图名从 Items.arc 解一张
-void loadFromArc(uint32_t id, const std::string& texName) {
+// 物品不在游戏里时，按贴图名从 Items.arc 解一张（图标和镶嵌物小图共用）
+void loadArcImage(uint32_t id, const std::string& texName, std::map<uint32_t, IconTex>& table,
+                  const std::string& path, const char* tag) {
     const std::string real = arc::resolve(texName);
     if (real.empty()) {
-        logf("ARC 找不到贴图: \"%s\"（游戏给的名字）", texName.c_str());
+        logf("ARC 找不到%s: \"%s\"", tag, texName.c_str());
         return;
     }
     if (real != texName) logf("ARC 名字解析: \"%s\" -> \"%s\"", texName.c_str(), real.c_str());
     arc::TexImage img;
     if (!arc::loadTex(real, img)) {
-        logf("ARC 解包失败: %s", real.c_str());
+        logf("ARC 解包失败(%s): %s", tag, real.c_str());
         return;
     }
     ID3D11ShaderResourceView* srv = textureFromImage(img);
-    logf("ARC 取图 %s -> %ux%u fmt=%u srv=%p", real.c_str(), img.width, img.height, img.dxgiFormat,
-         (void*)srv);
+    logf("ARC 取%s %s -> %ux%u fmt=%u srv=%p", tag, real.c_str(), img.width, img.height,
+         img.dxgiFormat, (void*)srv);
     if (!srv) return;
     {
         std::lock_guard<std::mutex> lk(g_mtx);
-        auto it = g_icons.find(id);
-        if (it != g_icons.end() && it->second.srv) g_release.push_back(it->second.srv);
-        g_icons[id] = IconTex{srv, img.width, img.height};
+        auto it = table.find(id);
+        if (it != table.end() && it->second.srv) g_release.push_back(it->second.srv);
+        table[id] = IconTex{srv, img.width, img.height};
     }
-    saveImageFile(id, img);   // 下次启动直接读文件
+    saveImageFile(path, img);   // 下次启动直接读文件
 }
 
-// 处理一条登记：优先复制游戏贴图，没有 SRV 就走 arc
-void adopt(const Job& j) {
-    if (!j.srv) {
-        if (j.texName[0]) loadFromArc(j.id, j.texName);
+void loadFromArc(uint32_t id, const std::string& texName) {
+    loadArcImage(id, texName, g_icons, pathOf(id), "图标");
+}
+
+// materiaRecord -> ARZ 的 relicBitmap（完整）/ shardBitmap（碎片）-> Items.arc
+void loadOverlayFromRecord(uint32_t id, const char* record) {
+    if (!record || !record[0] || !arz::isOpen()) return;
+    const std::string bmp = arz::relicBitmapOf(record);
+    if (bmp.empty()) {
+        logf("ICON 镶嵌物记录没有 relicBitmap: %s", record);
         return;
     }
+    loadArcImage(id, bmp, g_overlays, overlayPathOf(id), "镶嵌物");
+}
+
+// 复制游戏贴图；失败就放弃这一张（图标仍可由 texName 走 ARC）
+void adoptSrv(const Job& j) {
     ID3D11ShaderResourceView* srv = (ID3D11ShaderResourceView*)j.srv;
     ID3D11Resource* res = nullptr;
     srv->GetResource(&res);   // ID3D11View::GetResource 返回 void
@@ -245,6 +263,16 @@ void adopt(const Job& j) {
     src->Release();
     res->Release();
     srv->Release();
+}
+
+// 处理一条登记：优先复制游戏贴图，没有 SRV 就走 arc；镶嵌物小图总是走 ARZ
+void adopt(const Job& j) {
+    if (j.srv) {
+        adoptSrv(j);
+    } else if (j.texName[0]) {
+        loadFromArc(j.id, j.texName);
+    }
+    loadOverlayFromRecord(j.id, j.materiaRecord);
 }
 
 // 自检：icon_selftest.txt 存在时，用自己造的棋盘纹理走一遍"上传 + 存盘"，
@@ -293,11 +321,12 @@ void init(const std::string& storeDir) {
     g_dir = storeDir + "\\icons";
 }
 
-void onCaptured(uint32_t id, void* srv, const char* texName) {
+void onCaptured(uint32_t id, void* srv, const char* texName, const char* materiaRecord) {
     Job j;
     j.id = id;
     j.srv = srv;
     snprintf(j.texName, sizeof(j.texName), "%s", texName ? texName : "");
+    snprintf(j.materiaRecord, sizeof(j.materiaRecord), "%s", materiaRecord ? materiaRecord : "");
 
     std::lock_guard<std::mutex> lk(g_mtx);
     if (g_jobs.size() >= kMaxJobs) {   // 设备没准备好时别让它无限长
@@ -316,6 +345,11 @@ void onRemoved(uint32_t id) {
             if (it->second.srv) g_release.push_back(it->second.srv);   // 渲染线程下一帧释放
             g_icons.erase(it);
         }
+        auto oit = g_overlays.find(id);
+        if (oit != g_overlays.end()) {
+            if (oit->second.srv) g_release.push_back(oit->second.srv);
+            g_overlays.erase(oit);
+        }
         for (auto jt = g_jobs.begin(); jt != g_jobs.end();) {
             if (jt->id == id) {
                 if (jt->srv) g_release.push_back((ID3D11ShaderResourceView*)jt->srv);
@@ -326,6 +360,7 @@ void onRemoved(uint32_t id) {
         }
     }
     DeleteFileA(pathOf(id).c_str());
+    DeleteFileA(overlayPathOf(id).c_str());
 }
 
 void pump(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
@@ -353,7 +388,8 @@ void loadAll(ID3D11Device* dev, ID3D11DeviceContext* ctx, const std::vector<Item
     g_dev = dev;
     g_ctx = ctx;
 
-    // 1) 谁缺 .icon 就按 ARZ 里的 bitmap 字段从 Items.arc 补一张
+    // 1) 谁缺 .icon 就按 ARZ 里的 bitmap 字段从 Items.arc 补一张；
+    //    有镶嵌物的再按 materiaRecord 的 relicBitmap 补一张 .ovl
     if (arc::isOpen() && arz::isOpen()) {
         int filled = 0, missing = 0;
         for (const auto& it : items) {
@@ -368,6 +404,15 @@ void loadAll(ID3D11Device* dev, ID3D11DeviceContext* ctx, const std::vector<Item
             ++filled;
         }
         logf("ICON 离线补图完成：补齐 %d 件，缺名字 %d 件", filled, missing);
+
+        int ovTried = 0;
+        for (const auto& it : items) {
+            if (it.materiaRecord.empty()) continue;
+            if (GetFileAttributesA(overlayPathOf(it.id).c_str()) != INVALID_FILE_ATTRIBUTES) continue;
+            loadOverlayFromRecord(it.id, it.materiaRecord.c_str());
+            ++ovTried;
+        }
+        logf("ICON 离线补镶嵌物：处理 %d 件", ovTried);
     }
 
     // 2) 把 icons\*.icon 全部读回上传
@@ -387,18 +432,55 @@ void loadAll(ID3D11Device* dev, ID3D11DeviceContext* ctx, const std::vector<Item
         if (fread(&hdr, sizeof(hdr), 1, f) == 1 && memcmp(hdr.magic, "GDII", 4) == 0 &&
             hdr.width && hdr.height && hdr.dataSize <= 64u * 1024u * 1024u) {
             data.resize(hdr.dataSize);
-            if (fread(data.data(), 1, hdr.dataSize, f) == hdr.dataSize) upload(id, hdr, data);
+            if (fread(data.data(), 1, hdr.dataSize, f) == hdr.dataSize)
+                upload(g_icons, id, hdr, data);
         }
         fclose(f);
     } while (FindNextFileA(h, &fd));
     FindClose(h);
     logf("ICON 已加载 %zu 个", count());
+
+    // 3) 把 icons\*.ovl（镶嵌物小图）全部读回上传
+    h = FindFirstFileA((g_dir + "\\*.ovl").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            const std::string path = g_dir + "\\" + fd.cFileName;
+            const uint32_t id = (uint32_t)atoi(fd.cFileName);
+            FILE* f = fopen(path.c_str(), "rb");
+            if (!f) continue;
+            IconHeader hdr = {};
+            std::vector<uint8_t> data;
+            if (fread(&hdr, sizeof(hdr), 1, f) == 1 && memcmp(hdr.magic, "GDII", 4) == 0 &&
+                hdr.width && hdr.height && hdr.dataSize <= 64u * 1024u * 1024u) {
+                data.resize(hdr.dataSize);
+                if (fread(data.data(), 1, hdr.dataSize, f) == hdr.dataSize)
+                    upload(g_overlays, id, hdr, data);
+            }
+            fclose(f);
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    size_t ovCount = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        ovCount = g_overlays.size();
+    }
+    logf("ICON 镶嵌物已加载 %zu 个", ovCount);
 }
 
 ID3D11ShaderResourceView* srvOf(uint32_t id, uint32_t* w, uint32_t* h) {
     std::lock_guard<std::mutex> lk(g_mtx);
     auto it = g_icons.find(id);
     if (it == g_icons.end()) return nullptr;
+    if (w) *w = it->second.w;
+    if (h) *h = it->second.h;
+    return it->second.srv;
+}
+
+ID3D11ShaderResourceView* srvOverlayOf(uint32_t id, uint32_t* w, uint32_t* h) {
+    std::lock_guard<std::mutex> lk(g_mtx);
+    auto it = g_overlays.find(id);
+    if (it == g_overlays.end()) return nullptr;
     if (w) *w = it->second.w;
     if (h) *h = it->second.h;
     return it->second.srv;
