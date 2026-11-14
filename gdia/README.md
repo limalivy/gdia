@@ -90,9 +90,19 @@ gdx<数字>\database\*.arz       资料片库（gdx1/gdx2/gdx3…，目录动态
 编号升序加载，以后新增 `gdx4` 不用改代码。本机当前三个资料片共 13254 个条目、82744 条 DBR 记录。
 
 这套离线兜底覆盖所有库存物品（包括运行中没抓到贴图的），注入后第一帧就能补图；
-运行中捕获的物品优先用游戏自己的贴图（带镶嵌物就是游戏合成的完整图标），离线再按 `baseRecord` 的 `bitmap` 字段兜底。
+运行中捕获的物品优先用游戏自己的贴图，离线再按 `baseRecord` 的 `bitmap` 字段兜底。
+
+**镶嵌物小图**（装备右下角那块）不在物品贴图里，游戏是单独画的：
+装备对象通过 `ItemEquipment::GetRelic()` 拿到镶嵌物 `ItemRelic`，
+`ItemRelic::GetBitmap()` 在完整时返回 `relicBitmap`、碎片时返回 `shardBitmap`。
+GDIA 的副本里已经存了 `materiaRecord`，所以离线按它查 ARZ 的 `relicBitmap`
+（没有就 `shardBitmap`），从 Items.arc 解出后单独存一份 `icons\<id>.ovl`，
+面板画在图标右下角（约格子 30%，与游戏截图实测的 64px 格子约 19px 一致）。
+注意 `GetUIBitmapOverlay` **不是**这块图：它加载的是 `itemOverlayBitmap` /
+`itemOverlayBitmapPartial`（默认 `PartialRelicOverlay.tex`）状态标记。
 
 图标解出后会存一份 `icons\<id>.icon`（格式+宽高+像素），下次启动直接读文件，不再解包。
+镶嵌物小图同理存 `icons\<id>.ovl`；取回时两个文件一起删。
 没有图标时面板画一个稀有度色方块占位。
 
 ## 搜索 / 过滤
@@ -216,6 +226,7 @@ gdia/
 ├─ items.gsv         装备本体：64 B 头 + N × 2048 B 定长块，每块独立 CRC32（格式见 docs/store-format.md）
 ├─ items.desc.db     描述缓存（SQLite）：名称/属性文本/level/bitmap，随便删，刷新缓存即重建
 ├─ icons\<id>.icon   图标：格式/宽高/行距 + 原始像素（来自游戏自己的纹理）
+├─ icons\<id>.ovl    镶嵌物小图（右下角），格式同 .icon
 ├─ autotest.txt      存在时启用自动测试（忽略"仓库打开"门槛、自动取回第一件）
 ├─ icon_probe.txt    存在时用 CreateItem 造临时物品，验证 GetBitmap→SRV 真实路径
 ├─ refresh_test.txt  存在时进世界 6 秒后自动触发一次「刷新缓存」

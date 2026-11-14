@@ -204,6 +204,7 @@ OVERLAY 已绘制 600 帧        ← 之后应持续增长
 - **同一个方法有多个重载**：`InventorySack::AddItem` 有两个（`Vec2` 和指针），两个都要勾，漏一个会漏收。
 - **`const` 会进名字**：`QEAA` 和 `QEBA` 是两个名字，别看错。
 - **按类导出的虚函数是一组**：`GetBitmap` / `GetBitmapName` / `GetUIDisplayText` 每个 Item 子类一份（`kBitmapExports` / `kBitmapNameExports` / `kDisplayTextExports`）。新增资料片如果加了物品子类，需要在列表里补——但**不要**改 vtable 槽位号：代码是按"导出实现地址"在运行时匹配槽位的，写死槽位必错。
+- **装备右下角的镶嵌物小图不是 `GetUIBitmapOverlay`**：那块图是 `ItemEquipment::GetRelic()`（对象 `+0x1558`）返回的 `ItemRelic` 自己的 `GetBitmap()`，完整时取 `relicBitmap`、碎片时取 `shardBitmap`。`GetUIBitmapOverlay`/`GetRelicOverlayBitmap` 加载的是 `itemOverlayBitmap` / `itemOverlayBitmapPartial`（默认 `PartialRelicOverlay.tex`）状态标记，不是镶嵌物美术。GDIA 用副本里的 `materiaRecord` 离线查 ARZ 的 `relicBitmap`，不需要新增符号。
 - **飞升（Ascendant）装备仍是 `ItemEquipment`**：`ascendant1/ascendant2` 只是 replica 字段，图标/文本走现有的 `ItemEquipment` 实现，不需要新符号；真正新增物品子类时再按上一条补列表。
 - **新增资料片目录会被自动扫描**：游戏根下的 `gdx<数字>`（如以后的 `gdx4`）由 `platform::expansionDirs()` 发现，ARC/ARZ 加载和数据指纹都走它，不用改代码；只有新增 Item 子类才需要补导出列表。
 - **不要新增硬编码 RVA**：预检只认导出名；写了 RVA 也不会被使用，还会误导后来人。
