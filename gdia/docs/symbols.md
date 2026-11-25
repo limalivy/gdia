@@ -24,8 +24,8 @@ GDIA 不靠偏移量工作，靠 **Game.dll / Engine.dll 的导出修饰名**（
 
 ```cpp
 const KnownModule kKnownModules[] = {
-    {"Game.dll",   11385856ULL, 0x6AC7F64B},
-    {"Engine.dll",  4485632ULL, 0x6AC7F5F7},
+    {"Game.dll",   11383296ULL, 0x6AF774A6},
+    {"Engine.dll",  4486656ULL, 0x6AF7742E},
 };
 
 // 一张表：预检（preflight）、解析（resolveSymbols）、装钩子（installHooks）都用它
@@ -168,6 +168,7 @@ OVERLAY 已绘制 600 帧        ← 之后应持续增长
 | 14 | `Engine.dll` `?PauseGameTime@GAME@@YAXXZ` | 面板打开时暂停世界 | 面板开着世界照跑 |
 | 15 | `Engine.dll` `?UnpauseGameTime@GAME@@YAXXZ` | 拦截外部恢复 | 可能被游戏恢复 |
 | 16 | `Engine.dll` `?IsGameTimePaused@GAME@@YA_NXZ` | 判断是否已暂停 | 暂停状态判断 |
+| 17 | `?IsHardcore@Player@GAME@@QEBA_NXZ` | 当前角色是否专家（HC） | 无法区分普通/专家，不入库（防止两种仓库串味） |
 
 ### 可选（缺失只降级，`required=false`）
 
@@ -206,6 +207,7 @@ OVERLAY 已绘制 600 帧        ← 之后应持续增长
 - **按类导出的虚函数是一组**：`GetBitmap` / `GetBitmapName` / `GetUIDisplayText` 每个 Item 子类一份（`kBitmapExports` / `kBitmapNameExports` / `kDisplayTextExports`）。新增资料片如果加了物品子类，需要在列表里补——但**不要**改 vtable 槽位号：代码是按"导出实现地址"在运行时匹配槽位的，写死槽位必错。
 - **装备右下角的镶嵌物小图不是 `GetUIBitmapOverlay`**：那块图是 `ItemEquipment::GetRelic()`（对象 `+0x1558`）返回的 `ItemRelic` 自己的 `GetBitmap()`，完整时取 `relicBitmap`、碎片时取 `shardBitmap`。`GetUIBitmapOverlay`/`GetRelicOverlayBitmap` 加载的是 `itemOverlayBitmap` / `itemOverlayBitmapPartial`（默认 `PartialRelicOverlay.tex`）状态标记，不是镶嵌物美术。GDIA 用副本里的 `materiaRecord` 离线查 ARZ 的 `relicBitmap`，不需要新增符号。
 - **飞升（Ascendant）装备仍是 `ItemEquipment`**：`ascendant1/ascendant2` 只是 replica 字段，图标/文本走现有的 `ItemEquipment` 实现，不需要新符号；真正新增物品子类时再按上一条补列表。
+- **文本类别也要实测，不能只校验导出符号**：1.3.1.2 实际生成的普通到传奇名称类为 `3..7`（旧映射为 `2..6`），`GetItemTextClass` 的默认返回值也是 `3`。旧映射会把传奇名称漏掉，显示成 `d211_ring` 这样的记录文件名，并使稀有度筛选和颜色错位。更新时同时检查 `core/text.cpp`、`core/query.cpp`、`ui/panel.cpp`；启动加载会优先使用缓存的游戏名称行，校正旧版已存下的错误名称。
 - **新增资料片目录会被自动扫描**：游戏根下的 `gdx<数字>`（如以后的 `gdx4`）由 `platform::expansionDirs()` 发现，ARC/ARZ 加载和数据指纹都走它，不用改代码；只有新增 Item 子类才需要补导出列表。
 - **不要新增硬编码 RVA**：预检只认导出名；写了 RVA 也不会被使用，还会误导后来人。
 - **指纹对不上时不要绕**：直接改 `kKnownModules` 是**声明"这一版适配过"**，前提是你真的把符号和功能都验过。

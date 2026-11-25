@@ -66,13 +66,16 @@ static void* intakeSack() {
 
 // 回填页：最后一页是收货页，放回去会在下次打开该页时被游戏重新 AddItem 钩到，
 // 表现为「取回后装备又回到列表」。从倒数第二页往前找第一页放得下的（iagd 同策略）。
+// 只有一页（没买额外页）时没有倒数第二页：直接放这一页。插入时仓库窗口开着，
+// 唯一这页就是当前选中页，游戏不会标记「切页后再补」，不会被重新捕获。
 static void* returnSack(void* item, float pos[4], size_t* pageOut, size_t* pagesOut) {
     void** v = transferVector();
     const size_t n = transferSackCount();
     if (pageOut) *pageOut = 0;
     if (pagesOut) *pagesOut = n;
-    if (!v || n < 2) return nullptr;
-    for (size_t i = n - 1; i-- > 0;) {
+    if (!v || n == 0) return nullptr;
+    const size_t first = (n == 1) ? 0 : n - 2;   // 1 页：只有 0；多页：倒数第二页起
+    for (size_t i = first + 1; i-- > 0;) {
         void* sack = ((void**)v[0])[i];
         if (!sack) continue;
         if (game::api().findNextPosition && game::api().findNextPosition(sack, item, pos, true)) {
@@ -82,6 +85,17 @@ static void* returnSack(void* item, float pos[4], size_t* pageOut, size_t* pages
     }
     return nullptr;
 }
+
+// 当前角色的模式：1=专家（HC），0=普通，-1=拿不到（没角色/没符号）。
+// 共享仓库按模式分文件（transfer.gst 普通 / transfer.gsh 专家），所以入库、取回都以它为准。
+static int currentMode() {
+    if (!g_engine || !game::api().getMainPlayer || !game::api().isHardcore) return -1;
+    void* player = game::api().getMainPlayer(g_engine);
+    if (!player) return -1;
+    return game::api().isHardcore(player) ? 1 : 0;
+}
+
+static const char* modeName(int m) { return m == 1 ? "专家" : (m == 0 ? "普通" : "未知"); }
 
 // ---------------------------------------------------------------- 存储
 static std::string g_storeDir;
@@ -184,6 +198,15 @@ void initStore() {
             }
         }
     }
+
+    // 普通/专家库存互不相通：启动时把件数写进日志，手动验证时一眼能看出有没有混
+    size_t nNormal = 0, nHard = 0;
+    for (uint32_t id : lib::ids()) {
+        ItemRecord r;
+        if (!lib::read(id, r)) continue;
+        if (r.hardcore) ++nHard; else ++nNormal;
+    }
+    logf("库存模式：普通 %zu 件 / 专家 %zu 件", nNormal, nHard);
 
     logf("store: %s，已载入 %zu 件（本体 %s / 描述 %s），自动测试=%s", g_storeDir.c_str(),
          loaded.loaded, storePath().c_str(), descStamp.empty() ? "缺失" : "就绪",
@@ -351,15 +374,15 @@ static bool captureItem(void* item) {
         logf("CAPTURE 跳过：baseRecord 为空（replica 不完整）");
         return false;
     }
+    const int mode = currentMode();
+    if (mode < 0) {
+        logf("CAPTURE 跳过：拿不到当前模式（角色未加载），物品留在仓库");
+        return false;
+    }
+    r.hardcore = (mode == 1);
     r.bitmapName = bitmapNameOf(item);
     fillDisplayText(item, r);
-    r.name = text::composeName(r);
-    for (const auto& l : r.lines) {
-        if (text::isNameClass(l.cls)) {
-            r.name = l.text;
-            break;
-        }
-    }
+    r.name = text::displayName(r);
 
     // 本体 + 描述一起落盘（id 由存储层单调分配）；写失败就把物品让回游戏。
     // 指纹用“当前游戏数据”：这批文本就是按它生成的，两边的朝代必须一致。
@@ -369,7 +392,8 @@ static bool captureItem(void* item) {
     }
     grabIcon(item, r.id, r.materiaRecord.c_str());
     InterlockedIncrement(&g_captured);
-    logf("CAPTURE id=%u itemId=%u lv=%u base=%s", r.id, r.itemId, r.level, r.baseRecord.c_str());
+    logf("CAPTURE id=%u itemId=%u lv=%u mode=%s base=%s", r.id, r.itemId, r.level,
+         r.hardcore ? "专家" : "普通", r.baseRecord.c_str());
     logf("       prefix=%s suffix=%s modifier=%s", r.prefixRecord.c_str(), r.suffixRecord.c_str(),
          r.modifierRecord.c_str());
     logf("       已写块 slot 存储=%s", storePath().c_str());
@@ -409,7 +433,18 @@ static void buildReplica(const ItemRecord& r, Replica& rep) {
 void processInserts() {
     if (!g_engine) return;
     if (refreshBusy()) return;   // 重建期间不取回：库和面板列表都在改写中
-    if (!g_stashOpen && !g_forceTest) return;
+    if (!g_stashOpen && !g_forceTest) {
+        // 面板里点过「取回」后，要等玩家在游戏里打开共享仓库；10 秒一条，别刷屏
+        uint32_t id = 0;
+        if (lib::pendingFront(id)) {
+            const uint64_t now = GetTickCount64();
+            if (now - g_lastInsertFailLogMs > 10000) {
+                g_lastInsertFailLogMs = now;
+                logf("INSERT 等待：共享仓库还没打开（id=%u，打开共享仓库后自动回填）", id);
+            }
+        }
+        return;
+    }
     if (game::api().getMainPlayer && !game::api().getMainPlayer(g_engine)) return;
     uint64_t now = GetTickCount64();
     if (now - g_lastInsertMs < 1000) return;
@@ -433,6 +468,27 @@ void processInserts() {
         lib::pendingDrop(id);
         g_pendingItem = nullptr;
         g_pendingItemId = 0;
+        return;
+    }
+
+    // 跨模式回填 = 把专家装备塞进普通仓库（反之亦然），绝对不允许。
+    // 队列可能是在另一个角色下排的（排队后换人），这里以当前角色为准再核一次。
+    const int mode = currentMode();
+    if (mode < 0) {
+        if (now - g_lastInsertFailLogMs > 10000) {
+            g_lastInsertFailLogMs = now;
+            logf("INSERT 暂停：拿不到当前模式（角色未加载）");
+        }
+        g_lastInsertMs = now;
+        return;
+    }
+    if (r.hardcore != (mode == 1)) {
+        if (g_pendingItem) logf("INSERT 放弃未插入的旧对象 id=%u（模式不匹配，无法销毁）", g_pendingItemId);
+        g_pendingItem = nullptr;
+        g_pendingItemId = 0;
+        lib::pendingDrop(id);
+        logf("INSERT 丢弃 id=%u：这件属于%s模式，当前是%s模式", id, r.hardcore ? "专家" : "普通",
+             modeName(mode));
         return;
     }
 
@@ -460,11 +516,13 @@ void processInserts() {
     void* sack = returnSack(item, pos, &page, &pages);
     logf("INSERT[3/4] FindNextPosition -> %d  page=%zu/%zu pos=(%.2f,%.2f)", sack ? 1 : 0, page, pages,
          pos[0], pos[1]);
+    if (sack && pages == 1)
+        logf("INSERT 回填：共享仓库只有 1 页（没买额外页），直接放这一页");
     if (!sack) {
         if (now - g_lastInsertFailLogMs > 10000) {
             g_lastInsertFailLogMs = now;
-            if (pages < 2)
-                logf("INSERT 暂停：共享仓库只有 %zu 页，回填至少需要两页（最后一页是收货页）", pages);
+            if (pages <= 1)
+                logf("INSERT 暂停：共享仓库唯一一页放不下，物品留在库里等下次（复用同一 Item*）");
             else
                 logf("INSERT 暂停：共享仓库前 %zu 页都放不下，物品留在库里等下次（复用同一 Item*）",
                      pages - 1);
@@ -543,12 +601,7 @@ static bool refreshOne(uint32_t id) {
         logf("REFRESH 失败 id=%u base=%s：游戏没给文本", id, old.baseRecord.c_str());
         return false;
     }
-    nr.name = text::composeName(nr);
-    for (const auto& l : nr.lines)
-        if (text::isNameClass(l.cls)) {
-            nr.name = l.text;
-            break;
-        }
+    nr.name = text::displayName(nr);
     // 文本只进内存；整库重建在 stepRefresh 收尾时统一写 items.desc.db
     lib::replaceInMemory(id, nr);
     return true;
@@ -696,13 +749,21 @@ size_t sackCount() { return transferSackCount(); }
 void runAutoRequest() {
     if (!g_forceTest || g_autoRequested || (GetTickCount64() - g_startMs) <= 6000) return;
     g_autoRequested = true;
+    const int mode = currentMode();
     const std::vector<uint32_t> all = lib::ids();
-    if (!all.empty()) {
-        const uint32_t firstId = all.front();
-        logf("[自动测试] 直接请求取回 id=%u（不经过面板点击）", firstId);
+    uint32_t firstId = 0;
+    for (uint32_t id : all) {
+        ItemRecord r;
+        if (!lib::read(id, r)) continue;
+        if (mode >= 0 && r.hardcore != (mode == 1)) continue;   // 只取当前模式的
+        firstId = id;
+        break;
+    }
+    if (firstId) {
+        logf("[自动测试] 直接请求取回 id=%u（不经过面板点击，模式=%s）", firstId, modeName(mode));
         lib::enqueueInsert(firstId);
     } else {
-        logf("[自动测试] 库里没有物品，跳过");
+        logf("[自动测试] 当前模式库里没有物品，跳过");
     }
 }
 

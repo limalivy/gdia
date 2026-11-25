@@ -42,19 +42,25 @@ void testText() {
     r.suffixRecord = "records/items/lootaffixes/suffix/a038d_off_dmg.dbr";
     CHECK(gdia::text::composeName(r) == "d001_sword +ao011c_acid_09 +a038d_off_dmg");
 
-    CHECK(gdia::text::isNameClass(2));
+    CHECK(gdia::text::isNameClass(3));
     CHECK(gdia::text::isNameClass(6));
-    CHECK(gdia::text::isNameClass(9));
-    CHECK(gdia::text::isNameClass(0xD));
+    CHECK(gdia::text::isNameClass(10));
+    CHECK(gdia::text::isNameClass(14));
     CHECK(!gdia::text::isNameClass(1));
-    CHECK(!gdia::text::isNameClass(7));
+    CHECK(!gdia::text::isNameClass(2));
+    CHECK(!gdia::text::isNameClass(8));
+    CHECK(!gdia::text::isNameClass(19));
+    CHECK(!gdia::text::isNameClass(66));
 
     gdia::ItemRecord named;
-    named.lines = {{2, "普通"}, {4, "^l稀有 名称"}};
-    CHECK(gdia::text::rarityOf(named) == 2);   // 取第一行名称类
+    named.lines = {{3, "普通"}, {5, "^l稀有 名称"}};
+    CHECK(gdia::text::rarityOf(named) == 3);   // 取第一行名称类
     gdia::ItemRecord plain;
     plain.lines = {{1, "说明"}};
-    CHECK(gdia::text::rarityOf(plain) == 2);   // 没有名称行 → 普通
+    CHECK(gdia::text::rarityOf(plain) == 3);   // 没有名称行 → 普通
+    CHECK(gdia::text::displayName(r) == gdia::text::composeName(r));
+    plain.name = "已有缓存名称";
+    CHECK(gdia::text::displayName(plain) == "已有缓存名称");
 
     CHECK(gdia::text::stripColorCodes("^y士兵· ^l萨拉查的王者之剑 ^g·天神愤怒") ==
           "士兵· 萨拉查的王者之剑 ·天神愤怒");
@@ -96,8 +102,43 @@ void testQuery() {
     CHECK(gdia::query::typeKeyOf(leaf) == "x.dbr");
 
     gdia::ItemRecord legendary;
-    legendary.lines = {{6, "名字"}};
+    legendary.lines = {{7, "名字"}};
     CHECK(gdia::query::rarityIndex(legendary) == 4);
+}
+
+void testCurrentGameTextClasses() {
+    // 1.3.1.2 实际入库的飞升戒指：名称类为 7，后面是装备类别和属性行。
+    gdia::ItemRecord ring;
+    ring.id = 12;
+    ring.level = 94;
+    ring.baseRecord = "records/items/gearaccessories/rings/d211_ring.dbr";
+    ring.name = "d211_ring";   // 旧版缓存中已经落下的错误名称
+    ring.lines = {{7, "拜斯迈之权威"}, {66, "飞升 传奇戒指"}, {19, "+43% 宠物伤害"}};
+    CHECK(gdia::text::displayName(ring) == "拜斯迈之权威");
+    ring.name = gdia::text::displayName(ring);
+    CHECK(gdia::text::isNameClass(7));
+    CHECK(gdia::text::rarityOf(ring) == 7);
+    CHECK(gdia::query::rarityIndex(ring) == 4);
+
+    // 当前版本普通/魔法/稀有/史诗/传奇的名称类为 3..7。
+    for (uint32_t cls = 3; cls <= 7; ++cls) {
+        gdia::ItemRecord item;
+        item.lines = {{cls, "名称"}};
+        CHECK(gdia::query::rarityIndex(item) == (int)cls - 3);
+    }
+
+    std::vector<gdia::ItemRecord> items = {ring};
+    std::vector<std::string> types;
+    gdia::panel::buildTypes(items, false, types);
+    gdia::panel::Query q;
+    for (bool& enabled : q.rar) enabled = false;
+    q.rar[4] = true;   // 仅显示传奇时，这枚戒指仍应出现
+    const auto rows = gdia::panel::compute(items, types, q);
+    CHECK(rows.size() == 1 && rows[0].rarityClass == 7);
+    CHECK(rows.size() == 1 && rows[0].label.find("拜斯迈之权威") != std::string::npos);
+    q.rar[4] = false;
+    q.rar[0] = true;
+    CHECK(gdia::panel::compute(items, types, q).empty());   // 不再误归类为普通
 }
 
 void testPanelModel() {
@@ -106,20 +147,20 @@ void testPanelModel() {
     items[0].level = 100;
     items[0].baseRecord = "records/items/gearweapons/swords1h/a.dbr";
     items[0].name = "剑";
-    items[0].lines = {{6, "剑"}, {2, "69-113 物理伤害"}};
+    items[0].lines = {{7, "剑"}, {19, "69-113 物理伤害"}};
     items[1].id = 2;
     items[1].level = 10;
     items[1].baseRecord = "records/items/geararmor/chest/b.dbr";
     items[1].name = "甲";
-    items[1].lines = {{3, "甲"}, {2, "-20% 火焰抗性"}};
+    items[1].lines = {{4, "甲"}, {19, "-20% 火焰抗性"}};
     items[2].id = 3;
     items[2].level = 50;
     items[2].baseRecord = "records/items/gearweapons/swords1h/c.dbr";
     items[2].name = "Sword";
-    items[2].lines = {{4, "Sword"}, {2, "134% 流血伤害 [131-151]"}};
+    items[2].lines = {{5, "Sword"}, {19, "134% 流血伤害 [131-151]"}};
 
     std::vector<std::string> types;
-    gdia::panel::buildTypes(items, types);
+    gdia::panel::buildTypes(items, false, types);
     CHECK(types.size() == 2 && types[0] == "chest" && types[1] == "swords1h");
 
     gdia::panel::Query q;
@@ -127,7 +168,7 @@ void testPanelModel() {
     CHECK(rows.size() == 3);
     CHECK(rows[0].it->id == 1 && rows[1].it->id == 3 && rows[2].it->id == 2);   // 等级降序
     CHECK(rows[0].label == "Lv100 剑");
-    CHECK(rows[0].rarityClass == 6);
+    CHECK(rows[0].rarityClass == 7);
 
     q.search = "SWORD";   // 大小写不敏感；命中 name 与 baseRecord（swords1h 也算）
     rows = gdia::panel::compute(items, types, q);
@@ -173,6 +214,35 @@ void testPanelModel() {
     q.statMax = gdia::panel::kStatMaxDefault;
     rows = gdia::panel::compute(items, types, q);
     CHECK(rows.size() == 3 && rows[0].it->id == 3);
+}
+
+void testModeSplit() {
+    std::vector<gdia::ItemRecord> items(2);
+    items[0].id = 1;
+    items[0].name = "普通剑";
+    items[0].level = 10;
+    items[0].baseRecord = "records/items/gearweapons/swords1h/a.dbr";
+    items[1].id = 2;
+    items[1].name = "专家甲";
+    items[1].level = 10;
+    items[1].baseRecord = "records/items/geararmor/chest/b.dbr";
+    items[1].hardcore = true;
+
+    std::vector<std::string> types;
+    gdia::panel::buildTypes(items, false, types);
+    CHECK(types.size() == 1 && types[0] == "swords1h");
+    gdia::panel::buildTypes(items, true, types);
+    CHECK(types.size() == 1 && types[0] == "chest");
+
+    gdia::panel::Query q;
+    q.hardcore = true;
+    auto rows = gdia::panel::compute(items, types, q);
+    CHECK(rows.size() == 1 && rows[0].it->id == 2);   // 专家模式只看专家件
+
+    q.hardcore = false;
+    gdia::panel::buildTypes(items, false, types);
+    rows = gdia::panel::compute(items, types, q);
+    CHECK(rows.size() == 1 && rows[0].it->id == 1);   // 普通模式只看普通件
 }
 
 void testReplica() {
@@ -243,7 +313,9 @@ void testSession() {
 int main() {
     testText();
     testQuery();
+    testCurrentGameTextClasses();
     testPanelModel();
+    testModeSplit();
     testReplica();
     testSession();
     std::printf("core 测试：%d 通过，%d 失败\n", g_pass, g_fail);

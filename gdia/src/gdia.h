@@ -53,6 +53,7 @@ void requestRefresh();  // 面板点击 → 游戏线程分帧执行
 extern volatile long g_panelBlockInput;
 extern volatile long g_wantPause;   // 面板打开 → 请求暂停游戏时间
 extern volatile long g_worldAlive;  // 角色是否已进入世界（选人/主菜单为 0）
+extern volatile long g_hardcore;    // 当前角色是否专家模式（HC）：1=专家 0=普通
 extern volatile long g_panelVisible;   // 面板当前是否可见（渲染线程写）
 extern volatile long g_stashOpen;      // **共享**仓库是否打开（个人仓库不影响，不拦）
 extern volatile long g_requestClosePanel;  // 队列钩子截到 ESC → 请求收起面板

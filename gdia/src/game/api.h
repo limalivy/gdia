@@ -22,6 +22,7 @@ typedef bool (*IsTransferOpenFn)(const void* engine);
 typedef bool (*FindNextPositionFn)(void* sack, const void* item, void* rect, bool findPosition);
 typedef void (*SetTransferOpenFn)(void* engine, bool open);
 typedef void* (*GetMainPlayerFn)(void* engine);
+typedef bool (*IsHardcoreFn)(const void* player);   // Player::IsHardcore()
 typedef void (*GetBitmapNameFn)(void* item, void* outStdString);
 typedef void* (*GtGetTextureFn)(const void* gt, int frame);   // -> RenderTexture const*
 typedef bool (*GtReadyFn)(const void* gt);
@@ -44,6 +45,7 @@ struct Api {
     IsTransferOpenFn isTransferOpen = nullptr;
     FindNextPositionFn findNextPosition = nullptr;
     GetMainPlayerFn getMainPlayer = nullptr;
+    IsHardcoreFn isHardcore = nullptr;
     GetItemLevelFn getItemLevel = nullptr;
 
     // ---- 钩子目标
