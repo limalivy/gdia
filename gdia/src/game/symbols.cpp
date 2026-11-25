@@ -157,6 +157,8 @@ static const SymDef kSymbols[] = {
      0x321D60, true, (void**)&api().findNextPosition},
     {"Game.dll", "?GetMainPlayer@GameEngine@GAME@@QEBAPEAVPlayer@2@XZ", 0x2EBB70, true,
      (void**)&api().getMainPlayer},
+    // 普通 / 专家（HC）库存必须分开，拿不到模式就不入库
+    {"Game.dll", "?IsHardcore@Player@GAME@@QEBA_NXZ", 0x3CE710, true, (void**)&api().isHardcore},
     {"Game.dll", "?GetItemLevel@Item@GAME@@QEBAIXZ", 0x2633C0, true, (void**)&api().getItemLevel},
 
     // ---- 钩子目标（AddItem 两个重载 + 每帧 Update + 仓库开关）
@@ -270,10 +272,10 @@ struct KnownModule {
     DWORD stamp;
 };
 
-// 已适配版本：1.3.1.1（x64，2026-10-09 构建）
+// 已适配版本：1.3.1.2（x64，Steam build 26655545）
 const KnownModule kKnownModules[] = {
-    {"Game.dll", 11385856ULL, 0x6AC7F64B},
-    {"Engine.dll", 4485632ULL, 0x6AC7F5F7},
+    {"Game.dll", 11383296ULL, 0x6AF774A6},
+    {"Engine.dll", 4486656ULL, 0x6AF7742E},
 };
 
 bool readPeStamp(HMODULE mod, unsigned long long* size, DWORD* stamp) {
