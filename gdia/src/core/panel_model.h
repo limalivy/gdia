@@ -24,17 +24,18 @@ struct Query {
     bool rar[5] = {true, true, true, true, true};   // 普通/魔法/稀有/史诗/传奇
     int levelMin = 1;
     int levelMax = 100;
+    bool hardcore = false;   // 只看当前模式：false=普通，true=专家（HC）
     int sort = 0;            // 0=等级降序 1=等级升序 2=名称 3=最近入库
 };
 
 struct Row {
     const ItemRecord* it = nullptr;
     std::string label;       // "Lv94 名称"：预生成，列表里不再拼串
-    uint32_t rarityClass = 2;   // 颜色由 UI 按它映射
+    uint32_t rarityClass = 3;   // 颜色由 UI 按它映射
 };
 
-// 类型下拉的取值：由 baseRecord 推导，排序后去重（调用方按数据版本缓存）
-void buildTypes(const std::vector<ItemRecord>& items, std::vector<std::string>& out);
+// 类型下拉的取值：由 baseRecord 推导，排序后去重（调用方按数据版本 + 模式缓存）
+void buildTypes(const std::vector<ItemRecord>& items, bool hardcore, std::vector<std::string>& out);
 
 // 纯函数：按筛选条件与排序生成行列表
 std::vector<Row> compute(const std::vector<ItemRecord>& items,

@@ -42,7 +42,7 @@
 | 类型 | 字段 | 说明 |
 |---|---|---|
 | u32 | `id` | 单调递增、不复用（图标文件按它命名） |
-| u32 | `flags` | bit0 = hardcore，bit1 = cloudSynced，其余保留 |
+| u32 | `flags` | bit0 = hardcore，其余保留 |
 | u32 | `seed` | |
 | u32 | `seedRerolls` | iagd `RerollsUsed` |
 | u32 | `affixRerolls` | iagd `AffixRerollsUsed` |

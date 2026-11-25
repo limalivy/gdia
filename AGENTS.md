@@ -5,7 +5,7 @@
 
 ## 项目概览
 
-- 目标游戏：Grim Dawn **v1.3.1.1 x64**（Steam AppID 219990），x64 版 exe 在 `<GD>\x64\grim dawn.exe`
+- 目标游戏：Grim Dawn **v1.3.1.2 x64**（Steam AppID 219990，build 26655545），x64 版 exe 在 `<GD>\x64\grim dawn.exe`
 - 产品 `gdia/`：x64 DLL，hook `InventorySack::AddItem` 把放进共享仓库的装备收进本地库，D3D11+ImGui 自绘面板点「取回」塞回仓库；`winmm.dll` 代理实现 Steam 启动自动注入
 - 仓库根目录：分析资料（导出表、字符串索引、反汇编片段、存档逆向报告、Frida 脚本）
 
@@ -66,7 +66,7 @@ cd gdia
 
 ## 版本闸门与游戏更新
 
-- 已适配版本指纹：`Game.dll` 11385856 / `0x6AC7F64B`；`Engine.dll` 4485632 / `0x6AC7F5F7`（文件大小 + PE 链接时间戳）
+- 已适配版本指纹：`Game.dll` 11383296 / `0x6AF774A6`；`Engine.dll` 4486656 / `0x6AF7742E`（文件大小 + PE 链接时间戳）
 - 注入前 `preflight()` 校验：版本指纹、必需导出符号、地址可执行性、`user32` 输入导出、swapchain vtable 归属；**任何一项不过就完全不注入**（不装钩子、不建 overlay），游戏照常玩
 - 游戏更新后怎么找符号、改哪些常量：**`gdia/docs/symbols.md`（必读）**
 

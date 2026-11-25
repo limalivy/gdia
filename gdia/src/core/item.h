@@ -29,7 +29,7 @@ struct ItemRecord {
     std::string cloudId;  // 预留：云同步 id
 
     uint32_t materiaCombines = 0, prefixRarity = 0;   // iagd 字段，本版本恒 0
-    bool hardcore = false;                            // 专家模式（iagd IsHardcore）
+    bool hardcore = false;                            // 专家模式（HC），捕获时按当前角色写
 
     uint32_t seed = 0, relicSeed = 0, enchantmentLevel = 0, enchantmentSeed = 0, var1 = 0;
     float velocity[3] = {0, 0, 0};

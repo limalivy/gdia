@@ -43,8 +43,13 @@ static void hkUpdate(void* engine, int unk) {
 }
 
 static void hkSetTransferOpen(void* engine, bool open) {
-    // 状态以每帧的 IsTransferOpen() 查询为准，这里只留日志便于排查
-    logf("SetTransferOpen(%s)", open ? "true" : "false");
+    // 状态以每帧的 IsTransferOpen() 查询为准，这里只在变化时留一条日志便于排查。
+    // 游戏每帧都会调一次，逐条打印会把日志刷爆（手动测试时根本看不到别的行）。
+    static bool last = false;
+    if (open != last) {
+        last = open;
+        logf("SetTransferOpen(%s)", open ? "true" : "false");
+    }
     o_setTransferOpen(engine, open);
 }
 

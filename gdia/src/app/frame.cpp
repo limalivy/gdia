@@ -40,9 +40,18 @@ void onGameFrame(void* engine) {
     // 世界是否已加载（选人/主菜单为 0）——面板只在世界里可用。
     // 加载过程中 GetMainPlayer 会短暂非空，必须防抖，否则会在加载中途暂停、把加载卡住。
     if (game::api().getMainPlayer) {
+        void* player = game::api().getMainPlayer(engine);
+        // 当前角色是普通还是专家（HC）：共享仓库按模式分文件，入库/取回/面板都靠它
+        if (player && game::api().isHardcore) {
+            const long hc = game::api().isHardcore(player) ? 1 : 0;
+            if (hc != g_hardcore) {
+                g_hardcore = hc;
+                logf("模式：%s（专家模式的仓库与库存和普通分开）", hc ? "专家" : "普通");
+            }
+        }
         static int aliveFrames = 0;
         static int deadFrames = 0;
-        if (game::api().getMainPlayer(engine)) {
+        if (player) {
             if (aliveFrames < 1000) aliveFrames++;
             deadFrames = 0;
         } else {
