@@ -1,6 +1,7 @@
 // 装备存储实现：items.gsv（定长块 + 每块 CRC）+ items.desc.db（SQLite 描述缓存）。
 // 规范见 docs/store-format.md，改格式前先读那一份。
 #include "core/store_port.h"
+#include "core/text.h"
 
 #include <windows.h>
 #include <sqlite3.h>
@@ -195,7 +196,7 @@ bool encode(const ItemRecord& r, std::vector<uint8_t>& v) {
     v.clear();
     v.reserve(320);
     put32(v, r.id);
-    put32(v, r.hardcore ? 1u : 0u);   // bit0 = hardcore
+    put32(v, r.hardcore ? 1u : 0u);   // bit0 = hardcore，其余保留
     put32(v, r.seed);
     put32(v, r.seedRerolls);
     put32(v, r.affixRerolls);
@@ -508,8 +509,17 @@ bool descFill(std::vector<ItemRecord>& items, std::string& stamp) {
         return false;
     }
     size_t withText = 0;
-    for (const auto& r : items)
+    size_t renamed = 0;
+    for (auto& r : items) {
+        // 名称行优先：修复旧版漏认名称类后缓存下来的 DBR 文件名，不改装备本体。
+        const std::string name = text::displayName(r);
+        if (r.name != name) {
+            r.name = name;
+            ++renamed;
+        }
         if (!r.lines.empty()) withText++;
+    }
+    if (renamed) logf("DESC 已按游戏名称行校正 %zu 件名称", renamed);
     logf("DESC 已载入：%zu/%zu 件有文本", withText, items.size());
     return !stamp.empty();
 }

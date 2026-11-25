@@ -22,14 +22,22 @@ std::string composeName(const ItemRecord& r) {
 }
 
 bool isNameClass(uint32_t cls) {
-    return (cls >= 2 && cls <= 6) || cls == 9 || cls == 0xD;
+    // GD 1.3.1.2：普通到传奇为 3..7，圣物为 10，神器为 14。
+    return (cls >= 3 && cls <= 7) || cls == 10 || cls == 14;
+}
+
+std::string displayName(const ItemRecord& r) {
+    for (const auto& l : r.lines) {
+        if (isNameClass(l.cls) && !l.text.empty()) return l.text;
+    }
+    return r.name.empty() ? composeName(r) : r.name;
 }
 
 uint32_t rarityOf(const ItemRecord& r) {
     for (const auto& l : r.lines) {
         if (isNameClass(l.cls)) return l.cls;
     }
-    return 2;
+    return 3;
 }
 
 std::string stripColorCodes(const std::string& s) {

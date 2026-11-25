@@ -61,9 +61,10 @@ bool statMatches(const ItemRecord& it, const Query& q) {
 
 }  // namespace
 
-void buildTypes(const std::vector<ItemRecord>& items, std::vector<std::string>& out) {
+void buildTypes(const std::vector<ItemRecord>& items, bool hardcore, std::vector<std::string>& out) {
     out.clear();
     for (const auto& it : items) {
+        if (it.hardcore != hardcore) continue;
         std::string k = query::typeKeyOf(it);
         if (std::find(out.begin(), out.end(), k) == out.end()) out.push_back(k);
     }
@@ -80,6 +81,7 @@ std::vector<Row> compute(const std::vector<ItemRecord>& items,
         if (!b) allRar = false;
 
     for (const auto& it : items) {
+        if (it.hardcore != q.hardcore) continue;   // 普通/专家库存互不可见
         if ((int)it.level < q.levelMin || (int)it.level > q.levelMax) continue;
         if (!allRar && !q.rar[query::rarityIndex(it)]) continue;
         if (q.type > 0 && (size_t)q.type <= types.size() &&

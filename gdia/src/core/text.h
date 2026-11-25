@@ -16,10 +16,13 @@ std::string baseName(const std::string& record);
 // 基础物品 + 词缀位置，例如 "a12_sword2h001 +ao011c_acid_09 +a038d_off_dmg"
 std::string composeName(const ItemRecord& r);
 
+// 优先取游戏的名称行；旧缓存名称可回退，缺描述时才用记录路径。
+std::string displayName(const ItemRecord& r);
+
 // GAME::GameTextClass 里哪些算“名称行”（稀有度也取自它）
 bool isNameClass(uint32_t cls);
 
-// 名称行的 textClass；没有就按普通（2）
+// 名称行的 textClass；没有就按普通（3，GD 1.3.1.2）
 uint32_t rarityOf(const ItemRecord& r);
 
 // 剥掉 GD 内嵌的 ^X 颜色码并去掉首尾空白

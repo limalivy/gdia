@@ -118,15 +118,15 @@ static void drawGameText(const std::string& raw, const ImVec4& base) {
 // GAME::GameTextClass → 颜色（对齐游戏里的稀有度配色）
 static ImVec4 colorForClass(uint32_t cls) {
     switch (cls) {
-        case 2: return ImVec4(0.95f, 0.95f, 0.95f, 1.0f);  // 普通
-        case 3: return ImVec4(1.00f, 0.90f, 0.30f, 1.0f);  // 魔法（黄）
-        case 4: return ImVec4(0.35f, 0.95f, 0.45f, 1.0f);  // 稀有（绿）
-        case 5: return ImVec4(0.35f, 0.70f, 1.00f, 1.0f);  // 史诗（蓝）
-        case 6: return ImVec4(0.85f, 0.45f, 1.00f, 1.0f);  // 传奇（紫）
-        case 7: return ImVec4(0.60f, 0.60f, 0.60f, 1.0f);  // 破损
-        case 9: return ImVec4(1.00f, 0.65f, 0.25f, 1.0f);  // 圣物
-        case 0xB: return ImVec4(1.00f, 0.80f, 0.30f, 1.0f);
-        case 0xD: return ImVec4(1.00f, 0.70f, 0.30f, 1.0f);
+        case 3: return ImVec4(0.95f, 0.95f, 0.95f, 1.0f);  // 普通
+        case 4: return ImVec4(1.00f, 0.90f, 0.30f, 1.0f);  // 魔法（黄）
+        case 5: return ImVec4(0.35f, 0.95f, 0.45f, 1.0f);  // 稀有（绿）
+        case 6: return ImVec4(0.35f, 0.70f, 1.00f, 1.0f);  // 史诗（蓝）
+        case 7: return ImVec4(0.85f, 0.45f, 1.00f, 1.0f);  // 传奇（紫）
+        case 8: return ImVec4(0.60f, 0.60f, 0.60f, 1.0f);  // 破损
+        case 10: return ImVec4(1.00f, 0.65f, 0.25f, 1.0f);  // 圣物
+        case 0xC: return ImVec4(1.00f, 0.80f, 0.30f, 1.0f);
+        case 0xE: return ImVec4(1.00f, 0.70f, 0.30f, 1.0f);
         default: return ImVec4(0.82f, 0.82f, 0.82f, 1.0f);
     }
 }
@@ -233,15 +233,19 @@ static uint64_t g_snapVersion = 0;
 
 static std::vector<std::string> g_types;   // 由 baseRecord 推导的类型表（无映射表）
 static uint64_t g_typesVersion = 0;
+static int g_typesMode = -1;               // 类型表对应的模式（0=普通 1=专家）
+static size_t g_modeCount = 0;             // 当前模式的件数
 
 struct FilterKey {
     char search[160];
     char stat[80];
     int lmin, lmax, smin, smax, type, sort;
     bool rar[5];
+    int hc;   // 0=普通 1=专家
     bool operator==(const FilterKey& o) const {
         return lmin == o.lmin && lmax == o.lmax && smin == o.smin && smax == o.smax &&
-               type == o.type && sort == o.sort && memcmp(search, o.search, sizeof(search)) == 0 &&
+               type == o.type && sort == o.sort && hc == o.hc &&
+               memcmp(search, o.search, sizeof(search)) == 0 &&
                memcmp(stat, o.stat, sizeof(stat)) == 0 && memcmp(rar, o.rar, sizeof(rar)) == 0;
     }
 };
@@ -264,7 +268,21 @@ void drawPanel(bool* visible) {
         }
     }
     const std::vector<ItemRecord>& items = *g_snap;
+    const bool hc = g_hardcore != 0;   // 普通 / 专家（HC）库存互不可见
     const bool busy = refreshBusy();   // 重建中：功能区整体禁用，只留进度条
+
+    // 类型表 + 模式计数：从库存记录动态收集（无映射表）；跟着数据版本 / 模式重算
+    const int modeKey = hc ? 1 : 0;
+    if (g_typesVersion != g_snapVersion || g_typesMode != modeKey) {
+        panel::buildTypes(items, hc, g_types);
+        g_typesVersion = g_snapVersion;
+        g_typesMode = modeKey;
+        g_modeCount = 0;
+        for (const auto& it : items) {
+            if (it.hardcore != hc) continue;
+            ++g_modeCount;
+        }
+    }
 
     // 固定全屏：不要标题栏（不能拖动）、不可移动/缩放/折叠
     ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);
@@ -281,23 +299,18 @@ void drawPanel(bool* visible) {
         g_panelRect.bottom = (LONG)(wp.y + ws.y);
     }
 
-    ImGui::TextColored(ImVec4(0.5f, 1.0f, 0.5f, 1.0f), "库存 %zu 件 · 本次取回 %ld 件 · 待回填 %zu",
-                       items.size(), g_returned, pendingInsertCount());
+    ImGui::TextColored(ImVec4(0.5f, 1.0f, 0.5f, 1.0f), "%s · 库存 %zu 件 · 本次取回 %ld 件 · 待回填 %zu",
+                       hc ? "专家模式（HC）" : "普通模式", g_modeCount, g_returned,
+                       pendingInsertCount());
     if (refreshFailed() > 0) {
         ImGui::SameLine(0.0f, 16.0f);
         ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.40f, 1.0f), "上次重建 %ld 件失败（见 gdia.log）",
                            refreshFailed());
     }
     ImGui::SameLine(0.0f, 20.0f);
-    ImGui::TextDisabled("引擎%s · 收货页 = 最后一页 · 取回后打开共享仓库，装备放入倒数第二页起",
+    ImGui::TextDisabled("引擎%s · 收货页 = 最后一页 · 取回后打开共享仓库，装备放入倒数第二页（只有一页就是这一页）",
                         g_engine ? "就绪" : "等待中");
     ImGui::Separator();
-
-    // 类型表：从库存的记录路径动态收集（无映射表）；跟着数据版本重算
-    if (g_typesVersion != g_snapVersion) {
-        panel::buildTypes(items, g_types);
-        g_typesVersion = g_snapVersion;
-    }
 
     // 第 1 行：关键词 + 等级区间 + 排序 + 清除（重建期间整行禁用）
     if (busy) ImGui::BeginDisabled();
@@ -426,6 +439,7 @@ void drawPanel(bool* visible) {
     cur.smax = g_statMax;
     cur.type = g_typeFilter;
     cur.sort = g_sort;
+    cur.hc = modeKey;
     for (int i = 0; i < 5; ++i) cur.rar[i] = g_rar[i];
 
     if (!g_viewValid || g_viewVersion != g_snapVersion || !(cur == g_viewKey)) {
@@ -439,6 +453,7 @@ void drawPanel(bool* visible) {
         q.levelMin = g_levelMin;
         q.levelMax = g_levelMax;
         q.sort = g_sort;
+        q.hardcore = hc;
         g_view = panel::compute(items, g_types, q);
 
         g_viewKey = cur;
@@ -447,7 +462,7 @@ void drawPanel(bool* visible) {
     }
 
     ImGui::SameLine(0.0f, 24.0f);
-    ImGui::TextDisabled("匹配 %zu / %zu", g_view.size(), items.size());
+    ImGui::TextDisabled("匹配 %zu / %zu", g_view.size(), g_modeCount);
     ImGui::Separator();
 
     // 结果列表 + 详情：重建期间同样锁定（不能取回、不能切换固定）
@@ -465,7 +480,7 @@ void drawPanel(bool* visible) {
     const ItemRecord* pinned = nullptr;
     if (g_pinned > 0) {
         for (const auto& it : items)
-            if ((int)it.id == g_pinned) pinned = &it;
+            if ((int)it.id == g_pinned && it.hardcore == hc) pinned = &it;
         if (!pinned) {   // 已被取回/删除 → 清掉固定状态
             g_pinned = -1;
             g_pinnedSide = -1;
@@ -476,7 +491,8 @@ void drawPanel(bool* visible) {
     // 左：结果列表
     ImGui::BeginChild("list", ImVec2(420, -34), true);
     if (g_view.empty()) {
-        ImGui::TextDisabled(items.empty() ? "（空）把装备拖进共享仓库最后一页试试" : "（没有匹配的装备）");
+        ImGui::TextDisabled(g_modeCount == 0 ? "（本模式还没有装备）把装备拖进共享仓库最后一页试试"
+                                             : "（没有匹配的装备）");
     } else {
         for (const auto& row : g_view) {
             const ItemRecord* it = row.it;
