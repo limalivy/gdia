@@ -1,5 +1,7 @@
 # GDIA 压力测试报告：1200 件装备下的查找性能
 
+本文性能数据与历史源码行号保留测试时的快照；复现命令从当前项目根目录执行。
+
 > 测试对象：GDIA `feat/steam-proxy-inject` 分支（HEAD `b4e28f1` + 本轮埋点）
 > 测试日期：2026-10-30 / 10-31
 > 结论先行版见文末「一、结论」
@@ -34,7 +36,7 @@
 | 2 | 94 | 41 | `gearweapons/swords1h/b001f_sword.dbr` |
 | 4 | 84 | 17 | `gearweapons/melee2h/a12_axe2h001.dbr` |
 
-生成脚本 `gdia/tools/stress_make.py`：每份复制都分配新 id，**等级在 1..100 铺开**、入库时间递减（让等级过滤和"最近入库"排序有区分度），最终 **1200 件**（3 模板 × 400）。
+生成脚本 `tools/stress_make.py`：每份复制都分配新 id，**等级在 1..100 铺开**、入库时间递减（让等级过滤和"最近入库"排序有区分度），最终 **1200 件**（3 模板 × 400）。
 
 > 局限（影响什么 / 不影响什么）：
 > - **影响**：只有 3 种名称、2 种类型、3 套属性行，所以"搜索命中率"和真实玩家库（几十种类型、几千种词缀）不同；下拉框类型过滤只有 2 项。
@@ -47,7 +49,7 @@
 | 游戏 | Grim Dawn 1.3.1.1 x64（Steam 219990），窗口模式 1920×1080，`exclusive=0` |
 | CPU/GPU | 本机（RTX 3060 Laptop），屏幕 120 Hz，`syncToRefresh=true` |
 | 注入方式 | `x64\winmm.dll` 代理自动注入，15 秒稳定期后初始化 |
-| 构建 | MinGW-w64 g++ 15.2，`-O2`，`gdia/build.ps1` |
+| 构建 | MinGW-w64 g++ 15.2，`-O2`，`build.ps1` |
 | 计时 | `gdia::nowUs()`（QueryPerformanceCounter，微秒） |
 
 ### 2.3 两种测法（互补）
@@ -272,10 +274,11 @@ for (const auto& l : it.lines) { hay += l.text; hay += '\n'; }
 ```powershell
 # 0) 退游戏（运行中会锁 GDIA.dll）
 # 1) 造数据：把库里现有装备复制到 1200 件（原始 3 件先备份到 items.backup-<日期>）
-python gdia\tools\stress_make.py 1200
+python tools\stress_make.py 1200
 
 # 2) 构建 + 安装
-cd gdia; .\build.ps1; .\tools\install_proxy.ps1
+.\build.ps1
+.\tools\install_proxy.ps1
 
 # 3) 打开离线基准（可选）
 New-Item -ItemType File -Force "$env:LOCALAPPDATA\GDIA\bench.txt"
@@ -335,9 +338,9 @@ PERF 帧间隔 17.39 ms（57.5 fps）面板=开
 
 | 文件 | 作用 |
 |---|---|
-| `gdia/tools/stress_make.py` | 复制库内装备到指定件数，等级/时间/seed 铺开 |
-| `gdia/tools/gst_decrypt.py` | 尝试解密 `transfer.gst`（**当前版本解不开**，留作以后格式变了再试） |
-| `gdia/tools/shot.ps1` | `PrintWindow` 截游戏窗口（窗口模式可用） |
-| `gdia/tools/focus.ps1` | 把游戏窗口拉到前台（自动化要用时） |
+| `tools/stress_make.py` | 复制库内装备到指定件数，等级/时间/seed 铺开 |
+| `tools/gst_decrypt.py` | 尝试解密 `transfer.gst`（**当前版本解不开**，留作以后格式变了再试） |
+| `tools/shot.ps1` | `PrintWindow` 截游戏窗口（窗口模式可用） |
+| `tools/focus.ps1` | 把游戏窗口拉到前台（自动化要用时） |
 
 代码埋点：`gdia.cpp`（`nowUs`、`initStore` 计时）、`overlay.cpp`（`perfTick/perfFlush/runBench`、`collectTypes/filterView/sortView` 抽出的过滤管线）。
