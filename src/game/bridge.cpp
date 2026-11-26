@@ -464,7 +464,7 @@ void processInserts() {
     }
 
     ItemRecord r;
-    if (!lib::read(id, r)) {
+    if (!lib::read(id, r) || r.returnState == ReturnState::Returned) {
         lib::pendingDrop(id);
         g_pendingItem = nullptr;
         g_pendingItemId = 0;
@@ -548,14 +548,14 @@ void processInserts() {
     g_pendingItem = nullptr;
     g_pendingItemId = 0;
 
-    if (!lib::remove(id)) {   // 块没清掉：磁盘上这件还在，不能装作取回完成
-        lib::pendingDrop(id);   // 取回已经在游戏里生效，再试会造出第二件
+    lib::markReturned(id);
+    InterlockedIncrement(&g_returned);
+    if (!lib::remove(id)) {   // 本地清块失败仍保留已取回状态，避免再次排队造出第二件
         logf("INSERT 警告 id=%u：items.gsv 清块失败，记录与图标保留", id);
         logf("      这件已经进了仓库，但库里还占着一块；重启后它会再出现一次，需要手动处理");
         return;
     }
     icons::onRemoved(id);   // 删 .icon + 排队释放 GPU 纹理（唯一出口）
-    InterlockedIncrement(&g_returned);
     logf("INSERT ok id=%u base=%s item=%p sack=%p", id, r.baseRecord.c_str(), item, sack);
 }
 
@@ -717,8 +717,7 @@ std::shared_ptr<const std::vector<ItemRecord>> snapshotShared(uint64_t* version)
 }
 
 void requestInsert(uint32_t id) {
-    if (lib::pendingContains(id)) return;
-    lib::enqueueInsert(id);
+    if (!lib::enqueueInsert(id)) return;
     logf("请求取回 id=%u（队列 %zu）", id, lib::pendingCount());
 }
 

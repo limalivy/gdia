@@ -23,9 +23,19 @@ uint64_t g_publishedVersion = 0;   // g_published 对应的版本（持 g_mutex 
 
 void bumpLocked() { g_version.fetch_add(1, std::memory_order_release); }
 
+void dropFrontLocked() {
+    if (g_pending.empty()) return;
+    g_pending.pop_front();
+    // 回填未完成也保留已取回标记，直到重启，不重新开放取回按钮。
+    bumpLocked();
+}
+
 }  // namespace
 
 InitResult init(const std::string& dir) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_pending.clear();
+    g_published.reset();
     InitResult r;
     r.storeOk = storeInit(dir);
     storeLoadAll(g_records);
@@ -33,7 +43,9 @@ InitResult init(const std::string& dir) {
               [](const ItemRecord& a, const ItemRecord& b) { return a.id < b.id; });
     // 描述缓存（SQLite，可重建）：填 name / 文本行 / level / bitmap，同时取出它对应的数据指纹
     descFill(g_records, r.descStamp);
+    for (auto& item : g_records) item.returnState = ReturnState::Available;
     r.loaded = g_records.size();
+    bumpLocked();
     return r;
 }
 
@@ -80,6 +92,7 @@ std::vector<ItemRecord> all() {
 }
 
 bool add(ItemRecord& r, const std::string& stamp) {
+    r.returnState = ReturnState::Available;
     const uint32_t id = storeAppend(r);   // 写块 + 分配 id（r.id 被回填）
     if (id == 0) return false;
     // 描述是派生数据：写失败不回滚本体（刷新缓存可重建），但要让启动时能发现缺口
@@ -106,11 +119,25 @@ bool remove(uint32_t id) {
     return true;
 }
 
+bool markReturned(uint32_t id) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (auto& r : g_records) {
+        if (r.id != id || r.returnState == ReturnState::Returned) continue;
+        r.returnState = ReturnState::Returned;
+        g_pending.erase(std::remove(g_pending.begin(), g_pending.end(), id), g_pending.end());
+        bumpLocked();
+        return true;
+    }
+    return false;
+}
+
 bool replaceInMemory(uint32_t id, const ItemRecord& nr) {
     std::lock_guard<std::mutex> lock(g_mutex);
     for (auto& r : g_records)
         if (r.id == id) {
+            const ReturnState state = r.returnState;
             r = nr;
+            r.returnState = state;   // 文本刷新不能覆盖取回状态
             return true;
         }
     return false;
@@ -118,11 +145,18 @@ bool replaceInMemory(uint32_t id, const ItemRecord& nr) {
 
 void bumpVersion() { g_version.fetch_add(1, std::memory_order_release); }
 
-void enqueueInsert(uint32_t id) {
+bool enqueueInsert(uint32_t id) {
     std::lock_guard<std::mutex> lock(g_mutex);
     for (uint32_t v : g_pending)
-        if (v == id) return;
-    g_pending.push_back(id);
+        if (v == id) return false;
+    for (auto& r : g_records) {
+        if (r.id != id || r.returnState != ReturnState::Available) continue;
+        r.returnState = ReturnState::Queued;
+        g_pending.push_back(id);
+        bumpLocked();
+        return true;
+    }
+    return false;
 }
 
 size_t pendingCount() {
@@ -139,12 +173,12 @@ bool pendingFront(uint32_t& id) {
 
 void pendingPop() {
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (!g_pending.empty()) g_pending.pop_front();
+    dropFrontLocked();
 }
 
 void pendingDrop(uint32_t id) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (!g_pending.empty() && g_pending.front() == id) g_pending.pop_front();
+    if (!g_pending.empty() && g_pending.front() == id) dropFrontLocked();
 }
 
 bool pendingContains(uint32_t id) {
