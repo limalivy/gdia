@@ -71,6 +71,14 @@ void buildTypes(const std::vector<ItemRecord>& items, bool hardcore, std::vector
     std::sort(out.begin(), out.end());
 }
 
+std::string itemLabel(const ItemRecord& item, bool pinned) {
+    std::string label = pinned ? "[已固定] " : "";
+    if (item.returnState != ReturnState::Available) label += "[已取回] ";
+    char level[24];
+    snprintf(level, sizeof(level), "Lv%-3u ", item.level);
+    return label + level + text::stripColorCodes(item.name);
+}
+
 std::vector<Row> compute(const std::vector<ItemRecord>& items,
                          const std::vector<std::string>& types, const Query& q) {
     std::vector<Row> rows;
@@ -92,9 +100,7 @@ std::vector<Row> compute(const std::vector<ItemRecord>& items,
 
         Row row;
         row.it = &it;
-        char label[300];
-        snprintf(label, sizeof(label), "Lv%-3u %s", it.level, text::stripColorCodes(it.name).c_str());
-        row.label = label;
+        row.label = itemLabel(it);
         row.rarityClass = text::rarityOf(it);
         rows.push_back(std::move(row));
     }

@@ -1,16 +1,43 @@
-// 离线单元测试：只覆盖 core 层纯函数，不需要游戏、不需要 D3D。
+// 离线单元测试：只覆盖 core 层逻辑，不需要游戏、不需要 D3D。
 // 由 build.ps1 -Test 编译并运行（退出码非 0 即失败）。
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 
 #include "core/item.h"
+#include "core/library.h"
 #include "core/panel_model.h"
 #include "core/query.h"
 #include "core/session.h"
+#include "core/store_port.h"
 #include "core/text.h"
 #include "game/replica.h"
+
+namespace {
+std::vector<gdia::ItemRecord> g_fakeStored;
+uint32_t g_fakeNextId = 1;
+bool g_fakeRemoveFails = false;
+}
+
+// 库存用内存存储替身，验证状态通知时不打开玩家数据文件。
+namespace gdia {
+bool storeInit(const std::string&) { return true; }
+int storeLoadAll(std::vector<ItemRecord>& out) { out = g_fakeStored; return (int)out.size(); }
+uint32_t storeAppend(ItemRecord& r) { r.id = g_fakeNextId++; g_fakeStored.push_back(r); return r.id; }
+bool storeRemove(uint32_t id) {
+    if (g_fakeRemoveFails) return false;
+    auto it = std::find_if(g_fakeStored.begin(), g_fakeStored.end(),
+                           [id](const auto& r) { return r.id == id; });
+    if (it == g_fakeStored.end()) return false;
+    g_fakeStored.erase(it);
+    return true;
+}
+bool descFill(std::vector<ItemRecord>&, std::string& stamp) { stamp = "offline"; return true; }
+bool descUpsert(const ItemRecord&, const std::string&) { return true; }
+bool descDelete(uint32_t) { return true; }
+}
 
 namespace {
 
@@ -245,6 +272,89 @@ void testModeSplit() {
     CHECK(rows.size() == 1 && rows[0].it->id == 1);   // 普通模式只看普通件
 }
 
+void testLibraryNotifications() {
+    g_fakeStored.clear();
+    g_fakeRemoveFails = false;
+    gdia::lib::init("offline");
+    gdia::ItemRecord item;
+    item.name = "测试戒指";
+    item.level = 94;
+    item.baseRecord = "records/items/gearaccessories/rings/d211_ring.dbr";
+    CHECK(gdia::lib::add(item, "offline"));
+    const auto availableSnapshot = gdia::lib::snapshot(nullptr);
+    const auto before = gdia::lib::version();
+    CHECK(gdia::lib::enqueueInsert(item.id));
+    CHECK(gdia::lib::version() > before);   // 点击后，UI 快照必须立即失效
+    const auto queuedSnapshot = gdia::lib::snapshot(nullptr);
+    CHECK(queuedSnapshot->size() == 1 && queuedSnapshot->front().returnState == gdia::ReturnState::Queued);
+    CHECK(gdia::panel::itemLabel(queuedSnapshot->front()).find("[已取回] ") == 0);
+    CHECK(availableSnapshot->front().returnState == gdia::ReturnState::Available);   // 旧快照仍不可变
+    CHECK(!gdia::lib::enqueueInsert(item.id) && gdia::lib::pendingCount() == 1);
+    CHECK(!gdia::lib::enqueueInsert(99999));
+    gdia::ItemRecord current;
+    gdia::ItemRecord refreshed = item;
+    refreshed.name = "更新后的戒指名称";
+    CHECK(gdia::lib::replaceInMemory(item.id, refreshed));
+    CHECK(gdia::lib::read(item.id, current) && current.returnState == gdia::ReturnState::Queued);
+    CHECK(gdia::lib::markReturned(item.id));   // 模拟游戏 AddItem 确认成功
+    CHECK(gdia::lib::pendingCount() == 0 && !gdia::lib::enqueueInsert(item.id));
+    CHECK(gdia::lib::remove(item.id));
+    CHECK(gdia::lib::count() == 0 && gdia::lib::all().empty() && gdia::lib::ids().empty());
+    CHECK(!gdia::lib::read(item.id, current) && g_fakeStored.empty());
+    const auto returnedSnapshot = gdia::lib::snapshot(nullptr);
+    CHECK(returnedSnapshot->empty());   // 成功后直接从列表移除，不保留历史行
+    CHECK(!gdia::lib::enqueueInsert(item.id));
+    std::vector<std::string> types;
+    gdia::panel::buildTypes(*queuedSnapshot, false, types);
+    gdia::panel::Query q;
+    auto rows = gdia::panel::compute(*queuedSnapshot, types, q);
+    CHECK(rows.size() == 1 && rows.front().label.find("[已取回] ") == 0);
+    q.hardcore = true;
+    CHECK(gdia::panel::compute(*queuedSnapshot, types, q).empty());
+    gdia::lib::init("offline");
+    CHECK(gdia::lib::snapshot(nullptr)->empty());   // 重启不把已回填的装备重新加载进来
+
+    CHECK(gdia::lib::add(item, "offline") && gdia::lib::enqueueInsert(item.id));
+    gdia::lib::pendingDrop(item.id);   // 无法继续回填时仍保留标记，不重新开放按钮
+    CHECK(gdia::lib::read(item.id, current) && current.returnState == gdia::ReturnState::Queued);
+    CHECK(!gdia::lib::enqueueInsert(item.id) && gdia::lib::pendingCount() == 0);
+    gdia::lib::init("offline");   // 未回填的装备仍在本地，重启后恢复可取回
+    CHECK(gdia::lib::read(item.id, current) && current.returnState == gdia::ReturnState::Available);
+    CHECK(gdia::lib::snapshot(nullptr)->size() == 1);
+    CHECK(gdia::lib::enqueueInsert(item.id));
+    CHECK(gdia::lib::markReturned(item.id));
+    g_fakeRemoveFails = true;
+    CHECK(!gdia::lib::remove(item.id));   // 游戏已收到装备，但本地清块失败
+    gdia::lib::pendingDrop(item.id);
+    CHECK(gdia::lib::read(item.id, current) && current.returnState == gdia::ReturnState::Returned);
+    CHECK(!gdia::lib::enqueueInsert(item.id) && gdia::lib::pendingCount() == 0);
+    CHECK(gdia::lib::count() == 1 && g_fakeStored.size() == 1);   // 不静默删掉磁盘对应的记录
+    refreshed.id = item.id;
+    CHECK(gdia::lib::replaceInMemory(item.id, refreshed));
+    CHECK(gdia::lib::read(item.id, current) && current.returnState == gdia::ReturnState::Returned);
+    g_fakeRemoveFails = false;
+    CHECK(gdia::lib::remove(item.id));
+    CHECK(gdia::lib::snapshot(nullptr)->empty());
+    CHECK(!gdia::lib::remove(item.id));
+    gdia::lib::init("offline");
+}
+
+void testStatusLabels() {
+    gdia::ItemRecord item;
+    item.level = 94;
+    for (int i = 0; i < 160; ++i) item.name += "超长名称";
+    item.returnState = gdia::ReturnState::Returned;
+    const auto pinned = gdia::panel::itemLabel(item, true);
+    CHECK(pinned.find("[已固定] [已取回] ") == 0);
+    CHECK(pinned.find(item.name) != std::string::npos);   // 不再用 300 字节数组截断 UTF-8 名称
+    CHECK(gdia::panel::itemLabel(item).find("[已取回] ") == 0);
+    item.returnState = gdia::ReturnState::Queued;
+    CHECK(gdia::panel::itemLabel(item, true).find("[已固定] [已取回] ") == 0);
+    item.returnState = gdia::ReturnState::Available;
+    CHECK(gdia::panel::itemLabel(item, true).find("[已固定] Lv94") == 0);
+    CHECK(gdia::panel::itemLabel(item).find('[') == std::string::npos);
+}
+
 void testReplica() {
     // MSVC std::string 的内联/堆两条路径：读回来必须一致
     gdia::MsvcString s{};
@@ -316,6 +426,8 @@ int main() {
     testCurrentGameTextClasses();
     testPanelModel();
     testModeSplit();
+    testLibraryNotifications();
+    testStatusLabels();
     testReplica();
     testSession();
     std::printf("core 测试：%d 通过，%d 失败\n", g_pass, g_fail);

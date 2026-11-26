@@ -37,6 +37,9 @@ struct Row {
 // 类型下拉的取值：由 baseRecord 推导，排序后去重（调用方按数据版本 + 模式缓存）
 void buildTypes(const std::vector<ItemRecord>& items, bool hardcore, std::vector<std::string>& out);
 
+// 状态与固定标记全部位于长装备名之前；不截断 UTF-8 名称。
+std::string itemLabel(const ItemRecord& item, bool pinned = false);
+
 // 纯函数：按筛选条件与排序生成行列表
 std::vector<Row> compute(const std::vector<ItemRecord>& items,
                          const std::vector<std::string>& types, const Query& q);
