@@ -112,7 +112,8 @@ if ($Test) {
     & $Compiler @flags -static -static-libgcc -static-libstdc++ `
         -o $testExe (Join-Path $root 'tests\main.cpp') `
         (Join-Path $root 'src\core\text.cpp') (Join-Path $root 'src\core\query.cpp') `
-        (Join-Path $root 'src\core\panel_model.cpp') (Join-Path $root 'src\core\session.cpp')
+        (Join-Path $root 'src\core\panel_model.cpp') (Join-Path $root 'src\core\session.cpp') `
+        (Join-Path $root 'src\core\library.cpp')
     if ($LASTEXITCODE -ne 0) { throw "单测编译失败" }
     & $testExe
     if ($LASTEXITCODE -ne 0) { throw "单测未通过" }
