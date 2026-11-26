@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-# 一次性迁移：把旧的 items\<id>.gdi 转成 items.gsv + items.desc.db（格式见 gdia/docs/store-format.md）。
+# 一次性迁移：把旧的 items\<id>.gdi 转成 items.gsv + items.desc.db（格式见 docs/store-format.md）。
 # 旧目录原样保留，确认新库能用后再手动删。
 #
-#   python gdia\tools\migrate_gdi.py --dry-run
-#   python gdia\tools\migrate_gdi.py
+#   python tools\migrate_gdi.py --dry-run
+#   python tools\migrate_gdi.py
 import argparse
 import glob
 import os

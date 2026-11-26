@@ -2,13 +2,13 @@
 
 维护用：游戏更新后对新 DLL 重新生成一份，和旧表对比就能找出缺失/改名的符号。
 用法：
-    python gdia/tools/dump_exports.py "<GD>\\x64\\Game.dll" > game_exports_new.txt
+    python tools/dump_exports.py "<GD>\\x64\\Game.dll" > research/game_exports_new.txt
 """
-import os
 import sys
+from pathlib import Path
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pe import PE  # noqa: E402  （仓库根目录的 pe.py）
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "research"))
+from pe import PE  # noqa: E402  （research/pe.py）
 
 
 def main() -> int:

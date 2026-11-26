@@ -566,7 +566,7 @@ void processInserts() {
 // scalar deleting destructor，属于未公开的内部 ABI；万一释放方式与分配器不匹配、
 // 或对象在游戏内部被登记过，代价是游戏崩溃/存档损坏，远大于这点内存。
 // 代价：每件约 5.7KB（ItemEquipment，0x1650），1000 件约 5.8MB，游戏退出才归还。
-// 详见 gdia/README.md「造出来的 Item* 只创建、不析构」。
+// 详见 README.md「造出来的 Item* 只创建、不析构」。
 // 全流程在游戏线程分帧跑，每帧最多约 2ms：上千件也不会卡住画面。
 static volatile long g_refreshReq = 0;
 static volatile long g_refreshBusy = 0;
@@ -579,7 +579,7 @@ static std::vector<uint32_t> g_refreshIds;
 static size_t g_refreshIdx = 0;
 
 // 重建一件：保留原 id / timeMs（选中/固定/排序都不会乱），只换文本。
-// 造出来的 Item* 用完就不管了（不析构，原因见本节开头与 gdia/README.md）。
+// 造出来的 Item* 用完就不管了（不析构，原因见本节开头与 README.md）。
 static bool refreshOne(uint32_t id) {
     ItemRecord old;
     if (!lib::read(id, old)) return true;   // 刷新期间被取回 → 跳过，不算失败
@@ -595,7 +595,7 @@ static bool refreshOne(uint32_t id) {
     nr.lines.clear();
     fillDisplayText(item, nr, true);
     if (game::api().getItemLevel) nr.level = game::api().getItemLevel(item);   // level 属于描述，跟着一起刷新
-    // item 不析构：释放方式不可控，宁可泄漏（每件约 5.7KB），见 gdia/README.md
+    // item 不析构：释放方式不可控，宁可泄漏（每件约 5.7KB），见 README.md
 
     if (nr.lines.empty()) {
         logf("REFRESH 失败 id=%u base=%s：游戏没给文本", id, old.baseRecord.c_str());

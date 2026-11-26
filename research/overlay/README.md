@@ -11,7 +11,7 @@
 ## 快速使用
 
 ```powershell
-cd <workspace>\overlay
+cd research\overlay
 
 # 1) 启动游戏（Steam 里正常启动 Grim Dawn），进到主菜单或游戏里都行
 # 2) 注入

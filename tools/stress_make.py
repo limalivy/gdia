@@ -3,7 +3,7 @@
 做法：把库里现有的每件装备当作模板，复制成 N 份（新 id、等级在 1..100 之间铺开、
 入库时间递减、seed 变化），直到总数超过目标件数。原始装备文件不动。
 
-用法：python gdia/tools/stress_make.py [目标件数=1200]
+用法：python tools/stress_make.py [目标件数=1200]
 """
 import glob
 import os

@@ -7,7 +7,7 @@
 
 ## 一、为什么这条路成立
 
-iagd 的两个核心动作，在 `Game.dll` 里都是**导出符号**（不是 RVA 猜测）。本机 `game_exports.txt` 已核实：
+iagd 的两个核心动作，在 `Game.dll` 里都是**导出符号**（不是 RVA 猜测）。本机 `research/game_exports.txt` 已核实：
 
 | 动作 | 修饰名（导出） | RVA |
 |---|---|---|
@@ -124,7 +124,7 @@ iagd 的两个核心动作，在 `Game.dll` 里都是**导出符号**（不是 R
 - 注入免提权：`OpenProcess(VM_WRITE|CREATE_THREAD)` 成功，全程无 UAC（PID 8992，Medium）。
 - D3D11 自绘：`overlay/` 的 demo 已在 testhost 上跑通，中文字体正常。
 - MinHook：MinGW 编译 + 运行时 hook/disable 验证通过。
-- 符号：上表 10 个全部在 `game_exports.txt` 里，`GetProcAddress` 可直接取址（无需特征码）。
+- 符号：上表 10 个全部在 `research/game_exports.txt` 里，`GetProcAddress` 可直接取址（无需特征码）。
 
 ## 八、代码分层（2026-11 重构）
 

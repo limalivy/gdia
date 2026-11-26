@@ -20,7 +20,7 @@ GDIA 不靠偏移量工作，靠 **Game.dll / Engine.dll 的导出修饰名**（
 
 ## 1. 要改的两处
 
-都在 `gdia/src/game/symbols.cpp`：
+都在 `src/game/symbols.cpp`：
 
 ```cpp
 const KnownModule kKnownModules[] = {
@@ -40,7 +40,7 @@ const SymDef kSymbols[] = {
   加符号只改这一行——预检和解析会自动覆盖，不要再在别处抄名字串。
   `rva` 只在导出名缺失时兜底，跨版本一定错，仅用于对照；不想要兜底就写 `0`。
 
-改完 `cd gdia; .\build.ps1`，再 `.\tools\install_proxy.ps1`。
+在项目根目录改完后运行 `.\build.ps1`，再 `.\tools\install_proxy.ps1`。
 
 ---
 
@@ -67,18 +67,18 @@ foreach ($n in 'Game.dll','Engine.dll') {
 ## 3. 第二步：导出新版本的符号表
 
 ```powershell
-cd <workspace>
-python gdia\tools\dump_exports.py "<GD>\x64\Game.dll"   > game_exports_new.txt
-python gdia\tools\dump_exports.py "<GD>\x64\Engine.dll" > engine_exports_new.txt
+cd <repo-root>
+python tools\dump_exports.py "<GD>\x64\Game.dll"   > research\game_exports_new.txt
+python tools\dump_exports.py "<GD>\x64\Engine.dll" > research\engine_exports_new.txt
 ```
 
-输出格式和仓库里的 `game_exports.txt` 一样：`<rva 8 位十六进制> <修饰名>`。
+输出格式和仓库里的 `research/game_exports.txt` 一样：`<rva 8 位十六进制> <修饰名>`。
 
-把上一版留着的表改名前先备份（`game_exports_<旧版本>.txt`），然后只比**名字**：
+把上一版留着的表改名前先备份（`research/game_exports_<旧版本>.txt`），然后只比**名字**：
 
 ```powershell
-$old = Get-Content game_exports_1311.txt | ForEach-Object { ($_ -split ' ',2)[1] }
-$new = Get-Content game_exports_new.txt  | ForEach-Object { ($_ -split ' ',2)[1] }
+$old = Get-Content research\game_exports_1311.txt | ForEach-Object { ($_ -split ' ',2)[1] }
+$new = Get-Content research\game_exports_new.txt  | ForEach-Object { ($_ -split ' ',2)[1] }
 Compare-Object $old $new | Where-Object SideIndicator -eq '<=' | Select-Object -First 50   # 旧有新无
 ```
 
@@ -91,8 +91,8 @@ Compare-Object $old $new | Where-Object SideIndicator -eq '<=' | Select-Object -
 同名方法一般还在，只是**签名变了**（参数/const/返回值）。按"类名 + 方法名"搜新表：
 
 ```powershell
-Select-String -Path game_exports_new.txt -Pattern 'Update@GameEngine@GAME'  | ForEach-Object { $_.Line }
-Select-String -Path game_exports_new.txt -Pattern '@InventorySack@GAME@@'   | ForEach-Object { $_.Line }
+Select-String -Path research\game_exports_new.txt -Pattern 'Update@GameEngine@GAME'  | ForEach-Object { $_.Line }
+Select-String -Path research\game_exports_new.txt -Pattern '@InventorySack@GAME@@'   | ForEach-Object { $_.Line }
 ```
 
 修饰名怎么读（够用版）：
@@ -187,12 +187,12 @@ OVERLAY 已绘制 600 帧        ← 之后应持续增长
 按优先级：
 
 1. **确认是不是改成了内联/私有**：看同类名附近有没有语义相近的新名字（参数列表可能被合并）。
-2. **反汇编定位**（仓库根目录的分析脚本，都基于 `pe.py`）：
-   - `python annotate.py <dll> <起RVA> <止RVA>` —— 反汇编这一段并标注字符串/导出/IAT 引用，例如 `python annotate.py Game.dll 2d54b0 2d5560`；
-   - `python callers.py <dll> <IAT RVA>` —— 列出所有经该 IAT 项发起的调用点（追"谁调了某个 API"）；
-   - `python strings.py <dll> [out.json]` —— 重新生成字符串 + 交叉引用索引；
-   - `python sigs.py` —— 用脚本内预设的旧版本目标算特征码，在版本之间对齐函数；
-   - 根目录的 `game_exports.txt`、`game_str.json` 是 **1.3.0.8** 时期的对照物，可用来比对"同一个类在旧版长什么样"。
+2. **反汇编定位**（`research/` 中的分析脚本，都基于同目录的 `pe.py`）：
+   - `python research\annotate.py <dll> <起RVA> <止RVA>` —— 反汇编这一段并标注字符串/导出/IAT 引用，例如 `python research\annotate.py "<GD>\x64\Game.dll" 2d54b0 2d5560`；
+   - `python research\callers.py <dll> <IAT RVA>` —— 列出所有经该 IAT 项发起的调用点（追"谁调了某个 API"）；
+   - `python research\strings.py <dll> [out.json]` —— 重新生成字符串 + 交叉引用索引；
+   - 在 `research/` 中运行 `python sigs.py` —— 用脚本内预设的旧版本目标算特征码，在版本之间对齐函数；
+   - `research/game_exports.txt`、`research/game_str.json` 是 **1.3.0.8** 时期的对照物，可用来比对"同一个类在旧版长什么样"。
 3. **抄旧 RVA 是最后手段，而且只能当线索**：`kSymbols` 里的 `rva` 字段是历史遗留，跨版本一定错，仅用于在 IDA/objdump 里跳过去对照，**不要**指望它能在新版本里调通（导出名取到了就不会用 RVA）。
 4. **判断这个功能值不值得保**：
    - 影响"收装备/取回"的，必须找到，否则 GDIA 没有意义；
@@ -222,19 +222,19 @@ OVERLAY 已绘制 600 帧        ← 之后应持续增长
 #   （见第 2 节）
 
 # 导出符号表
-python gdia\tools\dump_exports.py "<GD>\x64\Game.dll"   > game_exports_new.txt
-python gdia\tools\dump_exports.py "<GD>\x64\Engine.dll" > engine_exports_new.txt
+python tools\dump_exports.py "<GD>\x64\Game.dll"   > research\game_exports_new.txt
+python tools\dump_exports.py "<GD>\x64\Engine.dll" > research\engine_exports_new.txt
 
 # 按类/方法搜
-Select-String -Path game_exports_new.txt -Pattern '@InventorySack@GAME@@' | ForEach-Object { $_.Line }
+Select-String -Path research\game_exports_new.txt -Pattern '@InventorySack@GAME@@' | ForEach-Object { $_.Line }
 
 # 新旧对比（只列消失的）
-$old = Get-Content game_exports_old.txt | % { ($_ -split ' ',2)[1] }
-$new = Get-Content game_exports_new.txt | % { ($_ -split ' ',2)[1] }
+$old = Get-Content research\game_exports_old.txt | % { ($_ -split ' ',2)[1] }
+$new = Get-Content research\game_exports_new.txt | % { ($_ -split ' ',2)[1] }
 Compare-Object $old $new | ? SideIndicator -eq '<='
 
 # 构建 / 安装 / 启动 / 看日志
-cd gdia; .\build.ps1
+.\build.ps1
 .\tools\install_proxy.ps1
 Start-Process 'steam://rungameid/219990'
 Get-Content "$env:TEMP\gdia.log" -Tail 30
