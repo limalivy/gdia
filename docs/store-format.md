@@ -114,8 +114,8 @@ CREATE TABLE item_line(
 一次性脚本，不在程序里做：
 
 ```powershell
-python gdia\tools\migrate_gdi.py            # 读 items\*.gdi v4 → 写 items.gsv + items.desc.db
-python gdia\tools\migrate_gdi.py --dry-run  # 只统计，不写文件
+python tools\migrate_gdi.py            # 读 items\*.gdi v4 → 写 items.gsv + items.desc.db
+python tools\migrate_gdi.py --dry-run  # 只统计，不写文件
 ```
 
 脚本完成后旧目录 `items\` 原样保留，确认新库能正常用再手动删。
