@@ -14,6 +14,9 @@ struct TextLine {
     std::string text;   // UTF-8
 };
 
+// 取回流程的内部状态，不写入装备本体或描述缓存；Queued / Returned 在界面上统一显示已取回。
+enum class ReturnState { Available, Queued, Returned };
+
 struct ItemRecord {
     uint32_t id = 0;      // 本地库 id
     uint32_t itemId = 0;  // 游戏内 replica.id
@@ -22,6 +25,7 @@ struct ItemRecord {
     std::string name;     // 显示名（优先用游戏给的名称行）
     std::string bitmapName;   // 游戏给的贴图名（GetBitmapName），用于从 Items.arc 取图标
     std::vector<TextLine> lines;   // 游戏 GetUIDisplayText 生成的本地化文本（含名称/属性/词缀）
+    ReturnState returnState = ReturnState::Available;
 
     std::string baseRecord, prefixRecord, suffixRecord, modifierRecord, materiaRecord, relicBonus,
         enchantmentRecord, transmuteRecord, ascendant1, ascendant2;

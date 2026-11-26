@@ -22,6 +22,7 @@ InitResult init(const std::string& dir);
 
 // ---- 读
 uint64_t version();
+// 只包含仍在本地的记录；成功回填并移除的装备不再出现在快照中。
 std::shared_ptr<const std::vector<ItemRecord>> snapshot(uint64_t* version);
 size_t count();
 bool read(uint32_t id, ItemRecord& out);
@@ -32,15 +33,18 @@ std::vector<ItemRecord> all();
 // add：写 items.gsv + items.desc.db 各一条；磁盘写失败返回 false（调用方让物品留在游戏里）
 bool add(ItemRecord& r, const std::string& stamp);
 bool remove(uint32_t id);
+// 游戏 AddItem 成功后确认已交付，禁止重复排队；随后 remove 成功则移除列表条目。
+bool markReturned(uint32_t id);
 // 刷新缓存时逐件换文本：只改内存，收尾时由调用方统一 bumpVersion()
 bool replaceInMemory(uint32_t id, const ItemRecord& nr);
 void bumpVersion();
 
 // ---- 取回队列（去重，先进先出）
-void enqueueInsert(uint32_t id);
+bool enqueueInsert(uint32_t id);
 size_t pendingCount();
 bool pendingFront(uint32_t& id);
 void pendingPop();
+// 放弃队首回填，但保留本次已取回标记与禁用状态。
 void pendingDrop(uint32_t id);
 bool pendingContains(uint32_t id);
 

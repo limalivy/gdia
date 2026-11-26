@@ -171,7 +171,13 @@ static void drawDetailPane(const ItemRecord* it, int side) {
         }
     }
     ImGui::SameLine(0.0f, 28.0f);   // 与复选框拉开距离，避免误点
-    if (ImGui::Button("取回", ImVec2(96, 0))) requestInsert(it->id);
+    const bool requested = it->returnState != ReturnState::Available;
+    ImGui::BeginDisabled(requested);
+    if (ImGui::Button(requested ? "已取回" : "取回", ImVec2(96, 0)))
+        requestInsert(it->id);
+    ImGui::EndDisabled();
+    if (requested && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("已发起取回；完成回填后自动从列表移除。仓库满时请先整理空间。");
     ImGui::Separator();
 
     uint32_t iw = 0, ih = 0, ow = 0, oh = 0;
@@ -299,9 +305,8 @@ void drawPanel(bool* visible) {
         g_panelRect.bottom = (LONG)(wp.y + ws.y);
     }
 
-    ImGui::TextColored(ImVec4(0.5f, 1.0f, 0.5f, 1.0f), "%s · 库存 %zu 件 · 本次取回 %ld 件 · 待回填 %zu",
-                       hc ? "专家模式（HC）" : "普通模式", g_modeCount, g_returned,
-                       pendingInsertCount());
+    ImGui::TextColored(ImVec4(0.5f, 1.0f, 0.5f, 1.0f), "%s · 库存 %zu 件 · 本次取回 %ld 件",
+                       hc ? "专家模式（HC）" : "普通模式", g_modeCount, g_returned);
     if (refreshFailed() > 0) {
         ImGui::SameLine(0.0f, 16.0f);
         ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.40f, 1.0f), "上次重建 %ld 件失败（见 gdia.log）",
@@ -481,7 +486,7 @@ void drawPanel(bool* visible) {
     if (g_pinned > 0) {
         for (const auto& it : items)
             if ((int)it.id == g_pinned && it.hardcore == hc) pinned = &it;
-        if (!pinned) {   // 已被取回/删除 → 清掉固定状态
+        if (!pinned) {   // 条目已删除或不在当前模式 → 清掉固定状态
             g_pinned = -1;
             g_pinnedSide = -1;
         }
@@ -500,7 +505,7 @@ void drawPanel(bool* visible) {
             const char* label = row.label.c_str();
             std::string pinnedLabel;
             if (g_pinned == (int)it->id) {
-                pinnedLabel = row.label + "  [已固定]";
+                pinnedLabel = panel::itemLabel(*it, true);
                 label = pinnedLabel.c_str();
             }
             ImGui::PushStyleColor(ImGuiCol_Text, colorForClass(row.rarityClass));
@@ -509,6 +514,7 @@ void drawPanel(bool* visible) {
                 if (g_pinned != (int)it->id) g_selected = (int)it->id;
             }
             ImGui::PopStyleColor();
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", label);
             ImGui::PopID();
         }
     }
