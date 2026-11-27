@@ -25,11 +25,15 @@
 #include "gdia.h"
 #include "platform/icons.h"
 #include "platform/paths.h"
+#include "platform/store_control.h"
 
 namespace gdia {
 namespace {
 
 static bool g_inserting = false;   // 取回时抑制捕获（见 processInserts）
+static std::atomic<bool> g_storeInitialized{false};
+static std::atomic<const char*> g_storeIssue{nullptr};
+static bool g_gameCloudAtStart = false;
 
 // 测试开关（%LOCALAPPDATA%\GDIA 下的标记文件），initStore 时读取
 static bool g_forceTest = false;            // autotest.txt：忽略"仓库打开"门槛
@@ -125,23 +129,30 @@ void pollDataStamp() {
 
 static void ensureDir(const std::string& dir) { CreateDirectoryA(dir.c_str(), nullptr); }
 
-void initStore() {
+void initStore(bool gameCloudEnabled) {
+    g_gameCloudAtStart = gameCloudEnabled;
     const char* local = getenv("LOCALAPPDATA");
     if (!local) {
         logf("FATAL 取不到 LOCALAPPDATA");
+        g_storeIssue.store("打开装备库失败");
         return;
     }
     g_storeDir = std::string(local) + "\\GDIA";
     ensureDir(g_storeDir);
-    ensureDir(g_storeDir + "\\icons");
-    icons::init(g_storeDir);
+    const std::string cacheDir = prepareStore(g_storeDir, gameCloudEnabled);
+    ensureDir(cacheDir + "\\icons");
+    icons::init(cacheDir);
 
     // 装备本体（单文件、定长块、每块 CRC）+ 描述缓存（SQLite，可重建）：都由 core::lib 打开
-    const lib::InitResult loaded = lib::init(g_storeDir);
+    const lib::InitResult loaded = lib::init(cacheDir);
     const std::string& descStamp = loaded.descStamp;
+    if (const uint32_t id = storeInterruptedReturn()) lib::markReturned(id);
+    if (!storeWritable())
+        g_storeIssue.store(storeUsesSteam() ? "Steam 装备库暂不可写，请检查日志" : "本地装备库暂不可写");
 
     // store_test.txt：自检 items.gsv 的追加 / 读回 / 删除（一次性，跑完自动删标记）
-    if (GetFileAttributesA((g_storeDir + "\\store_test.txt").c_str()) != INVALID_FILE_ATTRIBUTES) {
+    if (!storeUsesSteam() &&
+        GetFileAttributesA((g_storeDir + "\\store_test.txt").c_str()) != INVALID_FILE_ATTRIBUTES) {
         ItemRecord probe;
         probe.timeMs = GetTickCount64();
         probe.level = 84;
@@ -211,6 +222,22 @@ void initStore() {
     logf("store: %s，已载入 %zu 件（本体 %s / 描述 %s），自动测试=%s", g_storeDir.c_str(),
          loaded.loaded, storePath().c_str(), descStamp.empty() ? "缺失" : "就绪",
          g_forceTest ? "开（忽略仓库打开门槛）" : "关");
+    g_storeInitialized.store(true, std::memory_order_release);
+}
+
+bool storeInitialized() { return g_storeInitialized.load(std::memory_order_acquire); }
+const char* storeIssue() { return g_storeIssue.load(std::memory_order_acquire); }
+
+static bool storeModeUnchanged() {
+    if (!storeInitialized()) return false;
+    static bool changed = false;
+    if (changed) return false;
+    const auto getCloudStorage = game::api().getCloudStorage;
+    if (!getCloudStorage || getCloudStorage(g_engine) == g_gameCloudAtStart) return true;
+    changed = true;
+    logf("STEAM 游戏内云存档开关已变更，重启游戏后切换装备库");
+    g_storeIssue.store("云存档设置已变更，重启游戏后切换装备库");
+    return false;
 }
 
 // ---------------------------------------------------------------- 捕获
@@ -401,6 +428,7 @@ static bool captureItem(void* item) {
 }
 
 static uint64_t g_lastInsertMs = 0;
+static uint32_t g_pendingCloudRemoval = 0;  // 已交付游戏，重试时只提交 Steam 清块
 // 取回失败时保留已经 CreateItem 出来的对象，下次重试直接复用：
 // 游戏没有导出销毁接口（红线），每秒重建一个 Item* 会持续泄漏。
 static void* g_pendingItem = nullptr;
@@ -431,7 +459,21 @@ static void buildReplica(const ItemRecord& r, Replica& rep) {
 }
 
 void processInserts() {
-    if (!g_engine) return;
+    if (!g_engine || !storeModeUnchanged()) return;
+    if (g_pendingCloudRemoval) {
+        const uint64_t now = GetTickCount64();
+        if (now - g_lastInsertMs < 5000) return;
+        g_lastInsertMs = now;
+        if (lib::remove(g_pendingCloudRemoval)) {
+            icons::onRemoved(g_pendingCloudRemoval);
+            logf("STEAM 已补交取回 id=%u", g_pendingCloudRemoval);
+            g_pendingCloudRemoval = 0;
+            storeFinishReturn();
+            g_storeIssue.store(storeWritable() ? nullptr : "Steam 取回记录暂未清理，请重启游戏");
+        }
+        return;
+    }
+    if (!storeWritable()) return;
     if (refreshBusy()) return;   // 重建期间不取回：库和面板列表都在改写中
     if (!g_stashOpen && !g_forceTest) {
         // 面板里点过「取回」后，要等玩家在游戏里打开共享仓库；10 秒一条，别刷屏
@@ -531,12 +573,15 @@ void processInserts() {
         return;
     }
 
+    g_lastInsertMs = now;
+    if (!storeBeginReturn(id)) return;
     g_inserting = true;
     bool added = callOriginalAddItem(sack, pos, item, false);
     g_inserting = false;
-    g_lastInsertMs = now;
     logf("INSERT[4/4] AddItem -> %d", added ? 1 : 0);
     if (!added) {
+        storeFinishReturn();
+        if (!storeWritable()) g_storeIssue.store("Steam 取回记录暂未清理，请重启游戏");
         if (now - g_lastInsertFailLogMs > 10000) {
             g_lastInsertFailLogMs = now;
             logf("INSERT 失败：AddItem 拒绝，物品留在库里（复用同一 Item*）");
@@ -552,9 +597,17 @@ void processInserts() {
     InterlockedIncrement(&g_returned);
     if (!lib::remove(id)) {   // 本地清块失败仍保留已取回状态，避免再次排队造出第二件
         logf("INSERT 警告 id=%u：items.gsv 清块失败，记录与图标保留", id);
-        logf("      这件已经进了仓库，但库里还占着一块；重启后它会再出现一次，需要手动处理");
+        if (storeUsesSteam()) {
+            g_pendingCloudRemoval = id;
+            g_storeIssue.store("装备已交给共享仓库，等待 Steam 确认取回");
+            logf("STEAM 取回待提交 id=%u，已交给游戏，只重试清块", id);
+        } else {
+            logf("      这件已经进了仓库，但库里还占着一块；重启后它会再出现一次，需要手动处理");
+        }
         return;
     }
+    storeFinishReturn();
+    if (!storeWritable()) g_storeIssue.store("Steam 取回记录暂未清理，请重启游戏");
     icons::onRemoved(id);   // 删 .icon + 排队释放 GPU 纹理（唯一出口）
     logf("INSERT ok id=%u base=%s item=%p sack=%p", id, r.baseRecord.c_str(), item, sack);
 }
@@ -717,6 +770,7 @@ std::shared_ptr<const std::vector<ItemRecord>> snapshotShared(uint64_t* version)
 }
 
 void requestInsert(uint32_t id) {
+    if (storeIssue()) return;
     if (!lib::enqueueInsert(id)) return;
     logf("请求取回 id=%u（队列 %zu）", id, lib::pendingCount());
 }
@@ -738,6 +792,7 @@ void requestRefresh() {
 // 只在收货页捕获；g_inserting 期间（我们自己往仓库里放）不拦。
 bool tryCapture(void* sack, void* item) {
     if (g_inserting || !item || !sack) return false;
+    if (!storeModeUnchanged() || !storeWritable()) return false;
     if (sack != intakeSack()) return false;
     return captureItem(item);
 }

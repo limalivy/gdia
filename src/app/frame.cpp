@@ -19,8 +19,11 @@ bool g_updateLogged = false;
 
 void onGameFrame(void* engine) {
     if (!g_engine) {
+        if (!engine) return;
         g_engine = engine;
         logf("GameEngine = %p", engine);
+        const auto getCloudStorage = game::api().getCloudStorage;
+        initStore(getCloudStorage && getCloudStorage(engine));
     }
     if (!g_updateLogged) {
         g_updateLogged = true;

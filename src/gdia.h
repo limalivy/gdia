@@ -21,7 +21,8 @@ namespace gdia {
 bool preflight();       // 版本指纹 + 符号/地址自检：不通过就完全不注入
 bool resolveSymbols();
 bool installHooks();
-void initStore();
+void initStore(bool gameCloudEnabled);
+bool storeInitialized();
 
 // ---- 游戏主线程（由 GameEngine::Update 钩子调用）
 void onGameTick();
@@ -39,6 +40,7 @@ std::shared_ptr<const std::vector<ItemRecord>> snapshotShared(uint64_t* version)
 std::vector<ItemRecord> snapshot();
 void requestInsert(uint32_t id);
 size_t pendingInsertCount();
+const char* storeIssue();
 
 // ---- 游戏数据指纹 / 缓存重建（面板「刷新缓存」）
 // 库里的名称和属性行是捕获那一刻游戏生成的快照；ARZ 或 Text_*.arc 变了就得重建。

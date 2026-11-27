@@ -3,7 +3,7 @@
 param(
     [string]$Compiler = 'C:\ProgramData\mingw64\mingw64\bin\g++.exe',
     [string]$Gcc      = 'C:\ProgramData\mingw64\mingw64\bin\gcc.exe',
-    [switch]$Test     # 额外编译并运行 core 层离线单测
+    [switch]$Test     # 额外编译并运行离线测试
 )
 
 $ErrorActionPreference = 'Stop'
@@ -55,6 +55,7 @@ $sources = @(
     (Join-Path $root 'src\platform\log.cpp'),
     (Join-Path $root 'src\platform\paths.cpp'),
     (Join-Path $root 'src\platform\store.cpp'),
+    (Join-Path $root 'src\platform\steam_cloud.cpp'),
     (Join-Path $root 'src\platform\icons.cpp'),
     (Join-Path $root 'src\core\text.cpp'),
     (Join-Path $root 'src\core\query.cpp'),
@@ -117,4 +118,16 @@ if ($Test) {
     if ($LASTEXITCODE -ne 0) { throw "单测编译失败" }
     & $testExe
     if ($LASTEXITCODE -ne 0) { throw "单测未通过" }
+
+    Write-Host "== 运行 Steam 装备库离线测试 =="
+    $steamTestExe = Join-Path $build 'gdia_steam_store_tests.exe'
+    $steamTestSources = @(
+        (Join-Path $root 'tests\steam_store.cpp'),
+        (Join-Path $root 'src\platform\store.cpp'),
+        (Join-Path $root 'src\core\text.cpp')
+    )
+    & $Compiler @flags -static -static-libgcc -static-libstdc++ -o $steamTestExe @steamTestSources $sqliteObj
+    if ($LASTEXITCODE -ne 0) { throw "Steam 装备库测试编译失败" }
+    & $steamTestExe $objDir
+    if ($LASTEXITCODE -ne 0) { throw "Steam 装备库测试未通过" }
 }
