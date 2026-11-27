@@ -315,6 +315,8 @@ void drawPanel(bool* visible) {
     ImGui::SameLine(0.0f, 20.0f);
     ImGui::TextDisabled("引擎%s · 收货页 = 最后一页 · 取回后打开共享仓库，装备放入倒数第二页（只有一页就是这一页）",
                         g_engine ? "就绪" : "等待中");
+    if (const char* issue = storeIssue())
+        ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.40f, 1.0f), "%s", issue);
     ImGui::Separator();
 
     // 第 1 行：关键词 + 等级区间 + 排序 + 清除（重建期间整行禁用）
