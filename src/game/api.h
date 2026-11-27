@@ -19,6 +19,7 @@ typedef void* (*GetPlayerTransferFn)(void* engine);
 typedef uint32_t (*GetItemLevelFn)(void* item);
 typedef void (*UpdateFn)(void* engine, int unk);
 typedef bool (*IsTransferOpenFn)(const void* engine);
+typedef bool (*GetCloudStorageFn)(const void* engine);
 typedef bool (*FindNextPositionFn)(void* sack, const void* item, void* rect, bool findPosition);
 typedef void (*SetTransferOpenFn)(void* engine, bool open);
 typedef void* (*GetMainPlayerFn)(void* engine);
@@ -43,6 +44,7 @@ struct Api {
     AddItemAndReturnPointFn addItemAtPoint = nullptr;
     GetPlayerTransferFn getPlayerTransfer = nullptr;
     IsTransferOpenFn isTransferOpen = nullptr;
+    GetCloudStorageFn getCloudStorage = nullptr;
     FindNextPositionFn findNextPosition = nullptr;
     GetMainPlayerFn getMainPlayer = nullptr;
     IsHardcoreFn isHardcore = nullptr;

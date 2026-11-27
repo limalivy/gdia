@@ -5,8 +5,6 @@ static DWORD WINAPI worker(LPVOID) {
     gdia::logInit();
     gdia::logf("=== GDIA 载入 pid=%lu ===", GetCurrentProcessId());
 
-    gdia::initStore();
-
     // 物理代理（x64\winmm.dll）在进程启动的瞬间就把我们带进来了，那时游戏还在初始化，
     // Steam overlay 也正在往进程里注入。这个阶段建 D3D 假设备、改 swapchain vtable 会和它抢，
     // 实测会让游戏在首帧前后崩掉。

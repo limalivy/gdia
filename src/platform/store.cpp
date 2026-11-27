@@ -9,10 +9,15 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "gdia.h"
+#include "platform/steam_cloud.h"
+#include "platform/store_control.h"
 
 namespace gdia {
 
@@ -41,6 +46,17 @@ struct Header {   // 必须是 64 字节
 static_assert(sizeof(Header) == 64, "文件头必须是 64 字节");
 
 HANDLE g_file = INVALID_HANDLE_VALUE;
+HANDLE g_steamLock = INVALID_HANDLE_VALUE;
+bool g_steamMode = false;
+bool g_steamAvailable = false;
+bool g_steamLoaded = false;
+bool g_steamReadOnly = false;
+uint64_t g_steamAccount = 0;
+std::string g_root;
+std::vector<uint8_t> g_steamBytes;
+std::string g_returnFile;
+uint32_t g_returnIntent = 0;
+bool g_unreadableIntent = false;
 uint32_t g_slotCount = 0;
 uint32_t g_nextId = 1;
 uint32_t g_nextIdHint = 0;   // 磁盘上那份头里的 nextId（0 = 未知）
@@ -95,6 +111,11 @@ uint32_t crc32(const uint8_t* p, size_t n) {
 }
 
 bool readAt(uint64_t off, void* buf, DWORD len) {
+    if (g_steamMode) {
+        if (off > g_steamBytes.size() || len > g_steamBytes.size() - off) return false;
+        memcpy(buf, g_steamBytes.data() + off, len);
+        return true;
+    }
     if (g_file == INVALID_HANDLE_VALUE) return false;
     OVERLAPPED ov = {};
     ov.Offset = (DWORD)(off & 0xFFFFFFFFull);
@@ -112,20 +133,20 @@ bool writeAt(uint64_t off, const void* buf, DWORD len) {
     return WriteFile(g_file, buf, len, &put, &ov) && put == len;
 }
 
-Header makeHeader() {
+Header makeHeader(uint32_t slots, uint32_t nextId) {
     Header h = {};
     memcpy(h.magic, kMagic, 8);
     h.version = kVersion;
     h.blockSize = kBlockSize;
-    h.slotCount = g_slotCount;
+    h.slotCount = slots;
     h.createTimeMs = g_createTimeMs;
-    h.nextId = g_nextId;
+    h.nextId = nextId;
     h.headerCrc = crc32((const uint8_t*)&h, 20);
     return h;
 }
 
 bool writeHeader() {
-    Header h = makeHeader();
+    Header h = makeHeader(g_slotCount, g_nextId);
     if (!writeAt(0, &h, sizeof(h))) return false;
     g_nextIdHint = g_nextId;   // 磁盘上那份头里的值
     return true;
@@ -251,10 +272,10 @@ bool decode(const uint8_t* p, uint32_t len, ItemRecord& r) {
     return rd.ok;
 }
 
-bool writeSlot(uint32_t slot, uint32_t state, const std::vector<uint8_t>& payload) {
+std::vector<uint8_t> makeSlot(uint32_t state, const std::vector<uint8_t>& payload) {
     if (payload.size() > kBlockSize - 12) {
         logf("STORE 块溢出：payload %zu > %u", payload.size(), kBlockSize - 12);
-        return false;
+        return {};
     }
     std::vector<uint8_t> blk(kBlockSize, 0);
     memcpy(&blk[0], &state, 4);
@@ -263,7 +284,247 @@ bool writeSlot(uint32_t slot, uint32_t state, const std::vector<uint8_t>& payloa
     if (len) memcpy(&blk[12], payload.data(), len);
     const uint32_t crc = crc32(blk.data(), kBlockSize);   // crc 字段此时为 0
     memcpy(&blk[8], &crc, 4);
-    return writeAt(kHeaderSize + (uint64_t)slot * kBlockSize, blk.data(), kBlockSize);
+    return blk;
+}
+
+const char* decodeUsedSlot(uint8_t* block, ItemRecord& item) {
+    uint32_t len, crc;
+    memcpy(&len, block + 4, 4);
+    memcpy(&crc, block + 8, 4);
+    if (len > kBlockSize - 12) return "长度非法";
+    memset(block + 8, 0, 4);
+    if (crc32(block, kBlockSize) != crc) return "校验失败";
+    if (!decode(block + 12, len, item) || item.id == 0 ||
+        item.id == (std::numeric_limits<uint32_t>::max)()) return "内容解析失败";
+    return nullptr;
+}
+
+bool validHeader(const Header& h) {
+    return memcmp(h.magic, kMagic, 8) == 0 && h.version == kVersion &&
+           h.blockSize == kBlockSize && h.headerCrc == crc32(reinterpret_cast<const uint8_t*>(&h), 20);
+}
+
+bool validSteamSnapshot(const std::vector<uint8_t>& bytes) {
+    if (bytes.size() < kHeaderSize || bytes.size() > steam_cloud::kMaxBytes ||
+        (bytes.size() - kHeaderSize) % kBlockSize != 0) return false;
+    Header header;
+    memcpy(&header, bytes.data(), sizeof(header));
+    if (!validHeader(header) || header.slotCount != (bytes.size() - kHeaderSize) / kBlockSize) return false;
+
+    std::unordered_set<uint32_t> ids;
+    uint8_t block[kBlockSize];
+    for (size_t off = kHeaderSize; off < bytes.size(); off += kBlockSize) {
+        uint32_t state, len, crc;
+        memcpy(&state, bytes.data() + off, 4);
+        memcpy(&len, bytes.data() + off + 4, 4);
+        memcpy(&crc, bytes.data() + off + 8, 4);
+        memcpy(block, bytes.data() + off, kBlockSize);
+        if (state == kSlotFree) {
+            memset(block + 8, 0, 4);
+            if (len != 0 || crc32(block, kBlockSize) != crc) return false;
+        } else if (state == kSlotUsed) {
+            ItemRecord item;
+            if (decodeUsedSlot(block, item) || !ids.insert(item.id).second) return false;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool missingFile(DWORD error) {
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+}
+
+bool readDiskBytes(const std::string& path, std::vector<uint8_t>& bytes) {
+    bytes.clear();
+    const HANDLE file = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return missingFile(GetLastError());
+    LARGE_INTEGER size;
+    bool ok = GetFileSizeEx(file, &size) && size.QuadPart > 0 &&
+              static_cast<uint64_t>(size.QuadPart) <= steam_cloud::kMaxBytes;
+    if (ok) {
+        bytes.resize(static_cast<size_t>(size.QuadPart));
+        DWORD got = 0;
+        ok = ReadFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &got, nullptr) &&
+             got == bytes.size();
+    }
+    CloseHandle(file);
+    return ok;
+}
+
+bool writeDiskBytes(const std::string& path, const void* bytes, DWORD size) {
+    const std::string tmp = path + ".tmp";
+    const HANDLE file = CreateFileA(tmp.c_str(), GENERIC_WRITE, 0, nullptr,
+                                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD put = 0;
+    const bool ok = WriteFile(file, bytes, size, &put, nullptr) && put == size && FlushFileBuffers(file);
+    CloseHandle(file);
+    if (ok && MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        return true;
+    DeleteFileA(tmp.c_str());
+    return false;
+}
+
+bool removeDiskFile(const std::string& path) {
+    return DeleteFileA(path.c_str()) || missingFile(GetLastError());
+}
+
+bool discardCloudCache(const std::string& dir) {
+    if (!removeDiskFile(g_descFile) || !removeDiskFile(g_descFile + "-journal")) return false;
+    for (const char* ext : {"*.icon", "*.ovl"}) {
+        const auto root = dir + "\\icons\\";
+        WIN32_FIND_DATAA data;
+        const HANDLE search = FindFirstFileA((root + ext).c_str(), &data);
+        if (search == INVALID_HANDLE_VALUE) {
+            if (!missingFile(GetLastError())) return false;
+            continue;
+        }
+        bool ok = true;
+        do {
+            if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !removeDiskFile(root + data.cFileName))
+                ok = false;
+        } while (FindNextFileA(search, &data));
+        const DWORD error = GetLastError();
+        FindClose(search);
+        if (!ok || error != ERROR_NO_MORE_FILES) return false;
+    }
+    return true;
+}
+
+bool claimLegacyStore() {
+    // 旧库按 Windows 用户共享，只允许首个迁移它的 Steam 账号自动导入。
+    const std::string path = g_root + "\\steam\\legacy-owner";
+    const HANDLE file = CreateFileA(path.c_str(), GENERIC_WRITE, 0, nullptr,
+                                    CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file != INVALID_HANDLE_VALUE) {
+        DWORD put = 0;
+        const bool ok = WriteFile(file, &g_steamAccount, sizeof(g_steamAccount), &put, nullptr) &&
+                        put == sizeof(g_steamAccount) && FlushFileBuffers(file);
+        CloseHandle(file);
+        return ok;
+    }
+    std::vector<uint8_t> saved;
+    return readDiskBytes(path, saved) && saved.size() == sizeof(g_steamAccount) &&
+           memcmp(saved.data(), &g_steamAccount, sizeof(g_steamAccount)) == 0;
+}
+
+void backupSteamSnapshot() {
+    if (!writeDiskBytes(g_storeFile, g_steamBytes.data(), static_cast<DWORD>(g_steamBytes.size())))
+        logf("STEAM 装备库本地备份写入失败");
+}
+
+bool openSteamStore(const std::string& dir) {
+    std::vector<uint8_t> snapshot, backup;
+    if (!steam_cloud::read(snapshot)) {
+        logf("STEAM 读取装备库失败，本次暂停装备操作");
+        return false;
+    }
+    const bool backupReadable = readDiskBytes(g_storeFile, backup);
+    if (!backupReadable) {
+        backup.clear();
+        logf("STEAM 本地备份无法读取");
+    }
+
+    bool migrate = false;
+    if (snapshot.empty()) {
+        if (!backupReadable || !backup.empty() || g_steamReadOnly) {
+            logf("STEAM 装备库缺失，已保留本机备份，本次暂停装备操作");
+            return false;
+        }
+        std::vector<uint8_t> legacy;
+        if (!readDiskBytes(g_root + "\\items.gsv", legacy)) {
+            logf("STEAM 旧装备库无法读取，本次暂停装备操作");
+            return false;
+        }
+        if (!legacy.empty() && claimLegacyStore()) {
+            snapshot = std::move(legacy);
+            migrate = true;
+        }
+    }
+
+    if (!snapshot.empty() && !validSteamSnapshot(snapshot)) {
+        logf("STEAM 装备库格式或校验失败，本次暂停装备操作（来源=%s）", migrate ? "旧本地库" : "Steam");
+        return false;
+    }
+    if (snapshot != backup && !discardCloudCache(dir)) {
+        logf("STEAM 清理旧描述或图标缓存失败，本次暂停装备操作");
+        return false;
+    }
+    if (migrate && !steam_cloud::write(snapshot)) {
+        logf("STEAM 旧装备库提交失败，旧本地库保留");
+        return false;
+    }
+
+    const bool changed = snapshot != backup;
+    if (snapshot.empty()) {
+        g_createTimeMs = GetTickCount64();
+        const Header blank = makeHeader(0, 1);
+        g_steamBytes.resize(sizeof(blank));
+        memcpy(g_steamBytes.data(), &blank, sizeof(blank));
+        logf("STEAM 首次使用，装备库为空");
+    } else {
+        g_steamBytes = std::move(snapshot);
+        if (changed) backupSteamSnapshot();
+        logf("STEAM %s：%zu 字节 crc=%08x%s", migrate ? "旧库已提交" : "已采用 Steam 副本",
+             g_steamBytes.size(), crc32(g_steamBytes.data(), g_steamBytes.size()),
+             changed ? "，描述和图标将在本机重建" : "");
+    }
+    g_steamLoaded = true;
+    return true;
+}
+
+bool commitSlot(uint32_t slot, const std::vector<uint8_t>& block, const Header* header, const char* action) {
+    const uint64_t off = kHeaderSize + static_cast<uint64_t>(slot) * kBlockSize;
+    if (!g_steamMode) return writeAt(off, block.data(), kBlockSize);
+    if (!g_steamLoaded || off + kBlockSize > steam_cloud::kMaxBytes) return false;
+
+    auto next = g_steamBytes;
+    if (next.size() < off + kBlockSize) next.resize(static_cast<size_t>(off + kBlockSize));
+    memcpy(next.data() + off, block.data(), kBlockSize);
+    if (header) memcpy(next.data(), header, sizeof(*header));
+    if (!steam_cloud::write(next)) {
+        logf("STEAM %s提交失败，保留上次 Steam 副本", action);
+        return false;
+    }
+    g_steamBytes = std::move(next);
+    backupSteamSnapshot();
+    logf("STEAM %s已提交：%zu 字节 crc=%08x（等待 Steam 同步）", action, g_steamBytes.size(),
+         crc32(g_steamBytes.data(), g_steamBytes.size()));
+    return true;
+}
+
+struct ReturnIntent {
+    uint32_t id;
+    uint32_t slotCrc;
+};
+
+bool returnIntent(uint32_t id, ReturnIntent& intent) {
+    const auto it = g_slotOfId.find(id);
+    if (it == g_slotOfId.end()) return false;
+    intent.id = id;
+    return readAt(kHeaderSize + static_cast<uint64_t>(it->second) * kBlockSize + 8, &intent.slotCrc, 4);
+}
+
+void loadReturnIntent() {
+    std::vector<uint8_t> bytes;
+    if (!readDiskBytes(g_returnFile, bytes) || (!bytes.empty() && bytes.size() != sizeof(ReturnIntent))) {
+        g_unreadableIntent = true;
+        logf("STEAM 取回记录无法校验，本次暂停装备操作");
+        return;
+    }
+    if (bytes.empty()) return;
+    ReturnIntent saved, current;
+    memcpy(&saved, bytes.data(), sizeof(saved));
+    if (returnIntent(saved.id, current) && current.slotCrc == saved.slotCrc) {
+        g_returnIntent = saved.id;
+        logf("STEAM 上次取回未确认 id=%u，已禁止重复取回，需核对共享仓库", saved.id);
+    } else if (!removeDiskFile(g_returnFile)) {
+        g_unreadableIntent = true;
+        logf("STEAM 已采用的库不含待确认条目，但无法清理取回记录");
+    }
 }
 
 // ---------------------------------------------------------------- SQLite 小工具
@@ -295,30 +556,126 @@ bool execId(sqlite3* db, const char* sql, uint32_t id) {
 const std::string& storePath() { return g_storeFile; }
 const std::string& descPath() { return g_descFile; }
 
+std::string prepareStore(const std::string& root, bool gameCloudEnabled) {
+    if (g_file != INVALID_HANDLE_VALUE) CloseHandle(g_file);
+    if (g_steamLock != INVALID_HANDLE_VALUE) CloseHandle(g_steamLock);
+    g_file = g_steamLock = INVALID_HANDLE_VALUE;
+    g_root = root;
+    g_steamMode = false;
+    g_steamAvailable = false;
+    g_steamLoaded = false;
+    g_steamReadOnly = false;
+    g_steamBytes.clear();
+    g_returnIntent = 0;
+    g_unreadableIntent = false;
+    if (!gameCloudEnabled) {
+        logf("STEAM 装备库模式：本地（游戏内云存档关闭或接口不可用）");
+        return root;
+    }
+
+    const auto status = steam_cloud::connect(g_steamAccount);
+    if (status == steam_cloud::Status::Unavailable) {
+        g_steamMode = true;
+        logf("STEAM 会话或接口不可用，本次暂停装备操作");
+        return root;
+    }
+
+    const std::string steamDir = root + "\\steam";
+    const std::string dir = steamDir + "\\" + std::to_string(g_steamAccount);
+    if (status == steam_cloud::Status::Disabled) {
+        // 有云库历史时，原版仍在用 Steam 仓库。切回旧本地库可能复活已取回的装备。
+        const auto attrs = GetFileAttributesA((dir + "\\items.gsv").c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES && missingFile(GetLastError())) {
+            logf("STEAM 装备库模式：本地（Steam Cloud 开关关闭且无本机云库记录）");
+            return root;
+        }
+        g_steamReadOnly = true;
+    }
+    g_steamMode = true;
+    CreateDirectoryA(steamDir.c_str(), nullptr);
+    CreateDirectoryA(dir.c_str(), nullptr);
+    g_steamLock = CreateFileA((dir + "\\library.lock").c_str(), GENERIC_READ | GENERIC_WRITE,
+                              0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    g_steamAvailable = g_steamLock != INVALID_HANDLE_VALUE;
+    if (!g_steamAvailable)
+        logf("STEAM 无法锁定装备库（err=%lu），本次暂停装备操作", GetLastError());
+    else
+        logf("STEAM 装备库模式：云端%s（AppID=219990，文件=gdia/items.gsv）",
+             g_steamReadOnly ? "只读，Steam Cloud 开关关闭" : "");
+    g_returnFile = dir + "\\return.pending";
+    return dir;
+}
+
+bool storeUsesSteam() { return g_steamMode; }
+
+bool storeWritable() {
+    return g_steamMode ? g_steamLoaded && !g_steamReadOnly && !g_returnIntent && !g_unreadableIntent :
+                         g_file != INVALID_HANDLE_VALUE;
+}
+
+bool storeBeginReturn(uint32_t id) {
+    if (!storeWritable()) return false;
+    if (!g_steamMode) return true;
+    if (!steam_cloud::enabled()) {
+        logf("STEAM Cloud 已关闭，装备留在库里 id=%u", id);
+        return false;
+    }
+    ReturnIntent intent;
+    if (!returnIntent(id, intent) || !writeDiskBytes(g_returnFile, &intent, sizeof(intent))) {
+        logf("STEAM 写取回记录失败 id=%u，装备留在库里", id);
+        return false;
+    }
+    g_returnIntent = id;
+    return true;
+}
+
+void storeFinishReturn() {
+    if (!g_steamMode || !g_returnIntent) return;
+    if (removeDiskFile(g_returnFile))
+        g_returnIntent = 0;
+    else
+        logf("STEAM 清理取回记录失败 id=%u，本次暂停装备操作", g_returnIntent);
+}
+
+uint32_t storeInterruptedReturn() { return g_returnIntent; }
+
 bool storeInit(const std::string& dir) {
     g_storeFile = dir + "\\items.gsv";
     g_descFile = dir + "\\items.desc.db";
-    g_file = CreateFileA(g_storeFile.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-                         OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (g_file == INVALID_HANDLE_VALUE) {
-        logf("STORE 打不开 %s（err=%lu），本次只用内存", g_storeFile.c_str(), GetLastError());
-        return false;
+    g_slotCount = g_nextIdHint = 0;
+    g_nextId = 1;
+    g_createTimeMs = 0;
+    uint64_t size;
+    if (g_steamMode) {
+        if (!g_steamAvailable || !openSteamStore(dir)) return false;
+        size = g_steamBytes.size();
+    } else {
+        g_file = CreateFileA(g_storeFile.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                             OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (g_file == INVALID_HANDLE_VALUE) {
+            logf("STORE 打不开 %s（err=%lu），本次只用内存", g_storeFile.c_str(), GetLastError());
+            return false;
+        }
+        LARGE_INTEGER localSize;
+        if (!GetFileSizeEx(g_file, &localSize)) {
+            CloseHandle(g_file);
+            g_file = INVALID_HANDLE_VALUE;
+            return false;
+        }
+        size = static_cast<uint64_t>(localSize.QuadPart);
     }
 
-    LARGE_INTEGER sz;
-    if (!GetFileSizeEx(g_file, &sz)) return false;
-    if (sz.QuadPart >= (LONGLONG)sizeof(Header)) {
+    if (size >= sizeof(Header)) {
         Header h;
-        if (readAt(0, &h, sizeof(h)) && memcmp(h.magic, kMagic, 8) == 0 && h.version == kVersion &&
-            h.blockSize == kBlockSize && h.headerCrc == crc32((const uint8_t*)&h, 20)) {
+        if (readAt(0, &h, sizeof(h)) && validHeader(h)) {
             g_slotCount = h.slotCount;
             g_createTimeMs = h.createTimeMs;
             g_nextIdHint = h.nextId;   // 老文件这里是 0，交给 storeLoadAll 兜底
-            logf("STORE 已打开：%u 槽位 / %.2f MB", g_slotCount, (double)sz.QuadPart / 1048576.0);
+            logf("STORE 已打开：%u 槽位 / %.2f MB", g_slotCount, (double)size / 1048576.0);
             return true;
         }
         // 头坏了：按文件长度推算槽位数，能救回来的块照常读；载入完成后重写头
-        g_slotCount = (uint32_t)((sz.QuadPart - (LONGLONG)kHeaderSize) / kBlockSize);
+        g_slotCount = (uint32_t)((size - kHeaderSize) / kBlockSize);
         logf("STORE 警告：文件头不合法，按文件长度推算 %u 槽位（载入后重写头）", g_slotCount);
         return true;
     }
@@ -334,11 +691,16 @@ int storeLoadAll(std::vector<ItemRecord>& out) {
     g_freeSlots.clear();
     g_slotOfId.clear();
     g_damaged = 0;
-    if (g_file == INVALID_HANDLE_VALUE) return 0;
-
-    LARGE_INTEGER sz;
-    if (!GetFileSizeEx(g_file, &sz)) return 0;
-    const uint64_t body = sz.QuadPart > (LONGLONG)kHeaderSize ? (uint64_t)(sz.QuadPart - kHeaderSize) : 0;
+    uint64_t size;
+    if (g_steamMode) {
+        if (!g_steamLoaded) return 0;
+        size = g_steamBytes.size();
+    } else {
+        LARGE_INTEGER localSize;
+        if (g_file == INVALID_HANDLE_VALUE || !GetFileSizeEx(g_file, &localSize)) return 0;
+        size = static_cast<uint64_t>(localSize.QuadPart);
+    }
+    const uint64_t body = size > kHeaderSize ? size - kHeaderSize : 0;
     const uint32_t slotsInFile = (uint32_t)(body / kBlockSize);
     if (slotsInFile > g_slotCount) g_slotCount = slotsInFile;   // 头没写全时以文件为准
 
@@ -346,32 +708,16 @@ int storeLoadAll(std::vector<ItemRecord>& out) {
     uint32_t maxId = 0;
     for (uint32_t i = 0; i < g_slotCount; ++i) {
         if (!readAt(kHeaderSize + (uint64_t)i * kBlockSize, blk.data(), kBlockSize)) break;
-        uint32_t state, len, crc;
+        uint32_t state;
         memcpy(&state, &blk[0], 4);
-        memcpy(&len, &blk[4], 4);
-        memcpy(&crc, &blk[8], 4);
         if (state != kSlotUsed) {
             g_freeSlots.push_back(i);
             continue;
         }
-        if (len > kBlockSize - 12) {
-            g_damaged++;
-            logf("STORE 槽位 %u：长度非法（%u），丢弃", i, len);
-            g_freeSlots.push_back(i);
-            continue;
-        }
-        const uint32_t zero = 0;
-        memcpy(&blk[8], &zero, 4);
-        if (crc32(blk.data(), kBlockSize) != crc) {
-            g_damaged++;
-            logf("STORE 槽位 %u：校验失败，丢弃", i);
-            g_freeSlots.push_back(i);
-            continue;
-        }
         ItemRecord r;
-        if (!decode(blk.data() + 12, len, r)) {
+        if (const char* error = decodeUsedSlot(blk.data(), r)) {
             g_damaged++;
-            logf("STORE 槽位 %u：内容解析失败，丢弃", i);
+            logf("STORE 槽位 %u：%s，丢弃", i, error);
             g_freeSlots.push_back(i);
             continue;
         }
@@ -381,47 +727,53 @@ int storeLoadAll(std::vector<ItemRecord>& out) {
     }
     g_nextId = maxId + 1;
     if (g_nextId < g_nextIdHint) g_nextId = g_nextIdHint;   // 删掉最高号也不复用 id
-    if (g_damaged) writeHeader();   // 头可能是推算出来的，补一份正确的
+    if (g_steamMode)
+        loadReturnIntent();
+    else if (g_damaged)
+        writeHeader();   // 头可能是推算出来的，补一份正确的
     logf("STORE 载入 %zu 件（损坏 %d，空闲槽 %zu，nextId=%u）", out.size(), g_damaged,
          g_freeSlots.size(), g_nextId);
     return (int)out.size();
 }
 
 uint32_t storeAppend(ItemRecord& r) {
-    if (g_file == INVALID_HANDLE_VALUE) return 0;
-
-    uint32_t slot;
-    bool isNew = false;
-    if (!g_freeSlots.empty()) {
-        slot = g_freeSlots.back();
-        g_freeSlots.pop_back();
-    } else {
-        slot = g_slotCount;
-        isNew = true;
-    }
-
-    r.id = g_nextId++;
+    if (!storeWritable() || g_nextId == (std::numeric_limits<uint32_t>::max)()) return 0;
+    const bool isNew = g_freeSlots.empty();
+    const uint32_t slot = isNew ? g_slotCount : g_freeSlots.back();
+    const uint32_t slots = isNew ? slot + 1 : g_slotCount;
+    const uint32_t assigned = g_nextId;
+    r.id = assigned;
     std::vector<uint8_t> payload;
     if (!encode(r, payload)) return 0;
-    if (!writeSlot(slot, kSlotUsed, payload)) {
+    const auto block = makeSlot(kSlotUsed, payload);
+    const Header header = makeHeader(slots, assigned + 1);
+    if (block.empty() || !commitSlot(slot, block, &header, "入库")) {
         logf("STORE 写块失败 slot=%u id=%u，本次不入库", slot, r.id);
-        if (!isNew) g_freeSlots.push_back(slot);
         return 0;
     }
-    if (isNew) g_slotCount = slot + 1;
+    g_nextId = assigned + 1;
+    g_slotCount = slots;
+    if (!isNew) g_freeSlots.pop_back();
     // 头里带着 nextId，所以每次入库都得写它（64 字节，算不上写热点）。
     // 顺序是块先、头后：中途断电最多丢这次追加，不会让头指向一个不存在的块。
-    if (!writeHeader()) logf("STORE 头写入失败（块已写，id 计数器可能落后）");
-    flushStore();
+    if (g_steamMode) {
+        g_nextIdHint = g_nextId;
+    } else {
+        if (!writeHeader()) logf("STORE 头写入失败（块已写，id 计数器可能落后）");
+        flushStore();
+    }
     g_slotOfId[r.id] = slot;
     return r.id;
 }
 
 bool storeRemove(uint32_t id) {
+    if (g_steamMode && (g_steamReadOnly || g_unreadableIntent ||
+                        (g_returnIntent && g_returnIntent != id))) return false;
     auto it = g_slotOfId.find(id);
     if (it == g_slotOfId.end()) return false;
     const std::vector<uint8_t> empty;
-    if (!writeSlot(it->second, kSlotFree, empty)) {
+    const auto block = makeSlot(kSlotFree, empty);
+    if (!commitSlot(it->second, block, nullptr, "取回")) {
         logf("STORE 清块失败 slot=%u id=%u", it->second, id);
         return false;
     }
