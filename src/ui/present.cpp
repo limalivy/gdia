@@ -270,8 +270,10 @@ static void drawFrame(IDXGISwapChain* sc) {
         }
     }
 
-    loadIconsOnce();
-    if (SUCCEEDED(g_device->GetDeviceRemovedReason())) icons::pump(g_device, g_context);
+    if (storeInitialized()) {
+        loadIconsOnce();
+        if (SUCCEEDED(g_device->GetDeviceRemovedReason())) icons::pump(g_device, g_context);
+    }
 
     // 指针是否在面板上 → 决定是否屏蔽游戏鼠标
     if (g_hwnd && g_visible) {

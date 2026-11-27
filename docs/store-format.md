@@ -132,3 +132,11 @@ python tools\migrate_gdi.py --dry-run  # 只统计，不写文件
 4. 新版本只允许在 payload 尾部追加字段，并把 `version` 加一；老版本读到 `len` 就停。
 5. 任何一次「入库」「取回」返回成功后，`items.gsv` 必须已经落盘（`FlushFileBuffers`）：块写完刷一次，不能只靠系统写回缓存。
 6. `nextId` 只允许增大，不允许从文件里读回一个更小的值去复用 id。
+
+## 5. Steam Cloud
+
+- 游戏内关闭 Cloud Saving 时，GDIA 使用原来的本地库。游戏内和 Steam 客户端都开启云存档时，GDIA 用原版 AppID 219990 的 Steamworks 接口读写装备快照 `gdia/items.gsv`。
+- Steam 在游戏启动前同步并处理版本冲突。GDIA 读取 Steam 选中的完整快照。首次没有云文件时，可以导入旧本地库一次，原文件保留。首次导入会在本机记下归属账号。
+- 云模式的备份与派生缓存按 Steam 账号放在 `%LOCALAPPDATA%\GDIA\steam\<账号ID>`。备份仅用于恢复。Steam 返回的文件与备份不同时，旧描述和图标缓存会失效，可在游戏内点「刷新缓存」重建描述。
+- `STEAM …已提交` 表示 Steam API 已接收该快照。退出游戏后，在 Steam 的 `logs\cloud_log.txt` 查看 `Upload OK for file gdia/items.gsv` 确认上传。下一台电脑的 GDIA 日志会显示采用的文件大小和 CRC。
+- 如果取回已交给游戏而 Steam 写入失败，当前会话只重试清块。重启后若 Steam 选中的快照仍含同一条未确认记录，GDIA 暂停装备操作，请根据日志和原版共享仓库确认该装备的归属。Steam 文件缺失或损坏时保留本机备份。

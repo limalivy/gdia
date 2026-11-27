@@ -160,6 +160,7 @@ static const SymDef kSymbols[] = {
     // 普通 / 专家（HC）库存必须分开，拿不到模式就不入库
     {"Game.dll", "?IsHardcore@Player@GAME@@QEBA_NXZ", 0x3CE710, true, (void**)&api().isHardcore},
     {"Game.dll", "?GetItemLevel@Item@GAME@@QEBAIXZ", 0x2633C0, true, (void**)&api().getItemLevel},
+    {"Game.dll", "?GetCloudStorage@GameEngine@GAME@@QEBA_NXZ", 0, false, (void**)&api().getCloudStorage},
 
     // ---- 钩子目标（AddItem 两个重载 + 每帧 Update + 仓库开关）
     {"Game.dll", "?AddItem@InventorySack@GAME@@QEAA_NAEBVVec2@2@PEAVItem@2@_N@Z",
