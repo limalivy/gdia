@@ -3,6 +3,7 @@
 #include "platform/store_control.h"
 
 #include <windows.h>
+#include <sqlite3.h>
 
 #include <cstdarg>
 #include <cstdio>
@@ -19,7 +20,9 @@ int connects = 0;
 int writes = 0;
 bool readFails = false;
 bool writeFails = false;
+bool shrinkFails = false;
 bool steamEnabled = true;
+bool quiet = false;
 std::vector<uint8_t> steamFile;
 
 void require(bool condition, const char* message) {
@@ -56,11 +59,119 @@ bool openStore(const std::string& root, bool gameCloud, std::vector<gdia::ItemRe
     return opened;
 }
 
+size_t fileSize(const std::string& path) {
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    require(GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &data), "读取测试文件大小");
+    return (static_cast<uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+}
+
+int descRows(const std::string& path) {
+    sqlite3* db = nullptr;
+    require(sqlite3_open_v2(path.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK, "读取测试描述库");
+    sqlite3_stmt* st = nullptr;
+    require(sqlite3_prepare_v2(db, "SELECT count(*) FROM item_desc", -1, &st, nullptr) == SQLITE_OK &&
+                sqlite3_step(st) == SQLITE_ROW,
+            "统计测试描述行");
+    const int rows = sqlite3_column_int(st, 0);
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+    return rows;
+}
+
+void testStoreChurn(const std::string& root, bool cloud) {
+    constexpr size_t header = 64;
+    constexpr size_t slot = 2048;
+    constexpr uint32_t cycles = 96;
+    createDir(root);
+    steamFile.clear();
+    std::vector<gdia::ItemRecord> items;
+    require(openStore(root, cloud, items) && items.empty(), "打开循环测试库");
+    const auto store = gdia::storePath();
+    const auto desc = gdia::descPath();
+    const auto iconDir = store.substr(0, store.find_last_of('\\')) + "\\icons";
+    createDir(iconDir);
+    auto gear = item("records/items/test/keep.dbr");
+    for (int i = 0; i < 12; ++i) gear.lines.push_back({0, std::string(512, 'a' + i)});
+    gear.seed = 1234;
+    for (uint32_t id = 1; id <= 36; ++id) {
+        require(gdia::storeAppend(gear) == id && gdia::descUpsert(gear, "test"), "批量入库");
+    }
+    const size_t peak = fileSize(store);
+    const size_t descPeak = fileSize(desc);
+    const auto remove = [cloud](uint32_t id) {
+        require(gdia::storeBeginReturn(id) && gdia::storeRemove(id) && gdia::descDelete(id), "测试取回");
+        if (cloud) gdia::storeFinishReturn();
+    };
+    HANDLE blocker = INVALID_HANDLE_VALUE;
+    if (cloud) {
+        shrinkFails = true;
+    } else {
+        blocker = CreateFileA(store.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        require(blocker != INVALID_HANDLE_VALUE, "阻止本地文件替换");
+    }
+    for (uint32_t id = 1; id <= 18; ++id) remove(id);
+    require(fileSize(store) == peak && gdia::storeWritable(), "压缩失败仍保留可用装备库");
+    if (cloud) shrinkFails = false;
+    else CloseHandle(blocker);
+    require(openStore(root, cloud, items) && items.size() == 18 && fileSize(store) == header + 18 * slot,
+            "重启可重试压缩，先前已取回的装备仍已删除");
+    for (uint32_t id = 19; id <= 34; ++id) remove(id);
+    require(fileSize(store) <= header + 3 * slot &&
+                openStore(root, cloud, items) && items.size() == 2 && items[0].id == 35 &&
+                items[1].id == 36 && items[1].seed == gear.seed && items[1].baseRecord == gear.baseRecord,
+            "稀疏库压缩后能重启，保留装备字段和 ID");
+    require(!cloud || fileBytes(store) == steamFile, "Steam 压缩与本机备份一致");
+
+    auto orphan = gear;
+    orphan.id = 99999;
+    require(gdia::descUpsert(orphan, "test") && descRows(desc) == 3, "模拟写入中断后的孤儿描述");
+    const auto oldIcon = iconDir + "\\99999.icon";
+    const auto liveIcon = iconDir + "\\00035.icon";
+    { std::ofstream(oldIcon) << "orphan"; }
+    { std::ofstream(liveIcon) << "live"; }
+    blocker = CreateFileA(oldIcon.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                          FILE_ATTRIBUTE_NORMAL, nullptr);
+    require(blocker != INVALID_HANDLE_VALUE, "模拟孤儿图标被占用");
+    std::string stamp;
+    require(openStore(root, cloud, items) && !gdia::iconCacheWritable(), "图标清理受阻时暂停写入");
+    require(gdia::descFill(items, stamp) && descRows(desc) == 2, "重启回收孤儿描述");
+    CloseHandle(blocker);
+
+    require(gdia::storeAppend(gear) == 37 && gdia::descUpsert(gear, "test") &&
+                gdia::iconCacheWritable() && !exists(oldIcon) && exists(liveIcon),
+            "释放图标后重试清理，保留有效图标和 nextId");
+    sqlite3* writer = nullptr;
+    require(sqlite3_open_v2(desc.c_str(), &writer, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK &&
+                sqlite3_exec(writer, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK,
+            "模拟描述库写入占用");
+    require(gdia::storeBeginReturn(gear.id) && gdia::storeRemove(gear.id) && !gdia::descDelete(gear.id),
+            "取回成功后记录描述清理失败");
+    gdia::storeFinishReturn();
+    sqlite3_close(writer);
+
+    for (uint32_t cycle = 0; cycle < cycles; ++cycle) {
+        require(gdia::storeAppend(gear) == 38 + cycle && gdia::descUpsert(gear, "test"), "固定库存循环入库");
+        if (!cycle) require(descRows(desc) == 3, "写入新描述前清掉上次失败留下的条目");
+        remove(gear.id);
+        require(fileSize(store) <= header + 3 * slot && fileSize(desc) <= descPeak / 2,
+                "固定库存反复存取时文件大小有界");
+    }
+    printf("%s %u 次循环：装备库 %zu → %zu 字节，描述库 %zu → %zu 字节\n",
+           cloud ? "Steam" : "本地", cycles, peak, fileSize(store), descPeak, fileSize(desc));
+    remove(35);
+    remove(36);
+    require(fileSize(store) == header && descRows(desc) == 0 && openStore(root, cloud, items) && items.empty(),
+            "全部取回后装备库缩回文件头");
+    require(gdia::storeAppend(gear) == 38 + cycles, "空库重启也不复用历史 ID");
+}
+
 }  // namespace
 
 namespace gdia {
 
 void logf(const char* format, ...) {
+    if (quiet) return;
     va_list args;
     va_start(args, format);
     vfprintf(stdout, format, args);
@@ -85,7 +196,7 @@ bool read(std::vector<uint8_t>& bytes) {
 
 bool write(const std::vector<uint8_t>& bytes) {
     ++writes;
-    if (writeFails) return false;
+    if (writeFails || (shrinkFails && bytes.size() < steamFile.size())) return false;
     steamFile = bytes;
     return true;
 }
@@ -230,5 +341,9 @@ int main(int argc, char** argv) {
     steamStatus = Status::Unavailable;
     require(!openStore(root, true, items) && !gdia::storeWritable() && writes == writesBeforeRestart,
             "Steam 接口无法访问时不切换到可写本地库");
+    steamStatus = Status::Ready;
+    quiet = true;
+    testStoreChurn(root + "\\churn-local", false);
+    testStoreChurn(root + "\\churn-steam", true);
     puts("Steam 装备库离线测试通过");
 }

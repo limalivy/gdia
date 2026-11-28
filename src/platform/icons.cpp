@@ -8,14 +8,16 @@
 #include <windows.h>
 
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <unordered_set>
 #include <vector>
 
+#include "core/library.h"
 #include "platform/arc.h"
 #include "platform/arz.h"
+#include "platform/store_control.h"
 
 namespace gdia {
 namespace icons {
@@ -79,6 +81,7 @@ UINT blockRows(DXGI_FORMAT f, UINT height) {
 
 // 把一张纹理读回内存并存成 .icon
 void saveTextureFile(uint32_t id, ID3D11Texture2D* tex) {
+    if (!iconCacheWritable()) return;
     D3D11_TEXTURE2D_DESC d = {};
     tex->GetDesc(&d);
     D3D11_TEXTURE2D_DESC s = d;
@@ -113,6 +116,7 @@ void saveTextureFile(uint32_t id, ID3D11Texture2D* tex) {
 }
 
 void saveImageFile(const std::string& path, const arc::TexImage& img) {
+    if (!iconCacheWritable()) return;
     FILE* f = fopen(path.c_str(), "wb");
     if (!f) return;
     IconHeader hdr = {};
@@ -359,8 +363,11 @@ void onRemoved(uint32_t id) {
             }
         }
     }
-    DeleteFileA(pathOf(id).c_str());
-    DeleteFileA(overlayPathOf(id).c_str());
+    for (const auto& path : {pathOf(id), overlayPathOf(id)}) {
+        if (DeleteFileA(path.c_str())) continue;
+        const DWORD error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) requestIconCachePrune();
+    }
 }
 
 void pump(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
@@ -381,6 +388,13 @@ void pump(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
 
     selfTest();
     for (const auto& j : jobs) adopt(j);
+    if (!jobs.empty()) {
+        // 取回可能发生在渲染线程取走任务之后，补查可防旧任务把刚删掉的图标写回来。
+        const auto ids = lib::ids();
+        const std::unordered_set<uint32_t> live(ids.begin(), ids.end());
+        for (const auto& j : jobs)
+            if (!live.count(j.id)) onRemoved(j.id);
+    }
 }
 
 void loadAll(ID3D11Device* dev, ID3D11DeviceContext* ctx, const std::vector<ItemRecord>& items) {
@@ -415,37 +429,11 @@ void loadAll(ID3D11Device* dev, ID3D11DeviceContext* ctx, const std::vector<Item
         logf("ICON 离线补镶嵌物：处理 %d 件", ovTried);
     }
 
-    // 2) 把 icons\*.icon 全部读回上传
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA((g_dir + "\\*.icon").c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) {
-        logf("ICON 已加载 %zu 个", count());
-        return;
-    }
-    do {
-        const std::string path = g_dir + "\\" + fd.cFileName;
-        const uint32_t id = (uint32_t)atoi(fd.cFileName);
-        FILE* f = fopen(path.c_str(), "rb");
-        if (!f) continue;
-        IconHeader hdr = {};
-        std::vector<uint8_t> data;
-        if (fread(&hdr, sizeof(hdr), 1, f) == 1 && memcmp(hdr.magic, "GDII", 4) == 0 &&
-            hdr.width && hdr.height && hdr.dataSize <= 64u * 1024u * 1024u) {
-            data.resize(hdr.dataSize);
-            if (fread(data.data(), 1, hdr.dataSize, f) == hdr.dataSize)
-                upload(g_icons, id, hdr, data);
-        }
-        fclose(f);
-    } while (FindNextFileA(h, &fd));
-    FindClose(h);
-    logf("ICON 已加载 %zu 个", count());
-
-    // 3) 把 icons\*.ovl（镶嵌物小图）全部读回上传
-    h = FindFirstFileA((g_dir + "\\*.ovl").c_str(), &fd);
-    if (h != INVALID_HANDLE_VALUE) {
-        do {
-            const std::string path = g_dir + "\\" + fd.cFileName;
-            const uint32_t id = (uint32_t)atoi(fd.cFileName);
+    // 2) 只读取当前装备对应的磁盘缓存。
+    for (const auto& it : items) {
+        const uint32_t id = it.id;
+        for (const bool overlay : {false, true}) {
+            const auto path = overlay ? overlayPathOf(id) : pathOf(id);
             FILE* f = fopen(path.c_str(), "rb");
             if (!f) continue;
             IconHeader hdr = {};
@@ -454,12 +442,16 @@ void loadAll(ID3D11Device* dev, ID3D11DeviceContext* ctx, const std::vector<Item
                 hdr.width && hdr.height && hdr.dataSize <= 64u * 1024u * 1024u) {
                 data.resize(hdr.dataSize);
                 if (fread(data.data(), 1, hdr.dataSize, f) == hdr.dataSize)
-                    upload(g_overlays, id, hdr, data);
+                    upload(overlay ? g_overlays : g_icons, id, hdr, data);
             }
             fclose(f);
-        } while (FindNextFileA(h, &fd));
-        FindClose(h);
+        }
     }
+    const auto ids = lib::ids();
+    const std::unordered_set<uint32_t> live(ids.begin(), ids.end());
+    for (const auto& it : items)
+        if (!live.count(it.id)) onRemoved(it.id);
+    logf("ICON 已加载 %zu 个", count());
     size_t ovCount = 0;
     {
         std::lock_guard<std::mutex> lk(g_mtx);
