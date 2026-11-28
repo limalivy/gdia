@@ -7,13 +7,13 @@
 
 ## 0. 为什么需要这份文档
 
-GDIA 不靠偏移量工作，靠 **Game.dll / Engine.dll 的导出修饰名**（MSVC mangled name）拿函数地址。
+GDIA 优先用 **Game.dll / Engine.dll 的导出修饰名**（MSVC mangled name）定位接口。版本适配以 `src/game/symbols.cpp` 的 `kKnownModules` 和 `kSymbols` 为准。
 但有两件事会随更新变：
 
 1. **文件变了** → 我们记录的版本指纹（文件大小 + PE 链接时间戳）对不上；
 2. **签名变了** → 修饰名跟着变，`GetProcAddress` 就找不到。
 
-`preflight()` 会在装钩子前把这两件事都查一遍，任何一项不过就**完全不注入**（游戏照常玩）。
+`preflight()` 会在装钩子前核对指纹、必需导出和地址属性。检查失败时，已载入的主 DLL 会停止功能初始化。
 所以更新后的维护工作 = 让预检重新通过 = 更新指纹 + 更新符号表。
 
 ---
@@ -148,7 +148,7 @@ OVERLAY 已绘制 600 帧        ← 之后应持续增长
 
 ## 6. 符号清单
 
-### 必需（缺一个就不注入）
+### 必需导出
 
 | # | 符号 | 作用 | 缺失后果 |
 |---|---|---|---|
@@ -160,7 +160,7 @@ OVERLAY 已绘制 600 帧        ← 之后应持续增长
 | 6 | `?IsTransferOpen@GameEngine@GAME@@QEBA_NXZ` | 仓库是否打开（面板门槛） | 面板可能和玩家抢仓库 |
 | 7 | `?FindNextPosition@InventorySack@GAME@@IEBA_NPEBVItem@2@AEAVRect@2@_N@Z` | 找空位 | 取回失败 |
 | 8 | `?GetMainPlayer@GameEngine@GAME@@QEBAPEAVPlayer@2@XZ` | 世界是否加载 / 生成文本需要角色 | 世界判定失效 |
-| 9 | `?GetBitmapName@Item@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z` | 图标名（基类实现；实际按 vtable 调子类覆盖） | 运行中图标缺失（离线 ARZ 图标仍可用） |
+| 9 | `user32.dll` 的 `PeekMessageA` 与 `GetAsyncKeyState` | 消息队列与按键轮询 | 面板输入不可用 |
 | 10 | `?AddItem@InventorySack@GAME@@QEAA_NAEBVVec2@2@PEAVItem@2@_N@Z` | **捕获钩子**（按格放） | 收不到装备 |
 | 11 | `?AddItem@InventorySack@GAME@@QEAA_NPEAVItem@2@_N1@Z` | **捕获钩子**（按指针放） | 收不到装备 |
 | 12 | `?Update@GameEngine@GAME@@QEAAXH@Z` | **每帧状态机钩子** | 面板/输入/暂停全失效 |
@@ -170,15 +170,18 @@ OVERLAY 已绘制 600 帧        ← 之后应持续增长
 | 16 | `Engine.dll` `?IsGameTimePaused@GAME@@YA_NXZ` | 判断是否已暂停 | 暂停状态判断 |
 | 17 | `?IsHardcore@Player@GAME@@QEBA_NXZ` | 当前角色是否专家（HC） | 无法区分普通/专家，不入库（防止两种仓库串味） |
 
-### 可选（缺失只降级，`required=false`）
+### 可选导出与降级
 
 | 符号 | 作用 | 缺失后果 |
 |---|---|---|
-| `?GetBitmap@Item@GAME@@UEBAPEBVGraphicsTexture@2@XZ` 及 `kBitmapExports` 里的同类 | 运行时图标路径 | 走离线 ARC 图标 |
-| `Engine.dll` `?GetTexture@GraphicsTexture@…`、`?GetIsReadyToUse@…`、`?GetWidth@…`、`?GetHeight@…`、`?GetRect@…` | 纹理解码（注意在 **Engine.dll**，不在 Game.dll） | 同上 |
+| `Item::GetBitmapName`、`GetBitmap` 及其各类实现 | 运行时图标路径 | 走离线 ARZ/ARC 图标 |
+| `Engine.dll` 中 `GraphicsTexture::GetTexture`、`GetIsReadyToUse` | 从游戏纹理复制图标 | 走离线 ARZ/ARC 图标 |
 | `Engine.dll` `?Update@SoundManager@…`、`?Pause@SoundManager@…`、`?UnPause@SoundManager@…` | 面板打开时暂停音频 | 仍会暂停世界，只是音频不停 |
+| `GameEngine::GetCloudStorage` | 读取游戏云存档设置 | 采用本地装备库 |
+| `ItemEquipment`、`ItemArtifact` 类信息，`IsSoulbound`、`IsSoulboundInDBR` | 识别可存入的未绑定装备 | 入库保持关闭 |
+| 地面拾取命令、世界移除、角色交付和原版移除命令相关导出 | 验证并转存单人游戏中的地面拾取 | 停用地面拾取转存 |
 
-> 可选符号**不要**用 RVA 猜：代码里已经改成 `resolveExport()`，找不到就是 `nullptr`，对应功能自动关闭。
+地面拾取接口的完整清单见 `kSymbols` 和 `groundPickupSymbolsReady()`。其中 `gEngine` 是数据导出，按可读数据页校验。新增接口时依赖导出名，新版本的地址必须重新核实。
 
 ---
 

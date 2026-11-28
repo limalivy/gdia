@@ -1,97 +1,76 @@
-# AGENTS.md
+# GDIA 代理工作指南
 
-本仓库 = Grim Dawn 逆向资料 + 可用产品 **GDIA**（游戏内装备助手）。
-本文件是给编码代理的"README for agents"：构建、验证、约定、红线。产品说明与使用方法见 `README.md`，逆向资料索引见 `research/README.md`。
+## 工作入口
 
-项目根目录与 Git 根目录均为 **`G:\workspace\aigdn\gdia`**。在 Codex 中直接打开这个目录；所有下述命令均从该目录执行。
+- 所有构建和维护命令从当前仓库的 Git 根目录执行，用 `git rev-parse --show-toplevel` 确认。
+- 读写源代码前，确认 Git 根目录并检查根目录下的 `LOCAL_AGENTS.md`、`AGENTS.local.md` 和明确指定的本机约定。存在时完整读取。按上层指令加载编码与 PowerShell 技能。
+- 当前目标为 Grim Dawn **v1.3.1.2 x64**（Steam AppID 219990，构建 26655545）。用户安装和操作入口见 [README](README.md)。
 
-## 项目概览
+## 代码导航
 
-- 目标游戏：Grim Dawn **v1.3.1.2 x64**（Steam AppID 219990，build 26655545），x64 版 exe 在 `<GD>\x64\grim dawn.exe`
-- 产品源码 `src/`：x64 DLL，hook `InventorySack::AddItem` 把放进共享仓库的装备收进本地库，D3D11+ImGui 自绘面板点「取回」塞回仓库；`winmm.dll` 代理实现 Steam 启动自动注入
-- `research/`：分析资料（导出表、字符串索引、反汇编片段、存档逆向报告、Frida 脚本），含旧 overlay 示例
+| 位置 | 职责 |
+| --- | --- |
+| `src/app/` | 初始化、共享状态、游戏线程每帧调度 |
+| `src/game/` | 游戏 ABI、导出解析、钩子、装备入库和取回 |
+| `src/core/` | 库存、只读快照、筛选、会话状态和存储端口 |
+| `src/platform/` | 文件、Steam Cloud、日志、游戏资源和图标 |
+| `src/ui/` | D3D11 画面、ImGui 面板、输入和提示 |
+| `src/proxy/` | x64 `winmm.dll` 代理及导出转发 |
+| `tests/`、`tools/` | 离线测试、安装、诊断和迁移工具 |
+| `research/` | 历史导出表、逆向资料和早期渲染示例 |
 
-## 环境
+## 构建与安装
 
-- Windows 10/11 x64；MinGW-w64 g++ 15.2（默认 `C:\ProgramData\mingw64\mingw64\bin`）；Python 3
-- 游戏默认装于 `C:\Program Files (x86)\Steam\steamapps\common\Grim Dawn`（`steamapps` 用户可写）
-- **不需要管理员权限**；不要引入需要提权/装服务/装驱动的方案
+接到环境搭建请求时，按[开发环境搭建指南](docs/development-setup.md)实际执行。先探测并复用已有的 PowerShell 7、原生 x64 MinGW-w64 和 MinHook 1.3.3，只补齐缺失项。用离线构建和测试验收，汇报工具路径与版本、复用项和补齐项。
 
-## 构建
-
-```powershell
-.\build.ps1          # 产出 build\GDIA.dll + build\winmm.dll
-.\build.ps1 -Test    # 额外编译并运行 core 层离线单测（不需要游戏）
-```
-
-- 用 **pwsh 7** 跑脚本（Windows PowerShell 5.1 会把无 BOM 的 UTF-8 中文脚本读坏）
-- 游戏运行时锁住 `%LOCALAPPDATA%\GDIA\GDIA.dll`：先退游戏再编译/安装
-- 分层约定见 `DESIGN.md`「八、代码分层」：`core/` 禁止 include 平台/UI 头，`build.ps1` 会拦
-
-## 安装 / 卸载（自动注入，推荐）
+先退出游戏，再编译或替换 DLL。构建产物为 `build/GDIA.dll` 与 `build/winmm.dll`。编译器的默认路径在 `C:\ProgramData\mingw64\mingw64\bin`，其他安装位置用 `-Compiler` 和 `-Gcc` 指定。
 
 ```powershell
-.\tools\install_proxy.ps1            # 写 x64\winmm.dll + %LOCALAPPDATA%\GDIA\GDIA.dll
-.\tools\install_proxy.ps1 -Status    # 状态 + 日志尾部
-.\tools\install_proxy.ps1 -Uninstall # 只删这两个文件，物品数据保留
+.\build.ps1
+.\build.ps1 -Test
+.\tools\install_proxy.ps1
+.\tools\install_proxy.ps1 -Status
 ```
 
-手工注入（开发/调试）：先启动游戏并进角色，再 `.\run.ps1`。
+- `-Test` 运行核心层和存储离线测试。
+- 安装脚本写入游戏的 `x64\winmm.dll` 与 `%LOCALAPPDATA%\GDIA\GDIA.dll`。常见的 Steam 游戏目录是 `C:\Program Files (x86)\Steam\steamapps\common\Grim Dawn`。找不到时传入 `-GameDir`。
+- `install_proxy.ps1 -Uninstall` 移除这两个 DLL，保留装备数据。
+- 已启动游戏并进入角色时，可用 `.\run.ps1` 手工调试。使用同一套 GDIA 载入路径，避免重复载入。
 
-## 验证（改完必须做）
+## 验证
 
-1. `Start-Process 'steam://rungameid/219990'`，等约 15 秒（早期注入有 15 秒稳定期）
-2. `%TEMP%\gdia.log` 依次出现：`预检通过` → `符号解析完成` → `钩子安装完成` → `OVERLAY ready` → `TOAST 注入成功提示`
-3. 进程存活且 `Responding=True`，日志里 `OVERLAY 已绘制 600 帧` 持续增长
-4. 进世界后 `F8` 面板可用；共享仓库最后一页放装备 → 面板计数 +1；「取回」能写回
-5. 失败先看 `%TEMP%\gdia_proxy.log`（代理是否加载），再看 `gdia.log`（预检失败原因会写明期望值/实际值）
+1. 涉及运行代码时，运行 `.\build.ps1 -Test`。新增原生接口时核对签名、对象布局和当前版本导出。
+2. 允许实机测试时，用 `Start-Process 'steam://rungameid/219990'` 启动游戏，进程启动满 15 秒后检查日志。预期为 `预检通过` → `符号解析完成` → `钩子安装完成` → `OVERLAY ready` → `TOAST 注入成功提示`。确认进程响应，且前台运行时渲染帧数持续增加。
+3. 进入世界后验证 F8/ESC、面板暂停与恢复，以及共享仓库末页入库、取回回填。涉及拾取时验证默认关闭、单人成功拾取，以及灵魂绑定和非装备的拒收。涉及存储时使用临时库覆盖写入失败、重复操作和重启恢复。
+4. 冒烟脚本为 `.\tools\e2e_smoke.ps1`。可附加 `-NoLaunch` 复用运行中的游戏。游戏需要在前台，面板交互需要进入角色世界。遵照用户指定的手动验证方式。
+5. 仅改文档时，校验命令、相对链接、标题锚点和图片路径。汇报实际完成的验证和待验证项。
 
-## 代码约定
+日志在 `%TEMP%\gdia_proxy.log`（代理和 DLL 载入）与 `%TEMP%\gdia.log`（预检、面板和装备存取）。优先检查精确的预期值、实际值和失败操作。
 
-- 注释、日志、提交信息用**中文**，与现有文件风格一致
-- 日志一律走 `gdia::logf`（带时间戳、自动 flush），不要 `printf`/`OutputDebugString`
-- C++17，MinGW 构建，不依赖异常/RTTI；新逻辑优先小函数、就地实现，不加抽象层
-- 符号解析：**导出修饰名优先**；不要新增硬编码 RVA。新符号只往 `kSymbols` 表里加一行（预检/解析共用这张表），确实没有导出名的把 `required` 设 false 并做降级
-- 改动保持外科手术式：不重构无关代码、不顺手清理既有死代码（发现就在回复里点出来）
+## 变更约定
 
-## 红线（踩过的坑，别退回去）
+- 使用 C++17，避免对异常和 C++ RTTI 的依赖。注释、日志、提交信息用中文。产品日志统一走 `gdia::logf`。
+- 优先使用已有的小函数和类型，保持改动范围与任务一致。发现无关死代码时在结果中说明，留待单独处理。
+- `core/` 只依赖可移植类型和存储端口，禁止平台及 UI 头文件。游戏 API 集中在 `game::api()`，符号在 `kSymbols` 登记，业务由 `bridge.cpp` 和 `app/frame.cpp` 编排。
+- 优先使用导出修饰名。新增符号禁止硬编码 RVA。无导出名且可选的功能须按 `required=false` 降级。适配新版本前完整阅读 [符号维护手册](docs/symbols.md)。
+- 装备类型和灵魂绑定检查只用于入库。既有库存按记录读取。装备数据与描述、图标缓存分开维护。写盘、压缩和恢复须遵循 [存储不变式](docs/store-format.md#4-不变式改格式时必须守住)。
+- 一个功能一个分支，保持 `main` 可用。用户要求提交时在当前功能分支提交，用一句中文概述变更。
 
-- **不加管理员权限**；不装服务/驱动；**不改 Steam 文件**（`appinfo.vdf`、overlay DLL 都不碰）
-- **全屏输入法**：只走 IMM32 + 自绘 UI。禁止移动/隐藏输入法窗口（会导致系统级死锁，详见 `README.md`）；TSF 方案已验证死路，不要重试
-- **不要在进程启动头几秒初始化 overlay**：必须等进程启动满 15 秒，否则游戏首帧前后崩/卡死
-- **winmm 代理必须导出全部 180 个函数**：少一个会让 `steamclient64.dll` 加载失败，游戏直接退出
-- **光标**：不画 ImGui 软光标、不调 `SetCursor`，全程用游戏自己的光标
-- **不主动析构游戏对象**：`Item::CreateItem` 造出来的 `Item*` 只创建、不释放。游戏没有导出单件销毁接口，唯一可行的是虚表第 0 槽的 scalar deleting destructor（未公开的内部 ABI）；释放方式与分配器不匹配或对象被游戏内部登记过，代价就是崩溃/存档损坏，远大于内存（每件约 5.7KB）。详见 `README.md`
-- D3D 安全规则见 `README.md`「⚠️ D3D 安全规则（踩过大坑，别退回去）」
+## 运行安全约束
 
-## 版本闸门与游戏更新
+- 保持普通用户权限。禁止引入服务、驱动或系统级注入，禁止修改 Steam 配置、清单、overlay DLL。
+- 游戏进程启动满 **15 秒**再初始化 overlay。x64 `winmm.dll` 必须完整转发 **180** 个导出。
+- 预检失败时跳过功能初始化。当前指纹为 `Game.dll` **11383296 / 0x6AF774A6** 与 `Engine.dll` **4486656 / 0x6AF7742E**（文件大小和 PE 时间戳）。预检同时检查必需导出、地址属性和用户输入接口。安装渲染钩子时另查交换链槽位归属。
+- 保留后缓冲身份检查、`ResizeBuffers` 清理和设备丢失后停用逻辑。切分辨率和全屏切换的边界见 [D3D11 渲染安全](DESIGN.md#d3d11-渲染安全)。
+- 独占全屏中文输入只走 **IMM32 + 自绘候选**。禁止移动或隐藏系统输入法窗口，禁止重新采用已失败的 TSF 路线。使用游戏自己的光标，禁止 ImGui 软光标和 `SetCursor`。
+- 禁止主动析构 `Item::CreateItem` 创建的游戏物品，尤其禁止通过内部虚表调用析构。对象生命周期和内存取舍见 [游戏对象生命周期](DESIGN.md#游戏对象生命周期)。
 
-- 已适配版本指纹：`Game.dll` 11383296 / `0x6AF774A6`；`Engine.dll` 4486656 / `0x6AF7742E`（文件大小 + PE 链接时间戳）
-- 注入前 `preflight()` 校验：版本指纹、必需导出符号、地址可执行性、`user32` 输入导出、swapchain vtable 归属；**任何一项不过就完全不注入**（不装钩子、不建 overlay），游戏照常玩
-- 游戏更新后怎么找符号、改哪些常量：**`docs/symbols.md`（必读）**
+## 按任务查阅
 
-## 仓库结构
-
-```
-AGENTS.md                 本文件
-README.md                 产品说明、踩坑记录、限制
-DESIGN.md                 架构设计与代码分层
-build.ps1 / run.ps1       构建入口 / 手动注入入口
-docs/symbols.md           游戏更新后：符号定位与维护手册
-docs/store-format.md      装备存储格式（items.gsv + items.desc.db）
-docs/steam-auto-inject.md  Steam 自动注入方案与实测记录
-docs/project-layout.md    新项目根目录、迁移说明与验证方式
-src/                      产品源码（core/ game/ ui/ platform/ app/ proxy/ + gdia.h）
-tests/                    core 层离线单测（build.ps1 -Test）
-tools/                    安装脚本、诊断脚本、dump_exports.py、migrate_gdi.py
-third_party/              ImGui / MinHook / SQLite 依赖
-build/ / .build/          构建产物 / 本地构建依赖与临时验证记录（忽略）
-research/                 逆向工具、旧导出与报告、overlay 示例、历史空文件归档
-_restore/                 本地会话恢复、游戏存档与 GDIA 数据备份（忽略）
-```
-
-## 分支与提交
-
-- 在功能分支上做，保持 `main` 可用；一个功能一个分支
-- 提交信息：中文一句话概括（例：`光标：去掉 ImGui 软光标，也不改系统光标`）
-- 提交前必须：能编译 + 按「验证」跑通；无法本地验证的项要在回复里说明
+- [运行机制、线程、输入与渲染](DESIGN.md)
+- [Steam 载入设计与实测](docs/steam-auto-inject.md)
+- [装备存储格式与中断恢复](docs/store-format.md)
+- [目录迁移记录](docs/project-layout.md)
+- [历史性能测试](docs/stress-report.md)
+- [兼容性设计草案](docs/compatibility-design.md)
+- [逆向资料索引](research/README.md)

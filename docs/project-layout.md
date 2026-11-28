@@ -21,6 +21,7 @@ gdia/
 ├─ tests/                离线测试
 ├─ tools/                安装、诊断、迁移与维护工具
 ├─ docs/                 维护与设计文档
+│  └─ images/            README 使用的正式项目截图
 ├─ third_party/          产品依赖
 ├─ research/             逆向工具、报告、旧导出与示例
 │  ├─ pe.py 等           相互依赖的 Python 分析工具
