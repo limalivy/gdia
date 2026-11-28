@@ -243,6 +243,49 @@ void testPanelModel() {
     CHECK(rows.size() == 3 && rows[0].it->id == 3);
 }
 
+void testEquipmentPropertyFilters() {
+    std::vector<gdia::ItemRecord> items(4);
+    for (size_t i = 0; i < items.size(); ++i) {
+        items[i].id = (uint32_t)i + 1;
+        items[i].level = 10;
+    }
+    items[0].level = 1;
+    items[0].enchantmentRecord = "augment.dbr";   // 增幅与镶嵌是独立字段
+    items[1].materiaRecord = "component.dbr";
+    items[2].ascendant1 = "ascendant.dbr";
+    items[3].materiaRecord = "component.dbr";
+    items[3].ascendant2 = "ascendant2h.dbr";
+
+    gdia::panel::Query q;
+    CHECK(gdia::panel::compute(items, {}, q).size() == 4);
+
+    q.socketedOnly = true;
+    auto rows = gdia::panel::compute(items, {}, q);
+    CHECK(rows.size() == 2 && rows[0].it->id == 4 && rows[1].it->id == 2);
+
+    q.socketedOnly = false;
+    q.ascendedOnly = true;
+    rows = gdia::panel::compute(items, {}, q);
+    CHECK(rows.size() == 2 && rows[0].it->id == 4 && rows[1].it->id == 3);
+
+    q.socketedOnly = true;
+    rows = gdia::panel::compute(items, {}, q);
+    CHECK(rows.size() == 1 && rows[0].it->id == 4);   // 两项都勾选时同时满足
+
+    q.pinnedId = 1;
+    rows = gdia::panel::compute(items, {}, q);
+    CHECK(rows.size() == 2 && rows[0].it->id == 4 && rows[1].it->id == 1);
+
+    q.levelMin = 2;
+    rows = gdia::panel::compute(items, {}, q);
+    CHECK(rows.size() == 1 && rows[0].it->id == 4);   // 固定件继续参与等级筛选
+
+    q.levelMin = 1;
+    q.pinnedId = 0;
+    rows = gdia::panel::compute(items, {}, q);
+    CHECK(rows.size() == 1 && rows[0].it->id == 4);   // 取消固定后重新参与两项筛选
+}
+
 void testModeSplit() {
     std::vector<gdia::ItemRecord> items(2);
     items[0].id = 1;
@@ -425,6 +468,7 @@ int main() {
     testQuery();
     testCurrentGameTextClasses();
     testPanelModel();
+    testEquipmentPropertyFilters();
     testModeSplit();
     testLibraryNotifications();
     testStatusLabels();

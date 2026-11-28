@@ -145,6 +145,8 @@ static char g_statMinText[16] = "";
 static char g_statMaxText[16] = "";
 static int g_typeFilter = 0;                            // 0=全部，>0 为类型表下标+1
 static bool g_rar[5] = {true, true, true, true, true};  // 普通/魔法/稀有/史诗/传奇
+static bool g_socketedOnly = false;
+static bool g_ascendedOnly = false;
 static int g_levelMin = 1;
 static int g_levelMax = 100;
 static int g_sort = 0;  // 0=等级降序 1=等级升序 2=名称 3=最近入库
@@ -167,7 +169,7 @@ static void drawDetailPane(const ItemRecord* it, int side) {
         } else {
             g_pinned = -1;
             g_pinnedSide = -1;
-            g_selected = (int)it->id;   // 取消后这件继续显示
+            g_selected = (int)it->id;   // 取消固定后仍匹配的装备继续显示
         }
     }
     ImGui::SameLine(0.0f, 28.0f);   // 与复选框拉开距离，避免误点
@@ -247,10 +249,13 @@ struct FilterKey {
     char stat[80];
     int lmin, lmax, smin, smax, type, sort;
     bool rar[5];
+    bool socketedOnly, ascendedOnly;
+    uint32_t pinnedId;
     int hc;   // 0=普通 1=专家
     bool operator==(const FilterKey& o) const {
         return lmin == o.lmin && lmax == o.lmax && smin == o.smin && smax == o.smax &&
                type == o.type && sort == o.sort && hc == o.hc &&
+               socketedOnly == o.socketedOnly && ascendedOnly == o.ascendedOnly && pinnedId == o.pinnedId &&
                memcmp(search, o.search, sizeof(search)) == 0 &&
                memcmp(stat, o.stat, sizeof(stat)) == 0 && memcmp(rar, o.rar, sizeof(rar)) == 0;
     }
@@ -349,6 +354,8 @@ void drawPanel(bool* visible) {
         g_statMinText[0] = 0;
         g_statMaxText[0] = 0;
         g_typeFilter = 0;
+        g_socketedOnly = false;
+        g_ascendedOnly = false;
         g_levelMin = 1;
         g_levelMax = 100;
         for (bool& b : g_rar) b = true;
@@ -388,7 +395,7 @@ void drawPanel(bool* visible) {
     // 以下操作区在重建期间统一禁用（BeginChild 会继承禁用标记）
     if (busy) ImGui::BeginDisabled();
 
-    // 第 2 行：稀有度 + 类型
+    // 第 2 行：稀有度 + 类型 + 镶嵌和飞升
     const char* kRarNames[] = {"普通", "魔法", "稀有", "史诗", "传奇"};
     for (int i = 0; i < 5; ++i) {
         if (i) ImGui::SameLine();
@@ -404,6 +411,10 @@ void drawPanel(bool* visible) {
     ImGui::SetNextItemWidth(140.0f);
     if (g_typeFilter >= (int)typeLabels.size()) g_typeFilter = 0;
     ImGui::Combo("##type", &g_typeFilter, typeLabels.data(), (int)typeLabels.size());
+    ImGui::SameLine(0.0f, 24.0f);
+    ImGui::Checkbox("镶嵌", &g_socketedOnly);
+    ImGui::SameLine();
+    ImGui::Checkbox("飞升", &g_ascendedOnly);
 
     // 第 3 行：属性数值门槛
     ImGui::TextUnformatted("属性含");
@@ -447,6 +458,10 @@ void drawPanel(bool* visible) {
     cur.type = g_typeFilter;
     cur.sort = g_sort;
     cur.hc = modeKey;
+    cur.socketedOnly = g_socketedOnly;
+    cur.ascendedOnly = g_ascendedOnly;
+    if ((cur.socketedOnly || cur.ascendedOnly) && g_pinned > 0)
+        cur.pinnedId = (uint32_t)g_pinned;
     for (int i = 0; i < 5; ++i) cur.rar[i] = g_rar[i];
 
     if (!g_viewValid || g_viewVersion != g_snapVersion || !(cur == g_viewKey)) {
@@ -456,6 +471,9 @@ void drawPanel(bool* visible) {
         q.statMin = g_statMin;
         q.statMax = g_statMax;
         q.type = g_typeFilter;
+        q.socketedOnly = cur.socketedOnly;
+        q.ascendedOnly = cur.ascendedOnly;
+        q.pinnedId = cur.pinnedId;
         for (int i = 0; i < 5; ++i) q.rar[i] = g_rar[i];
         q.levelMin = g_levelMin;
         q.levelMax = g_levelMax;

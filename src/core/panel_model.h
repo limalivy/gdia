@@ -22,6 +22,9 @@ struct Query {
     int statMax = kStatMaxDefault;
     int type = 0;            // 0=全部，>0 为 types 下标+1
     bool rar[5] = {true, true, true, true, true};   // 普通/魔法/稀有/史诗/传奇
+    bool socketedOnly = false;
+    bool ascendedOnly = false;
+    uint32_t pinnedId = 0;    // 固定件跳过镶嵌和飞升筛选
     int levelMin = 1;
     int levelMax = 100;
     bool hardcore = false;   // 只看当前模式：false=普通，true=专家（HC）
