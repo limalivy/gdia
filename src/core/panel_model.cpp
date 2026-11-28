@@ -95,6 +95,10 @@ std::vector<Row> compute(const std::vector<ItemRecord>& items,
         if (q.type > 0 && (size_t)q.type <= types.size() &&
             query::typeKeyOf(it) != types[(size_t)q.type - 1])
             continue;
+        if (q.pinnedId == 0 || it.id != q.pinnedId) {
+            if (q.socketedOnly && it.materiaRecord.empty()) continue;
+            if (q.ascendedOnly && it.ascendant1.empty() && it.ascendant2.empty()) continue;
+        }
         if (!textMatches(it, q)) continue;
         if (!statMatches(it, q)) continue;
 
