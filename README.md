@@ -14,7 +14,7 @@ GDIA 是《恐怖黎明》（Grim Dawn）的游戏内装备库。按 **F8** 就�
 
 ## 安装
 
-适用于 **Windows 10/11 上的 Steam 版 Grim Dawn v1.3.1.2（64 位，构建 26655545）**。准备好你收到的 `winmm.dll` 和 `GDIA.dll`。安装只用到 Steam 和 Windows 文件资源管理器。
+适用于 **Windows 10/11 上的 Steam 版 Grim Dawn v1.3.1.2（64 位，构建 26655545）**。在发布页面找到与你游戏版本一致的最新发布，展开 **Assets（资产）** 下载 `GDIA-v*.zip`。如果你已经收到 GDIA 压缩包或两个 DLL，可以直接按下面的步骤安装。[GDIA 发布下载](https://github.com/limalivy/gdia/releases)
 
 1. **退出 Grim Dawn**。如果拿到的是 ZIP 压缩包，右键点「全部解压缩」，打开解压后的文件夹。
 2. **复制 `winmm.dll`**。在 Steam 库中右键 **Grim Dawn**，点击「管理 → 浏览本地文件」。打开弹出目录里的 **`x64`** 文件夹，把 `winmm.dll` 复制进去。如果这里已有同名文件，请确认它是此前安装的 GDIA 文件再替换。
