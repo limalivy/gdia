@@ -7,6 +7,8 @@
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <atomic>
+#include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -46,7 +48,7 @@ struct Header {   // 必须是 64 字节
 static_assert(sizeof(Header) == 64, "文件头必须是 64 字节");
 
 HANDLE g_file = INVALID_HANDLE_VALUE;
-HANDLE g_steamLock = INVALID_HANDLE_VALUE;
+HANDLE g_storeLock = INVALID_HANDLE_VALUE;
 bool g_steamMode = false;
 bool g_steamAvailable = false;
 bool g_steamLoaded = false;
@@ -67,6 +69,10 @@ std::unordered_map<uint32_t, uint32_t> g_slotOfId;
 std::string g_storeFile;
 std::string g_descFile;
 int g_damaged = 0;
+bool g_layoutVerified = false;
+bool g_descNeedsPrune = false;
+std::atomic<uint64_t> g_iconPruneRequested{0};
+std::atomic<uint64_t> g_iconPruneCompleted{0};
 
 // getenv 拿到的是 ANSI（中文系统上是 GBK）路径，SQLite 的 open_v2 只认 UTF-8。
 // 直接传 ANSI 字节会让非 ASCII 用户目录下的描述库全部打不开。
@@ -355,15 +361,20 @@ bool readDiskBytes(const std::string& path, std::vector<uint8_t>& bytes) {
     return ok;
 }
 
-bool writeDiskBytes(const std::string& path, const void* bytes, DWORD size) {
-    const std::string tmp = path + ".tmp";
-    const HANDLE file = CreateFileA(tmp.c_str(), GENERIC_WRITE, 0, nullptr,
+bool writeDiskFile(const std::string& path, const void* bytes, DWORD size) {
+    const HANDLE file = CreateFileA(path.c_str(), GENERIC_WRITE, 0, nullptr,
                                     CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
     DWORD put = 0;
     const bool ok = WriteFile(file, bytes, size, &put, nullptr) && put == size && FlushFileBuffers(file);
     CloseHandle(file);
-    if (ok && MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    return ok;
+}
+
+bool writeDiskBytes(const std::string& path, const void* bytes, DWORD size) {
+    const std::string tmp = path + ".tmp";
+    if (writeDiskFile(tmp, bytes, size) &&
+        MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         return true;
     DeleteFileA(tmp.c_str());
     return false;
@@ -373,26 +384,51 @@ bool removeDiskFile(const std::string& path) {
     return DeleteFileA(path.c_str()) || missingFile(GetLastError());
 }
 
-bool discardCloudCache(const std::string& dir) {
-    if (!removeDiskFile(g_descFile) || !removeDiskFile(g_descFile + "-journal")) return false;
-    for (const char* ext : {"*.icon", "*.ovl"}) {
-        const auto root = dir + "\\icons\\";
+bool pruneIconFiles(const std::string& dir, bool keepLive) {
+    const auto root = dir + "\\icons\\";
+    for (const char* ext : {".icon", ".ovl"}) {
         WIN32_FIND_DATAA data;
-        const HANDLE search = FindFirstFileA((root + ext).c_str(), &data);
+        const HANDLE search = FindFirstFileA((root + "*" + ext).c_str(), &data);
         if (search == INVALID_HANDLE_VALUE) {
             if (!missingFile(GetLastError())) return false;
             continue;
         }
         bool ok = true;
         do {
-            if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !removeDiskFile(root + data.cFileName))
-                ok = false;
+            if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            if (keepLive) {
+                const char* name = data.cFileName;
+                const size_t nameLen = strlen(name);
+                const size_t extLen = strlen(ext);
+                if (nameLen <= extLen) continue;
+                const char* end = name + nameLen - extLen;
+                if (_stricmp(end, ext) != 0) continue;
+                uint32_t id = 0;
+                const auto parsed = std::from_chars(name, end, id);
+                if (parsed.ec != std::errc{} || parsed.ptr != end || g_slotOfId.count(id)) continue;
+            }
+            if (!removeDiskFile(root + data.cFileName)) ok = false;
         } while (FindNextFileA(search, &data));
         const DWORD error = GetLastError();
         FindClose(search);
         if (!ok || error != ERROR_NO_MORE_FILES) return false;
     }
     return true;
+}
+
+bool discardCloudCache(const std::string& dir) {
+    return removeDiskFile(g_descFile) && removeDiskFile(g_descFile + "-journal") &&
+           pruneIconFiles(dir, false);
+}
+
+void retryIconPrune() {
+    const auto requested = g_iconPruneRequested.load();
+    if (!g_layoutVerified || requested == g_iconPruneCompleted.load()) return;
+    const auto dir = g_storeFile.substr(0, g_storeFile.find_last_of('\\'));
+    if (pruneIconFiles(dir, true))
+        g_iconPruneCompleted.store(requested);
+    else
+        logf("ICON 孤儿图标清理失败，本次暂停新增磁盘图标");
 }
 
 bool claimLegacyStore() {
@@ -497,6 +533,64 @@ bool commitSlot(uint32_t slot, const std::vector<uint8_t>& block, const Header* 
     return true;
 }
 
+HANDLE openLocalStoreFile(DWORD disposition) {
+    return CreateFileA(g_storeFile.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                       disposition, FILE_ATTRIBUTE_NORMAL, nullptr);
+}
+
+bool replaceLocalSnapshot(const std::vector<uint8_t>& packed) {
+    const std::string tmp = g_storeFile + ".tmp";
+    if (!writeDiskFile(tmp, packed.data(), static_cast<DWORD>(packed.size()))) {
+        removeDiskFile(tmp);
+        return false;
+    }
+    // 独立锁仍持有，释放旧文件句柄后可在同一目录原子替换。
+    CloseHandle(g_file);
+    const bool replaced = MoveFileExA(tmp.c_str(), g_storeFile.c_str(),
+                                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    g_file = openLocalStoreFile(OPEN_EXISTING);
+    if (g_file == INVALID_HANDLE_VALUE) logf("STORE 压缩后无法重新打开，本次暂停装备操作");
+    if (!replaced) removeDiskFile(tmp);
+    return replaced;
+}
+
+void compactStore() {
+    const size_t used = g_slotOfId.size();
+    const size_t free = g_freeSlots.size();
+    if (!g_layoutVerified || !storeWritable() || !free ||
+        (used && (free < 16 || free < used))) return;
+    const uint64_t packedSize = kHeaderSize + static_cast<uint64_t>(used) * kBlockSize;
+    if (packedSize > steam_cloud::kMaxBytes) return;
+
+    // 只搬移整块，保留所有物品字段、ID 和 nextId。
+    std::vector<std::pair<uint32_t, uint32_t>> slots;
+    slots.reserve(used);
+    for (const auto& entry : g_slotOfId) slots.emplace_back(entry.second, entry.first);
+    std::sort(slots.begin(), slots.end());
+    std::vector<uint8_t> packed(static_cast<size_t>(packedSize));
+    const Header header = makeHeader(static_cast<uint32_t>(used), g_nextId);
+    memcpy(packed.data(), &header, sizeof(header));
+    for (size_t i = 0; i < slots.size(); ++i) {
+        const uint64_t old = kHeaderSize + static_cast<uint64_t>(slots[i].first) * kBlockSize;
+        if (!readAt(old, packed.data() + kHeaderSize + i * kBlockSize, kBlockSize)) return;
+    }
+
+    const bool saved = g_steamMode ? steam_cloud::write(packed) : replaceLocalSnapshot(packed);
+    if (!saved) {
+        logf("STORE 压缩未提交，保留现有装备块");
+        return;
+    }
+    if (g_steamMode) {
+        g_steamBytes = std::move(packed);
+        backupSteamSnapshot();
+    }
+    for (uint32_t i = 0; i < slots.size(); ++i) g_slotOfId.at(slots[i].second) = i;
+    logf("STORE 已回收 %zu 个空槽（%u → %zu）", free, g_slotCount, used);
+    g_slotCount = static_cast<uint32_t>(used);
+    g_nextIdHint = g_nextId;
+    g_freeSlots.clear();
+}
+
 struct ReturnIntent {
     uint32_t id;
     uint32_t slotCrc;
@@ -550,17 +644,55 @@ bool execId(sqlite3* db, const char* sql, uint32_t id) {
     return ok;
 }
 
+bool pruneDescriptions(sqlite3* db) {
+    if (!g_descNeedsPrune) return true;
+    if (!g_layoutVerified) return false;
+    if (!exec(db, "BEGIN")) return false;
+    bool ok = exec(db, "CREATE TEMP TABLE live_items(id INTEGER PRIMARY KEY)");
+    sqlite3_stmt* st = nullptr;
+    if (ok) ok = sqlite3_prepare_v2(db, "INSERT INTO live_items VALUES(?)", -1, &st, nullptr) == SQLITE_OK;
+    for (auto it = g_slotOfId.begin(); ok && it != g_slotOfId.end(); ++it) {
+        sqlite3_bind_int64(st, 1, it->first);
+        ok = sqlite3_step(st) == SQLITE_DONE;
+        sqlite3_reset(st);
+    }
+    sqlite3_finalize(st);
+    if (ok) ok = exec(db, "DELETE FROM item_line WHERE NOT EXISTS (SELECT 1 FROM live_items WHERE id=item_id)") &&
+                 exec(db, "DELETE FROM item_desc WHERE id NOT IN (SELECT id FROM live_items)") &&
+                 exec(db, "DROP TABLE live_items");
+    ok = exec(db, ok ? "COMMIT" : "ROLLBACK") && ok;
+    if (ok) g_descNeedsPrune = false;
+    return ok;
+}
+
+void compactDescriptions(sqlite3* db) {
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT page_count, freelist_count "
+                              "FROM pragma_page_count(), pragma_freelist_count()",
+                           -1, &st, nullptr) != SQLITE_OK) return;
+    bool compact = false;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        const auto pages = sqlite3_column_int64(st, 0);
+        const auto free = sqlite3_column_int64(st, 1);
+        compact = free >= 16 && free >= pages - free;
+    }
+    sqlite3_finalize(st);
+    if (compact && exec(db, "VACUUM")) logf("DESC 已回收描述缓存的空闲页");
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------- 对外接口
 
 const std::string& storePath() { return g_storeFile; }
 const std::string& descPath() { return g_descFile; }
+void requestIconCachePrune() { ++g_iconPruneRequested; }
+bool iconCacheWritable() { return g_iconPruneRequested.load() == g_iconPruneCompleted.load(); }
 
 std::string prepareStore(const std::string& root, bool gameCloudEnabled) {
     if (g_file != INVALID_HANDLE_VALUE) CloseHandle(g_file);
-    if (g_steamLock != INVALID_HANDLE_VALUE) CloseHandle(g_steamLock);
-    g_file = g_steamLock = INVALID_HANDLE_VALUE;
+    if (g_storeLock != INVALID_HANDLE_VALUE) CloseHandle(g_storeLock);
+    g_file = g_storeLock = INVALID_HANDLE_VALUE;
     g_root = root;
     g_steamMode = false;
     g_steamAvailable = false;
@@ -595,9 +727,9 @@ std::string prepareStore(const std::string& root, bool gameCloudEnabled) {
     g_steamMode = true;
     CreateDirectoryA(steamDir.c_str(), nullptr);
     CreateDirectoryA(dir.c_str(), nullptr);
-    g_steamLock = CreateFileA((dir + "\\library.lock").c_str(), GENERIC_READ | GENERIC_WRITE,
+    g_storeLock = CreateFileA((dir + "\\library.lock").c_str(), GENERIC_READ | GENERIC_WRITE,
                               0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    g_steamAvailable = g_steamLock != INVALID_HANDLE_VALUE;
+    g_steamAvailable = g_storeLock != INVALID_HANDLE_VALUE;
     if (!g_steamAvailable)
         logf("STEAM 无法锁定装备库（err=%lu），本次暂停装备操作", GetLastError());
     else
@@ -632,10 +764,12 @@ bool storeBeginReturn(uint32_t id) {
 
 void storeFinishReturn() {
     if (!g_steamMode || !g_returnIntent) return;
-    if (removeDiskFile(g_returnFile))
+    if (removeDiskFile(g_returnFile)) {
         g_returnIntent = 0;
-    else
+        compactStore();
+    } else {
         logf("STEAM 清理取回记录失败 id=%u，本次暂停装备操作", g_returnIntent);
+    }
 }
 
 uint32_t storeInterruptedReturn() { return g_returnIntent; }
@@ -679,13 +813,17 @@ bool storeInit(const std::string& dir) {
     g_slotCount = g_nextIdHint = 0;
     g_nextId = 1;
     g_createTimeMs = 0;
+    g_layoutVerified = false;
+    g_descNeedsPrune = true;
+    g_iconPruneCompleted.store(g_iconPruneRequested.load());
     uint64_t size;
     if (g_steamMode) {
         if (!g_steamAvailable || !openSteamStore(dir)) return false;
         size = g_steamBytes.size();
     } else {
-        g_file = CreateFileA(g_storeFile.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-                             OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        g_storeLock = CreateFileA((dir + "\\library.lock").c_str(), GENERIC_READ | GENERIC_WRITE,
+                                  0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (g_storeLock != INVALID_HANDLE_VALUE) g_file = openLocalStoreFile(OPEN_ALWAYS);
         if (g_file == INVALID_HANDLE_VALUE) {
             logf("STORE 打不开 %s（err=%lu），本次只用内存", g_storeFile.c_str(), GetLastError());
             return false;
@@ -725,6 +863,7 @@ int storeLoadAll(std::vector<ItemRecord>& out) {
     g_freeSlots.clear();
     g_slotOfId.clear();
     g_damaged = 0;
+    g_layoutVerified = false;
     uint64_t size;
     if (g_steamMode) {
         if (!g_steamLoaded) return 0;
@@ -735,16 +874,35 @@ int storeLoadAll(std::vector<ItemRecord>& out) {
         size = static_cast<uint64_t>(localSize.QuadPart);
     }
     const uint64_t body = size > kHeaderSize ? size - kHeaderSize : 0;
-    const uint32_t slotsInFile = (uint32_t)(body / kBlockSize);
-    if (slotsInFile > g_slotCount) g_slotCount = slotsInFile;   // 头没写全时以文件为准
+    if (body / kBlockSize > (std::numeric_limits<uint32_t>::max)()) {
+        logf("STORE 文件超过可寻址槽位，本次暂停装备操作");
+        if (!g_steamMode) {
+            CloseHandle(g_file);
+            g_file = INVALID_HANDLE_VALUE;
+        }
+        return 0;
+    }
+    const uint32_t slotsInFile = static_cast<uint32_t>(body / kBlockSize);
+    Header header;
+    bool complete = body % kBlockSize == 0 && readAt(0, &header, sizeof(header)) &&
+                    validHeader(header) && header.slotCount == slotsInFile;
+    g_slotCount = slotsInFile;   // 可读范围以文件为准，避免按错误的头写出稀疏空洞
 
     std::vector<uint8_t> blk(kBlockSize);
     uint32_t maxId = 0;
     for (uint32_t i = 0; i < g_slotCount; ++i) {
-        if (!readAt(kHeaderSize + (uint64_t)i * kBlockSize, blk.data(), kBlockSize)) break;
+        if (!readAt(kHeaderSize + (uint64_t)i * kBlockSize, blk.data(), kBlockSize)) {
+            complete = false;
+            break;
+        }
         uint32_t state;
         memcpy(&state, &blk[0], 4);
         if (state != kSlotUsed) {
+            uint32_t len, crc;
+            memcpy(&len, blk.data() + 4, 4);
+            memcpy(&crc, blk.data() + 8, 4);
+            memset(blk.data() + 8, 0, 4);
+            if (state != kSlotFree || len || crc != crc32(blk.data(), kBlockSize)) complete = false;
             g_freeSlots.push_back(i);
             continue;
         }
@@ -755,7 +913,10 @@ int storeLoadAll(std::vector<ItemRecord>& out) {
             g_freeSlots.push_back(i);
             continue;
         }
-        g_slotOfId[r.id] = i;
+        if (!g_slotOfId.emplace(r.id, i).second) {
+            complete = false;
+            g_slotOfId[r.id] = i;
+        }
         maxId = std::max(maxId, r.id);
         out.push_back(r);
     }
@@ -765,14 +926,21 @@ int storeLoadAll(std::vector<ItemRecord>& out) {
         loadReturnIntent();
     else if (g_damaged)
         writeHeader();   // 头可能是推算出来的，补一份正确的
+    g_layoutVerified = complete && !g_damaged;
     logf("STORE 载入 %zu 件（损坏 %d，空闲槽 %zu，nextId=%u）", out.size(), g_damaged,
          g_freeSlots.size(), g_nextId);
+    compactStore();
+    if (g_layoutVerified) {
+        requestIconCachePrune();
+        retryIconPrune();
+    }
     return (int)out.size();
 }
 
 uint32_t storeAppend(ItemRecord& r) {
     if (!storeWritable() || g_nextId == (std::numeric_limits<uint32_t>::max)()) return 0;
     const bool isNew = g_freeSlots.empty();
+    if (isNew && g_slotCount == (std::numeric_limits<uint32_t>::max)()) return 0;
     const uint32_t slot = isNew ? g_slotCount : g_freeSlots.back();
     const uint32_t slots = isNew ? slot + 1 : g_slotCount;
     const uint32_t assigned = g_nextId;
@@ -797,6 +965,7 @@ uint32_t storeAppend(ItemRecord& r) {
         flushStore();
     }
     g_slotOfId[r.id] = slot;
+    retryIconPrune();
     return r.id;
 }
 
@@ -814,6 +983,8 @@ bool storeRemove(uint32_t id) {
     flushStore();   // 装备已经进游戏了，这一块必须当场落盘
     g_freeSlots.push_back(it->second);
     g_slotOfId.erase(it);
+    compactStore();   // 云端正常取回在 storeFinishReturn 清完意图后再压缩
+    retryIconPrune();
     return true;
 }
 
@@ -821,6 +992,13 @@ bool storeRemove(uint32_t id) {
 
 bool descFill(std::vector<ItemRecord>& items, std::string& stamp) {
     stamp.clear();
+    // 主库完整时才清孤儿缓存。即使库存为空，也要回收上次中断留下的描述。
+    if (g_layoutVerified) {
+        if (sqlite3* writable = openDescDb(g_descFile, SQLITE_OPEN_READWRITE)) {
+            if (pruneDescriptions(writable)) compactDescriptions(writable);
+            sqlite3_close(writable);
+        }
+    }
     if (items.empty()) return false;
 
     sqlite3* db = openDescDb(g_descFile, SQLITE_OPEN_READONLY);
@@ -987,6 +1165,7 @@ bool descRebuild(const std::vector<ItemRecord>& items, const std::string& stamp)
         DeleteFileA(tmp.c_str());
         return false;
     }
+    g_descNeedsPrune = false;
     logf("DESC 已重建：%zu 件", items.size());
     return true;
 }
@@ -1001,15 +1180,14 @@ bool descUpsert(const ItemRecord& r, const std::string& stamp) {
         logf("DESC 增量写打不开：%s", g_descFile.c_str());
         return false;
     }
-    exec(db, "PRAGMA journal_mode=OFF");
-    exec(db, "PRAGMA synchronous=OFF");
     exec(db, "CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)");
     exec(db, "CREATE TABLE IF NOT EXISTS item_desc(id INTEGER PRIMARY KEY, name TEXT, rarity INTEGER, "
              "level_req INTEGER, bitmap TEXT)");
     exec(db, "CREATE TABLE IF NOT EXISTS item_line(item_id INTEGER, ord INTEGER, cls INTEGER, text TEXT, "
              "PRIMARY KEY(item_id, ord))");
 
-    bool ok = exec(db, "BEGIN");
+    bool ok = pruneDescriptions(db);
+    if (ok) ok = exec(db, "BEGIN");
     if (ok) ok = execId(db, "DELETE FROM item_desc WHERE id=?", r.id);
     if (ok) ok = execId(db, "DELETE FROM item_line WHERE item_id=?", r.id);
 
@@ -1055,7 +1233,7 @@ bool descUpsert(const ItemRecord& r, const std::string& stamp) {
         sqlite3_finalize(sm);
     }
 
-    exec(db, ok ? "COMMIT" : "ROLLBACK");
+    if (sqlite3_get_autocommit(db) == 0) ok = exec(db, ok ? "COMMIT" : "ROLLBACK") && ok;
     sqlite3_close(db);
     if (!ok) logf("DESC 增量写失败 id=%u（装备本体已存，刷新缓存可重建）", r.id);
     return ok;
@@ -1065,13 +1243,22 @@ bool descUpsert(const ItemRecord& r, const std::string& stamp) {
 bool descDelete(uint32_t id) {
     if (g_descFile.empty()) return true;
     sqlite3* db = openDescDb(g_descFile, SQLITE_OPEN_READWRITE);
-    if (!db) return true;
-    exec(db, "BEGIN");
-    bool ok = execId(db, "DELETE FROM item_desc WHERE id=?", id);
+    if (!db) {
+        const DWORD attrs = GetFileAttributesA(g_descFile.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES && missingFile(GetLastError())) return true;
+        g_descNeedsPrune = true;
+        return false;
+    }
+    bool ok = exec(db, "BEGIN");
+    if (ok) ok = execId(db, "DELETE FROM item_desc WHERE id=?", id);
     if (ok) ok = execId(db, "DELETE FROM item_line WHERE item_id=?", id);
-    exec(db, ok ? "COMMIT" : "ROLLBACK");
+    if (sqlite3_get_autocommit(db) == 0) ok = exec(db, ok ? "COMMIT" : "ROLLBACK") && ok;
+    if (ok && pruneDescriptions(db)) compactDescriptions(db);
     sqlite3_close(db);
-    if (!ok) logf("DESC 删除失败 id=%u（下次重建会清掉）", id);
+    if (!ok) {
+        g_descNeedsPrune = true;
+        logf("DESC 删除失败 id=%u，下次打开缓存时补清", id);
+    }
     return ok;
 }
 
