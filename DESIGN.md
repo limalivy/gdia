@@ -1,154 +1,103 @@
-# GDIA 设计方案（Grim Dawn 装备助手 · 无管理员权限）
+# GDIA 架构与运行机制
 
-> 目标：借鉴 iagd 的思路，在本进程内完成「把装备从游戏里收走 → 存到外部 → 再取回游戏」，
-> 界面用 **D3D11 + ImGui 自绘**，**不需要管理员权限**（已实测：GD/Steam/本会话都是 Medium 完整性级别，注入免提权）。
+面向维护者。玩家操作见 [README](README.md)，构建、验证与必须遵守的约束见 [AGENTS](AGENTS.md)。
 
----
+## 运行结构
 
-## 一、为什么这条路成立
+GDIA 由 x64 `winmm.dll` 代理和 `GDIA.dll` 组成。代理随 Grim Dawn 进程载入。主 DLL 等待进程启动满 15 秒，再核对游戏模块指纹、必需导出和地址属性。模块预检失败时停止功能初始化。交换链槽位归属由渲染模块另行检查。版本更新按 [符号维护手册](docs/symbols.md) 验证。[Steam 载入设计与实测](docs/steam-auto-inject.md)
 
-iagd 的两个核心动作，在 `Game.dll` 里都是**导出符号**（不是 RVA 猜测）。本机 `research/game_exports.txt` 已核实：
+| 层 | 职责 | 主要入口 |
+| --- | --- | --- |
+| `app` | 组合初始化、共享状态、游戏线程每帧调度 | `main.cpp`、`frame.cpp`、`state.cpp` |
+| `game` | 原生函数表、内存布局、版本预检和游戏调用 | `api.h`、`replica.h`、`symbols.cpp`、`bridge.cpp`、`hooks.cpp` |
+| `core` | 库存、取回队列、筛选与排序、会话判断和存储端口 | `library.cpp`、`panel_model.cpp`、`session.cpp`、`store_port.h` |
+| `platform` | 装备文件、SQLite 描述、Steam Cloud、资源和图标 | `store.cpp`、`steam_cloud.cpp`、`arc.cpp`、`arz.cpp`、`icons.cpp` |
+| `ui` | 交换链绘制、ImGui 界面、输入与启动提示 | `present.cpp`、`panel.cpp`、`input.cpp`、`ime.cpp`、`toast.cpp` |
+| `proxy` | 加载主 DLL 并转发系统 `winmm` 导出 | `winmm_proxy.cpp`、`winmm_exports.inc` |
 
-| 动作 | 修饰名（导出） | RVA |
-|---|---|---|
-| 物品被放进格子（拦截点） | `?AddItem@InventorySack@GAME@@QEAA_NAEBVVec2@2@PEAVItem@2@_N@Z` | `0x31FED0` |
-| 取出物品副本数据 | `?GetItemReplicaInfo@Item@GAME@@UEBAXAEAUItemReplicaInfo@2@@Z` | `0x3244D0` |
-| 用副本数据造物品 | `?CreateItem@Item@GAME@@SAPEAV12@AEBUItemReplicaInfo@2@@Z` | `0x324120` |
-| 放进仓库并找位置 | `?AddItemAndReturnPoint@InventorySack@GAME@@QEAA?AVVec2@2@PEAVItem@2@@Z` | `0x3215B0` |
-| 共享仓库页数组 | `?GetPlayerTransfer@GameEngine@GAME@@QEAAAEAV?$vector@PEAVInventorySack@GAME@@@mem@@XZ` | `0x2DF480` |
-| 取第 i 页 | `?GetTransferSack@GameEngine@GAME@@QEAAPEAVInventorySack@2@H@Z` | `0x2DF2A0` |
-| 仓库页上限 | `?GetMaximumSacks@GameEngine@GAME@@QEBAHXZ` | `0x2DF420` |
-| 每帧主循环（拿 GameEngine* + 游戏线程回调） | `?Update@GameEngine@GAME@@QEAAXH@Z` | `0x2D54B0` |
-| 物品等级 | `?GetItemLevel@Item@GAME@@QEBAIXZ` | `0x2633C0` |
-| 枚举页内物品 | `?GetInventory@InventorySack@GAME@@QEAAAEAV?$map@IVRect@GAME@@@mem@@XZ` | `0x8EF90` |
+### 线程与数据归属
 
-**⚠️ 实测修正（P1 踩到的坑）**：`ItemReplicaInfo` **不是**自包含 POD。
-它里面有 10 个 `std::string`（MSVC 布局，32 字节/个：16 字节内联缓冲 + size + capacity），
-`records/items/...` 这类长路径**全部走堆指针**——第一次按"整块 0x400 存盘"抓下来的文件里
-只有指针，跨会话回填必然崩。
-所以正确做法是**按字段序列化**：把这 10 个串单独读出来（`size<=15` 读内联缓冲，否则读 `ptr`），
-回填时用自己 `malloc` 的 MSVC 兼容串重建结构体。字段表来自 iagd 的 `GrimTypes.h`，
-布局已用 20 条 `static_assert(offsetof(...))` 逐项校验通过（MinGW 与 MSVC 布局一致，`sizeof==0x190`）。
+- `GameEngine::Update` 提供游戏线程调度点。游戏线程读取当前角色与共享仓库状态，处理回填、缓存重建和拾取恢复。地面拾取只在经过验证的同一游戏线程上转存。
+- `core::lib` 管理装备记录、取回队列和数据版本。版本变化时按需发布只读快照，避免面板每帧深拷贝。列表缓存随数据版本和筛选条件失效。
+- DXGI 渲染线程从快照绘制界面。面板提交取回或刷新请求，游戏线程在合适时机处理。贴图复制、上传和释放在渲染线程进行，图标任务从游戏线程登记。
+- `core/` 只引用标准类型和存储端口。保持游戏 ABI、Windows、D3D11 和 ImGui 头在各自的集成层内。
 
-调用约定：全部是 x64 `__fastcall`（RCX/RDX/R8/R9），成员函数 RCX=`this`。
-`GetPlayerTransfer` 返回的是 `vector<InventorySack*>` 的引用（MSVC 布局 = 3 指针），按 `{begin,end,cap}` 读 size 即可。
+## 装备转移
 
-## 二、架构
+### 共享仓库入库
 
-```
-┌─────────────────────────── Grim Dawn.exe (x64, 普通权限) ───────────────────────────┐
-│                                                                                     │
-│  Game.dll: InventorySack::AddItem ──┐                                               │
-│                                     │ ① inline hook（MinHook）                      │
-│  Game.dll: GameEngine::Update ──────┼──── ② 每帧回调（游戏主线程，拿 GameEngine*）   │
-│                                     ▼                                               │
-│                         GDIA.dll  ┌──────────────────┐                              │
-│                                   │  capture 队列     │→ ③ $LOCALAPPDATA\GDIA\items │
-│                                   │  insert 队列      │← ④ 面板点击「取回」          │
-│                                   └──────────────────┘                              │
-│  dxgi: IDXGISwapChain::Present ─── ⑤ 渲染线程：ImGui 面板（D3D11 自绘）              │
-└─────────────────────────────────────────────────────────────────────────────────────┘
-```
+`InventorySack::AddItem` 的两个重载会检查目的页是否为共享仓库的最后一页。只有可装备且通过两项灵魂绑定检查的物品才进入捕获流程。装备类型按游戏类信息判定，涵盖装备类和可装备遗物。暂不可写、角色模式未知或写入失败时，调用原版流程，让物品留在游戏里。
 
-**四个线程角色**
+数据来自 `Item::GetItemReplicaInfo`。装备本体成功入库后，补写描述与图标缓存。存档加载按已有字段读取，入库资格检查放在捕获入口。
 
-| 线程 | 干什么 | 注意 |
-|---|---|---|
-| 游戏主线程 | `AddItem` 钩子、`Update` 钩子、真正的 `CreateItem`/`AddItem` 调用 | 绝不在这里做耗时操作 |
-| 渲染线程 | `Present` 钩子里画 ImGui | 只读快照，不碰游戏对象 |
-| UI 线程 | 不存在（面板就在渲染线程画） | — |
-| 任意 | 文件写盘（单件 <1KB，直接写） | 加锁保护索引 |
+### 地面拾取入库
 
-**数据流**
+开关每次启动默认关闭。开启后，`CharPickUpConfigCmd::Execute` 标记原版拾取调用范围，`World::RemoveEntity` 记录从世界移除的物品，`ControllerPlayer::GiveItemToPlayer` 记录同一个对象 ID 的交付结果。流程还核对单人会话、当前角色以及角色确实持有该装备。
 
-1. 玩家把物品拖进 **共享仓库最后一页**（"收货页"）→ `AddItem` 被钩住；
-2. 判定 `this == GetTransferSack(last)` → `GetItemReplicaInfo` 拷出 0x400 缓冲 → 写 `items\<id>.bin` + `index.jsonl` → **返回 true**（游戏以为放好了，物品实际消失）；
-3. 面板显示已收集物品（帧层：`snapshot()` 拿拷贝）；
-4. 点「取回」→ 请求入队；
-5. `Update` 钩子里（游戏线程）消费请求：`Item::CreateItem(replica)` → 从**倒数第二页起**找第一个有空位的仓库页 → `AddItem` → 标记已取回；
-6. `g_inserting` 标志防止 5 里的 AddItem 又被 2 拦截（否则物品原地复活进存储）；回填不放最后一页，否则下次打开该页时游戏重新 `AddItem` 也会被 2 钩到。
+移除原件前写入 `pickup.pending` 恢复副本。用已经适配的原版移除命令移除并确认结果，再提交装备库。正式写入受阻时保留副本并重试。重启后如仍待核对，根据 `cloudId` 关联可能已写入的条目，由玩家确认原件归属。角色存档和装备库由各自的流程保存。[拾取恢复副本](docs/store-format.md#6-地面拾取恢复副本)
 
-## 三、存储格式
+### 取回装备
 
-```
-%LOCALAPPDATA%\GDIA\
-  items\<id>.gdi         字段化 replica：magic/version + 数值字段 + 10 个长度前缀字符串
-  gdia.log               运行日志（同 %TEMP%\gdia.log）
-```
+1. 面板将请求排队并标成「已取回」，防止重复点按。
+2. 共享仓库打开后，游戏线程重新检查角色模式和目标页。从倒数第二页向前找空位，只有一页时用该页。
+3. 使用 `CreateItem` 重建副本，经 `FindNextPosition` 和原版 `AddItem` 回填。回填过程中用 `g_inserting` 抑制再次捕获。
+4. 游戏确认回填后，清除正式库中的对应槽位及其描述、图标。Steam 模式先写 `return.pending`，若装备已交给游戏但清块提交失败，只重试清块。
 
-名称怎么来：`baseRecord` 的尾段（例如 `.../swords/d001_sword.dbr` → `d001_sword`），
-**不调用游戏的 `GetItemTextTag`**（跨 ABI 传 MSVC 的 `std::string` 返回值风险高）。
+普通与专家模式按 `Player::IsHardcore()` 划分。捕获时写入模式，面板按当前模式显示，取回前再次核对。
 
-## 四、关键实现决策
+## 游戏对象生命周期
 
-1. **inline hook 用 MinHook**（v1.3.3，MIT，MinGW 可编译，已实测 hook/disable 正常），不自造 trampoline。
-2. **`GameEngine*` 从 `Update` 钩子拿**，不猜全局变量地址——顺便得到"每帧游戏线程回调"。
-3. **`ItemReplicaInfo` 按字段处理**：10 个 `std::string` 手写 MSVC 布局（`MsvcString{union{char[16];char*};size;cap;}`），
-   捕获时读串、回填时 `malloc` 重建。原始 0x190 blob 只作为函数入参/出参使用，绝不直接存盘。
-4. **失败全部降级不崩**：`CreateItem` 返回空、拿不到 sack、找不到记录 → 记日志、跳过，绝不崩游戏。
-5. **输入先做最简**：面板只显示 + `F8` 显隐（`GetAsyncKeyState` 轮询），不碰 WndProc。
-   等 P2 再加鼠标点击（`SetWindowLongPtr` 子类化 + `imgui_impl_win32`），并只在 `io.WantCaptureMouse` 时吞消息。
-6. **不写游戏目录**：所有数据在 `%LOCALAPPDATA%`，游戏文件零改动 → 免管理员、可随时删。
+`ItemReplicaInfo` 是跨 ABI 的游戏结构，内部包含 MSVC `std::string`。字符串对象占 32 字节，超过内联容量的记录路径通过堆指针持有。持久化只复制有效字段，取回时构建兼容字符串。结构大小与字段偏移由 `replica.h` 的 `static_assert` 校验。历史字段布局参考 iagd 的 `GrimTypes.h`。[Grim Dawn Item Assistant](https://github.com/marius00/iagd)
 
-## 五、里程碑
+重建物品时将游戏运行时对象 ID 置为 0，单件装备的 `stackSize` 置为 1。早期直接保存含指针的副本，或者把旧 object ID 填回原版工厂，均曾导致跨会话取回故障。
 
-| 阶段 | 内容 | 验证方式 |
-|---|---|---|
-| P0 | 符号解析 + 三个钩子 + 日志 | 游戏内放物品 → 日志出现 `capture id=…` |
-| P1 | replica 落盘 + 面板计数 | `items\` 出现 `.bin`，面板显示"N 件" |
-| P2 | 面板列表 + 鼠标交互 | 点「取回」不崩、请求入队 |
-| P3 | 回填到仓库 | 仓库里真的出现那件装备 |
-| P4 | 联调 + 文档 | 连续进出 10 件物品不崩、关掉游戏无残留 |
+**保留 `CreateItem` 创建对象的游戏侧生命周期。** 游戏未提供导出的单件销毁接口。内部 MSVC scalar deleting destructor 的调用约定和对象注册状态缺少足够保证。原版拾取移除命令负责它自己的游戏对象生命周期。
 
-## 六、踩坑记录（实机）
+历史布局中 `ItemEquipment` 对象约 5.7 KB，另有记录字符串分配。缓存重建和图标探测使用的临时对象随游戏进程退出一起释放。该取舍也适用于由游戏填充、缺少可靠释放路径的文本结果。
 
-| 现象 | 根因 | 处理 |
-|---|---|---|
-| 第一次捕获 `name=unknown`，文件里只有指针 | `ItemReplicaInfo` 含 10 个 MSVC `std::string`，长串走堆指针，整块存盘不可用 | 改为字段级序列化 + 回填时 `malloc` 重建 MSVC 串 |
-| 点「取回」后游戏**挂起**（`AppHangTransient`），日志停在 `请求取回`，没有 `INSERT ok` | 卡死在 `Item::CreateItem`。与 iagd 对比发现三处偏差：① 我们把捕获到的真实 objectId（164382）塞回 `replica.id`，而 iagd 从不设置该字段（保持 0）；② `stackSize` 应为 1；③ 除序列化字段外的 `var1/velocity/owner/unknownDropData` 应为 0 | 完全对齐 iagd 的 `Deserialize`：`id=0`、`stackSize=1`、只填 10 个串 + seed/relicSeed/enchantmentSeed/seedRerolls/affixRerolls；插入改为 `CreateItem → FindNextPosition(…,true) → AddItem(Vec2)`，并在每步之间打 `[1/4]..[4/4]` 断点日志 |
-| 回填时机 | iagd 只在**共享仓库打开时**回填（hook `GameEngine::SetTransferOpen`） | 本实现同样 hook 了 `SetTransferOpen`，未打开时请求排队等待 |
-| 失去焦点不刷新 | GD 在窗口失焦时停止渲染与主循环（CPU 0） | 测试时必须让游戏窗口在前台 |
+## 文字、图标与存档
 
-## 七、风险清单
+- **显示文本**。捕获和刷新从物品虚表调用游戏的 `GetUIDisplayText`，由游戏按当前语言生成名称、属性和词缀。虚表槽位通过匹配导出实现查找。详情区逐段处理 `^X` 颜色码以及 `^n`、`^-` 等状态，列表按稀有度着色。中文字体使用完整字形范围以覆盖物品名中的生僻字。
+- **属性筛选**。关键词按空格切分并要求全匹配。数值筛选在包含属性名的同一行生效。原行有数值区间时按区间相交判定。固定装备保持可见，取消固定后重新参与匹配。
+- **游戏图标**。可用时复制游戏贴图。离线路径从基础及资料片的 ARZ 数据库读取 `bitmap`，再从 ARC 资源包提取 `.tex`。ARC 条目会用 LZ4 解压，贴图由 DDS 头确定格式。资料片从游戏根目录的 `gdx<数字>` 动态发现，较高编号可覆盖基础资源。记录路径与贴图名分别查询。
+- **镶嵌物图标**。按 `materiaRecord` 查 `relicBitmap`，缺失时查 `shardBitmap`，单独缓存在 `.ovl`。装备底图缓存为 `.icon`。取回时按装备 ID 清理两者，渲染队列会补查已移除的物品。
+- **存档与缓存**。`items.gsv` 保存可恢复的装备块，`items.desc.db` 保存可重建的 SQLite 描述。空槽复用与压缩保留装备字段和 ID。主库完整时清理孤儿缓存，写入受阻时按后端规则保留上次已接受的状态。文件布局、阈值和同步流程见 [存储格式](docs/store-format.md)。
 
-| 风险 | 影响 | 对策 |
-|---|---|---|
-| `AddItem` 内部有我们不能跳过的副作用（音效/成就/任务） | 物品消失但任务不推进 | 先只拦共享仓库"收货页"，任务物品放置路径一般不走这里；后续加 record 前缀过滤 |
-| `CreateItem` 需要额外上下文（GameEngine 已初始化） | 取回失败 | 只在 `g_engine != nullptr` 且仓库页有效时执行 |
-| 直接调用函数时 ABI 不匹配（尤其返回小结构体） | 崩溃 | `AddItemAndReturnPoint` 的返回值**忽略**（不读 XMM/RAX），栈由调用方清理，安全 |
-| 与 iagd/DPYes 同时注入 | 互相打补丁 | 文档注明只跑一个 |
-| 反作弊/DRM | — | GD 无；仍只在单人模式用 |
+## 会话、输入和暂停
 
-## 七、已验证前提
+- 面板在角色已经进入世界、共享仓库关闭且状态允许切换时响应 F8。世界状态来自游戏的当前角色与仓库查询。进入和离开世界使用连续 30 帧确认，暂停目标状态需稳定 600 ms。
+- 面板使用引擎暂停与恢复接口，音频接口可用时一并处理。记录暂停归属，关闭时只恢复由 GDIA 接管的暂停。
+- 面板打开时，窗口过程和消息队列负责 ImGui 输入与 Esc。游戏还轮询 `GetAsyncKeyState`，所以面板覆盖区的鼠标按键及面板打开时的 Esc 需要在轮询路径处理。游戏保留原生光标。
+- 游戏可能在场景切换后重新设置窗口过程。队列处理会补 `TranslateMessage`，文本输入路径妥善处理 ANSI/DBCS 字符并提交给 ImGui，避免把汉字直接截成单字节。
 
-- 注入免提权：`OpenProcess(VM_WRITE|CREATE_THREAD)` 成功，全程无 UAC（PID 8992，Medium）。
-- D3D11 自绘：`overlay/` 的 demo 已在 testhost 上跑通，中文字体正常。
-- MinHook：MinGW 编译 + 运行时 hook/disable 验证通过。
-- 符号：上表 10 个全部在 `research/game_exports.txt` 里，`GetProcAddress` 可直接取址（无需特征码）。
+### 中文输入法
 
-## 八、代码分层（2026-11 重构）
+独占全屏时，系统候选窗口可能触发黑屏或退出全屏。面板以 IMM32 管理组合串和候选，自绘候选列表：
 
-```
-src/
-├─ core/       纯函数与数据：item / text / query / panel_model / session / library / store_port
-│              禁止 include windows.h / d3d11.h / imgui.h（build.ps1 有门禁）
-├─ game/       api.h（函数指针表）、replica.h（ItemReplicaInfo 布局）、symbols（符号表+预检）
-│              bridge.cpp（捕获/取回/刷新/图标/查询）、hooks.cpp（钩子、暂停音频、安装）
-├─ app/        main.cpp（组合根）、state.cpp（两侧共享的运行时标志）
-├─ ui/         present（dxgi 钩子/设备丢失）、panel（纯绘制）、ime（IMM32）、input（窗口过程/队列输入）、toast
-└─ platform/   log / paths / store / icons / arc / arz
-```
+1. 在 `WM_IME_SETCONTEXT` 清除系统组合窗和候选窗的显示标志，处理 `WM_IME_STARTCOMPOSITION`。
+2. 读取 `GCS_COMPSTR`、`GCS_RESULTSTR` 和 `ImmGetCandidateListW`，提交文本并显示候选。
+3. 面板收起时取消残留组合并清空状态。
 
-依赖只能向下：`ui → core`、`game → core`、`platform → core`；`app` 是唯一允许同时 include 四层的地方。
+早期移动或隐藏系统 IME 窗口的方案曾造成系统级死锁。TSF 路线曾完成上下文和锁初始化，但输入法未调用预期的文本存储接口。维护时沿用 IMM32 通道。
 
-配套改动：
+## D3D11 渲染安全
 
-- **库存单一 owner**：`core::lib` 持有装备集合、版本号、只读快照、取回队列；原 `g_records/g_pending/g_mutex` 已删除。
-- **本体与描述一起写**：捕获一件时 `items.gsv` 与 `items.desc.db` 同时落盘（之前 desc 只在「刷新缓存」写，重启后新装备没有名称/属性）。
-- **游戏函数单一入口**：`game::api()` 替换了原来 23 个 `p_*` 全局，`kSymbols` 直接往表里填。
-- **钩子只做最短路径**：`hooks.cpp` 判定后转交 `bridge.cpp`（`tryCapture` / `processInserts` …），自己不再写业务。
-- **会话状态机**：可见性/暂停/F8/ESC 由 `core/session::step()` 纯函数决定，`overlay` 只把按键和世界状态喂进去。
-- **离线单测**：`build.ps1 -Test` 跑 `tests/main.cpp`（core 纯函数 + 会话状态机 + MSVC 字符串往返），不需要游戏。
-- **线程模型观测**：日志新增 `THREAD Present=… Update=…`，用实机一局就能确认两者是否同线程。
+角色加载、改变分辨率和全屏切换都可能更换交换链后缓冲。只依据 RTV 是否为空会继续使用旧缓冲，早期实测曾导致持续花屏。保持这些检查：
 
-剩余（未完成）：`gdia.h` 仍是跨层声明的汇总（面板侧全局标志属历史包袱）；`app/frame` 里仍直接调 `game/bridge` 的用例函数，后续要改成“命令 + 队列”的形态，视图只上报动作。
+1. 用 `GetBuffer(0)` 核对后缓冲身份，发生变化时更新 RTV。
+2. `ResizeBuffers` 调用原版前释放 RTV 和后缓冲引用。
+3. 通过 `GetDeviceRemovedReason()`、`Present` 和 `Present1` 检测设备丢失或重置。触发后停用本次进程的 GDIA 绘制。
+4. 保留进程启动满 15 秒的初始化延迟，避免与游戏渲染器和 Steam overlay 同时初始化。
+
+[早期 D3D11 测试宿主](research/overlay/README.md) 展示窗口缩放和交换链重建，实机回归应覆盖进出世界、切分辨率和全屏切换。
+
+## 维护资料
+
+| 任务 | 入口 |
+| --- | --- |
+| 搭建开发环境并复用本机工具 | [开发环境搭建指南](docs/development-setup.md) |
+| 查构建、安装与验证命令 | [代理工作指南](AGENTS.md) |
+| 核对游戏更新后的指纹和导出 | [符号维护手册](docs/symbols.md) |
+| 检查装备持久化、压缩和恢复 | [装备存储格式](docs/store-format.md) |
+| 追溯代理启动预案及旧版故障 | [Steam 自动载入记录](docs/steam-auto-inject.md) |
+| 查历史基准与逆向证据 | [性能报告](docs/stress-report.md)、[研究索引](research/README.md) |
