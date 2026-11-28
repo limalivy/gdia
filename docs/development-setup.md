@@ -75,3 +75,18 @@ if ($gdiaVersions[0] -ne $gdiaVersions[1]) { throw '请使用同一套 GCC 的 C
 | 报缺少 MinHook | 检查是否解压了源码包，以及是否多套了一层目录。参照脚本列出的源码文件检查完整性。 |
 | 更换工具链后对象文件或链接失败 | 脚本按源码时间戳复用 `.build/obj/`。确认是不同工具链的旧对象后，把这个目录移到 `.build/` 内的唯一备份路径，再重建。保留已验证的依赖目录。 |
 | 下载受限或命令执行失败 | 保留已发现的可用工具，报告缺失项、失败命令和错误。根据错误检查架构、目录布局或执行权限。 |
+
+## 自动构建与发布
+
+推送到 `main` 时，[GitHub Actions](../.github/workflows/build.yml) 在 Windows 上核对 `game-version.json` 与 C++ 预检数据，随后编译、运行离线测试并发布 ZIP 到 GitHub Releases。打包使用固定清单，包含 GDIA 的两个 DLL、安装说明、版本文件和许可证。
+
+每个游戏版本的首次发布使用 `v1.3.1.2` 这样的标签，ZIP 名为 `GDIA-v1.3.1.2.zip`。同一游戏版本下一次发布依次追加 `-bugfix.1`、`-bugfix.2`，由 Actions 根据该游戏版本已有的标签和 Release 分配。发布任务排队执行。同一次提交重跑时沿用它的标签，并可继续完成中断的发布。
+
+本地验证版本和 ZIP 时，从已通过构建测试的工作区运行以下命令。
+
+```powershell
+.\tools\check-game-version.ps1
+.\tools\package.ps1
+```
+
+本地 ZIP 位于 `build/`。发布时 Actions 会为后续修复包追加正确的后缀。

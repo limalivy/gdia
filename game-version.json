@@ -1,0 +1,15 @@
+{
+  "gameVersion": "1.3.1.2",
+  "architecture": "x64",
+  "steamBuildId": 26655545,
+  "modules": {
+    "Game.dll": {
+      "size": 11383296,
+      "peTimestamp": "0x6AF774A6"
+    },
+    "Engine.dll": {
+      "size": 4486656,
+      "peTimestamp": "0x6AF7742E"
+    }
+  }
+}
