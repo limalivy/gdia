@@ -1,7 +1,8 @@
-# Steam 启动自动注入方案（评审稿）
+# Steam 自动载入的设计与实测记录
 
-> 状态：**方案 A（winmm 代理）已实现并跑通**，见文末「实施记录」。
-> 目标：用户点 Steam 的「开始游戏」后 GDIA 自动进进程，不再需要手工跑 `run.ps1`。
+当前采用方案 A，由 x64 `winmm.dll` 代理载入 GDIA。安装与卸载见[玩家指南](../README.md#安装)，实现约束见[代理工作指南](../AGENTS.md#运行安全约束)。
+
+第 0 至 9 节为 2026 年 10 月的评审记录。现行实现及启动故障依据见文末[实施记录](#实施记录2026-10-29本机实测)。
 
 ---
 
@@ -209,8 +210,8 @@ t4  exe 入口 → 游戏初始化 → 第一帧 → 钩子/面板全部就位
 ### 做了什么
 
 - src/proxy/winmm_proxy.cpp + src/proxy/winmm_exports.inc：x64 winmm.dll 代理，导出全部 180 个函数，转发到 System32\winmm.dll，DllMain 起线程加载 %LOCALAPPDATA%\GDIA\GDIA.dll。
-- uild.ps1 同时产出 uild\winmm.dll。
-- 	ools/install_proxy.ps1：定位 Steam 库 → 写 x64\winmm.dll → 装 %LOCALAPPDATA%\GDIA\GDIA.dll；支持 -Status / -Uninstall。
+- `build.ps1` 同时产出 `build/winmm.dll`。
+- `tools/install_proxy.ps1` 定位 Steam 游戏目录，安装 `x64\winmm.dll` 和 `%LOCALAPPDATA%\GDIA\GDIA.dll`。支持 `-Status` 与 `-Uninstall`。
 - overlay.cpp：首帧在游戏 swapchain 上画「GDIA 注入成功」提示（6 秒淡出），不建窗口、NoInputs、不切全屏。
 - dllmain.cpp：早期注入时等进程启动满 15 秒再初始化。
 
@@ -231,7 +232,7 @@ t4  exe 入口 → 游戏初始化 → 第一帧 → 钩子/面板全部就位
 ### 未覆盖
 
 - 32 位启动项（Grim Dawn.exe）不加载 x64 代理，无面板。
-- 独占全屏下的提示与人机交互仍需玩家实测（本机验证时 xclusive=0）。
+- 该轮启动验证采用窗口模式（`exclusive=0`）。当前全屏输入与渲染机制见[架构说明](../DESIGN.md#会话输入和暂停)。
 ### 补充：注入前的版本闸门（2026-10-30）
 
 代理只负责把 `GDIA.dll` 带进进程；真正动手前先过一遍 `preflight()`，任意一项失败就不装钩子、不建 overlay：
