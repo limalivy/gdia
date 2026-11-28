@@ -17,6 +17,7 @@ struct SymDef {
     uint32_t rva;     // 导出名没了时的回退地址（0 = 不猜）
     bool required;    // 缺了就不注入
     void** slot;
+    bool data = false;
 };
 
 // 按 kSymbols 解析全部符号 + 文本/图标实现；返回核心链是否齐全
@@ -27,6 +28,9 @@ bool preflight();
 
 // 判断当前游戏物品是否属于装备类或可装备遗物类。
 bool isEquipment(const void* item);
+bool groundPickupSymbolsReady();
+bool isSinglePlayer();
+void removeCharacterItem(uint32_t characterId, uint32_t itemId);
 
 // 活对象 vtable 里的槽位（-1 = 没找到）。首次命中后缓存，后续 O(1)。
 int displayTextSlot(void* item);

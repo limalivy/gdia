@@ -14,6 +14,7 @@
 #include <vector>
 
 #include <d3d11.h>
+#include <objbase.h>
 
 #include "core/library.h"
 #include "core/store_port.h"
@@ -34,6 +35,12 @@ static bool g_inserting = false;   // 取回时抑制捕获（见 processInserts
 static std::atomic<bool> g_storeInitialized{false};
 static std::atomic<const char*> g_storeIssue{nullptr};
 static bool g_gameCloudAtStart = false;
+static std::atomic<bool> g_groundPickupEnabled{false};
+static std::atomic<PickupState> g_pickupState{PickupState::Ready};
+static std::atomic<uint32_t> g_pickupStoredId{0};
+static std::atomic<int> g_pickupResolution{0};
+static ItemRecord g_pickupRecord;
+static uint64_t g_pickupRetryMs = 0;
 
 // 测试开关（%LOCALAPPDATA%\GDIA 下的标记文件），initStore 时读取
 static bool g_forceTest = false;            // autotest.txt：忽略"仓库打开"门槛
@@ -129,6 +136,25 @@ void pollDataStamp() {
 
 static void ensureDir(const std::string& dir) { CreateDirectoryA(dir.c_str(), nullptr); }
 
+static void loadPickupRecovery() {
+    const PickupFile file = storeReadPickup(g_pickupRecord);
+    if (file == PickupFile::Missing) return;
+    if (file == PickupFile::Unreadable) {
+        g_pickupState.store(PickupState::Unreadable);
+        logf("地面拾取待核对文件无法读取，已保留 pickup.pending");
+        return;
+    }
+    const auto items = lib::snapshot(nullptr);
+    for (const auto& item : *items) {
+        if (item.cloudId != g_pickupRecord.cloudId) continue;
+        g_pickupStoredId.store(item.id);
+        break;
+    }
+    g_pickupState.store(PickupState::Review);
+    logf("地面拾取待核对：%s %s 库内 id=%u", g_pickupRecord.hardcore ? "专家" : "普通",
+         g_pickupRecord.baseRecord.c_str(), g_pickupStoredId.load());
+}
+
 void initStore(bool gameCloudEnabled) {
     g_gameCloudAtStart = gameCloudEnabled;
     const char* local = getenv("LOCALAPPDATA");
@@ -147,6 +173,7 @@ void initStore(bool gameCloudEnabled) {
     const lib::InitResult loaded = lib::init(cacheDir);
     const std::string& descStamp = loaded.descStamp;
     if (const uint32_t id = storeInterruptedReturn()) lib::markReturned(id);
+    if (loaded.storeOk) loadPickupRecovery();
     if (!storeWritable())
         g_storeIssue.store(storeUsesSteam() ? "Steam 装备库暂不可写，请检查日志" : "本地装备库暂不可写");
 
@@ -239,6 +266,12 @@ static bool storeModeUnchanged() {
     g_storeIssue.store("云存档设置已变更，重启游戏后切换装备库");
     return false;
 }
+
+bool groundPickupEnabled() { return g_groundPickupEnabled.load(); }
+void setGroundPickupEnabled(bool enabled) { g_groundPickupEnabled.store(enabled); }
+PickupState groundPickupState() { return g_pickupState.load(); }
+bool groundPickupRecordLocked(uint32_t id) { return id && id == g_pickupStoredId.load(); }
+void requestGroundPickupResolution(bool restore) { g_pickupResolution.store(restore ? 1 : -1); }
 
 // ---------------------------------------------------------------- 捕获
 
@@ -358,11 +391,16 @@ static void grabIcon(void* item, uint32_t itemId, const char* materiaRecord) {
     // 复制/上传/落盘由 icons 模块在渲染线程做；镶嵌物小图由 materiaRecord 离线解析
     icons::onCaptured(itemId, srv, texName, materiaRecord);
 }
-static bool captureItem(void* item) {
+static bool canArchiveItem(void* item) {
+    const auto& a = game::api();
+    return game::isEquipment(item) && a.isSoulbound && a.isSoulboundInDbr &&
+           !a.isSoulbound(item) && !a.isSoulboundInDbr(item);
+}
+
+static bool readCaptureRecord(void* item, ItemRecord& r) {
     Replica rep = {};
     game::api().getReplica(item, &rep);
 
-    ItemRecord r;
     r.itemId = rep.id;   // 只用于日志，不再持久化
     r.timeMs = GetTickCount64();
     r.level = game::api().getItemLevel ? game::api().getItemLevel(item) : 0;
@@ -403,13 +441,19 @@ static bool captureItem(void* item) {
     }
     const int mode = currentMode();
     if (mode < 0) {
-        logf("CAPTURE 跳过：拿不到当前模式（角色未加载），物品留在仓库");
+        logf("CAPTURE 跳过：拿不到当前模式（角色未加载），物品留在游戏里");
         return false;
     }
     r.hardcore = (mode == 1);
     r.bitmapName = bitmapNameOf(item);
     fillDisplayText(item, r);
     r.name = text::displayName(r);
+    return true;
+}
+
+static bool captureItem(void* item) {
+    ItemRecord r;
+    if (!readCaptureRecord(item, r)) return false;
 
     // 本体 + 描述一起落盘（id 由存储层单调分配）；写失败就把物品让回游戏。
     // 指纹用“当前游戏数据”：这批文本就是按它生成的，两边的朝代必须一致。
@@ -425,6 +469,120 @@ static bool captureItem(void* item) {
          r.modifierRecord.c_str());
     logf("       已写块 slot 存储=%s", storePath().c_str());
     return true;
+}
+
+// ---------------------------------------------------------------- 地面拾取转存
+static void buildReplica(const ItemRecord& r, Replica& rep);
+
+bool canObserveGroundPickup() {
+    return groundPickupAvailable() && groundPickupEnabled() &&
+           static_cast<DWORD>(InterlockedCompareExchange(&g_updateTid, 0, 0)) == GetCurrentThreadId() &&
+           g_engine && g_worldAlive && groundPickupState() == PickupState::Ready && !refreshBusy() &&
+           game::isSinglePlayer() && storeModeUnchanged() && storeWritable();
+}
+
+static void finishPickupCommit() {
+    if (groundPickupState() == PickupState::Saving) {
+        if (!lib::add(g_pickupRecord, platform::buildDataStamp())) {
+            logf("地面拾取：正式入库失败，保留恢复副本并等待补交");
+            return;
+        }
+        const auto& r = g_pickupRecord;
+        g_pickupStoredId.store(r.id);
+        icons::onCaptured(r.id, nullptr, r.bitmapName.c_str(), r.materiaRecord.c_str());
+        InterlockedIncrement(&g_captured);
+        logf("CAPTURE 地面拾取 id=%u itemId=%u mode=%s base=%s", r.id, r.itemId,
+             r.hardcore ? "专家" : "普通", r.baseRecord.c_str());
+        g_pickupState.store(PickupState::Cleaning);
+    }
+    if (!storeClearPickup()) {
+        logf("地面拾取：暂未清理恢复副本，将重试");
+        return;
+    }
+    g_pickupStoredId.store(0);
+    g_pickupRecord = {};
+    g_pickupState.store(PickupState::Ready);
+}
+
+void tryCaptureGroundPickup(void* player, void* item, uint32_t itemId) {
+    if (!canObserveGroundPickup()) return;
+    const auto& a = game::api();
+    if (!player || !item || !itemId || player != a.getMainPlayer(g_engine) || !a.characterHasItem(player, itemId) ||
+        a.isInWorld(item) || a.getObjectId(item) != itemId || !canArchiveItem(item)) return;
+
+    ItemRecord record;
+    if (!readCaptureRecord(item, record)) return;
+    GUID guid = {};
+    wchar_t tag[39] = {};
+    if (FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(guid, tag, 39)) return;
+    record.cloudId = "pickup:" + std::string(tag, tag + 38);
+    const uint32_t playerId = a.getObjectId(player);
+    if (!playerId) return;
+    if (!storeStagePickup(record)) {
+        logf("地面拾取：恢复副本写入失败，装备留在角色身上 itemId=%u", itemId);
+        return;
+    }
+    g_pickupRecord = std::move(record);
+    logf("地面拾取恢复副本已保存 itemId=%u mode=%s name=%s base=%s seed=%u", itemId,
+         g_pickupRecord.hardcore ? "专家" : "普通", g_pickupRecord.name.c_str(),
+         g_pickupRecord.baseRecord.c_str(), g_pickupRecord.seed);
+    g_pickupRetryMs = GetTickCount64();
+
+    // 同一游戏线程，仍在这次拾取调用内。只有确认当前角色拥有原件才执行原版命令。
+    if (player != a.getMainPlayer(g_engine) || !a.characterHasItem(player, itemId)) {
+        g_pickupState.store(PickupState::Review);
+        logf("地面拾取：原件归属有变化，留待核对 itemId=%u", itemId);
+        return;
+    }
+    game::removeCharacterItem(playerId, itemId);
+    if (player != a.getMainPlayer(g_engine) || a.characterHasItem(player, itemId)) {
+        g_pickupState.store(PickupState::Review);
+        logf("地面拾取：原版移除未确认，留待核对 itemId=%u", itemId);
+        return;
+    }
+    g_pickupState.store(PickupState::Saving);
+    finishPickupCommit();
+}
+
+void processGroundPickupRecovery() {
+    const PickupState state = groundPickupState();
+    if (state == PickupState::Ready || state == PickupState::Unreadable) return;
+    if (!storeModeUnchanged() || !storeWritable() || refreshBusy()) return;
+    if (state == PickupState::Review) {
+        if (currentMode() < 0) return;
+        const int resolution = g_pickupResolution.exchange(0);
+        if (!resolution) return;
+        const uint32_t storedId = g_pickupStoredId.load();
+        if (resolution < 0 && storedId) {
+            if (!lib::remove(storedId)) {
+                logf("地面拾取：撤销入库失败，仍待核对 id=%u", storedId);
+                return;
+            }
+            icons::onRemoved(storedId);
+            g_pickupStoredId.store(0);
+        }
+        if (resolution > 0 && !storedId) {
+            // 重启后副本只有装备本体，复用原版物品生成接口恢复派生显示信息。
+            auto& record = g_pickupRecord;
+            if (record.name.empty()) {
+                Replica rep = {};
+                buildReplica(record, rep);
+                if (void* item = game::api().createItem(&rep)) {
+                    if (game::api().getItemLevel) record.level = game::api().getItemLevel(item);
+                    record.bitmapName = bitmapNameOf(item);
+                    fillDisplayText(item, record, true);
+                }
+                record.name = text::displayName(record);
+            }
+            g_pickupState.store(PickupState::Saving);
+        } else {
+            g_pickupState.store(PickupState::Cleaning);
+        }
+    } else if (GetTickCount64() - g_pickupRetryMs < 5000) {
+        return;
+    }
+    g_pickupRetryMs = GetTickCount64();
+    finishPickupCommit();
 }
 
 static uint64_t g_lastInsertMs = 0;
@@ -498,6 +656,7 @@ void processInserts() {
         g_pendingItemId = 0;
         return;
     }
+    if (groundPickupRecordLocked(id)) return;
     if (g_pendingItemId != id) {
         // 队首换了：上一次没插进去的对象无法销毁，只能放弃引用（红线）
         if (g_pendingItem) logf("INSERT 放弃未插入的旧对象 id=%u（无法销毁）", g_pendingItemId);
@@ -770,7 +929,7 @@ std::shared_ptr<const std::vector<ItemRecord>> snapshotShared(uint64_t* version)
 }
 
 void requestInsert(uint32_t id) {
-    if (storeIssue()) return;
+    if (storeIssue() || groundPickupRecordLocked(id)) return;
     if (!lib::enqueueInsert(id)) return;
     logf("请求取回 id=%u（队列 %zu）", id, lib::pendingCount());
 }
@@ -794,7 +953,7 @@ bool tryCapture(void* sack, void* item) {
     if (g_inserting || !item || !sack) return false;
     if (!storeModeUnchanged() || !storeWritable()) return false;
     if (sack != intakeSack()) return false;
-    if (!game::isEquipment(item)) return false;
+    if (groundPickupState() == PickupState::Saving || !canArchiveItem(item)) return false;
     return captureItem(item);
 }
 
@@ -809,7 +968,7 @@ void runAutoRequest() {
     uint32_t firstId = 0;
     for (uint32_t id : all) {
         ItemRecord r;
-        if (!lib::read(id, r)) continue;
+        if (groundPickupRecordLocked(id) || !lib::read(id, r)) continue;
         if (mode >= 0 && r.hardcore != (mode == 1)) continue;   // 只取当前模式的
         firstId = id;
         break;

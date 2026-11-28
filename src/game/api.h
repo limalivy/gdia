@@ -49,6 +49,22 @@ struct Api {
     GetMainPlayerFn getMainPlayer = nullptr;
     IsHardcoreFn isHardcore = nullptr;
     GetItemLevelFn getItemLevel = nullptr;
+    bool (*isSoulbound)(const void*) = nullptr;
+    bool (*isSoulboundInDbr)(const void*) = nullptr;
+
+    // ---- 地面拾取（仅在单人游戏使用）
+    void** engineInstance = nullptr;
+    void* (*getGameInfo)(void*) = nullptr;
+    bool (*isSinglePlayer)(const void*) = nullptr;
+    bool (*isInWorld)(const void*) = nullptr;
+    uint32_t (*getObjectId)(const void*) = nullptr;
+    bool (*characterHasItem)(const void*, uint32_t) = nullptr;
+    void (*executePickup)(void*) = nullptr;
+    void (*removeWorldEntity)(void*, void*, bool) = nullptr;
+    bool (*giveItemToPlayer)(void*, uint32_t, bool) = nullptr;
+    void* (*constructRemoveItem)(void*, uint32_t, uint32_t) = nullptr;
+    void (*executeRemoveItem)(void*) = nullptr;
+    void (*destructRemoveItem)(void*) = nullptr;
 
     // ---- 钩子目标
     AddItemFn addItem = nullptr;
