@@ -55,6 +55,7 @@ uint64_t g_steamAccount = 0;
 std::string g_root;
 std::vector<uint8_t> g_steamBytes;
 std::string g_returnFile;
+std::string g_pickupFile;
 uint32_t g_returnIntent = 0;
 bool g_unreadableIntent = false;
 uint32_t g_slotCount = 0;
@@ -639,9 +640,42 @@ void storeFinishReturn() {
 
 uint32_t storeInterruptedReturn() { return g_returnIntent; }
 
+bool storeStagePickup(const ItemRecord& item) {
+    if (!storeWritable() || g_pickupFile.empty() || item.cloudId.rfind("pickup:", 0) != 0 ||
+        (g_steamMode && !steam_cloud::enabled())) return false;
+    if (GetFileAttributesA(g_pickupFile.c_str()) != INVALID_FILE_ATTRIBUTES || !missingFile(GetLastError()))
+        return false;
+    // 独立恢复副本复用装备块的格式和 CRC。id=1 只占位，提交正式库时重新分配。
+    ItemRecord staged = item;
+    staged.id = 1;
+    std::vector<uint8_t> payload;
+    if (!encode(staged, payload)) return false;
+    const auto block = makeSlot(kSlotUsed, payload);
+    return !block.empty() && writeDiskBytes(g_pickupFile, block.data(), static_cast<DWORD>(block.size()));
+}
+
+PickupFile storeReadPickup(ItemRecord& item) {
+    std::vector<uint8_t> block;
+    if (g_pickupFile.empty() || !readDiskBytes(g_pickupFile, block)) return PickupFile::Unreadable;
+    if (block.empty()) return PickupFile::Missing;
+    if (block.size() != kBlockSize) return PickupFile::Unreadable;
+    uint32_t state = 0;
+    memcpy(&state, block.data(), sizeof(state));
+    if (state != kSlotUsed || decodeUsedSlot(block.data(), item) || item.id != 1 ||
+        item.baseRecord.empty() || item.cloudId.rfind("pickup:", 0) != 0) return PickupFile::Unreadable;
+    item.id = 0;
+    return PickupFile::Readable;
+}
+
+bool storeClearPickup() {
+    // 清理副本前确认本地库已经刷盘，云库由 Steam 接口确认写入。
+    return !g_pickupFile.empty() && (g_steamMode || FlushFileBuffers(g_file)) && removeDiskFile(g_pickupFile);
+}
+
 bool storeInit(const std::string& dir) {
     g_storeFile = dir + "\\items.gsv";
     g_descFile = dir + "\\items.desc.db";
+    g_pickupFile = dir + "\\pickup.pending";
     g_slotCount = g_nextIdHint = 0;
     g_nextId = 1;
     g_createTimeMs = 0;

@@ -69,7 +69,7 @@
 | str | `ascendant1` | iagd `AscendantAffixNameRecord` |
 | str | `ascendant2` | iagd `AscendantAffix2hNameRecord` |
 | str | `mod` | 当前 mod 名（未接，先空串） |
-| str | `cloudId` | 云同步 id（未接，先空串） |
+| str | `cloudId` | 地面拾取操作标识（`pickup:{GUID}`），其他来源通常为空串 |
 
 `str = u8 len + UTF-8 字节`，`len ≤ 128`。典型一件 ≈ 250 B，块内空余 1.7 KB 就是冗余；最坏（12 个字段全 128 B）≈ 1.6 KB，仍放得下。
 
@@ -140,3 +140,7 @@ python tools\migrate_gdi.py --dry-run  # 只统计，不写文件
 - 云模式的备份与派生缓存按 Steam 账号放在 `%LOCALAPPDATA%\GDIA\steam\<账号ID>`。备份仅用于恢复。Steam 返回的文件与备份不同时，旧描述和图标缓存会失效，可在游戏内点「刷新缓存」重建描述。
 - `STEAM …已提交` 表示 Steam API 已接收该快照。退出游戏后，在 Steam 的 `logs\cloud_log.txt` 查看 `Upload OK for file gdia/items.gsv` 确认上传。下一台电脑的 GDIA 日志会显示采用的文件大小和 CRC。
 - 如果取回已交给游戏而 Steam 写入失败，当前会话只重试清块。重启后若 Steam 选中的快照仍含同一条未确认记录，GDIA 暂停装备操作，请根据日志和原版共享仓库确认该装备的归属。Steam 文件缺失或损坏时保留本机备份。
+
+## 6. 地面拾取恢复副本
+
+`pickup.pending` 放在当前装备库的本机目录。它保存一个带 CRC 的装备块，在移除游戏内原件之前写入。正式装备块写入后清理副本。如果启动时仍有副本，GDIA 会通过 `cloudId` 检查正式库是否已有对应条目，并等待玩家核对原角色上的装备。
