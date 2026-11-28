@@ -25,6 +25,9 @@ bool resolveSymbols();
 // 版本指纹 + 必需符号 + 地址自检：任何一项不过就完全不注入
 bool preflight();
 
+// 判断当前游戏物品是否属于装备类或可装备遗物类。
+bool isEquipment(const void* item);
+
 // 活对象 vtable 里的槽位（-1 = 没找到）。首次命中后缓存，后续 O(1)。
 int displayTextSlot(void* item);
 int bitmapSlot(void* item);

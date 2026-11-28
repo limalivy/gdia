@@ -12,6 +12,15 @@ namespace gdia {
 namespace game {
 namespace {
 
+// 游戏自己的 RTTI_ClassInfo：父类指针位于 +0x10，由版本预检守住这份布局。
+struct RttiClassInfo {
+    uint8_t reserved[0x10];
+    const RttiClassInfo* parent;
+};
+using GetStaticClassInfoFn = const RttiClassInfo* (*)();
+GetStaticClassInfoFn g_equipmentClassInfo = nullptr;
+GetStaticClassInfoFn g_artifactClassInfo = nullptr;
+
 // 19 个 GetUIDisplayText 实现（同一签名）。运行时在活对象的 vtable 里匹配，
 // 不硬编码槽号、也不依赖 vftable 导出——游戏更新后只要导出名还在就继续工作。
 const char* kDisplayTextExports[] = {
@@ -161,6 +170,10 @@ static const SymDef kSymbols[] = {
     {"Game.dll", "?IsHardcore@Player@GAME@@QEBA_NXZ", 0x3CE710, true, (void**)&api().isHardcore},
     {"Game.dll", "?GetItemLevel@Item@GAME@@QEBAIXZ", 0x2633C0, true, (void**)&api().getItemLevel},
     {"Game.dll", "?GetCloudStorage@GameEngine@GAME@@QEBA_NXZ", 0, false, (void**)&api().getCloudStorage},
+    {"Game.dll", "?GetStaticClassInfo@ItemEquipment@GAME@@SAAEBVRTTI_ClassInfo@2@XZ",
+     0, false, (void**)&g_equipmentClassInfo},
+    {"Game.dll", "?GetStaticClassInfo@ItemArtifact@GAME@@SAAEBVRTTI_ClassInfo@2@XZ",
+     0, false, (void**)&g_artifactClassInfo},
 
     // ---- 钩子目标（AddItem 两个重载 + 每帧 Update + 仓库开关）
     {"Game.dll", "?AddItem@InventorySack@GAME@@QEAA_NAEBVVec2@2@PEAVItem@2@_N@Z",
@@ -194,6 +207,19 @@ static const SymDef kSymbols[] = {
     {"user32.dll", "PeekMessageA", 0, true, (void**)&api().peekMessageA},
     {"user32.dll", "GetAsyncKeyState", 0, true, (void**)&api().getAsyncKeyState},
 };
+
+bool isEquipment(const void* item) {
+    if (!g_equipmentClassInfo || !g_artifactClassInfo) return false;
+    const auto* equipment = g_equipmentClassInfo();
+    const auto* artifact = g_artifactClassInfo();  // 可装备的遗物
+    using GetItemClassInfoFn = const RttiClassInfo* (*)(const void*);
+    const auto* vtable = *static_cast<const GetItemClassInfoFn* const*>(item);
+    // Item 主虚表第 0 槽是 GetRTTIClassInfo，沿父类识别武器、防具、首饰等子类。
+    for (const auto* type = vtable[0](item); type; type = type->parent) {
+        if (type == equipment || type == artifact) return true;
+    }
+    return false;
+}
 
 int displayTextSlot(void* item) {
     static int cached = -1;
