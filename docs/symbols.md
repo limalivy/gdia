@@ -7,7 +7,7 @@
 
 ## 0. 为什么需要这份文档
 
-GDIA 优先用 **Game.dll / Engine.dll 的导出修饰名**（MSVC mangled name）定位接口。版本适配以 `src/game/symbols.cpp` 的 `kKnownModules` 和 `kSymbols` 为准。
+GDIA 优先用 **Game.dll / Engine.dll 的导出修饰名**（MSVC mangled name）定位接口。[game-version.json](../game-version.json) 记录当前适配版本，`src/game/symbols.cpp` 的 `kKnownModules` 和 `kSymbols` 用于运行时预检。
 但有两件事会随更新变：
 
 1. **文件变了** → 我们记录的版本指纹（文件大小 + PE 链接时间戳）对不上；
@@ -18,14 +18,17 @@ GDIA 优先用 **Game.dll / Engine.dll 的导出修饰名**（MSVC mangled name�
 
 ---
 
-## 1. 要改的两处
+## 1. 版本适配要更新的文件
 
-都在 `src/game/symbols.cpp`：
+- `game-version.json` 记录游戏显示版本、x64 架构、Steam 构建号和两个模块的文件大小与 PE 时间戳。
+- `src/game/symbols.cpp` 同步更新 `kKnownModules` 和紧邻它的版本注释。按实际导出变化更新 `kSymbols`。
+- `README.md` 同步更新安装章节的兼容版本。
 
 ```cpp
+// 已适配版本：1.3.1.2（x64，Steam build 26655545）
 const KnownModule kKnownModules[] = {
-    {"Game.dll",   11383296ULL, 0x6AF774A6},
-    {"Engine.dll",  4486656ULL, 0x6AF7742E},
+    {"Game.dll", 11383296ULL, 0x6AF774A6},
+    {"Engine.dll", 4486656ULL, 0x6AF7742E},
 };
 
 // 一张表：预检（preflight）、解析（resolveSymbols）、装钩子（installHooks）都用它
@@ -40,34 +43,42 @@ const SymDef kSymbols[] = {
   加符号只改这一行——预检和解析会自动覆盖，不要再在别处抄名字串。
   `rva` 只在导出名缺失时兜底，跨版本一定错，仅用于对照；不想要兜底就写 `0`。
 
-在项目根目录改完后运行 `.\build.ps1`，再 `.\tools\install_proxy.ps1`。
+`./tools/check-game-version.ps1` 比对版本文件与 C++ 预检常量和版本注释。GitHub Actions 在编译前执行同一校验。游戏原始 DLL 保留在本机，只提交适配代码和版本记录。
 
 ---
 
 ## 2. 第一步：取新版本的指纹
 
+从游戏界面或发行方公告确认游戏版本。Steam 构建号从游戏所在库的 `steamapps/appmanifest_219990.acf` 读取 `buildid`。以下命令在本机读取 x64 DLL，将第一行改成实际安装路径。
+
 ```powershell
-$d = 'C:\Program Files (x86)\Steam\steamapps\common\Grim Dawn\x64'
-foreach ($n in 'Game.dll','Engine.dll') {
-    $p  = Join-Path $d $n
-    $fs = [IO.File]::OpenRead($p)
-    $br = [IO.BinaryReader]::new($fs)
-    $fs.Position = 0x3C; $lfanew = $br.ReadInt32()
-    $fs.Position = $lfanew + 8          # COFF 头里的 TimeDateStamp
-    $stamp = $br.ReadUInt32(); $br.Close(); $fs.Close()
-    '{0}: size={1} stamp=0x{2:X8}' -f $n, (Get-Item $p).Length, $stamp
+$gdiaGameX64 = 'C:\Program Files (x86)\Steam\steamapps\common\Grim Dawn\x64'
+foreach ($gdiaModule in 'Game.dll', 'Engine.dll') {
+    $gdiaPath = Join-Path $gdiaGameX64 $gdiaModule
+    $gdiaReader = [IO.BinaryReader]::new([IO.File]::OpenRead($gdiaPath))
+    try {
+        if ($gdiaReader.ReadUInt16() -ne 0x5A4D) { throw "$gdiaPath 缺少 MZ 文件头" }
+        $gdiaReader.BaseStream.Position = 0x3C
+        $gdiaReader.BaseStream.Position = $gdiaReader.ReadUInt32()
+        if ($gdiaReader.ReadUInt32() -ne 0x4550 -or $gdiaReader.ReadUInt16() -ne 0x8664) {
+            throw "$gdiaPath 不是 x64 PE 模块"
+        }
+        $gdiaReader.BaseStream.Position += 2 # 跳过 COFF NumberOfSections
+        $gdiaStamp = $gdiaReader.ReadUInt32()
+        '{0} size={1} peTimestamp=0x{2:X8}' -f $gdiaModule, $gdiaReader.BaseStream.Length, $gdiaStamp
+    } finally {
+        $gdiaReader.Dispose()
+    }
 }
 ```
 
-把 `size` 和 `stamp` 填进 `kKnownModules`。
-（`stamp` 是链接时间，每次重新编译必变，正好当"构建指纹"用。）
+把读取到的字节数和 PE `TimeDateStamp` 同步填进版本文件与 `kKnownModules`。
 
 ---
 
 ## 3. 第二步：导出新版本的符号表
 
 ```powershell
-cd G:\workspace\aigdn\gdia
 python tools\dump_exports.py "<GD>\x64\Game.dll"   > research\game_exports_new.txt
 python tools\dump_exports.py "<GD>\x64\Engine.dll" > research\engine_exports_new.txt
 ```
@@ -115,8 +126,8 @@ Select-String -Path research\game_exports_new.txt -Pattern '@InventorySack@GAME@
 
 ## 5. 第四步：改代码并验证
 
-1. 更新 `kKnownModules` + `kSymbols`（修饰名/RVA/必需性/落点都在同一行）；
-2. `. \build.ps1`（先退游戏，否则 DLL 被占用）；
+1. 按第 1 节更新版本记录与代码，运行 `./tools/check-game-version.ps1`。
+2. 退出游戏，运行 `./build.ps1 -Test`。
 3. `.\tools\install_proxy.ps1`；
 4. `Start-Process 'steam://rungameid/219990'`，等约 15 秒；
 5. 看 `%TEMP%\gdia.log`：
@@ -132,8 +143,8 @@ OVERLAY 已绘制 600 帧        ← 之后应持续增长
 
 6. 功能自测：
    - 进世界 → `F8` 面板出现；
-   - 共享仓库最后一页放一件装备 → 面板计数 +1（保存到 `%LOCALAPPDATA%\GDIA\items`）；
-   - 点「取回」→ 关面板、打开共享仓库 → 物品出现在同一页；
+   - 共享仓库最后一页放一件装备，关闭仓库后确认面板计数加一；
+   - 点「取回」并关闭面板，打开共享仓库核对装备。只有一页时在该页确认，有多页时从倒数第二页向前检查；
    - 面板打开时世界暂停、关闭后恢复；
    - 全屏下中文输入法能打字。
 
@@ -237,7 +248,8 @@ $new = Get-Content research\game_exports_new.txt | % { ($_ -split ' ',2)[1] }
 Compare-Object $old $new | ? SideIndicator -eq '<='
 
 # 构建 / 安装 / 启动 / 看日志
-.\build.ps1
+.\tools\check-game-version.ps1
+.\build.ps1 -Test
 .\tools\install_proxy.ps1
 Start-Process 'steam://rungameid/219990'
 Get-Content "$env:TEMP\gdia.log" -Tail 30
