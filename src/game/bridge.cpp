@@ -794,6 +794,7 @@ bool tryCapture(void* sack, void* item) {
     if (g_inserting || !item || !sack) return false;
     if (!storeModeUnchanged() || !storeWritable()) return false;
     if (sack != intakeSack()) return false;
+    if (!game::isEquipment(item)) return false;
     return captureItem(item);
 }
 
