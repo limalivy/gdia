@@ -42,6 +42,14 @@ void requestInsert(uint32_t id);
 size_t pendingInsertCount();
 const char* storeIssue();
 
+enum class PickupState { Ready, Saving, Review, Unreadable, Cleaning };
+bool groundPickupAvailable();
+bool groundPickupEnabled();
+void setGroundPickupEnabled(bool enabled);
+PickupState groundPickupState();
+bool groundPickupRecordLocked(uint32_t id);
+void requestGroundPickupResolution(bool restore);
+
 // ---- 游戏数据指纹 / 缓存重建（面板「刷新缓存」）
 // 库里的名称和属性行是捕获那一刻游戏生成的快照；ARZ 或 Text_*.arc 变了就得重建。
 bool dataChanged();     // 磁盘数据与本库文本对应的版本不一致

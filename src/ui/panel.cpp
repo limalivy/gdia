@@ -174,12 +174,16 @@ static void drawDetailPane(const ItemRecord* it, int side) {
     }
     ImGui::SameLine(0.0f, 28.0f);   // 与复选框拉开距离，避免误点
     const bool requested = it->returnState != ReturnState::Available;
-    ImGui::BeginDisabled(requested);
-    if (ImGui::Button(requested ? "已取回" : "取回", ImVec2(96, 0)))
+    const bool pickupLocked = groundPickupRecordLocked(it->id);
+    const char* returnLabel = pickupLocked ? "待核对" : requested ? "已取回" : "取回";
+    ImGui::BeginDisabled(requested || pickupLocked);
+    if (ImGui::Button(returnLabel, ImVec2(96, 0)))
         requestInsert(it->id);
     ImGui::EndDisabled();
-    if (requested && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-        ImGui::SetTooltip("已发起取回；完成回填后自动从列表移除。仓库满时请先整理空间。");
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        if (pickupLocked) ImGui::SetTooltip("请先核对地面拾取的装备归属。");
+        else if (requested) ImGui::SetTooltip("已发起取回。完成回填后自动从列表移除。仓库满时请先整理空间。");
+    }
     ImGui::Separator();
 
     uint32_t iw = 0, ih = 0, ow = 0, oh = 0;
@@ -265,6 +269,55 @@ static FilterKey g_viewKey;
 static uint64_t g_viewVersion = 0;
 static bool g_viewValid = false;
 
+static void drawGroundPickup(bool busy) {
+    const PickupState state = groundPickupState();
+    const bool available = groundPickupAvailable();
+    const bool writable = !storeIssue();
+    bool enabled = groundPickupEnabled();
+    ImGui::BeginDisabled(!available || !writable || busy || state != PickupState::Ready);
+    if (ImGui::Checkbox("捡起装备时自动存入 GDIA", &enabled)) setGroundPickupEnabled(enabled);
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip(available ? "单人游戏中，从地面成功拾取的未绑定装备自动入库。每次启动默认关闭。"
+                                    : "当前游戏的地面拾取接口不可用。");
+    }
+
+    switch (state) {
+    case PickupState::Ready:
+        break;
+    case PickupState::Saving:
+        ImGui::TextDisabled("已保存拾取装备的恢复副本，正在重试入库。");
+        break;
+    case PickupState::Cleaning:
+        ImGui::TextDisabled("正在清理地面拾取的恢复副本。");
+        break;
+    case PickupState::Unreadable:
+        ImGui::TextDisabled("地面拾取的恢复文件无法读取。文件已保留，详情见 gdia.log。");
+        break;
+    case PickupState::Review:
+        ImGui::SameLine(0.0f, 20.0f);
+        ImGui::BeginDisabled(!writable || busy);
+        if (ImGui::Button("核对上次拾取")) ImGui::OpenPopup("地面拾取待核对");
+        ImGui::EndDisabled();
+        break;
+    }
+    if (ImGui::BeginPopup("地面拾取待核对")) {
+        ImGui::TextUnformatted("请根据 gdia.log 核对对应装备是否仍在原角色的背包或装备栏。");
+        ImGui::BeginDisabled(state != PickupState::Review || !writable || busy);
+        if (ImGui::Button("原件已移除，确认入库")) {
+            requestGroundPickupResolution(true);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("原件仍在角色身上，撤销入库")) {
+            requestGroundPickupResolution(false);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndDisabled();
+        ImGui::EndPopup();
+    }
+}
+
 void drawPanel(bool* visible) {
     // 快照：数据变了才重新取（全量拷贝只发生在变化后的这一帧）
     {
@@ -322,6 +375,7 @@ void drawPanel(bool* visible) {
                         g_engine ? "就绪" : "等待中");
     if (const char* issue = storeIssue())
         ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.40f, 1.0f), "%s", issue);
+    drawGroundPickup(busy);
     ImGui::Separator();
 
     // 第 1 行：关键词 + 等级区间 + 排序 + 清除（重建期间整行禁用）

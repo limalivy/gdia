@@ -174,6 +174,22 @@ static const SymDef kSymbols[] = {
      0, false, (void**)&g_equipmentClassInfo},
     {"Game.dll", "?GetStaticClassInfo@ItemArtifact@GAME@@SAAEBVRTTI_ClassInfo@2@XZ",
      0, false, (void**)&g_artifactClassInfo},
+    {"Game.dll", "?IsSoulbound@Item@GAME@@QEBA?B_NXZ", 0, false, (void**)&api().isSoulbound},
+    {"Game.dll", "?IsSoulboundInDBR@Item@GAME@@QEBA?B_NXZ", 0, false, (void**)&api().isSoulboundInDbr},
+
+    {"Engine.dll", "?gEngine@GAME@@3PEAVEngine@1@EA", 0, false, (void**)&api().engineInstance, true},
+    {"Engine.dll", "?GetGameInfo@Engine@GAME@@QEAAPEAVGameInfo@2@XZ", 0, false, (void**)&api().getGameInfo},
+    {"Engine.dll", "?GetIsSinglePlayer@GameInfo@GAME@@QEBA_NXZ", 0, false, (void**)&api().isSinglePlayer},
+    {"Engine.dll", "?IsInWorld@Entity@GAME@@UEBA_NXZ", 0, false, (void**)&api().isInWorld},
+    {"Engine.dll", "?GetObjectId@Object@GAME@@QEBAIXZ", 0, false, (void**)&api().getObjectId},
+    {"Game.dll", "?HasItem@Character@GAME@@QEBA_NI@Z", 0, false, (void**)&api().characterHasItem},
+    {"Game.dll", "?Execute@CharPickUpConfigCmd@GAME@@UEAAXXZ", 0, false, (void**)&api().executePickup},
+    {"Engine.dll", "?RemoveEntity@World@GAME@@QEAAXPEAVEntity@2@_N@Z",
+     0, false, (void**)&api().removeWorldEntity},
+    {"Game.dll", "?GiveItemToPlayer@ControllerPlayer@GAME@@QEAA_NI_N@Z", 0, false, (void**)&api().giveItemToPlayer},
+    {"Game.dll", "??0RemoveInventoryItemConfigCmd@GAME@@QEAA@II@Z", 0, false, (void**)&api().constructRemoveItem},
+    {"Game.dll", "?Execute@RemoveInventoryItemConfigCmd@GAME@@UEAAXXZ", 0, false, (void**)&api().executeRemoveItem},
+    {"Game.dll", "??1RemoveInventoryItemConfigCmd@GAME@@UEAA@XZ", 0, false, (void**)&api().destructRemoveItem},
 
     // ---- 钩子目标（AddItem 两个重载 + 每帧 Update + 仓库开关）
     {"Game.dll", "?AddItem@InventorySack@GAME@@QEAA_NAEBVVec2@2@PEAVItem@2@_N@Z",
@@ -207,6 +223,30 @@ static const SymDef kSymbols[] = {
     {"user32.dll", "PeekMessageA", 0, true, (void**)&api().peekMessageA},
     {"user32.dll", "GetAsyncKeyState", 0, true, (void**)&api().getAsyncKeyState},
 };
+
+bool groundPickupSymbolsReady() {
+    const auto& a = api();
+    return a.isSoulbound && a.isSoulboundInDbr && a.engineInstance && a.getGameInfo && a.isSinglePlayer &&
+           a.isInWorld && a.getObjectId && a.characterHasItem && a.executePickup && a.removeWorldEntity &&
+           a.giveItemToPlayer && a.constructRemoveItem && a.executeRemoveItem && a.destructRemoveItem;
+}
+
+bool isSinglePlayer() {
+    const auto& a = api();
+    if (!a.engineInstance || !*a.engineInstance || !a.getGameInfo || !a.isSinglePlayer) return false;
+    const void* info = a.getGameInfo(*a.engineInstance);
+    return info && a.isSinglePlayer(info);
+}
+
+void removeCharacterItem(uint32_t characterId, uint32_t itemId) {
+    // 已适配版本的 SendRemoveItemFromInventory 为命令分配 0x18 字节。
+    // 在单人游戏线程同步执行同一原版命令，避免请求排队后物品已换了归属。
+    alignas(void*) unsigned char command[0x18] = {};
+    const auto& a = api();
+    a.constructRemoveItem(command, characterId, itemId);
+    a.executeRemoveItem(command);
+    a.destructRemoveItem(command);   // 只析构栈上的命令，物品由原版处理
+}
 
 bool isEquipment(const void* item) {
     if (!g_equipmentClassInfo || !g_artifactClassInfo) return false;
@@ -338,7 +378,7 @@ bool readPeStamp(HMODULE mod, unsigned long long* size, DWORD* stamp) {
 }
 
 // 地址必须落在该模块里、可执行、且不像填充/空洞
-bool addressSane(HMODULE mod, const void* p, const char* what) {
+bool addressSane(HMODULE mod, const void* p, const char* what, bool data) {
     if (!mod || !p) return false;
     MEMORY_BASIC_INFORMATION mbi = {};
     if (!VirtualQuery(p, &mbi, sizeof(mbi))) return false;
@@ -347,6 +387,12 @@ bool addressSane(HMODULE mod, const void* p, const char* what) {
         return false;
     }
     const DWORD prot = mbi.Protect & 0xFF;
+    if (data) {
+        if (!(mbi.Protect & PAGE_GUARD) && (prot == PAGE_READONLY || prot == PAGE_READWRITE ||
+                                           prot == PAGE_WRITECOPY)) return true;
+        logf("预检：%s 不在可读数据页（prot=0x%lX）", what, (unsigned long)mbi.Protect);
+        return false;
+    }
     if (prot != PAGE_EXECUTE && prot != PAGE_EXECUTE_READ && prot != PAGE_EXECUTE_READWRITE &&
         prot != PAGE_EXECUTE_WRITECOPY) {
         logf("预检：%s 不在可执行页（prot=0x%lX）", what, (unsigned long)mbi.Protect);
@@ -395,7 +441,7 @@ bool preflight() {
             }
             continue;
         }
-        if (!addressSane(mod, p, s.name)) ++fails;
+        if (!addressSane(mod, p, s.name, s.data)) ++fails;
     }
 
     // 3) 物品文本实现（本地化文本全靠它）
