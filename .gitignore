@@ -8,6 +8,7 @@
 # ---- 测试截图（体积大，随时可重现）----
 /shots/
 *.png
+!/docs/images/gdia-panel.png
 
 # ---- 会话恢复快照 ----
 /_restore/
