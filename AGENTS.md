@@ -4,7 +4,7 @@
 
 - 所有构建和维护命令从当前仓库的 Git 根目录执行，用 `git rev-parse --show-toplevel` 确认。
 - 读写源代码前，确认 Git 根目录并检查根目录下的 `LOCAL_AGENTS.md`、`AGENTS.local.md` 和明确指定的本机约定。存在时完整读取。按上层指令加载编码与 PowerShell 技能。
-- 当前目标为 Grim Dawn **v1.3.1.2 x64**（Steam AppID 219990，构建 26655545）。用户安装和操作入口见 [README](README.md)。
+- 当前适配的 Grim Dawn 版本、Steam 构建号和 x64 模块指纹记录在 [game-version.json](game-version.json)。用户安装和操作入口见 [README](README.md)。
 
 ## 代码导航
 
@@ -33,6 +33,7 @@
 ```
 
 - `-Test` 运行核心层和存储离线测试。
+- `main` 每次收到推送后，GitHub Actions 校验版本、编译、测试、打包并发布。发布命名与本地打包见 [开发环境搭建指南](docs/development-setup.md#自动构建与发布)。
 - 安装脚本写入游戏的 `x64\winmm.dll` 与 `%LOCALAPPDATA%\GDIA\GDIA.dll`。常见的 Steam 游戏目录是 `C:\Program Files (x86)\Steam\steamapps\common\Grim Dawn`。找不到时传入 `-GameDir`。
 - `install_proxy.ps1 -Uninstall` 移除这两个 DLL，保留装备数据。
 - 已启动游戏并进入角色时，可用 `.\run.ps1` 手工调试。使用同一套 GDIA 载入路径，避免重复载入。
@@ -53,6 +54,7 @@
 - 优先使用已有的小函数和类型，保持改动范围与任务一致。发现无关死代码时在结果中说明，留待单独处理。
 - `core/` 只依赖可移植类型和存储端口，禁止平台及 UI 头文件。游戏 API 集中在 `game::api()`，符号在 `kSymbols` 登记，业务由 `bridge.cpp` 和 `app/frame.cpp` 编排。
 - 优先使用导出修饰名。新增符号禁止硬编码 RVA。无导出名且可选的功能须按 `required=false` 降级。适配新版本前完整阅读 [符号维护手册](docs/symbols.md)。
+- 每次适配游戏版本，Agent 必须用本机安装的 x64 游戏核对显示版本与 Steam 构建号，并从 `Game.dll`、`Engine.dll` 读取字节数和 PE 时间戳。同一次变更更新 `game-version.json`、`src/game/symbols.cpp` 的 `kKnownModules` 和版本注释，以及 README 的安装兼容版本。运行 `./tools/check-game-version.ps1` 核对，再按符号维护手册验证。游戏原始 DLL 只在本机读取，禁止提交或上传到仓库、CI 和发布包。
 - 装备类型和灵魂绑定检查只用于入库。既有库存按记录读取。装备数据与描述、图标缓存分开维护。写盘、压缩和恢复须遵循 [存储不变式](docs/store-format.md#4-不变式改格式时必须守住)。
 - 一个功能一个分支，保持 `main` 可用。用户要求提交时在当前功能分支提交，用一句中文概述变更。
 
@@ -60,7 +62,7 @@
 
 - 保持普通用户权限。禁止引入服务、驱动或系统级注入，禁止修改 Steam 配置、清单、overlay DLL。
 - 游戏进程启动满 **15 秒**再初始化 overlay。x64 `winmm.dll` 必须完整转发 **180** 个导出。
-- 预检失败时跳过功能初始化。当前指纹为 `Game.dll` **11383296 / 0x6AF774A6** 与 `Engine.dll` **4486656 / 0x6AF7742E**（文件大小和 PE 时间戳）。预检同时检查必需导出、地址属性和用户输入接口。安装渲染钩子时另查交换链槽位归属。
+- 预检失败时跳过功能初始化。预检用 C++ 的 `kKnownModules` 检查文件大小和 PE 时间戳，同时检查必需导出、地址属性和用户输入接口。安装渲染钩子时另查交换链槽位归属。
 - 保留后缓冲身份检查、`ResizeBuffers` 清理和设备丢失后停用逻辑。切分辨率和全屏切换的边界见 [D3D11 渲染安全](DESIGN.md#d3d11-渲染安全)。
 - 独占全屏中文输入只走 **IMM32 + 自绘候选**。禁止移动或隐藏系统输入法窗口，禁止重新采用已失败的 TSF 路线。使用游戏自己的光标，禁止 ImGui 软光标和 `SetCursor`。
 - 禁止主动析构 `Item::CreateItem` 创建的游戏物品，尤其禁止通过内部虚表调用析构。对象生命周期和内存取舍见 [游戏对象生命周期](DESIGN.md#游戏对象生命周期)。
