@@ -106,6 +106,29 @@ int main(int argc, char** argv) {
     auto legacy = item("records/items/test/legacy.dbr");
     require(gdia::storeAppend(legacy) == 1, "旧本地库入库");
 
+    auto pickup = item("records/items/test/ground-pickup.dbr");
+    pickup.cloudId = "pickup:{01234567-89AB-CDEF-0123-456789ABCDEF}";
+    pickup.hardcore = true;
+    pickup.seed = 1234;
+    pickup.materiaRecord = "records/items/test/component.dbr";
+    gdia::ItemRecord recovered;
+    require(gdia::storeReadPickup(recovered) == gdia::PickupFile::Missing &&
+                gdia::storeStagePickup(pickup) && !gdia::storeStagePickup(pickup),
+            "地面拾取先写独立副本，已有副本时拒绝再次写入");
+    require(openStore(root, false, items) && items.size() == 1 &&
+                gdia::storeReadPickup(recovered) == gdia::PickupFile::Readable &&
+                recovered.id == 0 && recovered.baseRecord == pickup.baseRecord &&
+                recovered.cloudId == pickup.cloudId && recovered.hardcore &&
+                recovered.seed == pickup.seed && recovered.materiaRecord == pickup.materiaRecord,
+            "重启可读取本地恢复副本，装备属性完整，正式库仍只有旧物品");
+    require(gdia::storeClearPickup() && gdia::storeReadPickup(recovered) == gdia::PickupFile::Missing,
+            "可以清理本地恢复副本");
+    const auto localPickupPath = root + "\\pickup.pending";
+    { std::ofstream(localPickupPath, std::ios::binary); }
+    require(gdia::storeReadPickup(recovered) == gdia::PickupFile::Unreadable &&
+                !gdia::storeStagePickup(pickup) && gdia::storeClearPickup(),
+            "损坏的恢复副本可以识别并拒绝覆盖");
+
     require(openStore(root, true, items) && gdia::storeUsesSteam() && gdia::storeWritable(),
             "云库首次打开");
     const auto legacyBytes = fileBytes(legacyPath);
@@ -114,14 +137,25 @@ int main(int argc, char** argv) {
                 items.size() == 1 && items[0].baseRecord == legacy.baseRecord,
             "无 Steam 文件时导入旧库并保留本地原件");
 
-    auto captured = item("records/items/test/captured.dbr");
+    steamEnabled = false;
+    require(!gdia::storeStagePickup(pickup), "Steam 关闭时保留角色身上的装备");
+    steamEnabled = true;
+    require(gdia::storeStagePickup(pickup) && !exists(localPickupPath), "拾取副本按 Steam 账号隔离");
     writeFails = true;
-    require(gdia::storeAppend(captured) == 0 && steamFile == legacyBytes &&
-                fileBytes(backupPath) == legacyBytes,
-            "入库提交失败保留已接受的 Steam 副本");
+    require(gdia::storeAppend(pickup) == 0 && steamFile == legacyBytes &&
+                fileBytes(backupPath) == legacyBytes &&
+                gdia::storeReadPickup(recovered) == gdia::PickupFile::Readable &&
+                recovered.cloudId == pickup.cloudId,
+            "Steam 入库失败保留已接受的 Steam 库与本机拾取恢复副本");
     writeFails = false;
-    require(gdia::storeAppend(captured) == 2, "重试入库后 ID 连续");
+    auto captured = recovered;
+    require(gdia::storeAppend(captured) == 2, "从恢复副本重试入库后 ID 连续");
     const auto withCapture = steamFile;
+    require(openStore(root, true, items) && items.size() == 2 &&
+                gdia::storeReadPickup(recovered) == gdia::PickupFile::Readable &&
+                items[1].cloudId == recovered.cloudId && gdia::storeClearPickup() &&
+                steamFile == withCapture,
+            "正式入库后重启可用拾取标识匹配同一件装备，清理副本不会改动 Steam 库");
 
     steamEnabled = false;
     require(!gdia::storeBeginReturn(captured.id) && gdia::storeWritable(), "Steam 关闭时拒绝开始取回");

@@ -8,9 +8,12 @@
 #include "app/frame.h"
 #include "MinHook.h"
 #include "core/library.h"
+#include <atomic>
+
 #include "game/api.h"
 #include "game/bridge.h"
 #include "game/hooks.h"
+#include "game/symbols.h"
 #include "gdia.h"
 
 namespace gdia {
@@ -19,6 +22,73 @@ static AddItemFn o_addItem = nullptr;
 static AddItemDropFn o_addItemDrop = nullptr;
 static UpdateFn o_update = nullptr;
 static SetTransferOpenFn o_setTransferOpen = nullptr;
+static void (*o_executePickup)(void*) = nullptr;
+static void (*o_removeWorldEntity)(void*, void*, bool) = nullptr;
+static bool (*o_giveItemToPlayer)(void*, uint32_t, bool) = nullptr;
+static std::atomic<bool> g_groundPickupAvailable{false};
+
+struct GroundPickupContext {
+    void* player = nullptr;
+    void* item = nullptr;
+    uint32_t itemId = 0;
+    bool delivered = false;
+};
+static thread_local GroundPickupContext* g_groundPickup = nullptr;
+
+bool groundPickupAvailable() { return g_groundPickupAvailable.load(); }
+
+static void hkExecutePickup(void* command) {
+    GroundPickupContext pickup;
+    auto* previous = g_groundPickup;
+    if (!previous && canObserveGroundPickup()) pickup.player = game::api().getMainPlayer(g_engine);
+    g_groundPickup = pickup.player ? &pickup : nullptr;
+    o_executePickup(command);
+    g_groundPickup = previous;
+    if (pickup.delivered) tryCaptureGroundPickup(pickup.player, pickup.item, pickup.itemId);
+}
+
+static void hkRemoveWorldEntity(void* world, void* entity, bool updateSections) {
+    // 原版拾取只有在物品位于世界中时才会调用这一步，记录同一件物品的 ID。
+    if (g_groundPickup && entity && game::api().isInWorld(entity) && game::isEquipment(entity)) {
+        g_groundPickup->item = entity;
+        g_groundPickup->itemId = game::api().getObjectId(entity);
+        g_groundPickup->delivered = false;
+    }
+    o_removeWorldEntity(world, entity, updateSections);
+}
+
+static bool hkGiveItemToPlayer(void* controller, uint32_t itemId, bool flag) {
+    const bool given = o_giveItemToPlayer(controller, itemId, flag);
+    if (given && g_groundPickup && itemId && g_groundPickup->itemId == itemId)
+        g_groundPickup->delivered = true;
+    return given;
+}
+
+static void installGroundPickupHooks() {
+    if (!game::groundPickupSymbolsReady()) {
+        logf("地面拾取转存不可用：原版接口不完整");
+        return;
+    }
+    const auto& a = game::api();
+    const struct { void* target; void* detour; void** original; } hooks[] = {
+        {(void*)a.executePickup, (void*)hkExecutePickup, (void**)&o_executePickup},
+        {(void*)a.removeWorldEntity, (void*)hkRemoveWorldEntity, (void**)&o_removeWorldEntity},
+        {(void*)a.giveItemToPlayer, (void*)hkGiveItemToPlayer, (void**)&o_giveItemToPlayer},
+    };
+    size_t installed = 0;
+    for (const auto& hook : hooks) {
+        if (MH_CreateHook(hook.target, hook.detour, hook.original) != MH_OK) break;
+        ++installed;
+        if (MH_EnableHook(hook.target) != MH_OK) break;
+        if (installed == sizeof(hooks) / sizeof(hooks[0])) {
+            g_groundPickupAvailable.store(true);
+            logf("地面拾取转存钩子已就绪（默认关闭）");
+            return;
+        }
+    }
+    for (size_t i = 0; i < installed; ++i) MH_RemoveHook(hooks[i].target);
+    logf("地面拾取转存不可用：挂钩失败");
+}
 
 void updatePauseState();   // 实现在本文件末尾
 
@@ -308,6 +378,7 @@ bool installHooks() {
     MH_STATUS e4 = (s4 == MH_OK) ? MH_EnableHook((void*)game::api().addItemDrop) : s4;
     logf("MH_EnableHook AddItem=%d AddItemDrop=%d Update=%d SetTransferOpen=%d", (int)e1, (int)e4,
          (int)e2, (int)e3);
+    if (e1 == MH_OK && e2 == MH_OK) installGroundPickupHooks();
     return e1 == MH_OK && e2 == MH_OK;
 }
 
