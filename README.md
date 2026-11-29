@@ -2,6 +2,9 @@
 
 GDIA 是《恐怖黎明》（Grim Dawn）的游戏内装备库。按 **F8** 就能在游戏画面里查找、对比和取回收藏的装备。首次安装后，从 Steam 启动游戏即可使用，普通 Windows 用户权限即可运行。
 
+> [!TIP]
+> **GDIA QQ 交流群 `992769284`** · [打开 QQ 加群](https://qm.qq.com/q/UzSEuTM0OQ)
+
 ![GDIA 实机截图，展示装备列表、筛选、自动拾取开关和装备详情](docs/images/gdia-panel.png)
 
 ## 项目特点
