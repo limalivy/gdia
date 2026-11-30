@@ -77,7 +77,7 @@ std::string itemLabel(const ItemRecord& item, bool pinned) {
     if (item.returnState != ReturnState::Available) label += "[已取回] ";
     char level[24];
     snprintf(level, sizeof(level), "Lv%-3u ", item.level);
-    return label + level + text::stripColorCodes(item.name);
+    return label + level + text::displayName(item);
 }
 
 std::vector<Row> compute(const std::vector<ItemRecord>& items,
@@ -108,6 +108,9 @@ std::vector<Row> compute(const std::vector<ItemRecord>& items,
         row.it = &it;
         row.label = itemLabel(it);
         row.rarityClass = text::rarityOf(it);
+        text::GameText label(row.label);
+        while (const auto span = label.next())
+            if (span.text == "\n") ++row.labelLines;
         rows.push_back(std::move(row));
     }
 

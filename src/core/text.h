@@ -25,7 +25,29 @@ bool isNameClass(uint32_t cls);
 // 名称行的 textClass；没有就按普通（3，GD 1.3.1.2）
 uint32_t rarityOf(const ItemRecord& r);
 
-// 剥掉 GD 内嵌的 ^X 颜色码并去掉首尾空白
+struct Color {
+    float r, g, b;
+    float a = 1.0f;
+};
+
+struct GameTextSpan {
+    std::string_view text;
+    const Color* color;   // 空指针使用整行样式的默认颜色
+    explicit operator bool() const { return !text.empty(); }
+};
+
+// 逐段读取游戏富文本，输出可见字符、换行和内嵌颜色。
+class GameText {
+public:
+    explicit GameText(std::string_view raw) : remaining_(raw) {}
+    GameTextSpan next();
+
+private:
+    std::string_view remaining_;
+    const Color* color_ = nullptr;
+};
+
+// 转成游戏中可见的纯文本，并去掉首尾空白。
 std::string stripColorCodes(const std::string& s);
 
 // 大小写不敏感的 contains（空串恒真）

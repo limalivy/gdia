@@ -6,11 +6,16 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstring>
+#include <iterator>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
+#include "core/text.h"
 #include "platform/arc.h"
 #include "platform/paths.h"
 
@@ -41,6 +46,30 @@ struct Loc {
 std::vector<std::unique_ptr<Db>> g_dbs;
 std::unordered_map<std::string, Loc> g_records;
 std::unordered_map<std::string, std::string> g_itemClasses;
+
+// 1.3.1.2 的 GameEngine::GetGameTextStyleName 所用的 gameengine.dbr 字段顺序。
+constexpr std::string_view kTextStyleFields[] = {
+    "Default", "DefaultShort", "ItemBanner", "ItemNameCommon", "ItemNameMagical",   // 0–4
+    "ItemNameRare", "ItemNameEpic", "ItemNameLegendary", "ItemNameBroken", "ItemNamePotion",
+    "ItemNameRelic", "ItemNameEnchantment", "ItemNameQuest", "ItemNameArtifactFormula", "ItemNameArtifact",
+    "ItemNameScroll", "ItemNameLore", "ItemDescription", "ItemBaseStats", "ItemBonuses",
+    "ItemRequirements", "ItemSetName", "ItemSetDescription", "ItemSetComponentNotAvailable", "ItemSetComponentAvailable",
+    "ItemSetComponentTitle", "ItemSetBonuses", "ItemSetBonusesSkill", "ItemSetBonusesNotAvailable", "ItemRelicName",
+    "ItemRelicNameDisabled", "ItemRelicNumber", "ItemRelicDescription", "ItemRelicBonus", "ItemRelicCompleteTitle",
+    "ItemDirections", "ItemSkillHeading", "ItemSkillName", "ItemSkillNameSet", "ItemSkillDescription",
+    "ItemSkillDescriptionSet", "ItemSkillStats", "ItemPetSkillStats", "ItemEnchantmentName", "ItemEnchantmentStats",
+    "ItemEnchantmentStatsNotAvailable", "SkillName", "SkillDescription", "SkillLevelTitles", "SkillStatsCurrent",
+    "SkillStatsNext", "SkillRequirements", "SkillRequirementsNotMet", "PetSkillNameCurrent", "PetSkillNameNext",
+    "PetSkillStatsCurrent", "PetSkillStatsNext", "ArtifactFormulaTitle", "ArtifactFormulaDescription", "ArtifactFormulaReagents",
+    "ArtifactFormulaReagentAvailable", "ArtifactFormulaReagentNotAvailable", "ArtifactFormulaCostAvailable", "ArtifactFormulaCostNotAvailable", "ArtifactTitle",
+    "ArtifactDescription", "ArtifactClass", "ArtifactBonusTitle", "ArtifactBonus", "ArtifactCraft",
+    "PetBonusTitle", "PetBonus", "PetBonusNextTitle", "PetBonusNext", "EffectHeading",
+    "EffectName", "EffectDescription", "EffectStatsCurrent", "EffectStatsNext", "Debug",
+    "GrayStats1", "GrayStats2", "GrayStats3", "GrayStats4", "ItemUpgrade",   // 80–84
+};
+
+std::array<std::optional<text::Color>, std::size(kTextStyleFields)> g_textStyles;
+bool g_textStylesLoaded = false;
 
 uint32_t rd32(const uint8_t* p) {
     uint32_t v;
@@ -145,6 +174,8 @@ bool isOpen() { return !g_dbs.empty(); }
 size_t recordCount() { return g_records.size(); }
 
 void close() {
+    g_textStyles = {};
+    g_textStylesLoaded = false;
     g_itemClasses.clear();
     g_dbs.clear();
     g_records.clear();
@@ -174,20 +205,20 @@ bool openAll(const std::string& gameDir) {
 
 namespace {
 
-// 读一条记录，返回指定字段的第一个字符串值（type 2）
-std::string stringFieldOf(const std::string& recordPath, const char* field) {
+template <typename Visit>
+void visitRecordFields(const std::string& recordPath, Visit visit) {
     auto it = g_records.find(recordPath);
-    if (it == g_records.end()) return std::string();
+    if (it == g_records.end()) return;
     const Db& db = *g_dbs[it->second.db];
     const Rec& r = it->second.rec;
     if (r.compSize == 0 || r.compSize > 4u * 1024 * 1024 || r.uncompSize == 0 ||
         r.uncompSize > 4u * 1024 * 1024)
-        return std::string();
+        return;
 
     std::vector<uint8_t> comp(r.compSize);
-    if (!readAt(db.f, (uint64_t)r.offset + 24, comp.data(), comp.size())) return std::string();
+    if (!readAt(db.f, (uint64_t)r.offset + 24, comp.data(), comp.size())) return;
     std::vector<uint8_t> data;
-    if (!arc::lz4Decompress(comp.data(), comp.size(), data, r.uncompSize)) return std::string();
+    if (!arc::lz4Decompress(comp.data(), comp.size(), data, r.uncompSize)) return;
 
     size_t off = 0;
     while (off + 8 <= data.size()) {
@@ -196,14 +227,55 @@ std::string stringFieldOf(const std::string& recordPath, const char* field) {
         const uint32_t nameIdx = rd32(data.data() + off + 4);
         const size_t vals = off + 8;
         if (vals + (size_t)numEntries * 4 > data.size()) break;
-        if (nameIdx < db.strings.size() && db.strings[nameIdx] == field && type == 2 &&
-            numEntries > 0) {
-            const uint32_t strIdx = rd32(data.data() + vals);
-            if (strIdx < db.strings.size()) return db.strings[strIdx];
-        }
+        if (numEntries > 0 && nameIdx < db.strings.size() &&
+            visit(db, db.strings[nameIdx], type, data.data() + vals)) return;
         off = vals + (size_t)numEntries * 4;
     }
-    return std::string();
+}
+
+std::string stringFieldOf(const std::string& recordPath, const char* field) {
+    std::string result;
+    visitRecordFields(recordPath, [&](const Db& db, std::string_view name, uint16_t type, const uint8_t* value) {
+        if (type != 2 || name != field) return false;
+        const uint32_t index = rd32(value);
+        if (index >= db.strings.size()) return false;
+        result = db.strings[index];
+        return true;
+    });
+    return result;
+}
+
+std::optional<text::Color> fontColorOf(const std::string& recordPath) {
+    constexpr std::string_view fields[] = {"fontColor0.R", "fontColor0.G", "fontColor0.B", "fontColor0.A"};
+    text::Color color{};
+    float* const channels[] = {&color.r, &color.g, &color.b, &color.a};
+    unsigned found = 0;
+    visitRecordFields(recordPath, [&](const Db&, std::string_view name, uint16_t type, const uint8_t* data) {
+        if (type != 1) return false;
+        const auto* field = std::find(std::begin(fields), std::end(fields), name);
+        if (field == std::end(fields)) return false;
+        float value;
+        memcpy(&value, data, sizeof(value));
+        if (!std::isfinite(value) || value < 0.0f || value > 1.0f) return false;
+        const size_t index = field - std::begin(fields);
+        *channels[index] = value;
+        found |= 1u << index;
+        return found == 0xf;
+    });
+    return (found & 0x7) == 0x7 ? std::optional<text::Color>(color) : std::nullopt;
+}
+
+void loadTextStyles() {
+    g_textStylesLoaded = true;
+    // 取游戏实际配置的样式记录，沿用现有 ARZ 的资料片覆盖顺序。
+    visitRecordFields("records/game/gameengine.dbr", [](const Db& db, std::string_view name, uint16_t type, const uint8_t* value) {
+        if (type != 2) return false;
+        const auto* field = std::find(std::begin(kTextStyleFields), std::end(kTextStyleFields), name);
+        const uint32_t index = rd32(value);
+        if (field != std::end(kTextStyleFields) && index < db.strings.size())
+            g_textStyles[field - std::begin(kTextStyleFields)] = fontColorOf(db.strings[index]);
+        return false;
+    });
 }
 
 }  // namespace
@@ -213,6 +285,13 @@ std::string_view classOf(const std::string& recordPath) {
     const auto cached = g_itemClasses.find(recordPath);
     if (cached != g_itemClasses.end()) return cached->second;
     return g_itemClasses.emplace(recordPath, stringFieldOf(recordPath, "Class")).first->second;
+}
+
+const text::Color* textStyleColor(uint32_t cls) {
+    if (!isOpen()) return nullptr;
+    if (!g_textStylesLoaded) loadTextStyles();
+    if (cls < g_textStyles.size() && g_textStyles[cls]) return &*g_textStyles[cls];
+    return g_textStyles[0] ? &*g_textStyles[0] : nullptr;
 }
 
 std::string bitmapOf(const std::string& recordPath) { return stringFieldOf(recordPath, "bitmap"); }

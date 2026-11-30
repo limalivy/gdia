@@ -93,6 +93,25 @@ void testText() {
           "士兵· 萨拉查的王者之剑 ·天神愤怒");
     CHECK(gdia::text::stripColorCodes("  纯文本 \r\n") == "纯文本");
     CHECK(gdia::text::stripColorCodes("^n") == "");
+    CHECK(gdia::text::stripColorCodes("{^L}☆火焰之心^-★ ^^ &&{^N}&b数值&s ^0保留") ==
+          "☆火焰之心★ ^ &\n数值 保留");
+
+    gdia::text::GameText gameText("^y健壮· ^l火焰使者^j☆^L★ ^g·疯狂^-基础色");
+    auto span = gameText.next();
+    CHECK(span.text == "健壮· " && span.color && span.color->r == 1.0f && span.color->g == 0.871f);
+    span = gameText.next();
+    CHECK(span.text == "火焰使者" && span.color && span.color->r == 0.570f &&
+          span.color->g == 0.797f && span.color->b == 0.0f);
+    const auto* lime = span.color;
+    span = gameText.next();
+    CHECK(span.text == "☆" && span.color == lime);   // 未定义的 ^j 维持颜色
+    span = gameText.next();
+    CHECK(span.text == "★ " && span.color == lime);  // ^L 与 ^l 相同
+    span = gameText.next();
+    CHECK(span.text == "·疯狂" && span.color && span.color->g == 0.918f);
+    span = gameText.next();
+    CHECK(span.text == "基础色" && !span.color);     // ^- 恢复行的默认颜色
+    CHECK(!gameText.next());
 
     CHECK(gdia::text::containsCI("Sword of Doom", "sword"));
     CHECK(gdia::text::containsCI("物理伤害", "物理"));
@@ -410,6 +429,22 @@ void testStatusLabels() {
     item.returnState = gdia::ReturnState::Available;
     CHECK(gdia::panel::itemLabel(item, true).find("[已固定] Lv94") == 0);
     CHECK(gdia::panel::itemLabel(item).find('[') == std::string::npos);
+
+    // 列表和详情使用同一行原始名称，包括每段颜色和名称类。
+    const std::string coloredName = "^y健壮· ^l火焰使者 ^g·疯狂";
+    gdia::ItemRecord rare;
+    rare.level = 94;
+    rare.name = "旧缓存名称";
+    rare.lines = {{3, ""}, {5, coloredName}, {66, "稀有匕首"}};
+    const std::vector<gdia::ItemRecord> items = {rare};
+    const auto rows = gdia::panel::compute(items, {}, {});
+    CHECK(rows.size() == 1 && rows[0].label == "Lv94  " + coloredName);
+    CHECK(rows.size() == 1 && rows[0].rarityClass == 5);
+    CHECK(gdia::panel::itemLabel(rare, true) == "[已固定] Lv94  " + coloredName);
+    rare.lines[1].text += "{^n}☆";
+    const std::vector<gdia::ItemRecord> multiline = {rare};
+    const auto splitRows = gdia::panel::compute(multiline, {}, {});
+    CHECK(splitRows.size() == 1 && splitRows[0].labelLines == 2);
 }
 
 void testReplica() {
