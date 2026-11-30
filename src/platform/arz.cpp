@@ -40,6 +40,7 @@ struct Loc {
 
 std::vector<std::unique_ptr<Db>> g_dbs;
 std::unordered_map<std::string, Loc> g_records;
+std::unordered_map<std::string, std::string> g_itemClasses;
 
 uint32_t rd32(const uint8_t* p) {
     uint32_t v;
@@ -144,6 +145,7 @@ bool isOpen() { return !g_dbs.empty(); }
 size_t recordCount() { return g_records.size(); }
 
 void close() {
+    g_itemClasses.clear();
     g_dbs.clear();
     g_records.clear();
 }
@@ -205,6 +207,13 @@ std::string stringFieldOf(const std::string& recordPath, const char* field) {
 }
 
 }  // namespace
+
+std::string_view classOf(const std::string& recordPath) {
+    if (!isOpen()) return {};
+    const auto cached = g_itemClasses.find(recordPath);
+    if (cached != g_itemClasses.end()) return cached->second;
+    return g_itemClasses.emplace(recordPath, stringFieldOf(recordPath, "Class")).first->second;
+}
 
 std::string bitmapOf(const std::string& recordPath) { return stringFieldOf(recordPath, "bitmap"); }
 

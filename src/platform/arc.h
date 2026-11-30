@@ -19,7 +19,7 @@ struct TexImage {
 // LZ4 block 解压（.arc 数据块和 .arz 记录体都是这个格式）
 bool lz4Decompress(const uint8_t* src, size_t srcLen, std::vector<uint8_t>& out, size_t outLen);
 
-// 打开游戏目录下的所有 Items.arc（base + gdx*/resources）
+// 打开本体及资料片的 Items.arc 和 Level Art.arc。
 bool openAll(const std::string& gameDir);
 void close();
 bool isOpen();

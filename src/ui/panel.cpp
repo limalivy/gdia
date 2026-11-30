@@ -15,6 +15,7 @@
 #include "core/query.h"
 #include "core/text.h"
 #include "gdia.h"
+#include "platform/arz.h"
 #include "platform/icons.h"
 
 namespace gdia {
@@ -243,10 +244,14 @@ static void drawDetailPane(const ItemRecord* it, int side) {
 static std::shared_ptr<const std::vector<ItemRecord>> g_snap;
 static uint64_t g_snapVersion = 0;
 
-static std::vector<std::string> g_types;   // 由 baseRecord 推导的类型表（无映射表）
+static std::vector<std::string> g_types;   // 当前模式下的中文装备类型
 static uint64_t g_typesVersion = 0;
 static int g_typesMode = -1;               // 类型表对应的模式（0=普通 1=专家）
 static size_t g_modeCount = 0;             // 当前模式的件数
+
+static std::string_view itemTypeLabel(const ItemRecord& item) {
+    return query::typeLabelOf(item, arz::classOf(item.baseRecord));
+}
 
 struct FilterKey {
     char search[160];
@@ -335,10 +340,10 @@ void drawPanel(bool* visible) {
     const bool hc = g_hardcore != 0;   // 普通 / 专家（HC）库存互不可见
     const bool busy = refreshBusy();   // 重建中：功能区整体禁用，只留进度条
 
-    // 类型表 + 模式计数：从库存记录动态收集（无映射表）；跟着数据版本 / 模式重算
+    // 类型表和模式计数跟着库存快照及模式重算。
     const int modeKey = hc ? 1 : 0;
     if (g_typesVersion != g_snapVersion || g_typesMode != modeKey) {
-        panel::buildTypes(items, hc, g_types);
+        panel::buildTypes(items, hc, g_types, itemTypeLabel);
         g_typesVersion = g_snapVersion;
         g_typesMode = modeKey;
         g_modeCount = 0;
@@ -533,7 +538,7 @@ void drawPanel(bool* visible) {
         q.levelMax = g_levelMax;
         q.sort = g_sort;
         q.hardcore = hc;
-        g_view = panel::compute(items, g_types, q);
+        g_view = panel::compute(items, g_types, q, itemTypeLabel);
 
         g_viewKey = cur;
         g_viewVersion = g_snapVersion;

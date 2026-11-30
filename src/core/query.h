@@ -1,15 +1,17 @@
 #pragma once
 // 搜索/筛选用的纯查询函数（不读全局状态、不碰 UI）。
 #include <string>
+#include <string_view>
 
 #include "core/item.h"
 
 namespace gdia {
 namespace query {
 
-// 类型过滤的取值：baseRecord 里 items/ 之后的第二段目录（swords1h / melee2h / chest ...）。
-// 数据驱动，不维护“路径 → 中文名”的映射表。
-std::string typeKeyOf(const ItemRecord& it);
+// 优先使用数据库的 Class 字段。缺少可识别的类时从记录所在的目录判断。
+std::string_view typeLabelOf(const ItemRecord& it, std::string_view recordClass);
+
+inline std::string_view typeLabelOf(const ItemRecord& it) { return typeLabelOf(it, {}); }
 
 // 从一行属性文本里取出“当前数值/数值区间”。
 //   "69-113 物理伤害"          → [69, 113]
