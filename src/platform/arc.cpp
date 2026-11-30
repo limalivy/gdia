@@ -49,7 +49,7 @@ uint32_t rd32(const uint8_t* p) {
     return v;
 }
 
-bool loadArchive(const std::string& path) {
+bool loadArchive(const std::string& path, const char* resourcePrefix) {
     FILE* f = _fsopen(path.c_str(), "rb", _SH_DENYNO);   // 允许游戏同时占用
     if (!f) return false;
     uint8_t head[28];
@@ -88,7 +88,9 @@ bool loadArchive(const std::string& path) {
     for (uint32_t i = 0; i < numFiles && off < blob.size(); ++i) {
         size_t end = off;
         while (end < blob.size() && blob[end] != 0) ++end;
-        a->names.emplace_back((const char*)blob.data() + off, end - off);
+        std::string name(resourcePrefix);
+        name.append((const char*)blob.data() + off, end - off);
+        a->names.push_back(std::move(name));
         off = end + 1;
     }
 
@@ -147,10 +149,15 @@ void close() { g_archives.clear(); }
 
 bool openAll(const std::string& gameDir) {
     close();
-    loadArchive(gameDir + "\\resources\\Items.arc");
+    const auto loadResources = [](const std::string& dir) {
+        loadArchive(dir + "\\resources\\Items.arc", "");
+        // 包内路径从 buildings/ 等目录起算，游戏里的贴图名带有 level art/ 前缀。
+        loadArchive(dir + "\\resources\\Level Art.arc", "level art/");
+    };
+    loadResources(gameDir);
     // 资料片目录动态扫描（gdx<数字>，按编号升序），新资料片不用改代码
     for (const auto& dir : platform::expansionDirs())
-        loadArchive(gameDir + "\\" + dir + "\\resources\\Items.arc");
+        loadResources(gameDir + "\\" + dir);
     return !g_archives.empty();
 }
 

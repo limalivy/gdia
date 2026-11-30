@@ -61,12 +61,13 @@ bool statMatches(const ItemRecord& it, const Query& q) {
 
 }  // namespace
 
-void buildTypes(const std::vector<ItemRecord>& items, bool hardcore, std::vector<std::string>& out) {
+void buildTypes(const std::vector<ItemRecord>& items, bool hardcore, std::vector<std::string>& out,
+                TypeLabelResolver typeLabel) {
     out.clear();
     for (const auto& it : items) {
         if (it.hardcore != hardcore) continue;
-        std::string k = query::typeKeyOf(it);
-        if (std::find(out.begin(), out.end(), k) == out.end()) out.push_back(k);
+        const auto label = typeLabel(it);
+        if (std::find(out.begin(), out.end(), label) == out.end()) out.emplace_back(label);
     }
     std::sort(out.begin(), out.end());
 }
@@ -80,7 +81,8 @@ std::string itemLabel(const ItemRecord& item, bool pinned) {
 }
 
 std::vector<Row> compute(const std::vector<ItemRecord>& items,
-                         const std::vector<std::string>& types, const Query& q) {
+                         const std::vector<std::string>& types, const Query& q,
+                         TypeLabelResolver typeLabel) {
     std::vector<Row> rows;
     rows.reserve(items.size());
 
@@ -93,7 +95,7 @@ std::vector<Row> compute(const std::vector<ItemRecord>& items,
         if ((int)it.level < q.levelMin || (int)it.level > q.levelMax) continue;
         if (!allRar && !q.rar[query::rarityIndex(it)]) continue;
         if (q.type > 0 && (size_t)q.type <= types.size() &&
-            query::typeKeyOf(it) != types[(size_t)q.type - 1])
+            typeLabel(it) != types[(size_t)q.type - 1])
             continue;
         if (q.pinnedId == 0 || it.id != q.pinnedId) {
             if (q.socketedOnly && it.materiaRecord.empty()) continue;

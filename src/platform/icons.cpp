@@ -181,24 +181,24 @@ ID3D11ShaderResourceView* textureFromImage(const arc::TexImage& img) {
     return srv;
 }
 
-// 物品不在游戏里时，按贴图名从 Items.arc 解一张（图标和镶嵌物小图共用）
-void loadArcImage(uint32_t id, const std::string& texName, std::map<uint32_t, IconTex>& table,
+// 物品不在游戏里时，按贴图名从游戏资源包取图（图标和镶嵌物小图共用）。
+bool loadArcImage(uint32_t id, const std::string& texName, std::map<uint32_t, IconTex>& table,
                   const std::string& path, const char* tag) {
     const std::string real = arc::resolve(texName);
     if (real.empty()) {
         logf("ARC 找不到%s: \"%s\"", tag, texName.c_str());
-        return;
+        return false;
     }
     if (real != texName) logf("ARC 名字解析: \"%s\" -> \"%s\"", texName.c_str(), real.c_str());
     arc::TexImage img;
     if (!arc::loadTex(real, img)) {
         logf("ARC 解包失败(%s): %s", tag, real.c_str());
-        return;
+        return false;
     }
     ID3D11ShaderResourceView* srv = textureFromImage(img);
     logf("ARC 取%s %s -> %ux%u fmt=%u srv=%p", tag, real.c_str(), img.width, img.height,
          img.dxgiFormat, (void*)srv);
-    if (!srv) return;
+    if (!srv) return false;
     {
         std::lock_guard<std::mutex> lk(g_mtx);
         auto it = table.find(id);
@@ -206,13 +206,14 @@ void loadArcImage(uint32_t id, const std::string& texName, std::map<uint32_t, Ic
         table[id] = IconTex{srv, img.width, img.height};
     }
     saveImageFile(path, img);   // 下次启动直接读文件
+    return true;
 }
 
-void loadFromArc(uint32_t id, const std::string& texName) {
-    loadArcImage(id, texName, g_icons, pathOf(id), "图标");
+bool loadFromArc(uint32_t id, const std::string& texName) {
+    return loadArcImage(id, texName, g_icons, pathOf(id), "图标");
 }
 
-// materiaRecord -> ARZ 的 relicBitmap（完整）/ shardBitmap（碎片）-> Items.arc
+// materiaRecord -> ARZ 的 relicBitmap（完整）/ shardBitmap（碎片）-> 游戏资源包
 void loadOverlayFromRecord(uint32_t id, const char* record) {
     if (!record || !record[0] || !arz::isOpen()) return;
     const std::string bmp = arz::relicBitmapOf(record);
@@ -402,10 +403,10 @@ void loadAll(ID3D11Device* dev, ID3D11DeviceContext* ctx, const std::vector<Item
     g_dev = dev;
     g_ctx = ctx;
 
-    // 1) 谁缺 .icon 就按 ARZ 里的 bitmap 字段从 Items.arc 补一张；
+    // 1) 缺 .icon 的装备按 ARZ 里的 bitmap 字段从游戏资源包补图；
     //    有镶嵌物的再按 materiaRecord 的 relicBitmap 补一张 .ovl
     if (arc::isOpen() && arz::isOpen()) {
-        int filled = 0, missing = 0;
+        int filled = 0, missing = 0, failed = 0;
         for (const auto& it : items) {
             if (GetFileAttributesA(pathOf(it.id).c_str()) != INVALID_FILE_ATTRIBUTES) continue;
             const std::string bmp = arz::bitmapOf(it.baseRecord);
@@ -414,10 +415,13 @@ void loadAll(ID3D11Device* dev, ID3D11DeviceContext* ctx, const std::vector<Item
                 logf("ICON 无 bitmap 字段: id=%u %s", it.id, it.baseRecord.c_str());
                 continue;
             }
-            loadFromArc(it.id, bmp);
-            ++filled;
+            if (loadFromArc(it.id, bmp))
+                ++filled;
+            else
+                ++failed;
         }
-        logf("ICON 离线补图完成：补齐 %d 件，缺名字 %d 件", filled, missing);
+        logf("ICON 离线补图完成：补齐 %d 件，缺名字 %d 件，加载失败 %d 件",
+             filled, missing, failed);
 
         int ovTried = 0;
         for (const auto& it : items) {

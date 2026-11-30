@@ -30,7 +30,7 @@ void onRemoved(uint32_t id);
 void pump(ID3D11Device* dev, ID3D11DeviceContext* ctx);
 
 // 渲染线程：启动时读 icons\*.icon / *.ovl；缺图的按 baseRecord / materiaRecord
-// 从 Items.arc 补（调用前 arc/arz 必须已 openAll）
+// 从游戏资源包补（调用前 arc/arz 必须已 openAll）。
 void loadAll(ID3D11Device* dev, ID3D11DeviceContext* ctx, const std::vector<ItemRecord>& items);
 
 // 渲染线程：面板取图（没有就返回空，调用方画占位块）

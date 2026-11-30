@@ -187,7 +187,7 @@ static void loadIconsOnce() {
     else
         logf("ARZ 打开失败: %s", gameDir.c_str());
 
-    // 图标本体（读 icons\*.icon，缺图的按 ARZ 的 bitmap 字段从 Items.arc 补）交给 icons 模块
+    // 图标由 icons 模块读取缓存，缺图的按 ARZ 的 bitmap 字段从游戏资源包补。
     gdia::icons::loadAll(g_device, g_context, snapshot());
 
     // hidden.txt：面板启动即隐藏，供自动化测试"点穿"到游戏 UI

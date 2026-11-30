@@ -102,6 +102,7 @@ void testText() {
 
 void testQuery() {
     using gdia::query::parseLineValue;
+    using gdia::query::typeLabelOf;
     double lo = 0, hi = 0;
 
     CHECK(parseLineValue("69-113 物理伤害", lo, hi) && almostEqual(lo, 69) && almostEqual(hi, 113));
@@ -113,20 +114,33 @@ void testQuery() {
 
     gdia::ItemRecord r;
     r.baseRecord = "records/items/gearweapons/swords1h/d001_sword.dbr";
-    CHECK(gdia::query::typeKeyOf(r) == "swords1h");
+    CHECK(typeLabelOf(r) == "单手剑");
+    CHECK(typeLabelOf(r, "WeaponMelee_Dagger") == "匕首");   // 实际装备类优先于目录
+
+    gdia::ItemRecord upgraded;
+    upgraded.baseRecord = "records/items/upgraded/gearaccessories/rings/a.dbr";
+    CHECK(typeLabelOf(upgraded) == "戒指");
+
+    const struct { const char* path; const char* recordClass; const char* label; } types[] = {
+        {"records/storyelements/signs/signt.dbr", "ArmorProtective_Chest", "胸甲"},
+        {"records/storyelements/signs/signf.dbr", "ArmorProtective_Feet", "靴子"},
+        {"records/storyelements/signs/signs.dbr", "ArmorProtective_Shoulders", "护肩"},
+        {"records/storyelements/signs/signh.dbr", "ArmorProtective_Head", "头盔"},
+        {"records/endlessdungeon/items/a001_ring.dbr", "ArmorJewelry_Ring", "戒指"},
+    };
+    for (const auto& type : types) {
+        gdia::ItemRecord item;
+        item.baseRecord = type.path;
+        CHECK(typeLabelOf(item, type.recordClass) == type.label);
+    }
 
     gdia::ItemRecord shallow;
     shallow.baseRecord = "records/items/foo.dbr";
-    CHECK(gdia::query::typeKeyOf(shallow) == "foo.dbr");
+    CHECK(typeLabelOf(shallow) == "其他");
 
     gdia::ItemRecord odd;
     odd.baseRecord = "mods/foo/database/records/x.dbr";
-    CHECK(gdia::query::typeKeyOf(odd) == "其他");
-
-    // 路径里带 records/items/ 但后面没有第二段目录时，返回剩余部分（既有行为，钉住）
-    gdia::ItemRecord leaf;
-    leaf.baseRecord = "mods/foo/records/items/x.dbr";
-    CHECK(gdia::query::typeKeyOf(leaf) == "x.dbr");
+    CHECK(typeLabelOf(odd, "未知类") == "其他");
 
     gdia::ItemRecord legendary;
     legendary.lines = {{7, "名字"}};
@@ -188,7 +202,7 @@ void testPanelModel() {
 
     std::vector<std::string> types;
     gdia::panel::buildTypes(items, false, types);
-    CHECK(types.size() == 2 && types[0] == "chest" && types[1] == "swords1h");
+    CHECK(types.size() == 2 && types[0] == "单手剑" && types[1] == "胸甲");
 
     gdia::panel::Query q;
     auto rows = gdia::panel::compute(items, types, q);
@@ -214,7 +228,7 @@ void testPanelModel() {
     CHECK(rows.size() == 2);
 
     q.rar[4] = true;
-    q.type = 2;   // "全部" 是 0，>0 才是 types 下标+1
+    q.type = 1;   // "全部" 是 0，>0 才是 types 下标+1
     rows = gdia::panel::compute(items, types, q);
     CHECK(rows.size() == 2);
 
@@ -300,9 +314,9 @@ void testModeSplit() {
 
     std::vector<std::string> types;
     gdia::panel::buildTypes(items, false, types);
-    CHECK(types.size() == 1 && types[0] == "swords1h");
+    CHECK(types.size() == 1 && types[0] == "单手剑");
     gdia::panel::buildTypes(items, true, types);
-    CHECK(types.size() == 1 && types[0] == "chest");
+    CHECK(types.size() == 1 && types[0] == "胸甲");
 
     gdia::panel::Query q;
     q.hardcore = true;

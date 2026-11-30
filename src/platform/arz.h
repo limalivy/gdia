@@ -1,8 +1,9 @@
 #pragma once
-// 解析 database.arz 及其资料片库，取出每条 DBR 记录里的 bitmap 字段（物品贴图名）。
+// 解析 database.arz 及其资料片库，读取 DBR 的类型和贴图等字段。
 // 格式依据 iagd 的 Parser/Arz（ARZ v3 头 + 记录表 + 字符串表 + 每记录 LZ4）。
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 namespace gdia {
 namespace arz {
@@ -12,6 +13,9 @@ bool openAll(const std::string& gameDir);
 void close();
 bool isOpen();
 size_t recordCount();
+
+// 装备分类用的 Class 字段。由渲染线程查询，返回值在资源库关闭前有效。
+std::string_view classOf(const std::string& recordPath);
 
 // 返回该 record 的 bitmap 字段（例如 "items/gearweapons/melee2h/bitmaps/a12_axe2h001.tex"）
 std::string bitmapOf(const std::string& recordPath);

@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "core/item.h"
+#include "core/query.h"
 
 namespace gdia {
 namespace panel {
@@ -37,15 +38,18 @@ struct Row {
     uint32_t rarityClass = 3;   // 颜色由 UI 按它映射
 };
 
-// 类型下拉的取值：由 baseRecord 推导，排序后去重（调用方按数据版本 + 模式缓存）
-void buildTypes(const std::vector<ItemRecord>& items, bool hardcore, std::vector<std::string>& out);
+// 类型下拉和筛选使用同一个类型解析函数。离线调用默认按目录判断。
+using TypeLabelResolver = std::string_view (*)(const ItemRecord&);
+void buildTypes(const std::vector<ItemRecord>& items, bool hardcore, std::vector<std::string>& out,
+                TypeLabelResolver typeLabel = query::typeLabelOf);
 
 // 状态与固定标记全部位于长装备名之前；不截断 UTF-8 名称。
 std::string itemLabel(const ItemRecord& item, bool pinned = false);
 
 // 纯函数：按筛选条件与排序生成行列表
 std::vector<Row> compute(const std::vector<ItemRecord>& items,
-                         const std::vector<std::string>& types, const Query& q);
+                         const std::vector<std::string>& types, const Query& q,
+                         TypeLabelResolver typeLabel = query::typeLabelOf);
 
 }  // namespace panel
 }  // namespace gdia
