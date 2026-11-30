@@ -34,8 +34,9 @@ struct Query {
 
 struct Row {
     const ItemRecord* it = nullptr;
-    std::string label;       // "Lv94 名称"：预生成，列表里不再拼串
-    uint32_t rarityClass = 3;   // 颜色由 UI 按它映射
+    std::string label;       // "Lv94 名称"：预生成，保留名称里的颜色码
+    uint32_t rarityClass = 3;   // 没有内嵌颜色时使用的文本类
+    uint32_t labelLines = 1;
 };
 
 // 类型下拉和筛选使用同一个类型解析函数。离线调用默认按目录判断。

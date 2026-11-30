@@ -88,12 +88,23 @@ static void disableOverlay(const char* why, HRESULT hr) {
 // 判断某个点是否在面板矩形内（矩形是客户区坐标）
 static void loadFont(ImGuiIO& io) {
     const char* msyh = "C:\\Windows\\Fonts\\msyh.ttc";
+    const char* symbols = "C:\\Windows\\Fonts\\seguisym.ttf";
+    // 游戏本地化直接使用 ☆ 等字符。中文范围之外补齐数学、箭头和图形符号。
+    static const ImWchar symbolRanges[] = {0x2070, 0x2BFF, 0};
+    static ImVector<ImWchar> glyphRanges;
+    ImFontGlyphRangesBuilder builder;
+    builder.AddRanges(io.Fonts->GetGlyphRangesChineseFull());
+    builder.AddRanges(symbolRanges);
+    builder.BuildRanges(&glyphRanges);
     if (GetFileAttributesA(msyh) != INVALID_FILE_ATTRIBUTES) {
-        // 常用 2500 字不够：幽/缚/· 等会缺字形被画成 '?'，用完整 CJK 范围
-        g_cjk = io.Fonts->AddFontFromFileTTF(msyh, 20.0f, nullptr,
-                                             io.Fonts->GetGlyphRangesChineseFull()) != nullptr;
+        g_cjk = io.Fonts->AddFontFromFileTTF(msyh, 20.0f, nullptr, glyphRanges.Data) != nullptr;
     }
     if (!g_cjk) io.Fonts->AddFontDefault();
+    if (GetFileAttributesA(symbols) != INVALID_FILE_ATTRIBUTES) {
+        ImFontConfig config;
+        config.MergeMode = true;
+        io.Fonts->AddFontFromFileTTF(symbols, g_cjk ? 20.0f : 13.0f, &config, symbolRanges);
+    }
 }
 
 static bool createRTV(IDXGISwapChain* sc) {

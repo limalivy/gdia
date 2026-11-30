@@ -26,110 +26,57 @@ static int g_selected = -1;   // 当前选中的物品 id
 static int g_pinned = -1;     // 被固定的物品 id；<=0 表示没有
 static int g_pinnedSide = -1; // 固定件所在栏：0=左 1=右
 
-// GD 的文本内嵌 ^X 颜色码（^y 魔法词缀、^g 稀有词缀、^E 物理伤害、^H 随机范围…）。
-// 大写比小写更亮；^n / ^- 是复位（^- 恢复上一段颜色）。
-static ImVec4 colorForCode(char c, const ImVec4& base) {
-    const bool bright = (c >= 'A' && c <= 'Z');
-    const char k = bright ? (char)(c - 'A' + 'a') : c;
-    ImVec4 v = base;
-    switch (k) {
-        case 'w': v = ImVec4(0.92f, 0.92f, 0.92f, 1.0f); break;  // 白
-        case 'y': v = ImVec4(0.90f, 0.80f, 0.28f, 1.0f); break;  // 黄：魔法词缀
-        case 'g': v = ImVec4(0.35f, 0.85f, 0.35f, 1.0f); break;  // 绿：稀有词缀
-        case 'c': v = ImVec4(0.40f, 0.85f, 1.00f, 1.0f); break;  // 青：闪电
-        case 'b': v = ImVec4(0.40f, 0.55f, 1.00f, 1.0f); break;  // 蓝
-        case 'r': v = ImVec4(0.90f, 0.30f, 0.30f, 1.0f); break;  // 红
-        case 'o': v = ImVec4(0.95f, 0.65f, 0.20f, 1.0f); break;  // 橙
-        case 'e': v = ImVec4(0.88f, 0.62f, 0.38f, 1.0f); break;  // 物理伤害（土黄）
-        case 'p': v = ImVec4(0.75f, 0.50f, 0.95f, 1.0f); break;  // 紫
-        case 'm': v = ImVec4(0.90f, 0.35f, 0.55f, 1.0f); break;  // 品红：流血
-        case 't': v = ImVec4(0.55f, 0.45f, 0.85f, 1.0f); break;  // 虚化
-        case 'f': v = ImVec4(0.80f, 0.30f, 0.40f, 1.0f); break;  // 活力
-        case 'l': v = ImVec4(0.60f, 0.80f, 1.00f, 1.0f); break;  // 浅蓝
-        case 's': v = ImVec4(0.70f, 0.70f, 0.70f, 1.0f); break;  // 银：每秒攻击
-        case 'h': v = ImVec4(0.55f, 0.55f, 0.55f, 1.0f); break;  // 灰：随机范围
-        case 'z': v = ImVec4(0.80f, 0.80f, 0.55f, 1.0f); break;
-        case 'n': return base;                                   // 复位
-        default: return base;
-    }
-    if (bright) {
-        v.x = std::min(1.0f, v.x * 1.18f + 0.06f);
-        v.y = std::min(1.0f, v.y * 1.18f + 0.06f);
-        v.z = std::min(1.0f, v.z * 1.18f + 0.06f);
-    }
-    return v;
+static ImVec4 spanColor(const text::Color* color, const ImVec4& base) {
+    return color ? ImVec4(color->r, color->g, color->b, base.w) : base;
 }
 
-// 逐段渲染带 ^X 颜色码的文本；没有颜色码时保持 TextWrapped 的换行行为
 static void drawGameText(const std::string& raw, const ImVec4& base) {
-    if (raw.find('^') == std::string::npos) {
+    if (raw.find_first_of("^&{}\r\n") == std::string::npos) {
         ImGui::PushStyleColor(ImGuiCol_Text, base);
         ImGui::TextWrapped("%s", raw.c_str());
         ImGui::PopStyleColor();
         return;
     }
 
-    std::vector<ImVec4> stack;
-    ImVec4 cur = base;
-    size_t i = 0;
-    bool first = true;
-    auto drawSegment = [&](size_t b, size_t e) {
-        ImGui::PushStyleColor(ImGuiCol_Text, cur);
-        if (first)
-            ImGui::TextUnformatted(raw.c_str() + b, raw.c_str() + e);
-        else {
-            ImGui::SameLine(0.0f, 0.0f);
-            ImGui::TextUnformatted(raw.c_str() + b, raw.c_str() + e);
-        }
-        ImGui::PopStyleColor();
-        first = false;
-    };
-    while (i < raw.size()) {
-        if (raw[i] == '^' && i + 1 < raw.size()) {
-            const char code = raw[i + 1];
-            if (code == '-') {
-                if (!stack.empty()) {
-                    cur = stack.back();
-                    stack.pop_back();
-                }
-            } else {
-                stack.push_back(cur);
-                cur = colorForCode(code, base);
-            }
-            i += 2;
+    text::GameText gameText(raw);
+    bool startOfLine = true;
+    while (const auto span = gameText.next()) {
+        if (span.text == "\n") {
+            if (startOfLine) ImGui::NewLine();
+            startOfLine = true;
             continue;
         }
-        size_t j = i;
-        while (j < raw.size() && raw[j] != '^') ++j;
-        if (j > i) {
-            drawSegment(i, j);
-        } else {
-            // 行尾孤立的 '^'（后面没有颜色码）：按普通字符画出来，并且必须前进，
-            // 否则 i 原地打转，Present 钩子永不返回。
-            drawSegment(i, i + 1);
-        }
-        i = (j > i) ? j : i + 1;
+        if (!startOfLine) ImGui::SameLine(0.0f, 0.0f);
+        ImGui::PushStyleColor(ImGuiCol_Text, spanColor(span.color, base));
+        ImGui::TextUnformatted(span.text.data(), span.text.data() + span.text.size());
+        ImGui::PopStyleColor();
+        startOfLine = false;
     }
-    if (first) ImGui::TextUnformatted("");
+    if (startOfLine) ImGui::NewLine();
 }
 
-// GD 的文本里内嵌自己的颜色标记（^y、^E、^- 等），面板不做逐段上色，
-// 直接剥掉：整行颜色由 textClass 决定，读起来干净。
-
-// GAME::GameTextClass → 颜色（对齐游戏里的稀有度配色）
-static ImVec4 colorForClass(uint32_t cls) {
-    switch (cls) {
-        case 3: return ImVec4(0.95f, 0.95f, 0.95f, 1.0f);  // 普通
-        case 4: return ImVec4(1.00f, 0.90f, 0.30f, 1.0f);  // 魔法（黄）
-        case 5: return ImVec4(0.35f, 0.95f, 0.45f, 1.0f);  // 稀有（绿）
-        case 6: return ImVec4(0.35f, 0.70f, 1.00f, 1.0f);  // 史诗（蓝）
-        case 7: return ImVec4(0.85f, 0.45f, 1.00f, 1.0f);  // 传奇（紫）
-        case 8: return ImVec4(0.60f, 0.60f, 0.60f, 1.0f);  // 破损
-        case 10: return ImVec4(1.00f, 0.65f, 0.25f, 1.0f);  // 圣物
-        case 0xC: return ImVec4(1.00f, 0.80f, 0.30f, 1.0f);
-        case 0xE: return ImVec4(1.00f, 0.70f, 0.30f, 1.0f);
-        default: return ImVec4(0.82f, 0.82f, 0.82f, 1.0f);
+// Selectable 保留整行点击和高亮，名称由绘制列表覆盖到原位置。
+static void drawListText(const std::string& raw, const ImVec4& base, ImVec2 pos) {
+    ImDrawList* drawList = ImGui::GetWindowDrawList();
+    const float startX = pos.x;
+    text::GameText gameText(raw);
+    while (const auto span = gameText.next()) {
+        if (span.text == "\n") {
+            pos.x = startX;
+            pos.y += ImGui::GetTextLineHeight();
+            continue;
+        }
+        const char* begin = span.text.data();
+        const char* end = begin + span.text.size();
+        drawList->AddText(pos, ImGui::GetColorU32(spanColor(span.color, base)), begin, end);
+        pos.x += ImGui::CalcTextSize(begin, end).x;
     }
+}
+
+// GAME::GameTextClass 对应游戏 DBR 的基础字体颜色。
+static ImVec4 colorForClass(uint32_t cls) {
+    const auto* color = arz::textStyleColor(cls);
+    return color ? ImVec4(color->r, color->g, color->b, color->a) : ImGui::GetStyleColorVec4(ImGuiCol_Text);
 }
 
 // ---------------------------------------------------------------- 搜索
@@ -581,19 +528,23 @@ void drawPanel(bool* visible) {
         for (const auto& row : g_view) {
             const ItemRecord* it = row.it;
             ImGui::PushID((int)it->id);
-            const char* label = row.label.c_str();
-            std::string pinnedLabel;
-            if (g_pinned == (int)it->id) {
-                pinnedLabel = panel::itemLabel(*it, true);
-                label = pinnedLabel.c_str();
-            }
-            ImGui::PushStyleColor(ImGuiCol_Text, colorForClass(row.rarityClass));
-            if (ImGui::Selectable(label, g_selected == (int)it->id)) {
+            const bool isPinned = g_pinned == (int)it->id;
+            const ImVec2 labelPos = ImGui::GetCursorScreenPos();
+            const float labelHeight = ImGui::GetTextLineHeight() * row.labelLines;
+            if (ImGui::Selectable("##equipment", g_selected == (int)it->id, 0, ImVec2(0.0f, labelHeight))) {
                 // 点中的是固定件 → 忽略（不会取消固定、也不切换另一栏）
-                if (g_pinned != (int)it->id) g_selected = (int)it->id;
+                if (!isPinned) g_selected = (int)it->id;
             }
-            ImGui::PopStyleColor();
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", label);
+            if (ImGui::IsItemVisible()) {
+                const std::string pinnedLabel = isPinned ? panel::itemLabel(*it, true) : std::string();
+                const std::string& label = isPinned ? pinnedLabel : row.label;
+                const ImVec4 base = colorForClass(row.rarityClass);
+                drawListText(label, base, labelPos);
+                if (ImGui::IsItemHovered() && ImGui::BeginTooltip()) {
+                    drawGameText(label, base);
+                    ImGui::EndTooltip();
+                }
+            }
             ImGui::PopID();
         }
     }
