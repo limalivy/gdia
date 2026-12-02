@@ -82,6 +82,7 @@ void onGameFrame(void* engine) {
     stepRefresh();
     runIconProbe();
     processGroundPickupRecovery();
+    processDelete();
     processInserts();
 }
 

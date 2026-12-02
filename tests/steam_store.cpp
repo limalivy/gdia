@@ -159,7 +159,17 @@ void testStoreChurn(const std::string& root, bool cloud) {
     }
     printf("%s %u 次循环：装备库 %zu → %zu 字节，描述库 %zu → %zu 字节\n",
            cloud ? "Steam" : "本地", cycles, peak, fileSize(store), descPeak, fileSize(desc));
-    remove(35);
+    if (cloud) {
+        const auto beforeDelete = steamFile;
+        writeFails = true;
+        require(!gdia::storeRemove(35) && steamFile == beforeDelete && fileBytes(store) == beforeDelete &&
+                    gdia::storeWritable() && gdia::storeInterruptedReturn() == 0,
+                "直接删除提交失败时保留装备和备份，仍可重试");
+        writeFails = false;
+    }
+    require(gdia::storeRemove(35) && gdia::descDelete(35) && !gdia::storeRemove(35) &&
+                openStore(root, cloud, items) && items.size() == 1 && items[0].id == 36,
+            "直接删除无需取回，重启后只保留未删除的装备");
     remove(36);
     require(fileSize(store) == header && descRows(desc) == 0 && openStore(root, cloud, items) && items.empty(),
             "全部取回后装备库缩回文件头");

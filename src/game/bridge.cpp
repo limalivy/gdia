@@ -34,6 +34,8 @@ namespace {
 static bool g_inserting = false;   // 取回时抑制捕获（见 processInserts）
 static std::atomic<bool> g_storeInitialized{false};
 static std::atomic<const char*> g_storeIssue{nullptr};
+static std::atomic<uint32_t> g_deleteRequest{0};
+static std::atomic<bool> g_deleteFailed{false};
 static bool g_gameCloudAtStart = false;
 static std::atomic<bool> g_groundPickupEnabled{false};
 static std::atomic<PickupState> g_pickupState{PickupState::Ready};
@@ -585,6 +587,26 @@ void processGroundPickupRecovery() {
     finishPickupCommit();
 }
 
+void processDelete() {
+    const uint32_t id = g_deleteRequest.load();
+    if (!id || refreshBusy()) return;
+
+    ItemRecord item;
+    const int mode = currentMode();
+    const bool deleted = mode >= 0 && storeModeUnchanged() && storeWritable() &&
+                         !groundPickupRecordLocked(id) && lib::read(id, item) &&
+                         item.hardcore == (mode == 1) && item.returnState == ReturnState::Available &&
+                         lib::remove(id);
+    if (deleted) {
+        icons::onRemoved(id);
+        logf("已删除装备 id=%u", id);
+    } else {
+        logf("删除装备失败 id=%u", id);
+    }
+    g_deleteFailed.store(!deleted);
+    g_deleteRequest.store(0);
+}
+
 static uint64_t g_lastInsertMs = 0;
 static uint32_t g_pendingCloudRemoval = 0;  // 已交付游戏，重试时只提交 Steam 清块
 // 取回失败时保留已经 CreateItem 出来的对象，下次重试直接复用：
@@ -929,12 +951,23 @@ std::shared_ptr<const std::vector<ItemRecord>> snapshotShared(uint64_t* version)
 }
 
 void requestInsert(uint32_t id) {
-    if (storeIssue() || groundPickupRecordLocked(id)) return;
+    if (storeIssue() || groundPickupRecordLocked(id) || g_deleteRequest.load() == id) return;
     if (!lib::enqueueInsert(id)) return;
     logf("请求取回 id=%u（队列 %zu）", id, lib::pendingCount());
 }
 
 size_t pendingInsertCount() { return lib::pendingCount(); }
+
+DeleteStatus deleteStatus() {
+    if (g_deleteRequest.load()) return DeleteStatus::Pending;
+    return g_deleteFailed.load() ? DeleteStatus::Failed : DeleteStatus::Ready;
+}
+
+void requestDelete(uint32_t id) {
+    if (!id || storeIssue() || groundPickupRecordLocked(id)) return;
+    uint32_t idle = 0;
+    g_deleteRequest.compare_exchange_strong(idle, id);
+}
 
 bool dataChanged() { return g_dataChanged != 0; }
 bool refreshBusy() { return g_refreshBusy != 0; }

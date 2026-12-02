@@ -976,11 +976,11 @@ bool storeRemove(uint32_t id) {
     if (it == g_slotOfId.end()) return false;
     const std::vector<uint8_t> empty;
     const auto block = makeSlot(kSlotFree, empty);
-    if (!commitSlot(it->second, block, nullptr, "取回")) {
+    if (!commitSlot(it->second, block, nullptr, g_returnIntent ? "取回" : "删除")) {
         logf("STORE 清块失败 slot=%u id=%u", it->second, id);
         return false;
     }
-    flushStore();   // 装备已经进游戏了，这一块必须当场落盘
+    flushStore();   // 清块后立即刷盘
     g_freeSlots.push_back(it->second);
     g_slotOfId.erase(it);
     compactStore();   // 云端正常取回在 storeFinishReturn 清完意图后再压缩
@@ -1239,7 +1239,7 @@ bool descUpsert(const ItemRecord& r, const std::string& stamp) {
     return ok;
 }
 
-// 取回时删掉该 id 的描述行；描述库不存在就当作没东西要删
+// 删掉该 id 的描述行；描述库不存在就当作没东西要删
 bool descDelete(uint32_t id) {
     if (g_descFile.empty()) return true;
     sqlite3* db = openDescDb(g_descFile, SQLITE_OPEN_READWRITE);
