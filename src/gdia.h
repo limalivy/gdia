@@ -42,6 +42,10 @@ void requestInsert(uint32_t id);
 size_t pendingInsertCount();
 const char* storeIssue();
 
+enum class DeleteStatus { Ready, Pending, Failed };
+DeleteStatus deleteStatus();
+void requestDelete(uint32_t id);
+
 enum class PickupState { Ready, Saving, Review, Unreadable, Cleaning };
 bool groundPickupAvailable();
 bool groundPickupEnabled();

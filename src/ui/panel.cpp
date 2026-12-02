@@ -100,8 +100,11 @@ static int g_levelMax = 100;
 static int g_sort = 0;  // 0=等级降序 1=等级升序 2=名称 3=最近入库
 
 // ---------------------------------------------------------------- 面板
-// 一栏装备详情：栏头两个按钮（固定 / 取回）+ 图标 + 逐行文本
-static void drawDetailPane(const ItemRecord* it, int side) {
+static constexpr uint64_t kDeleteDebounceMs = 200;
+static uint64_t g_deleteEnabledAt = 0;  // 所有详情栏共用，切换装备时仍然生效
+
+// 一栏装备详情：固定、取回、删除 + 图标 + 逐行文本
+static void drawDetailPane(const ItemRecord* it, int side, bool deleteBlocked) {
     if (!it) {
         ImGui::TextDisabled("（没有可显示的物品）");
         ImGui::TextDisabled("把装备拖进共享仓库最后一页，它就会被收进来。");
@@ -128,10 +131,30 @@ static void drawDetailPane(const ItemRecord* it, int side) {
     if (ImGui::Button(returnLabel, ImVec2(96, 0)))
         requestInsert(it->id);
     ImGui::EndDisabled();
+    const float returnRight = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
         if (pickupLocked) ImGui::SetTooltip("请先核对地面拾取的装备归属。");
         else if (requested) ImGui::SetTooltip("已发起取回。完成回填后自动从列表移除。仓库满时请先整理空间。");
     }
+
+    const char* deleteLabel = "删除";
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float deleteWidth = ImGui::CalcTextSize(deleteLabel).x + 2.0f * style.FramePadding.x;
+    const float deleteX = ImGui::GetWindowContentRegionMax().x - deleteWidth;
+    if (deleteX >= returnRight + style.ItemSpacing.x)
+        ImGui::SameLine(deleteX);
+    else
+        ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), deleteX));
+    ImGui::PushID((int)it->id);
+    const uint64_t now = GetTickCount64();
+    ImGui::BeginDisabled(deleteBlocked || requested || pickupLocked || now < g_deleteEnabledAt);
+    if (ImGui::Button(deleteLabel)) {
+        g_deleteEnabledAt = now + kDeleteDebounceMs;
+        requestDelete(it->id);
+    }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("永久从 GDIA 删除这件装备。");
+    ImGui::PopID();
     ImGui::Separator();
 
     uint32_t iw = 0, ih = 0, ow = 0, oh = 0;
@@ -286,6 +309,9 @@ void drawPanel(bool* visible) {
     const std::vector<ItemRecord>& items = *g_snap;
     const bool hc = g_hardcore != 0;   // 普通 / 专家（HC）库存互不可见
     const bool busy = refreshBusy();   // 重建中：功能区整体禁用，只留进度条
+    const char* issue = storeIssue();
+    const DeleteStatus deletion = deleteStatus();
+    const bool deleteBlocked = issue || deletion == DeleteStatus::Pending;
 
     // 类型表和模式计数跟着库存快照及模式重算。
     const int modeKey = hc ? 1 : 0;
@@ -325,8 +351,10 @@ void drawPanel(bool* visible) {
     ImGui::SameLine(0.0f, 20.0f);
     ImGui::TextDisabled("引擎%s · 收货页 = 最后一页 · 取回后打开共享仓库，装备放入倒数第二页（只有一页就是这一页）",
                         g_engine ? "就绪" : "等待中");
-    if (const char* issue = storeIssue())
+    if (issue)
         ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.40f, 1.0f), "%s", issue);
+    if (deletion == DeleteStatus::Failed)
+        ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.40f, 1.0f), "删除装备失败，详情见 gdia.log。");
     drawGroundPickup(busy);
     ImGui::Separator();
 
@@ -496,7 +524,7 @@ void drawPanel(bool* visible) {
     ImGui::TextDisabled("匹配 %zu / %zu", g_view.size(), g_modeCount);
     ImGui::Separator();
 
-    // 结果列表 + 详情：重建期间同样锁定（不能取回、不能切换固定）
+    // 结果列表 + 详情：重建期间同样锁定
     if (busy) ImGui::BeginDisabled();
 
     const ItemRecord* sel = nullptr;
@@ -561,16 +589,16 @@ void drawPanel(bool* visible) {
         const ItemRecord* leftIt = (g_pinnedSide == 0) ? pinned : sel;
         const ItemRecord* rightIt = (g_pinnedSide == 0) ? sel : pinned;
         ImGui::BeginChild("detailL", ImVec2(half, -34), true);
-        drawDetailPane(leftIt, 0);
+        drawDetailPane(leftIt, 0, deleteBlocked);
         ImGui::EndChild();
         ImGui::SameLine();
         ImGui::BeginChild("detailR", ImVec2(0, -34), true);
-        drawDetailPane(rightIt, 1);
+        drawDetailPane(rightIt, 1, deleteBlocked);
         ImGui::EndChild();
     } else {
         ImGui::BeginChild("detail", ImVec2(0, -34), true);
         // 单栏时把 side 传固定件所在侧，勾选框状态才正确
-        drawDetailPane(single, (pinned && g_pinnedSide >= 0) ? g_pinnedSide : 0);
+        drawDetailPane(single, (pinned && g_pinnedSide >= 0) ? g_pinnedSide : 0, deleteBlocked);
         ImGui::EndChild();
     }
     if (busy) ImGui::EndDisabled();
