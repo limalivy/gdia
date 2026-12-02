@@ -106,7 +106,7 @@ bool add(ItemRecord& r, const std::string& stamp) {
 }
 
 bool remove(uint32_t id) {
-    if (!storeRemove(id)) return false;   // 块没清掉：磁盘上这件还在，不能装作取回完成
+    if (!storeRemove(id)) return false;   // 清块失败时保留内存记录和描述缓存
     descDelete(id);
     {
         std::lock_guard<std::mutex> lock(g_mutex);

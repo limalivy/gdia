@@ -14,6 +14,7 @@ size_t sackCount();
 
 // 每帧由 Update 钩子推进的用例（都在游戏线程，单帧内完成）
 void processInserts();
+void processDelete();
 void processGroundPickupRecovery();
 void startRefresh();
 void stepRefresh();
