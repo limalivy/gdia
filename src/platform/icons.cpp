@@ -388,13 +388,15 @@ void pump(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
         if (p) p->Release();
 
     selfTest();
-    for (const auto& j : jobs) adopt(j);
     if (!jobs.empty()) {
+        const auto started = PerfClock::now();
+        for (const auto& j : jobs) adopt(j);
+        const auto adopted = PerfClock::now();
         // 取回可能发生在渲染线程取走任务之后，补查可防旧任务把刚删掉的图标写回来。
-        const auto ids = lib::ids();
-        const std::unordered_set<uint32_t> live(ids.begin(), ids.end());
         for (const auto& j : jobs)
-            if (!live.count(j.id)) onRemoved(j.id);
+            if (!lib::contains(j.id)) onRemoved(j.id);
+        logf("PERF ICON 处理任务 首件id=%u 件数=%zu 贴图和磁盘缓存=%.3fms 核对库存=%.3fms",
+             jobs.front().id, jobs.size(), perfMs(adopted - started), perfMs(PerfClock::now() - adopted));
     }
 }
 

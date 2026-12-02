@@ -412,6 +412,28 @@ void testLibraryNotifications() {
     CHECK(gdia::lib::remove(item.id));
     CHECK(gdia::lib::snapshot(nullptr)->empty());
     CHECK(!gdia::lib::remove(item.id));
+
+    // 二分查找、只读元信息、原地更新文本与模式统计
+    gdia::ItemRecord n1 = item;
+    n1.hardcore = false;
+    n1.lines = {{7, "普通剑"}, {19, "+10 伤害"}};
+    gdia::ItemRecord h1 = item;
+    h1.hardcore = true;
+    h1.lines = {{7, "专家盾"}};
+    CHECK(gdia::lib::add(n1, "offline") && gdia::lib::add(h1, "offline"));
+    size_t nNormal = 0, nHard = 0;
+    gdia::lib::countByMode(nNormal, nHard);
+    CHECK(nNormal == 1 && nHard == 1);
+    CHECK(gdia::lib::contains(n1.id) && gdia::lib::contains(h1.id) && !gdia::lib::contains(999999));
+
+    gdia::ItemRecord noLines;
+    CHECK(gdia::lib::read(n1.id, noLines, false));
+    CHECK(noLines.id == n1.id && noLines.baseRecord == n1.baseRecord && noLines.lines.empty());
+    CHECK(gdia::lib::enqueueInsert(n1.id));
+    CHECK(gdia::lib::updateDisplay(n1.id, 100, "刷新后名称", {{7, "刷新后名称"}}));
+    CHECK(gdia::lib::read(n1.id, current));
+    CHECK(current.level == 100 && current.name == "刷新后名称" && current.lines.size() == 1 &&
+          current.returnState == gdia::ReturnState::Queued);
     gdia::lib::init("offline");
 }
 
@@ -458,7 +480,16 @@ void testReplica() {
     gdia::writeMsvcString(s, longName);
     CHECK(s.size == 40 && s.cap == 40);
     CHECK(gdia::readMsvcString(s) == longName);
-    std::free(s.ptr);   // 测试自己释放；生产代码故意不释放（见 README）
+    gdia::freeMsvcString(s);
+    CHECK(s.size == 0 && s.cap == 0);
+    gdia::freeMsvcString(s);   // 重复释放应安全无副作用
+
+    gdia::Replica rep{};
+    gdia::writeMsvcString(rep.baseRecord, longName);
+    gdia::writeMsvcString(rep.prefixRecord, "short");
+    gdia::freeReplica(rep);
+    CHECK(rep.baseRecord.size == 0 && rep.baseRecord.cap == 0 &&
+          rep.prefixRecord.size == 0 && rep.prefixRecord.cap == 0);
 
     gdia::MsvcWString w{};
     w.size = 3;

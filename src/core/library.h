@@ -25,11 +25,13 @@ uint64_t version();
 // 只包含仍在本地的记录；成功回填并移除的装备不再出现在快照中。
 std::shared_ptr<const std::vector<ItemRecord>> snapshot(uint64_t* version);
 size_t count();
-bool read(uint32_t id, ItemRecord& out);
+void countByMode(size_t& normal, size_t& hardcore);
+bool contains(uint32_t id);
+bool read(uint32_t id, ItemRecord& out, bool withLines = true);
 std::vector<uint32_t> ids();
 std::vector<ItemRecord> all();
 
-// ---- 写（都会 bump 版本，除 replaceInMemory）
+// ---- 写（都会 bump 版本，除 replaceInMemory / updateDisplay）
 // add：写 items.gsv + items.desc.db 各一条；磁盘写失败返回 false（调用方让物品留在游戏里）
 bool add(ItemRecord& r, const std::string& stamp);
 bool remove(uint32_t id);
@@ -37,6 +39,7 @@ bool remove(uint32_t id);
 bool markReturned(uint32_t id);
 // 刷新缓存时逐件换文本：只改内存，收尾时由调用方统一 bumpVersion()
 bool replaceInMemory(uint32_t id, const ItemRecord& nr);
+bool updateDisplay(uint32_t id, uint32_t level, std::string name, std::vector<TextLine> lines);
 void bumpVersion();
 
 // ---- 取回队列（去重，先进先出）

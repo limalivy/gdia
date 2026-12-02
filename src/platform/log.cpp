@@ -1,6 +1,4 @@
-#include "platform/log.h"
-
-#include <windows.h>
+#include "gdia.h"
 
 #include <cstdarg>
 #include <cstdio>
@@ -27,7 +25,9 @@ void logf(const char* fmt, ...) {
     EnterCriticalSection(&g_logLock);
     SYSTEMTIME st;
     GetLocalTime(&st);
-    fprintf(g_log, "[%02d:%02d:%02d.%03d] ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    const auto mainTid = static_cast<unsigned long>(InterlockedCompareExchange(&g_updateTid, 0, 0));
+    fprintf(g_log, "[%02d:%02d:%02d.%03d] [main_tid=%lu tid=%lu] ",
+            st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, mainTid, GetCurrentThreadId());
     va_list ap;
     va_start(ap, fmt);
     vfprintf(g_log, fmt, ap);

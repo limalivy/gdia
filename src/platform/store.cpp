@@ -56,6 +56,7 @@ bool g_steamReadOnly = false;
 uint64_t g_steamAccount = 0;
 std::string g_root;
 std::vector<uint8_t> g_steamBytes;
+bool g_steamBackupSynced = false;
 std::string g_returnFile;
 std::string g_pickupFile;
 uint32_t g_returnIntent = 0;
@@ -448,9 +449,44 @@ bool claimLegacyStore() {
            memcmp(saved.data(), &g_steamAccount, sizeof(g_steamAccount)) == 0;
 }
 
-void backupSteamSnapshot() {
-    if (!writeDiskBytes(g_storeFile, g_steamBytes.data(), static_cast<DWORD>(g_steamBytes.size())))
-        logf("STEAM 装备库本地备份写入失败");
+bool backupSteamSnapshot() {
+    const bool ok = writeDiskBytes(g_storeFile, g_steamBytes.data(), static_cast<DWORD>(g_steamBytes.size()));
+    if (!ok) logf("STEAM 装备库本地备份写入失败");
+    g_steamBackupSynced = ok;
+    return ok;
+}
+
+bool patchSteamBackup(uint64_t oldSize, uint64_t off, const void* block, const Header* header, bool& incremental) {
+    incremental = false;
+    if (!g_steamBackupSynced) return backupSteamSnapshot();
+    const HANDLE file = CreateFileA(g_storeFile.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+                                    FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        g_steamBackupSynced = false;
+        return backupSteamSnapshot();
+    }
+    LARGE_INTEGER size{};
+    bool ok = GetFileSizeEx(file, &size) && static_cast<uint64_t>(size.QuadPart) == oldSize;
+    if (ok) {
+        OVERLAPPED ov{};
+        ov.Offset = static_cast<DWORD>(off & 0xFFFFFFFFull);
+        ov.OffsetHigh = static_cast<DWORD>(off >> 32);
+        DWORD put = 0;
+        ok = WriteFile(file, block, kBlockSize, &put, &ov) && put == kBlockSize;
+    }
+    if (ok && header) {
+        OVERLAPPED ov{};
+        DWORD put = 0;
+        ok = WriteFile(file, header, sizeof(*header), &put, &ov) && put == sizeof(*header);
+    }
+    if (ok) ok = FlushFileBuffers(file) != 0;
+    CloseHandle(file);
+    if (ok) {
+        incremental = true;
+        return true;
+    }
+    g_steamBackupSynced = false;
+    return backupSteamSnapshot();
 }
 
 bool openSteamStore(const std::string& dir) {
@@ -501,10 +537,14 @@ bool openSteamStore(const std::string& dir) {
         const Header blank = makeHeader(0, 1);
         g_steamBytes.resize(sizeof(blank));
         memcpy(g_steamBytes.data(), &blank, sizeof(blank));
+        g_steamBackupSynced = false;
         logf("STEAM 首次使用，装备库为空");
     } else {
         g_steamBytes = std::move(snapshot);
-        if (changed) backupSteamSnapshot();
+        if (changed)
+            backupSteamSnapshot();
+        else
+            g_steamBackupSynced = true;
         logf("STEAM %s：%zu 字节 crc=%08x%s", migrate ? "旧库已提交" : "已采用 Steam 副本",
              g_steamBytes.size(), crc32(g_steamBytes.data(), g_steamBytes.size()),
              changed ? "，描述和图标将在本机重建" : "");
@@ -518,18 +558,41 @@ bool commitSlot(uint32_t slot, const std::vector<uint8_t>& block, const Header* 
     if (!g_steamMode) return writeAt(off, block.data(), kBlockSize);
     if (!g_steamLoaded || off + kBlockSize > steam_cloud::kMaxBytes) return false;
 
-    auto next = g_steamBytes;
-    if (next.size() < off + kBlockSize) next.resize(static_cast<size_t>(off + kBlockSize));
-    memcpy(next.data() + off, block.data(), kBlockSize);
-    if (header) memcpy(next.data(), header, sizeof(*header));
-    if (!steam_cloud::write(next)) {
-        logf("STEAM %s提交失败，保留上次 Steam 副本", action);
+    const auto started = PerfClock::now();
+    const size_t oldSize = g_steamBytes.size();
+    const bool hadSlot = off + kBlockSize <= oldSize;
+    uint8_t oldBlock[kBlockSize];
+    if (hadSlot) memcpy(oldBlock, g_steamBytes.data() + off, kBlockSize);
+    Header oldHeader{};
+    const bool hadHeader = header && oldSize >= sizeof(Header);
+    if (hadHeader) memcpy(&oldHeader, g_steamBytes.data(), sizeof(Header));
+
+    if (g_steamBytes.size() < off + kBlockSize)
+        g_steamBytes.resize(static_cast<size_t>(off + kBlockSize));
+    memcpy(g_steamBytes.data() + off, block.data(), kBlockSize);
+    if (header) memcpy(g_steamBytes.data(), header, sizeof(*header));
+    const auto prepared = PerfClock::now();
+
+    const bool ok = steam_cloud::write(g_steamBytes);
+    const auto written = PerfClock::now();
+    if (!ok) {
+        const size_t nextSize = g_steamBytes.size();
+        if (hadSlot) memcpy(g_steamBytes.data() + off, oldBlock, kBlockSize);
+        if (hadHeader) memcpy(g_steamBytes.data(), &oldHeader, sizeof(Header));
+        g_steamBytes.resize(oldSize);
+        logf("STEAM %s提交失败，保留上次 Steam 副本：%zu 字节 快照准备=%.3fms Steam写入=%.3fms",
+             action, nextSize, perfMs(prepared - started), perfMs(written - prepared));
         return false;
     }
-    g_steamBytes = std::move(next);
-    backupSteamSnapshot();
-    logf("STEAM %s已提交：%zu 字节 crc=%08x（等待 Steam 同步）", action, g_steamBytes.size(),
-         crc32(g_steamBytes.data(), g_steamBytes.size()));
+    bool incrementalBackup = false;
+    patchSteamBackup(oldSize, off, block.data(), header, incrementalBackup);
+    const auto backedUp = PerfClock::now();
+    uint32_t slotCrc = 0;
+    memcpy(&slotCrc, block.data() + 8, sizeof(slotCrc));
+    logf("STEAM %s已提交：%zu 字节 slot=%u slotCrc=%08x（等待 Steam 同步） "
+         "快照准备=%.3fms Steam写入=%.3fms 本机备份(%s)=%.3fms",
+         action, g_steamBytes.size(), slot, slotCrc, perfMs(prepared - started),
+         perfMs(written - prepared), incrementalBackup ? "增量" : "全量", perfMs(backedUp - written));
     return true;
 }
 
@@ -699,6 +762,7 @@ std::string prepareStore(const std::string& root, bool gameCloudEnabled) {
     g_steamLoaded = false;
     g_steamReadOnly = false;
     g_steamBytes.clear();
+    g_steamBackupSynced = false;
     g_returnIntent = 0;
     g_unreadableIntent = false;
     if (!gameCloudEnabled) {
@@ -945,27 +1009,40 @@ uint32_t storeAppend(ItemRecord& r) {
     const uint32_t slots = isNew ? slot + 1 : g_slotCount;
     const uint32_t assigned = g_nextId;
     r.id = assigned;
+    const auto started = PerfClock::now();
     std::vector<uint8_t> payload;
     if (!encode(r, payload)) return 0;
     const auto block = makeSlot(kSlotUsed, payload);
     const Header header = makeHeader(slots, assigned + 1);
+    const auto encoded = PerfClock::now();
     if (block.empty() || !commitSlot(slot, block, &header, "入库")) {
         logf("STORE 写块失败 slot=%u id=%u，本次不入库", slot, r.id);
         return 0;
     }
+    const auto committed = PerfClock::now();
     g_nextId = assigned + 1;
     g_slotCount = slots;
     if (!isNew) g_freeSlots.pop_back();
     // 头里带着 nextId，所以每次入库都得写它（64 字节，算不上写热点）。
     // 顺序是块先、头后：中途断电最多丢这次追加，不会让头指向一个不存在的块。
+    PerfClock::duration headerTime{}, flushTime{};
     if (g_steamMode) {
         g_nextIdHint = g_nextId;
     } else {
+        const auto headerStarted = PerfClock::now();
         if (!writeHeader()) logf("STORE 头写入失败（块已写，id 计数器可能落后）");
+        const auto headerWritten = PerfClock::now();
         flushStore();
+        headerTime = headerWritten - headerStarted;
+        flushTime = PerfClock::now() - headerWritten;
     }
     g_slotOfId[r.id] = slot;
+    const auto pruning = PerfClock::now();
     retryIconPrune();
+    logf("PERF STORE 入库 id=%u slot=%u 模式=%s 编码=%.3fms 提交=%.3fms 本地头=%.3fms "
+         "本地刷盘=%.3fms 图标清理检查=%.3fms",
+         r.id, slot, g_steamMode ? "Steam" : "本地", perfMs(encoded - started), perfMs(committed - encoded),
+         perfMs(headerTime), perfMs(flushTime), perfMs(PerfClock::now() - pruning));
     return r.id;
 }
 
@@ -1089,6 +1166,7 @@ bool descFill(std::vector<ItemRecord>& items, std::string& stamp) {
 }
 
 bool descRebuild(const std::vector<ItemRecord>& items, const std::string& stamp) {
+    const auto started = PerfClock::now();
     const std::string tmp = g_descFile + ".tmp";
     DeleteFileA(tmp.c_str());
 
@@ -1115,8 +1193,11 @@ bool descRebuild(const std::vector<ItemRecord>& items, const std::string& stamp)
                            nullptr) != SQLITE_OK) {
         ok = false;
     }
+    const auto prepared = PerfClock::now();
+    size_t lines = 0;
     if (ok) {
         for (const auto& r : items) {
+            lines += r.lines.size();
             sqlite3_bind_int64(si, 1, r.id);
             sqlite3_bind_text(si, 2, r.name.c_str(), -1, SQLITE_TRANSIENT);
             sqlite3_bind_int(si, 3, 0);
@@ -1136,6 +1217,7 @@ bool descRebuild(const std::vector<ItemRecord>& items, const std::string& stamp)
     }
     sqlite3_finalize(si);
     sqlite3_finalize(sl);
+    const auto inserted = PerfClock::now();
     exec(db, ok ? "COMMIT" : "ROLLBACK");
 
     if (ok) {
@@ -1154,19 +1236,24 @@ bool descRebuild(const std::vector<ItemRecord>& items, const std::string& stamp)
         }
     }
     sqlite3_close(db);
+    logf("PERF DESC 重建写入 件数=%zu 行=%zu 建库准备=%.3fms 写行=%.3fms 事务和关闭=%.3fms",
+         items.size(), lines, perfMs(prepared - started), perfMs(inserted - prepared),
+         perfMs(PerfClock::now() - inserted));
 
     if (!ok) {
         DeleteFileA(tmp.c_str());
         logf("DESC 重建失败，保留旧缓存");
         return false;
     }
+    const auto replacing = PerfClock::now();
     if (!MoveFileExA(tmp.c_str(), g_descFile.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        logf("DESC 替换失败 err=%lu", GetLastError());
+        const DWORD error = GetLastError();
+        logf("DESC 替换失败 err=%lu 用时=%.3fms", error, perfMs(PerfClock::now() - replacing));
         DeleteFileA(tmp.c_str());
         return false;
     }
     g_descNeedsPrune = false;
-    logf("DESC 已重建：%zu 件", items.size());
+    logf("DESC 已重建：%zu 件，替换=%.3fms", items.size(), perfMs(PerfClock::now() - replacing));
     return true;
 }
 
@@ -1175,6 +1262,7 @@ bool descRebuild(const std::vector<ItemRecord>& items, const std::string& stamp)
 // 同时把当前数据指纹写进 meta：这批文本就是按当前游戏数据生成的。
 bool descUpsert(const ItemRecord& r, const std::string& stamp) {
     if (g_descFile.empty()) return false;
+    const auto started = PerfClock::now();
     sqlite3* db = openDescDb(g_descFile, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
     if (!db) {
         logf("DESC 增量写打不开：%s", g_descFile.c_str());
@@ -1186,7 +1274,9 @@ bool descUpsert(const ItemRecord& r, const std::string& stamp) {
     exec(db, "CREATE TABLE IF NOT EXISTS item_line(item_id INTEGER, ord INTEGER, cls INTEGER, text TEXT, "
              "PRIMARY KEY(item_id, ord))");
 
+    const auto schemaReady = PerfClock::now();
     bool ok = pruneDescriptions(db);
+    const auto pruned = PerfClock::now();
     if (ok) ok = exec(db, "BEGIN");
     if (ok) ok = execId(db, "DELETE FROM item_desc WHERE id=?", r.id);
     if (ok) ok = execId(db, "DELETE FROM item_line WHERE item_id=?", r.id);
@@ -1233,8 +1323,13 @@ bool descUpsert(const ItemRecord& r, const std::string& stamp) {
         sqlite3_finalize(sm);
     }
 
+    const auto rowsWritten = PerfClock::now();
     if (sqlite3_get_autocommit(db) == 0) ok = exec(db, ok ? "COMMIT" : "ROLLBACK") && ok;
     sqlite3_close(db);
+    logf("PERF DESC 增量写 id=%u 行=%zu 成功=%d 打开和建表=%.3fms 清理检查=%.3fms "
+         "写行=%.3fms 事务和关闭=%.3fms",
+         r.id, r.lines.size(), ok, perfMs(schemaReady - started), perfMs(pruned - schemaReady),
+         perfMs(rowsWritten - pruned), perfMs(PerfClock::now() - rowsWritten));
     if (!ok) logf("DESC 增量写失败 id=%u（装备本体已存，刷新缓存可重建）", r.id);
     return ok;
 }

@@ -140,5 +140,23 @@ inline void writeMsvcString(MsvcString& dst, const std::string& v) {
     }
 }
 
+inline void freeMsvcString(MsvcString& s) {
+    if (s.cap > 15 && s.ptr) free(s.ptr);
+    memset(&s, 0, sizeof(s));
+}
+
+inline void freeReplica(Replica& rep) {
+    freeMsvcString(rep.baseRecord);
+    freeMsvcString(rep.prefixRecord);
+    freeMsvcString(rep.suffixRecord);
+    freeMsvcString(rep.modifierRecord);
+    freeMsvcString(rep.materiaRecord);
+    freeMsvcString(rep.relicBonus);
+    freeMsvcString(rep.enchantmentRecord);
+    freeMsvcString(rep.transmuteRecord);
+    freeMsvcString(rep.ascendant1);
+    freeMsvcString(rep.ascendant2);
+}
+
 
 }  // namespace gdia

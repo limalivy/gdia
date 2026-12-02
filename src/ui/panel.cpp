@@ -298,12 +298,14 @@ void drawPanel(bool* visible) {
     {
         const uint64_t v = dataVersion();
         if (!g_snap || v != g_snapVersion) {
+            const auto started = PerfClock::now();
             uint64_t got = 0;
             g_snap = snapshotShared(&got);
             g_snapVersion = got;
             g_viewValid = false;   // 旧视图里的指针属于旧快照，立刻作废
             g_view.clear();
-            logf("UI 快照 v=%llu（%zu 件）", (unsigned long long)got, g_snap ? g_snap->size() : 0);
+            logf("UI 快照 v=%llu（%zu 件） 用时=%.3fms", (unsigned long long)got, g_snap ? g_snap->size() : 0,
+                 perfMs(PerfClock::now() - started));
         }
     }
     const std::vector<ItemRecord>& items = *g_snap;
@@ -316,6 +318,7 @@ void drawPanel(bool* visible) {
     // 类型表和模式计数跟着库存快照及模式重算。
     const int modeKey = hc ? 1 : 0;
     if (g_typesVersion != g_snapVersion || g_typesMode != modeKey) {
+        const auto started = PerfClock::now();
         panel::buildTypes(items, hc, g_types, itemTypeLabel);
         g_typesVersion = g_snapVersion;
         g_typesMode = modeKey;
@@ -324,6 +327,8 @@ void drawPanel(bool* visible) {
             if (it.hardcore != hc) continue;
             ++g_modeCount;
         }
+        logf("PERF UI 类型和计数 v=%llu 库存=%zu 当前模式=%zu 用时=%.3fms",
+             (unsigned long long)g_snapVersion, items.size(), g_modeCount, perfMs(PerfClock::now() - started));
     }
 
     // 固定全屏：不要标题栏（不能拖动）、不可移动/缩放/折叠
@@ -499,6 +504,8 @@ void drawPanel(bool* visible) {
     for (int i = 0; i < 5; ++i) cur.rar[i] = g_rar[i];
 
     if (!g_viewValid || g_viewVersion != g_snapVersion || !(cur == g_viewKey)) {
+        const bool newSnapshot = !g_viewValid || g_viewVersion != g_snapVersion;
+        const auto started = PerfClock::now();
         panel::Query q;
         q.search = std::string_view(g_search);
         q.statName = std::string_view(g_statName);
@@ -514,6 +521,10 @@ void drawPanel(bool* visible) {
         q.sort = g_sort;
         q.hardcore = hc;
         g_view = panel::compute(items, g_types, q, itemTypeLabel);
+        const auto elapsed = perfMs(PerfClock::now() - started);
+        if (newSnapshot || elapsed >= 8.0)
+            logf("PERF UI 列表 v=%llu 库存=%zu 匹配=%zu 用时=%.3fms",
+                 (unsigned long long)g_snapVersion, items.size(), g_view.size(), elapsed);
 
         g_viewKey = cur;
         g_viewVersion = g_snapVersion;

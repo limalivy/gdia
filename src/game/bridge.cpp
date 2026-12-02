@@ -3,6 +3,7 @@
 #include "game/bridge.h"
 
 #include <windows.h>
+#include <psapi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -119,6 +120,7 @@ static void bumpDataVersion() { lib::bumpVersion(); }
 // ---------------------------------------------------------------- 数据指纹
 // 指纹的构造在 platform/paths.cpp；这里只保存“库对应的指纹”和“是否变化”。
 static std::string g_dataStampSaved;     // 库里的文本对应的指纹（data_stamp 内容）
+static std::string g_dataStampCurrent;   // 当前游戏数据的最近指纹（启动与每 2 秒更新，入库复用）
 static volatile int g_dataChanged = 0;   // 磁盘数据 ≠ 库文本 → 面板提示「刷新缓存」
 // 每 2 秒对一次（游戏线程调用，纯文件属性查询，不碰游戏 API）
 static unsigned long long g_stampNextMs = 0;
@@ -128,6 +130,7 @@ void pollDataStamp() {
     if (now < g_stampNextMs) return;
     g_stampNextMs = now + 2000;
     const std::string cur = platform::buildDataStamp();
+    g_dataStampCurrent = cur;
     const int changed = (cur != g_dataStampSaved) ? 1 : 0;
     if (changed != g_dataChanged) {
         g_dataChanged = changed;
@@ -224,6 +227,7 @@ void initStore(bool gameCloudEnabled) {
         logf("WARN 取不到游戏根目录，跳过数据指纹");
     } else {
         const std::string cur = platform::buildDataStamp();
+        g_dataStampCurrent = cur;
         g_dataStampSaved = descStamp;
         if (lib::count() == 0 || descStamp.empty()) {
             g_dataChanged = lib::count() == 0 ? 0 : 1;
@@ -241,11 +245,7 @@ void initStore(bool gameCloudEnabled) {
 
     // 普通/专家库存互不相通：启动时把件数写进日志，手动验证时一眼能看出有没有混
     size_t nNormal = 0, nHard = 0;
-    for (uint32_t id : lib::ids()) {
-        ItemRecord r;
-        if (!lib::read(id, r)) continue;
-        if (r.hardcore) ++nHard; else ++nNormal;
-    }
+    lib::countByMode(nNormal, nHard);
     logf("库存模式：普通 %zu 件 / 专家 %zu 件", nNormal, nHard);
 
     logf("store: %s，已载入 %zu 件（本体 %s / 描述 %s），自动测试=%s", g_storeDir.c_str(),
@@ -400,6 +400,7 @@ static bool canArchiveItem(void* item) {
 }
 
 static bool readCaptureRecord(void* item, ItemRecord& r) {
+    const auto started = PerfClock::now();
     Replica rep = {};
     game::api().getReplica(item, &rep);
 
@@ -447,23 +448,46 @@ static bool readCaptureRecord(void* item, ItemRecord& r) {
         return false;
     }
     r.hardcore = (mode == 1);
+    const auto replicaRead = PerfClock::now();
     r.bitmapName = bitmapNameOf(item);
+    const auto bitmapRead = PerfClock::now();
     fillDisplayText(item, r);
     r.name = text::displayName(r);
+    logf("PERF CAPTURE 读取 itemId=%u 行=%zu 副本=%.3fms 贴图名=%.3fms 文本=%.3fms", r.itemId, r.lines.size(),
+         perfMs(replicaRead - started), perfMs(bitmapRead - replicaRead), perfMs(PerfClock::now() - bitmapRead));
     return true;
 }
 
+static bool saveCapturedRecord(ItemRecord& r, const char* source) {
+    // 指纹复用最近一次扫描的游戏数据指纹，避免每次入库重扫游戏目录。
+    const auto started = PerfClock::now();
+    if (g_dataStampCurrent.empty() && !platform::gameRoot().empty())
+        g_dataStampCurrent = platform::buildDataStamp();
+    const std::string& stamp = g_dataStampCurrent;
+    const auto stamped = PerfClock::now();
+    logf("PERF CAPTURE 开始写入 来源=%s itemId=%u 指纹=%.3fms", source, r.itemId, perfMs(stamped - started));
+    const auto writing = PerfClock::now();
+    const bool ok = lib::add(r, stamp);
+    logf("PERF CAPTURE 写入结束 来源=%s itemId=%u id=%u 成功=%d 库存写入=%.3fms",
+         source, r.itemId, r.id, ok, perfMs(PerfClock::now() - writing));
+    return ok;
+}
+
 static bool captureItem(void* item) {
+    const auto started = PerfClock::now();
     ItemRecord r;
     if (!readCaptureRecord(item, r)) return false;
 
     // 本体 + 描述一起落盘（id 由存储层单调分配）；写失败就把物品让回游戏。
-    // 指纹用“当前游戏数据”：这批文本就是按它生成的，两边的朝代必须一致。
-    if (!lib::add(r, platform::buildDataStamp())) {
+    if (!saveCapturedRecord(r, "共享仓库")) {
         logf("CAPTURE 跳过：存储写入失败，物品留在仓库");
         return false;
     }
+    const auto iconStarted = PerfClock::now();
     grabIcon(item, r.id, r.materiaRecord.c_str());
+    const auto iconQueued = PerfClock::now();
+    logf("PERF CAPTURE 共享仓库 id=%u 登记图标=%.3fms 总计=%.3fms", r.id,
+         perfMs(iconQueued - iconStarted), perfMs(iconQueued - started));
     InterlockedIncrement(&g_captured);
     logf("CAPTURE id=%u itemId=%u lv=%u mode=%s base=%s", r.id, r.itemId, r.level,
          r.hardcore ? "专家" : "普通", r.baseRecord.c_str());
@@ -485,7 +509,7 @@ bool canObserveGroundPickup() {
 
 static void finishPickupCommit() {
     if (groundPickupState() == PickupState::Saving) {
-        if (!lib::add(g_pickupRecord, platform::buildDataStamp())) {
+        if (!saveCapturedRecord(g_pickupRecord, "地面拾取")) {
             logf("地面拾取：正式入库失败，保留恢复副本并等待补交");
             return;
         }
@@ -569,7 +593,9 @@ void processGroundPickupRecovery() {
             if (record.name.empty()) {
                 Replica rep = {};
                 buildReplica(record, rep);
-                if (void* item = game::api().createItem(&rep)) {
+                void* item = game::api().createItem(&rep);
+                freeReplica(rep);
+                if (item) {
                     if (game::api().getItemLevel) record.level = game::api().getItemLevel(item);
                     record.bitmapName = bitmapNameOf(item);
                     fillDisplayText(item, record, true);
@@ -722,6 +748,7 @@ void processInserts() {
 
         logf("INSERT[1/4] 开始：id=%u base=%s stackSize=1", id, r.baseRecord.c_str());
         item = game::api().createItem(&rep);
+        freeReplica(rep);
         logf("INSERT[2/4] CreateItem -> %p", item);
         if (!item) {
             logf("INSERT 失败：CreateItem 返回空");
@@ -812,32 +839,84 @@ static unsigned long long g_refreshStartMs = 0;
 static std::vector<uint32_t> g_refreshIds;
 static size_t g_refreshIdx = 0;
 
+struct RefreshPerf {
+    PerfClock::duration read{}, replica{}, create{}, text{}, update{}, longestFrame{};
+    unsigned long long nextSampleMs = 0;
+    size_t frames = 0;
+    size_t created = 0;
+    size_t lines = 0;
+    size_t skipped = 0;
+};
+static RefreshPerf g_refreshPerf;
+
+static void logRefreshMemory(const char* phase) {
+    PROCESS_MEMORY_COUNTERS_EX mem{};
+    if (!K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&mem),
+                                 sizeof(mem))) {
+        logf("PERF REFRESH 内存 %s 采样失败 err=%lu", phase, GetLastError());
+        return;
+    }
+    constexpr double mib = 1024.0 * 1024.0;
+    logf("PERF REFRESH 内存 %s 进度=%ld/%ld 用时=%llums 私有=%.1fMiB 工作集=%.1fMiB",
+         phase, g_refreshDone, g_refreshTotal, GetTickCount64() - g_refreshStartMs,
+         mem.PrivateUsage / mib, mem.WorkingSetSize / mib);
+}
+
+static void logRefreshProgress(const char* phase) {
+    const auto& p = g_refreshPerf;
+    logf("PERF REFRESH %s 进度=%ld/%ld 已创建=%zu 文本行=%zu 失败=%ld 跳过=%zu "
+         "帧数=%zu 最慢批次=%.3fms 累计读取=%.3fms 副本=%.3fms 造物=%.3fms 文本=%.3fms 更新记录=%.3fms",
+         phase, g_refreshDone, g_refreshTotal, p.created, p.lines, g_refreshFailed, p.skipped,
+         p.frames, perfMs(p.longestFrame), perfMs(p.read), perfMs(p.replica), perfMs(p.create),
+         perfMs(p.text), perfMs(p.update));
+    logRefreshMemory(phase);
+}
+
 // 重建一件：保留原 id / timeMs（选中/固定/排序都不会乱），只换文本。
 // 造出来的 Item* 保留到游戏进程退出，见 DESIGN.md。
 static bool refreshOne(uint32_t id) {
-    ItemRecord old;
-    if (!lib::read(id, old)) return true;   // 刷新期间被取回 → 跳过，不算失败
+    const auto started = PerfClock::now();
+    ItemRecord record;
+    const bool found = lib::read(id, record, false);
+    const auto read = PerfClock::now();
+    g_refreshPerf.read += read - started;
+    if (!found) {
+        ++g_refreshPerf.skipped;
+        return true;
+    }
 
     Replica rep = {};
-    buildReplica(old, rep);
+    buildReplica(record, rep);
+    const auto replica = PerfClock::now();
     void* item = game::api().createItem(&rep);
+    freeReplica(rep);
+    const auto created = PerfClock::now();
+    g_refreshPerf.replica += replica - read;
+    g_refreshPerf.create += created - replica;
     if (!item) {
-        logf("REFRESH 失败 id=%u base=%s：CreateItem 返回空", id, old.baseRecord.c_str());
+        if (g_refreshFailed < 5)
+            logf("REFRESH 失败 id=%u base=%s：CreateItem 返回空", id, record.baseRecord.c_str());
         return false;
     }
-    ItemRecord nr = old;
-    nr.lines.clear();
-    fillDisplayText(item, nr, true);
-    if (game::api().getItemLevel) nr.level = game::api().getItemLevel(item);   // level 属于描述，跟着一起刷新
+    ++g_refreshPerf.created;
+    const auto textStarted = PerfClock::now();
+    fillDisplayText(item, record, true);
+    const auto textDone = PerfClock::now();
+    g_refreshPerf.update += textStarted - created;
+    g_refreshPerf.text += textDone - textStarted;
+    if (game::api().getItemLevel) record.level = game::api().getItemLevel(item);   // level 属于描述，跟着一起刷新
     // item 不析构，内存取舍见 DESIGN.md「游戏对象生命周期」。
 
-    if (nr.lines.empty()) {
-        logf("REFRESH 失败 id=%u base=%s：游戏没给文本", id, old.baseRecord.c_str());
+    if (record.lines.empty()) {
+        if (g_refreshFailed < 5)
+            logf("REFRESH 失败 id=%u base=%s：游戏没给文本", id, record.baseRecord.c_str());
         return false;
     }
-    nr.name = text::displayName(nr);
+    g_refreshPerf.lines += record.lines.size();
+    record.name = text::displayName(record);
     // 文本只进内存；整库重建在 stepRefresh 收尾时统一写 items.desc.db
-    lib::replaceInMemory(id, nr);
+    lib::updateDisplay(id, record.level, std::move(record.name), std::move(record.lines));
+    g_refreshPerf.update += PerfClock::now() - textDone;
     return true;
 }
 
@@ -852,53 +931,76 @@ void startRefresh() {
         logf("REFRESH 跳过：库里没有装备");
         return;
     }
+    const auto started = PerfClock::now();
     g_refreshIds = lib::ids();
+    const auto idsReady = PerfClock::now();
     g_refreshIdx = 0;
     g_refreshDone = 0;
     g_refreshFailed = 0;
     g_refreshTotal = (long)g_refreshIds.size();
     g_refreshStartMs = GetTickCount64();
+    g_refreshPerf = {};
+    g_refreshPerf.nextSampleMs = g_refreshStartMs + 1000;
     g_refreshBusy = 1;
-    logf("REFRESH 开始：%ld 件", g_refreshTotal);
+    logf("REFRESH 开始：%ld 件，收集 ID=%.3fms", g_refreshTotal, perfMs(idsReady - started));
+    logRefreshMemory("开始");
 }
 
 void stepRefresh() {
     if (!g_refreshBusy) return;
-    LARGE_INTEGER freq, t0, t1;
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&t0);
+    const auto started = PerfClock::now();
+    PerfClock::duration duration{};
     while (g_refreshIdx < g_refreshIds.size()) {
         if (!refreshOne(g_refreshIds[g_refreshIdx])) g_refreshFailed++;
         g_refreshIdx++;
         g_refreshDone++;
-        QueryPerformanceCounter(&t1);
-        const double us = (double)(t1.QuadPart - t0.QuadPart) * 1000000.0 / (double)freq.QuadPart;
-        if (us >= 2000.0) break;   // 每帧最多 2ms，剩下的下一帧继续
+        duration = PerfClock::now() - started;
+        if (duration >= std::chrono::milliseconds(2)) break;   // 每帧预算约 2ms
     }
-    if (g_refreshIdx < g_refreshIds.size()) return;
+    ++g_refreshPerf.frames;
+    g_refreshPerf.longestFrame = (std::max)(g_refreshPerf.longestFrame, duration);
+    if (g_refreshIdx < g_refreshIds.size()) {
+        const auto now = GetTickCount64();
+        if (now >= g_refreshPerf.nextSampleMs) {
+            g_refreshPerf.nextSampleMs = now + 1000;
+            logRefreshProgress("分帧");
+        }
+        return;
+    }
+    logRefreshProgress("文本生成结束");
 
     g_refreshBusy = 0;
     g_refreshFailedLast = g_refreshFailed;
     // 标题/等级/属性行都换过了：只在这里 +1，避免逐件刷新时面板每帧重算
     bumpDataVersion();
+    bool stampUpdated = false;
     if (g_refreshFailed == 0) {
-        // 整库重建描述缓存（临时文件 + 原子替换），装备本体一个字节都不动
+        // 整库重建描述缓存（临时文件 + 原子替换），装备本体一个字节都不动；
+        // 直接复用只读快照，避免这里拷贝一次、下一帧 UI 快照再拷贝一次。
+        const auto stampStarted = PerfClock::now();
         const std::string cur = platform::buildDataStamp();
-        std::vector<ItemRecord> all = lib::all();
-        const unsigned long long t0 = GetTickCount64();
-        if (descRebuild(all, cur)) {
+        g_dataStampCurrent = cur;
+        const auto copying = PerfClock::now();
+        const auto all = lib::snapshot(nullptr);
+        logf("PERF REFRESH 描述重建准备 件数=%zu 指纹=%.3fms 复制库存=%.3fms",
+             all->size(), perfMs(copying - stampStarted), perfMs(PerfClock::now() - copying));
+        logRefreshMemory("复制库存后");
+        const auto rebuilding = PerfClock::now();
+        stampUpdated = descRebuild(*all, cur);
+        if (stampUpdated) {
             g_dataStampSaved = cur;
             g_dataChanged = 0;
-            logf("REFRESH 描述库重建完成（%zu 件，%llu ms）", all.size(), GetTickCount64() - t0);
+            logf("REFRESH 描述库重建完成（%zu 件，%.3f ms）", all->size(), perfMs(PerfClock::now() - rebuilding));
         } else {
             logf("REFRESH 描述库重建失败，保持旧缓存");
         }
     }
     logf("REFRESH 结束：%ld 件，失败 %ld，用时 %llu ms（%s）", g_refreshTotal, g_refreshFailed,
          GetTickCount64() - g_refreshStartMs,
-         g_refreshFailed == 0 ? "指纹已更新" : "有失败，指纹不更新");
+         stampUpdated ? "指纹已更新" : "指纹未更新");
     g_refreshIds.clear();
     g_refreshIdx = 0;
+    logRefreshMemory("结束");
 }
 
 // 图标自测：用 CreateItem 造一件临时物品，走真实的 GetBitmap→RenderTexture→SRV 路径。
@@ -928,6 +1030,7 @@ void runIconProbe() {
     Replica rep = {};
     buildReplica(r, rep);
     void* item = game::api().createItem(&rep);
+    freeReplica(rep);
     logf("ICON 探测：CreateItem -> %p (base=%s)", item, r.baseRecord.c_str());
     if (!item) return;
     grabIcon(item, r.id, r.materiaRecord.c_str());   // 真实路径：GetBitmap → RenderTexture → SRV

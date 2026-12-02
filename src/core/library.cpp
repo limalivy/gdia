@@ -30,6 +30,53 @@ void dropFrontLocked() {
     bumpLocked();
 }
 
+// g_records 始终按 id 升序维护，查询走 O(log N) 二分，避免刷新/删除等路径退化成 O(N²)。
+std::vector<ItemRecord>::iterator findRecordLocked(uint32_t id) {
+    auto it = std::lower_bound(g_records.begin(), g_records.end(), id,
+                               [](const ItemRecord& r, uint32_t key) { return r.id < key; });
+    return (it != g_records.end() && it->id == id) ? it : g_records.end();
+}
+
+ItemRecord copyWithoutLines(const ItemRecord& src) {
+    ItemRecord dst;
+    dst.id = src.id;
+    dst.itemId = src.itemId;
+    dst.timeMs = src.timeMs;
+    dst.level = src.level;
+    dst.name = src.name;
+    dst.bitmapName = src.bitmapName;
+    dst.returnState = src.returnState;
+    dst.baseRecord = src.baseRecord;
+    dst.prefixRecord = src.prefixRecord;
+    dst.suffixRecord = src.suffixRecord;
+    dst.modifierRecord = src.modifierRecord;
+    dst.materiaRecord = src.materiaRecord;
+    dst.relicBonus = src.relicBonus;
+    dst.enchantmentRecord = src.enchantmentRecord;
+    dst.transmuteRecord = src.transmuteRecord;
+    dst.ascendant1 = src.ascendant1;
+    dst.ascendant2 = src.ascendant2;
+    dst.mod = src.mod;
+    dst.cloudId = src.cloudId;
+    dst.materiaCombines = src.materiaCombines;
+    dst.prefixRarity = src.prefixRarity;
+    dst.hardcore = src.hardcore;
+    dst.seed = src.seed;
+    dst.relicSeed = src.relicSeed;
+    dst.enchantmentLevel = src.enchantmentLevel;
+    dst.enchantmentSeed = src.enchantmentSeed;
+    dst.var1 = src.var1;
+    for (int i = 0; i < 3; ++i) dst.velocity[i] = src.velocity[i];
+    dst.owner = src.owner;
+    dst.unknownDropData = src.unknownDropData;
+    dst.stackSize = src.stackSize;
+    dst.seedRerolls = src.seedRerolls;
+    dst.affixRerolls = src.affixRerolls;
+    dst.unknownFoa1 = src.unknownFoa1;
+    dst.unknownFoa2 = src.unknownFoa2;
+    return dst;
+}
+
 }  // namespace
 
 InitResult init(const std::string& dir) {
@@ -68,14 +115,27 @@ size_t count() {
     return g_records.size();
 }
 
-bool read(uint32_t id, ItemRecord& out) {
+void countByMode(size_t& normal, size_t& hardcore) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    for (const auto& r : g_records)
-        if (r.id == id) {
-            out = r;
-            return true;
-        }
-    return false;
+    normal = 0;
+    hardcore = 0;
+    for (const auto& r : g_records) {
+        if (r.hardcore) ++hardcore;
+        else ++normal;
+    }
+}
+
+bool contains(uint32_t id) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return findRecordLocked(id) != g_records.end();
+}
+
+bool read(uint32_t id, ItemRecord& out, bool withLines) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const auto it = findRecordLocked(id);
+    if (it == g_records.end()) return false;
+    out = withLines ? *it : copyWithoutLines(*it);
+    return true;
 }
 
 std::vector<uint32_t> ids() {
@@ -99,7 +159,13 @@ bool add(ItemRecord& r, const std::string& stamp) {
     descUpsert(r, stamp);
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        g_records.push_back(r);
+        if (g_records.empty() || r.id > g_records.back().id) {
+            g_records.push_back(r);
+        } else {
+            auto it = std::lower_bound(g_records.begin(), g_records.end(), r.id,
+                                       [](const ItemRecord& x, uint32_t key) { return x.id < key; });
+            g_records.insert(it, r);
+        }
         bumpLocked();
     }
     return true;
@@ -110,9 +176,8 @@ bool remove(uint32_t id) {
     descDelete(id);
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        g_records.erase(std::remove_if(g_records.begin(), g_records.end(),
-                                       [id](const ItemRecord& x) { return x.id == id; }),
-                        g_records.end());
+        const auto it = findRecordLocked(id);
+        if (it != g_records.end()) g_records.erase(it);
         if (!g_pending.empty() && g_pending.front() == id) g_pending.pop_front();
         bumpLocked();
     }
@@ -121,26 +186,32 @@ bool remove(uint32_t id) {
 
 bool markReturned(uint32_t id) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    for (auto& r : g_records) {
-        if (r.id != id || r.returnState == ReturnState::Returned) continue;
-        r.returnState = ReturnState::Returned;
-        g_pending.erase(std::remove(g_pending.begin(), g_pending.end(), id), g_pending.end());
-        bumpLocked();
-        return true;
-    }
-    return false;
+    const auto it = findRecordLocked(id);
+    if (it == g_records.end() || it->returnState == ReturnState::Returned) return false;
+    it->returnState = ReturnState::Returned;
+    g_pending.erase(std::remove(g_pending.begin(), g_pending.end(), id), g_pending.end());
+    bumpLocked();
+    return true;
 }
 
 bool replaceInMemory(uint32_t id, const ItemRecord& nr) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    for (auto& r : g_records)
-        if (r.id == id) {
-            const ReturnState state = r.returnState;
-            r = nr;
-            r.returnState = state;   // 文本刷新不能覆盖取回状态
-            return true;
-        }
-    return false;
+    const auto it = findRecordLocked(id);
+    if (it == g_records.end()) return false;
+    const ReturnState state = it->returnState;
+    *it = nr;
+    it->returnState = state;   // 文本刷新不能覆盖取回状态
+    return true;
+}
+
+bool updateDisplay(uint32_t id, uint32_t level, std::string name, std::vector<TextLine> lines) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const auto it = findRecordLocked(id);
+    if (it == g_records.end()) return false;
+    it->level = level;
+    it->name = std::move(name);
+    it->lines = std::move(lines);
+    return true;
 }
 
 void bumpVersion() { g_version.fetch_add(1, std::memory_order_release); }
@@ -149,14 +220,12 @@ bool enqueueInsert(uint32_t id) {
     std::lock_guard<std::mutex> lock(g_mutex);
     for (uint32_t v : g_pending)
         if (v == id) return false;
-    for (auto& r : g_records) {
-        if (r.id != id || r.returnState != ReturnState::Available) continue;
-        r.returnState = ReturnState::Queued;
-        g_pending.push_back(id);
-        bumpLocked();
-        return true;
-    }
-    return false;
+    const auto it = findRecordLocked(id);
+    if (it == g_records.end() || it->returnState != ReturnState::Available) return false;
+    it->returnState = ReturnState::Queued;
+    g_pending.push_back(id);
+    bumpLocked();
+    return true;
 }
 
 size_t pendingCount() {

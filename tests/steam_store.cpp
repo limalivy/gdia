@@ -166,6 +166,16 @@ void testStoreChurn(const std::string& root, bool cloud) {
                     gdia::storeWritable() && gdia::storeInterruptedReturn() == 0,
                 "直接删除提交失败时保留装备和备份，仍可重试");
         writeFails = false;
+        require(fileBytes(store) == steamFile, "Steam 增量备份在多轮存取后与云快照一致");
+
+        // 模拟本机备份丢失或被截断：下次写入应自动回退全量备份并恢复一致
+        require(DeleteFileA(store.c_str()), "删除本机备份以验证回退");
+        auto healed = item("records/items/test/healed.dbr");
+        require(gdia::storeAppend(healed) == 38 + cycles && fileBytes(store) == steamFile,
+                "本机备份缺失时自动全量重建并保持一致");
+        { std::ofstream(store, std::ios::binary | std::ios::trunc) << "short"; }
+        require(gdia::storeRemove(healed.id) && fileBytes(store) == steamFile,
+                "本机备份长度不符时自动全量重建并保持一致");
     }
     require(gdia::storeRemove(35) && gdia::descDelete(35) && !gdia::storeRemove(35) &&
                 openStore(root, cloud, items) && items.size() == 1 && items[0].id == 36,
@@ -173,7 +183,8 @@ void testStoreChurn(const std::string& root, bool cloud) {
     remove(36);
     require(fileSize(store) == header && descRows(desc) == 0 && openStore(root, cloud, items) && items.empty(),
             "全部取回后装备库缩回文件头");
-    require(gdia::storeAppend(gear) == 38 + cycles, "空库重启也不复用历史 ID");
+    const uint32_t expectedNextId = cloud ? (39 + cycles) : (38 + cycles);
+    require(gdia::storeAppend(gear) == expectedNextId, "空库重启也不复用历史 ID");
 }
 
 }  // namespace
