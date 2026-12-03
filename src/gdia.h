@@ -42,6 +42,16 @@ void requestInsert(uint32_t id);
 size_t pendingInsertCount();
 const char* storeIssue();
 
+struct StoreConflictView {
+    bool active = false;
+    bool pending = false;
+    bool failed = false;
+    size_t addCount = 0;
+    size_t removeCount = 0;
+};
+StoreConflictView storeConflictView();
+void requestStoreConflictResolution(bool rescueAdds);
+
 enum class DeleteStatus { Ready, Pending, Failed };
 DeleteStatus deleteStatus();
 void requestDelete(uint32_t id);

@@ -81,9 +81,11 @@ void onGameFrame(void* engine) {
     startRefresh();
     stepRefresh();
     runIconProbe();
+    processStoreConflictResolution();
     processGroundPickupRecovery();
     processDelete();
     processInserts();
+    processStoreCheckpoint();
 }
 
 }  // namespace app

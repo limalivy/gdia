@@ -35,6 +35,11 @@ namespace {
 static bool g_inserting = false;   // 取回时抑制捕获（见 processInserts）
 static std::atomic<bool> g_storeInitialized{false};
 static std::atomic<const char*> g_storeIssue{nullptr};
+static std::atomic<bool> g_conflictActive{false};
+static std::atomic<size_t> g_conflictAddCount{0};
+static std::atomic<size_t> g_conflictRemoveCount{0};
+static std::atomic<int> g_conflictResolution{0};   // 1=抢救 WAL 新增，-1=放弃冲突 WAL
+static std::atomic<bool> g_conflictFailed{false};
 static std::atomic<uint32_t> g_deleteRequest{0};
 static std::atomic<bool> g_deleteFailed{false};
 static bool g_gameCloudAtStart = false;
@@ -179,7 +184,15 @@ void initStore(bool gameCloudEnabled) {
     const std::string& descStamp = loaded.descStamp;
     if (const uint32_t id = storeInterruptedReturn()) lib::markReturned(id);
     if (loaded.storeOk) loadPickupRecovery();
-    if (!storeWritable())
+    const WalConflictInfo conflict = storeWalConflict();
+    g_conflictActive.store(conflict.active, std::memory_order_release);
+    g_conflictAddCount.store(conflict.addCount, std::memory_order_relaxed);
+    g_conflictRemoveCount.store(conflict.removeCount, std::memory_order_relaxed);
+    g_conflictResolution.store(0, std::memory_order_relaxed);
+    g_conflictFailed.store(false, std::memory_order_relaxed);
+    if (conflict.active)
+        g_storeIssue.store("主存档与 WAL 不匹配，当前只读，请点击「处理存档冲突」");
+    else if (!storeWritable())
         g_storeIssue.store(storeUsesSteam() ? "Steam 装备库暂不可写，请检查日志" : "本地装备库暂不可写");
 
     // store_test.txt：自检 items.gsv 的追加 / 读回 / 删除（一次性，跑完自动删标记）
@@ -256,6 +269,23 @@ void initStore(bool gameCloudEnabled) {
 
 bool storeInitialized() { return g_storeInitialized.load(std::memory_order_acquire); }
 const char* storeIssue() { return g_storeIssue.load(std::memory_order_acquire); }
+
+StoreConflictView storeConflictView() {
+    StoreConflictView view;
+    view.active = g_conflictActive.load(std::memory_order_acquire);
+    view.pending = g_conflictResolution.load(std::memory_order_acquire) != 0;
+    view.failed = g_conflictFailed.load(std::memory_order_acquire);
+    view.addCount = g_conflictAddCount.load(std::memory_order_relaxed);
+    view.removeCount = g_conflictRemoveCount.load(std::memory_order_relaxed);
+    return view;
+}
+
+void requestStoreConflictResolution(bool rescueAdds) {
+    if (!g_conflictActive.load(std::memory_order_acquire)) return;
+    int idle = 0;
+    if (g_conflictResolution.compare_exchange_strong(idle, rescueAdds ? 1 : -1))
+        g_conflictFailed.store(false, std::memory_order_release);
+}
 
 static bool storeModeUnchanged() {
     if (!storeInitialized()) return false;
@@ -631,6 +661,74 @@ void processDelete() {
     }
     g_deleteFailed.store(!deleted);
     g_deleteRequest.store(0);
+}
+
+void processStoreConflictResolution() {
+    if (!storeInitialized() || refreshBusy()) return;
+    const int action = g_conflictResolution.load(std::memory_order_acquire);
+    if (!action) return;
+    if (!storeModeUnchanged()) {
+        g_conflictResolution.store(0, std::memory_order_release);
+        g_conflictFailed.store(true, std::memory_order_release);
+        return;
+    }
+
+    std::vector<ItemRecord> rescued;
+    const bool ok = storeResolveWalConflict(action > 0, rescued);
+    if (!ok) {
+        g_conflictFailed.store(true, std::memory_order_release);
+        g_conflictResolution.store(0, std::memory_order_release);
+        return;
+    }
+
+    if (!rescued.empty()) {
+        // 小批量抢救直接生成显示文本与图标；大批量先按 DBR 名称入库并提示刷新缓存，避免卡主线程。
+        const bool canGenText = rescued.size() <= 32 && g_engine && game::api().createItem &&
+                                game::api().getMainPlayer && game::api().getMainPlayer(g_engine);
+        for (auto& record : rescued) {
+            if (canGenText) {
+                Replica rep = {};
+                buildReplica(record, rep);
+                void* item = game::api().createItem(&rep);
+                freeReplica(rep);
+                if (item) {
+                    if (game::api().getItemLevel) record.level = game::api().getItemLevel(item);
+                    record.bitmapName = bitmapNameOf(item);
+                    fillDisplayText(item, record, true);
+                }
+            }
+            record.name = text::displayName(record);
+        }
+        if (g_dataStampCurrent.empty() && !platform::gameRoot().empty())
+            g_dataStampCurrent = platform::buildDataStamp();
+        lib::addRescued(rescued, g_dataStampCurrent);
+        for (const auto& record : rescued) {
+            icons::onCaptured(record.id, nullptr, record.bitmapName.c_str(), record.materiaRecord.c_str());
+        }
+        if (!canGenText) {
+            g_dataChanged = 1;
+            logf("WAL 冲突抢救 %zu 件装备，请点「刷新缓存」补齐属性文本", rescued.size());
+        }
+    }
+
+    g_conflictActive.store(false, std::memory_order_release);
+    g_conflictAddCount.store(0, std::memory_order_relaxed);
+    g_conflictRemoveCount.store(0, std::memory_order_relaxed);
+    g_conflictFailed.store(false, std::memory_order_release);
+    g_conflictResolution.store(0, std::memory_order_release);
+    g_storeIssue.store(storeWritable() ? nullptr
+                                       : (storeUsesSteam() ? "Steam 装备库暂不可写，请检查日志" : "本地装备库暂不可写"),
+                       std::memory_order_release);
+}
+
+void processStoreCheckpoint() {
+    if (!storeInitialized() || g_stashOpen || refreshBusy()) return;
+    if (groundPickupState() == PickupState::Saving) return;
+    if (!storeModeUnchanged() || !storeNeedsCheckpoint()) return;
+    static uint64_t nextRetryMs = 0;
+    const uint64_t now = GetTickCount64();
+    if (now < nextRetryMs) return;
+    if (!storeCheckpointIfNeeded()) nextRetryMs = now + 5000;
 }
 
 static uint64_t g_lastInsertMs = 0;

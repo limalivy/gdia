@@ -16,6 +16,8 @@ size_t sackCount();
 void processInserts();
 void processDelete();
 void processGroundPickupRecovery();
+void processStoreConflictResolution();
+void processStoreCheckpoint();
 void startRefresh();
 void stepRefresh();
 void runIconProbe();

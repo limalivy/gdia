@@ -34,6 +34,8 @@ std::vector<ItemRecord> all();
 // ---- 写（都会 bump 版本，除 replaceInMemory / updateDisplay）
 // add：写 items.gsv + items.desc.db 各一条；磁盘写失败返回 false（调用方让物品留在游戏里）
 bool add(ItemRecord& r, const std::string& stamp);
+// 将存储层已落盘的抢救装备并入内存库存并补写描述缓存（不再写 items.gsv/wal）
+void addRescued(const std::vector<ItemRecord>& items, const std::string& stamp);
 bool remove(uint32_t id);
 // 游戏 AddItem 成功后确认已交付，禁止重复排队；随后 remove 成功则移除列表条目。
 bool markReturned(uint32_t id);

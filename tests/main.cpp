@@ -434,6 +434,12 @@ void testLibraryNotifications() {
     CHECK(gdia::lib::read(n1.id, current));
     CHECK(current.level == 100 && current.name == "刷新后名称" && current.lines.size() == 1 &&
           current.returnState == gdia::ReturnState::Queued);
+
+    gdia::ItemRecord rescuedItem = item;
+    rescuedItem.id = 99;
+    rescuedItem.name = "抢救装备";
+    gdia::lib::addRescued({rescuedItem}, "offline");
+    CHECK(gdia::lib::contains(99) && gdia::lib::read(99, current) && current.name == "抢救装备");
     gdia::lib::init("offline");
 }
 

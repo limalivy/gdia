@@ -244,6 +244,39 @@ static FilterKey g_viewKey;
 static uint64_t g_viewVersion = 0;
 static bool g_viewValid = false;
 
+static void drawStoreConflict(bool busy) {
+    const StoreConflictView conflict = storeConflictView();
+    if (!conflict.active) return;
+
+    ImGui::SameLine(0.0f, 16.0f);
+    ImGui::BeginDisabled(busy || conflict.pending);
+    if (ImGui::Button(conflict.pending ? "正在处理冲突..." : "处理存档冲突"))
+        ImGui::OpenPopup("存档冲突处理");
+    ImGui::EndDisabled();
+    if (conflict.failed)
+        ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.40f, 1.0f), "处理存档冲突失败，请检查日志或云存档状态。");
+
+    if (ImGui::BeginPopup("存档冲突处理")) {
+        ImGui::TextUnformatted("主存档（items.gsv）与预写日志（items.wal）不匹配，可能由多端云同步冲突或手工替换文件引起。");
+        ImGui::TextUnformatted("已只读载入主存档并保留本机备份；执行恢复前会自动另存 *.conflict 备份。");
+        ImGui::Text("冲突 WAL 包含：可抢救新增装备 %zu 件，待忽略删除记录 %zu 条。",
+                    conflict.addCount, conflict.removeCount);
+        ImGui::Separator();
+        ImGui::BeginDisabled(busy || conflict.pending);
+        if (ImGui::Button("抢救 WAL 新增装备并恢复使用（推荐）")) {
+            requestStoreConflictResolution(true);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("仅保留主存档，放弃冲突 WAL")) {
+            requestStoreConflictResolution(false);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndDisabled();
+        ImGui::EndPopup();
+    }
+}
+
 static void drawGroundPickup(bool busy) {
     const PickupState state = groundPickupState();
     const bool available = groundPickupAvailable();
@@ -356,8 +389,10 @@ void drawPanel(bool* visible) {
     ImGui::SameLine(0.0f, 20.0f);
     ImGui::TextDisabled("引擎%s · 收货页 = 最后一页 · 取回后打开共享仓库，装备放入倒数第二页（只有一页就是这一页）",
                         g_engine ? "就绪" : "等待中");
-    if (issue)
+    if (issue) {
         ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.40f, 1.0f), "%s", issue);
+        drawStoreConflict(busy);
+    }
     if (deletion == DeleteStatus::Failed)
         ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.40f, 1.0f), "删除装备失败，详情见 gdia.log。");
     drawGroundPickup(busy);

@@ -4,7 +4,8 @@
 
 | 文件 | 内容 | 写入时机 | 损坏后果 |
 |---|---|---|---|
-| `%LOCALAPPDATA%\GDIA\items.gsv` | 装备本体（只含还原必需 + iagd 字段） | 入库、取回 | 按块隔离，最多丢一件 |
+| `%LOCALAPPDATA%\GDIA\items.gsv` | 装备本体主存档（只含还原必需 + iagd 字段） | WAL 合并 / 压缩 | 按块隔离，最多丢一件 |
+| `%LOCALAPPDATA%\GDIA\items.wal` | 装备增量预写日志（变长帧 + 双重 CRC） | 入库、取回、删除；满阈值后合并清空 | 按帧隔离，最多丢损坏单条 |
 | `%LOCALAPPDATA%\GDIA\items.desc.db` | 名称/属性文本/图标名（SQLite） | 捕获时增量写一条；「刷新缓存」全量重建 | 空库/缺行，刷新即重建 |
 
 装备描述（名称、属性行）会随游戏补丁、汉化包变化，所以**永远不写进 `items.gsv`**；刷新缓存只重写 `items.desc.db`，装备本体一个字节都不动。
@@ -138,12 +139,50 @@ python tools\migrate_gdi.py --dry-run  # 只统计，不写文件
 
 ## 5. Steam Cloud
 
-- 游戏内关闭 Cloud Saving 时，GDIA 使用原来的本地库。游戏内和 Steam 客户端都开启云存档时，GDIA 用原版 AppID 219990 的 Steamworks 接口读写装备快照 `gdia/items.gsv`。
-- Steam 在游戏启动前同步并处理版本冲突。GDIA 读取 Steam 选中的完整快照。首次没有云文件时，可以导入旧本地库一次，原文件保留。首次导入会在本机记下归属账号。
-- 云模式的备份与派生缓存按 Steam 账号放在 `%LOCALAPPDATA%\GDIA\steam\<账号ID>`。备份仅用于恢复。Steam 返回的文件与备份不同时，旧描述和图标缓存会失效，可在游戏内点「刷新缓存」重建描述。
-- `STEAM …已提交` 表示 Steam API 已接收该快照。退出游戏后，在 Steam 的 `logs\cloud_log.txt` 查看 `Upload OK for file gdia/items.gsv` 确认上传。下一台电脑的 GDIA 日志会显示采用的文件大小和 CRC。
-- 如果取回已交给游戏而 Steam 写入失败，当前会话只重试清块。重启后若 Steam 选中的快照仍含同一条未确认记录，GDIA 暂停装备操作，请根据日志和原版共享仓库确认该装备的归属。Steam 文件缺失或损坏时保留本机备份。
+- 游戏内关闭 Cloud Saving 时，GDIA 使用原来的本地库。游戏内和 Steam 客户端都开启云存档时，GDIA 用原版 AppID 219990 的 Steamworks 接口读写主装备库 `gdia/items.gsv` 与增量预写日志 `gdia/items.wal`。
+- Steam 在游戏启动前同步并处理版本冲突。GDIA 读取 Steam 选中的主库与 WAL，并校验 WAL 文件头绑定的主库 CRC。首次没有云文件时，可以导入旧本地库一次，原文件保留。首次导入会在本机记下归属账号。
+- 云模式的备份与派生缓存按 Steam 账号放在 `%LOCALAPPDATA%\GDIA\steam\<账号ID>`。备份仅用于恢复。Steam 返回的主库或 WAL 与本机备份不同时，旧描述和图标缓存会失效，可在游戏内点「刷新缓存」重建描述。
+- `STEAM WAL …已提交` / `WAL 合并完成` 表示 Steam API 已接收变更。合并提交主库与清空 WAL 时使用 `BeginFileWriteBatch` / `EndFileWriteBatch`（缺失时自动降级）。
+- 如果取回已交给游戏而 Steam 写入失败，当前会话只重试清块。重启后若 Steam 选中的快照仍含同一条未确认记录，GDIA 暂停装备操作，请根据日志和原版共享仓库确认该装备的归属。Steam 主库缺失、损坏，或主库与 WAL 分叉无匹配检查点时保留本机备份并暂停写入。
 
 ## 6. 地面拾取恢复副本
 
 `pickup.pending` 放在当前装备库的本机目录。它保存一个带 CRC 的装备块，在移除游戏内原件之前写入。正式装备块写入后清理副本。如果启动时仍有副本，GDIA 会通过 `cloudId` 检查正式库是否已有对应条目，并等待玩家核对原角色上的装备。
+
+## 7. `items.wal`（预写日志）
+
+本地模式与 Steam 模式共用同一套变长帧 WAL 格式，主存档 `items.gsv` 格式保持不变。
+
+### 7.1 文件头（64 字节）
+
+| 偏移 | 类型 | 字段 | 说明 |
+|---:|---|---|---|
+| 0 | char[8] | `magic` | ASCII `GDIAWH01` |
+| 8 | u32 | `version` | 当前 `1` |
+| 12 | u32 | `headerCrc` | 覆盖全部 64 字节（计算时本字段按 0 处理） |
+| 16 | u64 | `baseCreateTimeMs` | 绑定的 `items.gsv` 头中 `createTimeMs` |
+| 24 | u32 | `baseCrc32` | 绑定的 `items.gsv` 整库 CRC32 |
+| 28 | u32 | `baseSlotCount` | 对应主库槽位数 |
+| 32 | u32 | `baseNextId` | 对应主库 `nextId` |
+| 36 | 28B | `reserved` | 全 0 |
+
+### 7.2 变长记录帧（28 字节帧头 + 载荷）
+
+| 偏移 | 类型 | 字段 | 说明 |
+|---:|---|---|---|
+| 0 | char[8] | `sync` | ASCII `GDIAWR01`（坏帧头后重同步扫描标记） |
+| 8 | u32 | `seq` | 帧序号，从 `1` 递增 |
+| 12 | u8 | `op` | `1`=入库（`OP_ADD`）、`2`=取回/删除（`OP_REMOVE`）、`3`=合并准备标记（`OP_CHECKPOINT`） |
+| 13 | u8 | `flags` | 保留 `0` |
+| 14 | u16 | `payloadLen` | 载荷字节数（`0..2036`） |
+| 16 | u32 | `itemId` | 装备 ID（`OP_CHECKPOINT` 为 `0`） |
+| 20 | u32 | `headerCrc` | 对 `[0,20)` 的 CRC32 |
+| 24 | u32 | `payloadCrc` | 对载荷 `[28, 28+payloadLen)` 的 CRC32 |
+| 28 | … | `payload` | `OP_ADD` 复用 1.3 payload；`OP_REMOVE` 为 0 字节；`OP_CHECKPOINT` 为 4 字节 `targetMainCrc` |
+
+### 7.3 容错与合并规则
+
+- **单条损坏隔离**：载荷损坏时按已验证的 `payloadLen` 精确跳过该条；帧头损坏时向后扫描下一个合法 `GDIAWR01` 帧头重新对齐，只丢失损坏记录。发现损坏时保留 `items.wal.corrupt` 诊断副本并在载入后自动合并自愈。
+- **自动合并时机**：WAL 累计满 **1000 条**（软阈值）时标记待合并，在游戏主线程共享仓库关闭且空闲时自动合并回 `items.gsv`（不新增游戏钩子或游戏 API 调用）；若未关仓持续写入至 **1200 条**（硬阈值）或库存归零，则立即强制合并。
+- **三步合并协议**：写 `OP_CHECKPOINT(targetMainCrc)` → 提交合并后的 `items.gsv`（顺带完成空槽压缩）→ 将 `items.wal` 重置为绑定新主库 CRC 的 64 字节空头。若在主库提交后、清 WAL 前中断，重启检测到 `targetMainCrc == mainCrc` 直接重置旧 WAL，无重复或复活风险。
+- **主库与 WAL 冲突恢复**：若因多端云同步冲突或手工替换单文件导致主库与 WAL 不匹配（且无匹配 `OP_CHECKPOINT`），启动时只读载入主库并保护本机备份不覆写，由面板顶部「处理存档冲突」提供两种一键恢复方式（执行前自动留存 `*.conflict` 本机备份）：① **抢救 WAL 新增装备并恢复使用**（自动按本体指纹去重主库已有同件、忽略针对主库的删除记录，合并后重置 WAL）；② **仅保留主存档，放弃冲突 WAL**（直接重置空 WAL 恢复可写）。

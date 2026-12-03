@@ -5,7 +5,6 @@
 namespace gdia::steam_cloud {
 namespace {
 
-constexpr char kFileName[] = "gdia/items.gsv";
 constexpr uint32_t kGrimDawnAppId = 219990;
 
 using GetInterface = void* (*)();
@@ -14,6 +13,7 @@ using FileExists = bool (*)(void*, const char*);
 using FileSize = int32_t (*)(void*, const char*);
 using FileRead = int32_t (*)(void*, const char*, void*, int32_t);
 using FileWrite = bool (*)(void*, const char*, const void*, int32_t);
+using BatchFn = bool (*)(void*);
 
 void* g_storage = nullptr;
 IsEnabled g_accountEnabled = nullptr;
@@ -22,6 +22,8 @@ FileExists g_exists = nullptr;
 FileSize g_size = nullptr;
 FileRead g_read = nullptr;
 FileWrite g_write = nullptr;
+BatchFn g_beginBatch = nullptr;
+BatchFn g_endBatch = nullptr;
 
 template <typename Fn>
 Fn load(HMODULE module, const char* name) {
@@ -46,6 +48,9 @@ Status connect(uint64_t& account) {
     g_size = load<FileSize>(steam, "SteamAPI_ISteamRemoteStorage_GetFileSize");
     g_read = load<FileRead>(steam, "SteamAPI_ISteamRemoteStorage_FileRead");
     g_write = load<FileWrite>(steam, "SteamAPI_ISteamRemoteStorage_FileWrite");
+    // 批处理接口为可选增强（旧 Steamworks 缺失时自动降级为空操作）。
+    g_beginBatch = load<BatchFn>(steam, "SteamAPI_ISteamRemoteStorage_BeginFileWriteBatch");
+    g_endBatch = load<BatchFn>(steam, "SteamAPI_ISteamRemoteStorage_EndFileWriteBatch");
     if (!getStorage || !getUser || !getUtils || !getSteamId || !getAppId ||
         !g_accountEnabled || !g_appEnabled || !g_exists || !g_size || !g_read || !g_write) {
         return Status::Unavailable;
@@ -62,18 +67,23 @@ Status connect(uint64_t& account) {
 
 bool enabled() { return g_accountEnabled(g_storage) && g_appEnabled(g_storage); }
 
-bool read(std::vector<uint8_t>& bytes) {
+bool readFile(const char* name, std::vector<uint8_t>& bytes) {
     bytes.clear();
-    if (!g_exists(g_storage, kFileName)) return true;
-    const int32_t size = g_size(g_storage, kFileName);
+    if (!name || !name[0]) return false;
+    if (!g_exists(g_storage, name)) return true;
+    const int32_t size = g_size(g_storage, name);
     if (size <= 0 || static_cast<size_t>(size) > kMaxBytes) return false;
     bytes.resize(static_cast<size_t>(size));
-    return g_read(g_storage, kFileName, bytes.data(), size) == size;
+    return g_read(g_storage, name, bytes.data(), size) == size;
 }
 
-bool write(const std::vector<uint8_t>& bytes) {
-    return !bytes.empty() && bytes.size() <= kMaxBytes && enabled() &&
-           g_write(g_storage, kFileName, bytes.data(), static_cast<int32_t>(bytes.size()));
+bool writeFile(const char* name, const std::vector<uint8_t>& bytes) {
+    return name && name[0] && !bytes.empty() && bytes.size() <= kMaxBytes && enabled() &&
+           g_write(g_storage, name, bytes.data(), static_cast<int32_t>(bytes.size()));
 }
+
+bool beginBatch() { return !g_beginBatch || g_beginBatch(g_storage); }
+
+bool endBatch() { return !g_endBatch || g_endBatch(g_storage); }
 
 }  // namespace gdia::steam_cloud

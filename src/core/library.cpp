@@ -171,6 +171,26 @@ bool add(ItemRecord& r, const std::string& stamp) {
     return true;
 }
 
+void addRescued(const std::vector<ItemRecord>& items, const std::string& stamp) {
+    if (items.empty()) return;
+    for (const auto& r : items) descUpsert(r, stamp);
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (ItemRecord r : items) {
+        r.returnState = ReturnState::Available;
+        if (g_records.empty() || r.id > g_records.back().id) {
+            g_records.push_back(std::move(r));
+        } else {
+            auto it = std::lower_bound(g_records.begin(), g_records.end(), r.id,
+                                       [](const ItemRecord& x, uint32_t key) { return x.id < key; });
+            if (it != g_records.end() && it->id == r.id)
+                *it = std::move(r);
+            else
+                g_records.insert(it, std::move(r));
+        }
+    }
+    bumpLocked();
+}
+
 bool remove(uint32_t id) {
     if (!storeRemove(id)) return false;   // 清块失败时保留内存记录和描述缓存
     descDelete(id);
