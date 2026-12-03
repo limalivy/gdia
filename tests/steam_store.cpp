@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <sqlite3.h>
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -12,6 +13,8 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <random>
+#include <vector>
 
 namespace {
 
@@ -35,9 +38,13 @@ bool quiet = false;
 std::vector<uint8_t> steamFile;
 std::vector<uint8_t> steamWalFile;
 
+const uint8_t kGsv2HeaderMagic[8] = {0x89, 'G', 'D', 'S', 'V', 0x00, 0x0D, 0x0A};
+const uint8_t kGsv2FooterMagic[8] = {0x89, 'G', 'D', 'E', 'N', 'D', 0x0D, 0x0A};
+const uint8_t kFrameSync[4] = {0x89, 'G', 'I', 0x0A};
+
 void require(bool condition, const char* message) {
     if (condition) return;
-    fprintf(stderr, "Steam/WAL 装备库测试失败：%s\n", message);
+    fprintf(stderr, "Steam/GSV2 装备库测试失败：%s\n", message);
     std::exit(1);
 }
 
@@ -61,6 +68,122 @@ void writeRawFile(const std::string& path, const std::vector<uint8_t>& bytes) {
     if (!bytes.empty()) file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     file.flush();
     require(file.good(), "刷盘测试文件");
+}
+
+uint32_t testCrc32(const uint8_t* p, size_t n) {
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < n; ++i) {
+        c ^= p[i];
+        for (int k = 0; k < 8; ++k) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+    }
+    return c ^ 0xFFFFFFFFu;
+}
+
+void putU32(std::vector<uint8_t>& v, uint32_t x) {
+    v.push_back(static_cast<uint8_t>(x & 0xFF));
+    v.push_back(static_cast<uint8_t>((x >> 8) & 0xFF));
+    v.push_back(static_cast<uint8_t>((x >> 16) & 0xFF));
+    v.push_back(static_cast<uint8_t>((x >> 24) & 0xFF));
+}
+
+void putU64(std::vector<uint8_t>& v, uint64_t x) {
+    putU32(v, static_cast<uint32_t>(x & 0xFFFFFFFFu));
+    putU32(v, static_cast<uint32_t>(x >> 32));
+}
+
+void putV1Str(std::vector<uint8_t>& v, const std::string& s) {
+    v.push_back(static_cast<uint8_t>(s.size()));
+    v.insert(v.end(), s.begin(), s.end());
+}
+
+std::vector<uint8_t> encodeV1ItemPayload(const gdia::ItemRecord& r) {
+    std::vector<uint8_t> v;
+    putU32(v, r.id);
+    putU32(v, (r.rawFlags & ~1u) | (r.hardcore ? 1u : 0u));
+    putU32(v, r.seed);
+    putU32(v, r.seedRerolls);
+    putU32(v, r.affixRerolls);
+    putU32(v, r.relicSeed);
+    putU32(v, r.enchantmentSeed);
+    putU32(v, r.enchantmentLevel);
+    putU32(v, r.var1);
+    putU32(v, r.stackSize);
+    putU32(v, r.materiaCombines);
+    putU32(v, r.prefixRarity);
+    putU64(v, r.timeMs);
+    putU32(v, r.reserved0);
+    putU32(v, r.reserved1);
+    for (const std::string* s : {&r.baseRecord, &r.prefixRecord, &r.suffixRecord, &r.modifierRecord,
+                                 &r.materiaRecord, &r.relicBonus, &r.enchantmentRecord,
+                                 &r.transmuteRecord, &r.ascendant1, &r.ascendant2, &r.mod, &r.cloudId}) {
+        putV1Str(v, *s);
+    }
+    return v;
+}
+
+std::vector<uint8_t> makeV1Slot(uint32_t state, const std::vector<uint8_t>& payload, uint32_t* crcOut = nullptr) {
+    std::vector<uint8_t> blk(2048, 0);
+    memcpy(&blk[0], &state, 4);
+    const uint32_t len = static_cast<uint32_t>(payload.size());
+    memcpy(&blk[4], &len, 4);
+    if (len) memcpy(&blk[12], payload.data(), len);
+    const uint32_t crc = testCrc32(blk.data(), blk.size());
+    memcpy(&blk[8], &crc, 4);
+    if (crcOut) *crcOut = crc;
+    return blk;
+}
+
+std::vector<uint8_t> makeV1MainFile(const std::vector<gdia::ItemRecord>& items, uint32_t nextId,
+                                    uint64_t createTimeMs, std::vector<uint32_t>* slotCrcsOut = nullptr) {
+    std::vector<uint8_t> out(64, 0);
+    memcpy(out.data(), "GDIASV01", 8);
+    const uint32_t ver = 1, blkSize = 2048, slots = static_cast<uint32_t>(items.size());
+    memcpy(out.data() + 8, &ver, 4);
+    memcpy(out.data() + 12, &blkSize, 4);
+    memcpy(out.data() + 16, &slots, 4);
+    const uint32_t hcrc = testCrc32(out.data(), 20);
+    memcpy(out.data() + 20, &hcrc, 4);
+    memcpy(out.data() + 24, &createTimeMs, 8);
+    memcpy(out.data() + 32, &nextId, 4);
+    for (const auto& it : items) {
+        uint32_t scrc = 0;
+        const auto blk = makeV1Slot(1, encodeV1ItemPayload(it), &scrc);
+        if (slotCrcsOut) slotCrcsOut->push_back(scrc);
+        out.insert(out.end(), blk.begin(), blk.end());
+    }
+    return out;
+}
+
+std::vector<uint8_t> makeV1WalHeader(uint64_t baseCreateMs, uint32_t baseCrc, uint32_t baseSlots, uint32_t baseNextId) {
+    std::vector<uint8_t> h(64, 0);
+    memcpy(h.data(), "GDIAWH01", 8);
+    const uint32_t ver = 1;
+    memcpy(h.data() + 8, &ver, 4);
+    memcpy(h.data() + 16, &baseCreateMs, 8);
+    memcpy(h.data() + 24, &baseCrc, 4);
+    memcpy(h.data() + 28, &baseSlots, 4);
+    memcpy(h.data() + 32, &baseNextId, 4);
+    const uint32_t crc = testCrc32(h.data(), 64);
+    memcpy(h.data() + 12, &crc, 4);
+    return h;
+}
+
+void appendV1WalRecord(std::vector<uint8_t>& wal, uint32_t seq, uint8_t op, uint32_t itemId,
+                       const std::vector<uint8_t>& payload) {
+    std::vector<uint8_t> hdr(28, 0);
+    memcpy(hdr.data(), "GDIAWR01", 8);
+    memcpy(hdr.data() + 8, &seq, 4);
+    hdr[12] = op;
+    hdr[13] = 0;
+    const uint16_t len = static_cast<uint16_t>(payload.size());
+    memcpy(hdr.data() + 14, &len, 2);
+    memcpy(hdr.data() + 16, &itemId, 4);
+    const uint32_t hcrc = testCrc32(hdr.data(), 20);
+    const uint32_t pcrc = payload.empty() ? 0u : testCrc32(payload.data(), payload.size());
+    memcpy(hdr.data() + 20, &hcrc, 4);
+    memcpy(hdr.data() + 24, &pcrc, 4);
+    wal.insert(wal.end(), hdr.begin(), hdr.end());
+    wal.insert(wal.end(), payload.begin(), payload.end());
 }
 
 gdia::ItemRecord item(const char* record, uint32_t seed = 100) {
@@ -97,21 +220,45 @@ int descRows(const std::string& path) {
     return rows;
 }
 
-size_t findRecordOffset(const std::vector<uint8_t>& wal, int targetIndex) {
+size_t findWalRecordOffset(const std::vector<uint8_t>& wal, int targetIndex) {
     int seen = 0;
     for (size_t i = 64; i + 8 <= wal.size(); ++i) {
-        if (memcmp(wal.data() + i, "GDIAWR01", 8) == 0) {
+        if (memcmp(wal.data() + i, "GDIAWR02", 8) == 0) {
             if (seen == targetIndex) return i;
             ++seen;
         }
     }
-    require(false, "未找到预期 WAL 记录偏移");
+    require(false, "未找到预期 WAL v2 记录偏移");
     return 0;
 }
 
+size_t findGsv2FrameOffset(const std::vector<uint8_t>& mainBytes, int targetIndex) {
+    int seen = 0;
+    size_t pos = 64;
+    const size_t end = mainBytes.size() >= 64 ? mainBytes.size() - 64 : 0;
+    while (pos + 20 <= end) {
+        if (memcmp(mainBytes.data() + pos, kFrameSync, 4) != 0) break;
+        uint16_t payLen = 0;
+        memcpy(&payLen, mainBytes.data() + pos + 6, 2);
+        if (seen == targetIndex) return pos;
+        ++seen;
+        pos += 20u + payLen;
+    }
+    require(false, "未找到预期 GSV2 帧偏移");
+    return 0;
+}
+
+bool isGsv2Bytes(const std::vector<uint8_t>& b) {
+    if (b.size() < 128) return false;
+    uint16_t hv = 0, fv = 0;
+    memcpy(&hv, b.data() + 8, 2);
+    memcpy(&fv, b.data() + b.size() - 64 + 8, 2);
+    return memcmp(b.data(), kGsv2HeaderMagic, 8) == 0 && hv == 2 &&
+           memcmp(b.data() + b.size() - 64, kGsv2FooterMagic, 8) == 0 && fv == 2;
+}
+
 void testStoreChurn(const std::string& root, bool cloud) {
-    constexpr size_t header = 64;
-    constexpr size_t slot = 2048;
+    constexpr size_t emptyGsv2Size = 128;
     constexpr uint32_t cycles = 96;
     createDir(root);
     steamFile.clear();
@@ -123,16 +270,15 @@ void testStoreChurn(const std::string& root, bool cloud) {
     const auto desc = gdia::descPath();
     const auto iconDir = store.substr(0, store.find_last_of('\\')) + "\\icons";
     createDir(iconDir);
-    auto gear = item("records/items/test/keep.dbr", 1234);
+    auto gear = item("records/items/gearweapons/swords1h/a12_sword001.dbr", 1234);
     for (int i = 0; i < 12; ++i) gear.lines.push_back({0, std::string(512, 'a' + i)});
     for (uint32_t id = 1; id <= 36; ++id) {
         require(gdia::storeAppend(gear) == id && gdia::descUpsert(gear, "test"), "批量入库");
     }
-    // 显式合并建立满载主库，验证主库压缩与空槽回收
-    require(gdia::storeCheckpointNow() && gdia::storeWalRecordCount() == 0, "合并建立主库");
+    require(gdia::storeCheckpointNow() && gdia::storeWalRecordCount() == 0, "合并建立 GSV2 主库");
     const size_t peak = fileSize(store);
     const size_t descPeak = fileSize(desc);
-    require(peak == header + 36 * slot, "主库包含 36 个槽位");
+    require(isGsv2Bytes(fileBytes(store)) && peak < 4096, "36 件装备的 GSV2 主库高度紧凑（< 4 KiB，旧版为 74 KiB）");
 
     const auto remove = [cloud](uint32_t id) {
         require(gdia::storeBeginReturn(id) && gdia::storeRemove(id) && gdia::descDelete(id), "测试取回");
@@ -147,22 +293,20 @@ void testStoreChurn(const std::string& root, bool cloud) {
         require(blocker != INVALID_HANDLE_VALUE, "阻止本地文件替换");
     }
     for (uint32_t id = 1; id <= 18; ++id) remove(id);
-    require(!gdia::storeCheckpointNow(), "压缩合并受阻应失败并保留 WAL");
-    require(fileSize(store) == peak && gdia::storeWritable(), "压缩失败仍保留可用装备库");
+    require(!gdia::storeCheckpointNow(), "合并受阻应失败并保留 WAL");
+    require(fileSize(store) == peak && gdia::storeWritable(), "合并失败仍保留可用装备库");
     if (cloud) shrinkFails = false;
     else CloseHandle(blocker);
-    require(openStore(root, cloud, items) && items.size() == 18,
-            "重启保留 18 件装备（先前取回仍生效）");
-    require(gdia::storeCheckpointNow() && fileSize(store) == header + 18 * slot,
-            "解除阻塞后合并压缩成功");
+    require(openStore(root, cloud, items) && items.size() == 18, "重启保留 18 件装备（先前取回仍生效）");
+    require(gdia::storeCheckpointNow() && fileSize(store) < peak, "解除阻塞后合并瘦身成功");
 
     for (uint32_t id = 19; id <= 34; ++id) remove(id);
-    require(gdia::storeCheckpointNow() && fileSize(store) <= header + 3 * slot &&
+    require(gdia::storeCheckpointNow() && fileSize(store) < 512 &&
                 openStore(root, cloud, items) && items.size() == 2 && items[0].id == 35 &&
                 items[1].id == 36 && items[1].seed == gear.seed && items[1].baseRecord == gear.baseRecord,
-            "稀疏库压缩后能重启，保留装备字段和 ID");
+            "仅剩 2 件合并后能重启，保留装备字段和 ID");
     require(!cloud || (fileBytes(store) == steamFile && fileBytes(wal) == steamWalFile),
-            "Steam 压缩后主库和 WAL 与本机备份一致");
+            "Steam 合并后主库和 WAL 与本机备份一致");
 
     auto orphan = gear;
     orphan.id = 99999;
@@ -195,10 +339,9 @@ void testStoreChurn(const std::string& root, bool cloud) {
         require(gdia::storeAppend(gear) == 38 + cycle && gdia::descUpsert(gear, "test"), "固定库存循环入库");
         if (!cycle) require(descRows(desc) == 3, "写入新描述前清掉上次失败留下的条目");
         remove(gear.id);
-        require(fileSize(store) <= header + 3 * slot && fileSize(desc) <= descPeak / 2,
-                "固定库存反复存取时文件大小有界");
+        require(fileSize(store) < 512 && fileSize(desc) <= descPeak / 2, "固定库存反复存取时文件大小有界");
     }
-    printf("%s %u 次循环：装备库 %zu → %zu 字节，WAL %zu 字节，描述库 %zu → %zu 字节\n",
+    printf("%s %u 次循环：GSV2 主库 %zu → %zu 字节，WAL %zu 字节，描述库 %zu → %zu 字节\n",
            cloud ? "Steam" : "本地", cycles, peak, fileSize(store), fileSize(wal), descPeak, fileSize(desc));
     if (cloud) {
         const auto beforeDeleteWal = steamWalFile;
@@ -209,7 +352,6 @@ void testStoreChurn(const std::string& root, bool cloud) {
         writeFails = false;
         require(fileBytes(wal) == steamWalFile, "Steam WAL 增量备份在多轮存取后与云快照一致");
 
-        // 模拟本机 WAL 备份丢失或被截断：下次写入自动回退全量备份并恢复一致
         require(DeleteFileA(wal.c_str()), "删除本机 WAL 备份以验证回退");
         auto healed = item("records/items/test/healed.dbr");
         require(gdia::storeAppend(healed) == 38 + cycles && fileBytes(wal) == steamWalFile,
@@ -222,9 +364,9 @@ void testStoreChurn(const std::string& root, bool cloud) {
                 openStore(root, cloud, items) && items.size() == 1 && items[0].id == 36,
             "直接删除无需取回，重启后只保留未删除的装备");
     remove(36);
-    require(fileSize(store) == header && gdia::storeWalRecordCount() == 0 && descRows(desc) == 0 &&
+    require(fileSize(store) == emptyGsv2Size && gdia::storeWalRecordCount() == 0 && descRows(desc) == 0 &&
                 openStore(root, cloud, items) && items.empty(),
-            "全部取回后装备库缩回文件头并清空 WAL");
+            "全部取回后装备库缩回 128 字节空 GSV2 头尾并清空 WAL");
     const uint32_t expectedNextId = cloud ? (39 + cycles) : (38 + cycles);
     require(gdia::storeAppend(gear) == expectedNextId, "空库重启也不复用历史 ID");
 }
@@ -237,7 +379,9 @@ void testWalThresholds(const std::string& root, bool cloud) {
     require(openStore(root, cloud, items) && items.empty(), "打开 WAL 阈值测试库");
 
     const int mainWritesAtStart = mainWrites;
-    auto gear = item("records/items/test/wal_gear.dbr", 42);
+    auto gear = item("records/items/gearweapons/swords1h/a12_sword001.dbr", 42);
+    gear.prefixRecord = "records/items/lootaffixes/prefix/a001_prefix.dbr";
+    gear.suffixRecord = "records/items/lootaffixes/suffix/a001_suffix.dbr";
     for (uint32_t i = 1; i <= 1000; ++i) {
         gear.seed = i;
         require(gdia::storeAppend(gear) == i, "连续写入 1000 条到 WAL");
@@ -245,16 +389,15 @@ void testWalThresholds(const std::string& root, bool cloud) {
     require(gdia::storeWalRecordCount() == 1000 && gdia::storeNeedsCheckpoint(),
             "满 1000 条标记待合并（关仓触发）");
     if (cloud) {
-        // 首次空库建立主库头写 1 次，之后 1000 条全部走 WAL，不重写主库
         require(mainWrites == mainWritesAtStart + 1, "1000 条入库期间未重复写主库");
-        require(steamWalFile.size() < 400u * 1024u, "1000 条变长帧 WAL 体积紧凑（< 400 KB）");
+        require(steamWalFile.size() < 150u * 1024u, "1000 条紧凑载荷 WAL 体积高度紧凑（< 150 KB）");
     }
     require(gdia::storeCheckpointIfNeeded() && gdia::storeWalRecordCount() == 0 && !gdia::storeNeedsCheckpoint(),
             "模拟关仓空闲触发合并成功");
+    require(fileSize(gdia::storePath()) < 130u * 1024u, "1000 件双词缀装备 GSV2 主库 < 130 KB（旧版 > 2 MB）");
     require(openStore(root, cloud, items) && items.size() == 1000 && items[0].seed == 1 && items[999].seed == 1000,
             "合并后重启完整读回 1000 件");
 
-    // 连续写满硬阈值 1200 条不调 CheckpointIfNeeded：第 1200 条应自动强制合并
     for (uint32_t i = 1; i <= 1200; ++i) {
         gear.seed = 10000 + i;
         require(gdia::storeAppend(gear) == 1000 + i, "连续写入 1200 条验证硬阈值");
@@ -263,8 +406,8 @@ void testWalThresholds(const std::string& root, bool cloud) {
             "满 1200 条硬阈值自动强制合并");
     require(openStore(root, cloud, items) && items.size() == 2200 && items[2199].seed == 11200,
             "硬阈值合并后重启完整读回 2200 件");
-    printf("%s WAL 阈值测试通过：1000 软触发 + 1200 硬触发（共 %zu 件）\n",
-           cloud ? "Steam" : "本地", items.size());
+    printf("%s WAL 阈值测试通过：1000 软触发 + 1200 硬触发（共 %zu 件，主库 %zu 字节）\n",
+           cloud ? "Steam" : "本地", items.size(), fileSize(gdia::storePath()));
 }
 
 void testWalCorruptionAndCrash(const std::string& root, bool cloud) {
@@ -273,7 +416,7 @@ void testWalCorruptionAndCrash(const std::string& root, bool cloud) {
         return cloud ? steamWalFile : fileBytes(walPath);
     };
 
-    // 1) 单条载荷损坏：只丢第 3 条，其余 1,2,4,5 全部保住并自动合并自愈
+    // 1) 单条载荷损坏
     {
         const std::string dir = root + "\\payload-corrupt";
         createDir(dir);
@@ -287,9 +430,10 @@ void testWalCorruptionAndCrash(const std::string& root, bool cloud) {
         }
         const auto walPath = gdia::walPath();
         auto walBytes = loadWal(walPath);
-        const size_t rec3 = findRecordOffset(walBytes, 2);
-        walBytes[rec3 + 32] ^= 0xFF;   // 翻转第 3 条载荷内 1 字节
+        const size_t rec3 = findWalRecordOffset(walBytes, 2);
+        walBytes[rec3 + 32] ^= 0xFF;
         if (cloud) {
+            DeleteFileA(walPath.c_str());   // 模拟无本机健康 WAL 备份，专测单条损坏隔离
             steamWalFile = walBytes;
         } else {
             gdia::prepareStore(dir + "\\release", false);
@@ -303,7 +447,7 @@ void testWalCorruptionAndCrash(const std::string& root, bool cloud) {
         require(openStore(dir, cloud, items) && items.size() == 4, "自愈后重启稳定载入 4 条");
     }
 
-    // 2) 单条帧头损坏（魔数+长度+头CRC 全破坏）：应重同步跳到第 3 条，只丢第 2 条
+    // 2) 单条帧头损坏重同步
     {
         const std::string dir = root + "\\header-resync";
         createDir(dir);
@@ -317,9 +461,10 @@ void testWalCorruptionAndCrash(const std::string& root, bool cloud) {
         }
         const auto walPath = gdia::walPath();
         auto walBytes = loadWal(walPath);
-        const size_t rec2 = findRecordOffset(walBytes, 1);
-        memset(walBytes.data() + rec2, 0xAA, 20);   // 彻底破坏第 2 条帧头
+        const size_t rec2 = findWalRecordOffset(walBytes, 1);
+        memset(walBytes.data() + rec2, 0xAA, 20);
         if (cloud) {
+            DeleteFileA(walPath.c_str());
             steamWalFile = walBytes;
         } else {
             gdia::prepareStore(dir + "\\release", false);
@@ -331,7 +476,7 @@ void testWalCorruptionAndCrash(const std::string& root, bool cloud) {
         require(gdia::storeWalRecordCount() == 0, "重同步后自动合并自愈");
     }
 
-    // 3) 尾部截断（写入撕裂）：丢弃截断的最后 1 条，保住前面完好记录
+    // 3) 尾部截断
     {
         const std::string dir = root + "\\tail-trunc";
         createDir(dir);
@@ -345,8 +490,9 @@ void testWalCorruptionAndCrash(const std::string& root, bool cloud) {
         }
         const auto walPath = gdia::walPath();
         auto walBytes = loadWal(walPath);
-        walBytes.resize(walBytes.size() - 12);   // 截断最后一条
+        walBytes.resize(walBytes.size() - 12);
         if (cloud) {
+            DeleteFileA(walPath.c_str());
             steamWalFile = walBytes;
         } else {
             gdia::prepareStore(dir + "\\release", false);
@@ -356,7 +502,7 @@ void testWalCorruptionAndCrash(const std::string& root, bool cloud) {
                 "尾部撕裂只丢最后一条，保住前两条");
     }
 
-    // 4) WAL 64 字节文件头损坏：仍按同步标记救回新增有效记录且不复活已删旧件
+    // 4) WAL 64 字节文件头损坏
     {
         const std::string dir = root + "\\wal-head-corrupt";
         createDir(dir);
@@ -388,7 +534,7 @@ void testWalCorruptionAndCrash(const std::string& root, bool cloud) {
         require(gdia::storeWalRecordCount() == 0 && gdia::storeWritable(), "救回后自愈并保持可写");
     }
 
-    // 5) 合并崩溃模拟：Step 1 成功但 Step 2 失败（主库未变），以及 Step 2 成功但 Step 3 失败（主库已更新、WAL 未清）
+    // 5) 合并崩溃模拟（Step 2 失败重试沿用原 targetSnapshotId；Step 2 成功 Step 3 失败按检查点直接清理）
     {
         const std::string dir = root + "\\cp-crash";
         createDir(dir);
@@ -404,7 +550,6 @@ void testWalCorruptionAndCrash(const std::string& root, bool cloud) {
         const auto walPath = gdia::walPath();
         const auto storePath = gdia::storePath();
 
-        // 5a: 模拟 Step 2 写主库失败（已有 OP_CHECKPOINT 标记，但主库还是旧的）
         HANDLE blocker = INVALID_HANDLE_VALUE;
         if (cloud) {
             writeMainFails = true;
@@ -420,7 +565,6 @@ void testWalCorruptionAndCrash(const std::string& root, bool cloud) {
                     items[0].id == 1 && items[1].id == 3 && items[2].id == 4,
                 "Step 2 失败重启后完整重放 WAL，不丢件也不复活已删件");
 
-        // 5b: 模拟 Step 2 成功但 Step 3 清 WAL 失败（重启时主库已含结果，WAL 仍带 OP_CHECKPOINT）
         auto g5 = item("records/items/test/cp5.dbr", 55);
         require(gdia::storeAppend(g5) == 5, "再入库第 5 件");
         require(gdia::storeRemove(3), "再删掉第 3 件");
@@ -430,26 +574,24 @@ void testWalCorruptionAndCrash(const std::string& root, bool cloud) {
             failWalResetOnce = false;
             require(steamWalFile.size() > 64, "确认 WAL 尚未清空");
         } else {
-            // 先让 Step 1 写入带 OP_CHECKPOINT 的 WAL：利用锁定 main 得到含标记的 WAL，再放开完成主库合并后把旧 WAL 放回
             HANDLE b2 = CreateFileA(storePath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                     nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
             require(b2 != INVALID_HANDLE_VALUE, "锁定主库抓取带标记的 WAL");
             require(!gdia::storeCheckpointNow(), "写完 Step 1 标记后于 Step 2 中止");
             const auto walWithMark = fileBytes(walPath);
             CloseHandle(b2);
-            require(gdia::storeCheckpointNow(), "正常完成 Step 2 主库提交");
+            require(gdia::storeCheckpointNow(), "正常完成 Step 2 主库提交（沿用同一 targetSnapshotId）");
             gdia::prepareStore(dir + "\\release", false);
-            writeRawFile(walPath, walWithMark);   // 恢复 Step 2 后、Step 3 前的现场
+            writeRawFile(walPath, walWithMark);
         }
         require(openStore(dir, cloud, items) && items.size() == 3 &&
                     items[0].id == 1 && items[1].id == 4 && items[2].id == 5 &&
                     gdia::storeWalRecordCount() == 0 && gdia::storeWritable(),
-                "Step 2→3 崩溃重启：识别 OP_CHECKPOINT 直接清理旧 WAL，零重复、零复活");
+                "Step 2→3 崩溃重启：识别 v2 OP_CHECKPOINT 直接清理旧 WAL，零重复、零复活");
     }
 
-    // 6) 主库与 WAL 分叉（无匹配检查点）：只读载入主库并保护本机备份，提供「抢救新增」和「放弃冲突 WAL」两种恢复路径
+    // 6) 主库与 WAL 分叉冲突恢复
     {
-        // 6a: 抢救新增（同时验证：去重主库已有同件、忽略针对主库的删除、忽略同 WAL 内先增后删）
         const std::string dir = root + "\\divergence-rescue";
         createDir(dir);
         steamFile.clear();
@@ -466,7 +608,6 @@ void testWalCorruptionAndCrash(const std::string& root, bool cloud) {
         const auto storePath = gdia::storePath();
         const auto baseMain = cloud ? steamFile : fileBytes(storePath);
 
-        // 在旧主库基础上构造一份分支 WAL：删掉 g1、新增 g3(会进主库)、新增 g4(仅分支有)、先增后删 g5
         auto g3 = item("records/items/test/d3.dbr", 103);
         g3.timeMs = 1003;
         auto g4 = item("records/items/test/d4.dbr", 104);
@@ -478,7 +619,6 @@ void testWalCorruptionAndCrash(const std::string& root, bool cloud) {
                 "构造分支 WAL");
         const auto branchWal = loadWal(walPath);
 
-        // 模拟另一端把 g3 合并进了主库（主库变成 {g1, g2, g3}，与 branchWal 分叉）
         if (cloud) {
             steamFile = baseMain;
             steamWalFile.clear();
@@ -491,7 +631,6 @@ void testWalCorruptionAndCrash(const std::string& root, bool cloud) {
         require(gdia::storeAppend(g3) == 3 && gdia::storeCheckpointNow(), "另一端把 g3 合并进主库");
         const auto goodMainBackup = fileBytes(storePath);
 
-        // 注入分叉：主库={g1,g2,g3} + branchWal(含删 g1、增 g3、增 g4、增删 g5)
         if (cloud) {
             steamWalFile = branchWal;
         } else {
@@ -505,7 +644,6 @@ void testWalCorruptionAndCrash(const std::string& root, bool cloud) {
         require(conflict.active && conflict.addCount == 1 && conflict.removeCount == 1,
                 "冲突摘要精确识别：去重 g3 和先增后删 g5 后可抢救新增 1 件(g4)，待忽略删除 1 条(g1)");
 
-        // 模拟解决冲突期间 Steam 写失败：必须保持只读与冲突状态，不丢件
         std::vector<gdia::ItemRecord> rescued;
         if (cloud) {
             writeFails = true;
@@ -520,9 +658,9 @@ void testWalCorruptionAndCrash(const std::string& root, bool cloud) {
         require(exists(storePath + ".conflict") && exists(walPath + ".conflict"),
                 "解决冲突前已自动保留本机 .conflict 备份");
         require(openStore(dir, cloud, items) && items.size() == 4 && gdia::storeWritable(),
-                "抢救解决后重启包含全部 4 件（g1 未被误删，g3 未重复，g4 已救回）且恢复正常可写");
+                "抢救解决后重启包含全部 4 件且恢复正常可写");
 
-        // 6b: 放弃冲突 WAL（仅保留主存档并重置 WAL）
+        // 6b: 放弃冲突 WAL
         const std::string dir2 = root + "\\divergence-discard";
         createDir(dir2);
         steamFile.clear();
@@ -531,7 +669,6 @@ void testWalCorruptionAndCrash(const std::string& root, bool cloud) {
         require(gdia::storeAppend(g1) == 1 && gdia::storeCheckpointNow(), "建立初始主库");
         require(gdia::storeAppend(g2) == 2, "写 WAL 记录 g2");
         const auto walPath2 = gdia::walPath();
-        const auto storePath2 = gdia::storePath();
         const auto staleWal2 = loadWal(walPath2);
         require(gdia::storeCheckpointNow(), "把 g2 合并进主库");
         if (cloud) {
@@ -552,96 +689,1316 @@ void testWalCorruptionAndCrash(const std::string& root, bool cloud) {
     printf("%s WAL 损坏与崩溃恢复测试通过\n", cloud ? "Steam" : "本地");
 }
 
-void testMainStoreAuditFixes(const std::string& root) {
+void testGsv2FidelityAndDesignReviewFixes(const std::string& root) {
     createDir(root);
-    constexpr size_t header = 64;
-    constexpr size_t slot = 2048;
 
-    // M1: 本地主库文件头损坏（但槽位完好）→ 恢复全部装备并修复写回有效文件头
+    // 1) 全 27 项字段 + 未知 TLV 扩展 100% 比特级保真
     {
-        const std::string dir = root + "\\main-bad-header";
+        const std::string dir = root + "\\fidelity";
         createDir(dir);
         std::vector<gdia::ItemRecord> items;
-        require(openStore(dir, false, items), "创建主库头测试库");
-        auto g1 = item("records/items/test/m1.dbr", 11);
-        auto g2 = item("records/items/test/m2.dbr", 22);
-        require(gdia::storeAppend(g1) == 1 && gdia::storeAppend(g2) == 2 && gdia::storeCheckpointNow(),
-                "落盘 2 件到主库");
+        require(openStore(dir, false, items), "创建全字段保真测试库");
+
+        gdia::ItemRecord full;
+        full.rawFlags = 0xA5000001u;
+        full.hardcore = true;
+        full.seed = 0xDEADBEEFu;
+        full.seedRerolls = 7;
+        full.affixRerolls = 3;
+        full.relicSeed = 0x11223344u;
+        full.enchantmentSeed = 0x55667788u;
+        full.enchantmentLevel = 9;
+        full.var1 = 42;
+        full.stackSize = 1;
+        full.materiaCombines = 19;
+        full.prefixRarity = 5;
+        full.timeMs = 1765432109876ULL;
+        full.reserved0 = 0xCAFEBABEu;
+        full.reserved1 = 0x13579BDFu;
+        full.baseRecord = "records/items/gearweapons/swords1h/a12_sword001.dbr";
+        full.prefixRecord = "records/items/lootaffixes/prefix/b001a_prefix.dbr";
+        full.suffixRecord = "records/items/lootaffixes/suffix/a012c_suffix.dbr";
+        full.modifierRecord = "records/items/lootaffixes/crafting/ao302_craft.dbr";
+        full.materiaRecord = "records/items/materia/compa_iron.dbr";
+        full.relicBonus = "records/items/lootaffixes/completionrelics/bonus01.dbr";
+        full.enchantmentRecord = "records/items/enchantments/ench_a.dbr";
+        full.transmuteRecord = "records/items/awakened/gearweapons/illusion_01.dbr";
+        full.ascendant1 = "records/items/lootaffixes/ascended/mastery/playerclass10/asc1.dbr";
+        full.ascendant2 = "records/items/lootaffixes/ascended/asc2.dbr";
+        full.mod = "custom-mod-v1";
+        full.cloudId = "pickup:{11A97AF2-8424-4F81-9213-6BA96A3CC8C0}";
+        // 合法扩展 TLV：tag=1, len=3, bytes={'x','y','z'}
+        full.unknownExt = {0x01, 0x03, 'x', 'y', 'z'};
+
+        // 同时验证 stackSize=0 / stackSize=5 以及非标准小写 cloudId 兜底无损保真
+        auto stackZero = item("records/items/gearshoulders/a01_sh.dbr", 10);
+        stackZero.stackSize = 0;
+        stackZero.cloudId = "pickup:{11a97af2-8424-4f81-9213-6ba96a3cc8c0}";
+        auto stackFive = item("records/items/upgraded/gearaccessories/necklaces/c01.dbr", 20);
+        stackFive.stackSize = 5;
+        stackFive.cloudId = "custom:cloud-id";
+
+        require(gdia::storeAppend(full) == 1 && gdia::storeAppend(stackZero) == 2 &&
+                    gdia::storeAppend(stackFive) == 3 && gdia::storeCheckpointNow(),
+                "落盘全字段与边界编码装备");
+        require(openStore(dir, false, items) && items.size() == 3, "重启读回全字段与边界编码装备");
+        const auto& got = items[0];
+        require(got.id == 1 && got.rawFlags == full.rawFlags && got.hardcore == full.hardcore &&
+                    got.seed == full.seed && got.seedRerolls == full.seedRerolls &&
+                    got.affixRerolls == full.affixRerolls && got.relicSeed == full.relicSeed &&
+                    got.enchantmentSeed == full.enchantmentSeed && got.enchantmentLevel == full.enchantmentLevel &&
+                    got.var1 == full.var1 && got.stackSize == full.stackSize &&
+                    got.materiaCombines == full.materiaCombines && got.prefixRarity == full.prefixRarity &&
+                    got.timeMs == full.timeMs && got.reserved0 == full.reserved0 &&
+                    got.reserved1 == full.reserved1 && got.baseRecord == full.baseRecord &&
+                    got.prefixRecord == full.prefixRecord && got.suffixRecord == full.suffixRecord &&
+                    got.modifierRecord == full.modifierRecord && got.materiaRecord == full.materiaRecord &&
+                    got.relicBonus == full.relicBonus && got.enchantmentRecord == full.enchantmentRecord &&
+                    got.transmuteRecord == full.transmuteRecord && got.ascendant1 == full.ascendant1 &&
+                    got.ascendant2 == full.ascendant2 && got.mod == full.mod &&
+                    got.cloudId == full.cloudId && got.unknownExt == full.unknownExt,
+                "全部 27 项字段、大写 GUID 16B 压缩与未知扩展 TLV 100% 比特级保真");
+        require(items[1].stackSize == 0 && items[1].cloudId == stackZero.cloudId &&
+                    items[1].baseRecord == stackZero.baseRecord &&
+                    items[2].stackSize == 5 && items[2].cloudId == stackFive.cloudId &&
+                    items[2].baseRecord == stackFive.baseRecord,
+                "stackSize=0/5、小写 GUID 与自定义 cloudId 兜底无损保真");
+    }
+
+    // 2) 评审 §2.1 反例：两份等长不同种子快照（(10,11) vs (11,10)），snapshotId 与 contentHash 必须不同
+    {
+        const std::string dirA = root + "\\snap-a";
+        const std::string dirB = root + "\\snap-b";
+        createDir(dirA);
+        createDir(dirB);
+        std::vector<gdia::ItemRecord> items;
+        require(openStore(dirA, false, items), "建快照 A");
+        auto a1 = item("records/items/test/x.dbr", 10);
+        auto a2 = item("records/items/test/x.dbr", 11);
+        require(gdia::storeAppend(a1) == 1 && gdia::storeAppend(a2) == 2 && gdia::storeCheckpointNow(), "提交 A");
+        const auto rawA = fileBytes(gdia::storePath());
+
+        require(openStore(dirB, false, items), "建快照 B");
+        auto b1 = item("records/items/test/x.dbr", 11);
+        auto b2 = item("records/items/test/x.dbr", 10);
+        require(gdia::storeAppend(b1) == 1 && gdia::storeAppend(b2) == 2 && gdia::storeCheckpointNow(), "提交 B");
+        const auto rawB = fileBytes(gdia::storePath());
+        require(rawA.size() == rawB.size(), "确认两份快照等长");
+        uint64_t snapA = 0, snapB = 0, hashA = 0, hashB = 0;
+        memcpy(&snapA, rawA.data() + 32, 8);
+        memcpy(&snapB, rawB.data() + 32, 8);
+        memcpy(&hashA, rawA.data() + 40, 8);
+        memcpy(&hashB, rawB.data() + 40, 8);
+        require(snapA != snapB && hashA != hashB, "评审 §2.1 反例免疫：等长不同快照拥有不同 snapshotId 与 contentHash");
+    }
+
+    // 3) 评审 §2.3 真实样本场景：WAL 新增 5、新增 6、删除 6、删除 5 后重启，nextId 必须是 7
+    {
+        const std::string dir = root + "\\nextid-upper";
+        createDir(dir);
+        std::vector<gdia::ItemRecord> items;
+        require(openStore(dir, false, items), "建 nextId 上界测试库");
+        for (uint32_t i = 1; i <= 4; ++i) {
+            auto g = item("records/items/test/n.dbr", i);
+            require(gdia::storeAppend(g) == i, "入库 1..4");
+        }
+        require(gdia::storeRemove(3) && gdia::storeRemove(4) && gdia::storeCheckpointNow(), "合并后活跃最大为 2，nextId=5");
+        auto g5 = item("records/items/test/n5.dbr", 5);
+        auto g6 = item("records/items/test/n6.dbr", 6);
+        require(gdia::storeAppend(g5) == 5 && gdia::storeAppend(g6) == 6 &&
+                    gdia::storeRemove(6) && gdia::storeRemove(5),
+                "WAL 内新增 5,6 后又全删掉");
+        require(openStore(dir, false, items) && items.size() == 2, "重启后库存仍为 1,2");
+        auto g7 = item("records/items/test/n7.dbr", 7);
+        require(gdia::storeAppend(g7) == 7, "重放后正确保留历史 ID 上界（下一个分配为 7，绝不复用 5/6）");
+    }
+
+    // 4) 评审 §2.3 同基线 WAL 分叉检测（Steam 模式下两台机器基于同一快照写出不同 WAL）
+    {
+        const std::string dir = root + "\\same-base-fork";
+        createDir(dir);
+        steamFile.clear();
+        steamWalFile.clear();
+        std::vector<gdia::ItemRecord> items;
+        require(openStore(dir, true, items), "建立同基线分叉测试库");
+        auto g1 = item("records/items/test/base.dbr", 1);
+        require(gdia::storeAppend(g1) == 1 && gdia::storeCheckpointNow(), "合并基础 1 件");
+        const auto baseMain = steamFile;
+        const auto baseWal = steamWalFile;
+        const auto bakWalPath = gdia::walPath();
+
+        // 本机先在 WAL 写入 g2（本机备份已同步）
+        auto g2 = item("records/items/test/local_only.dbr", 222);
+        g2.timeMs = 2002;
+        require(gdia::storeAppend(g2) == 2, "本机 WAL 写入 g2");
+        const auto localForkWal = steamWalFile;
+
+        // 模拟另一台设备从同一 baseMain/baseWal 写入了不同的 g3
+        steamFile = baseMain;
+        steamWalFile = baseWal;
+        const std::string peerDir = root + "\\same-base-peer";
+        createDir(peerDir);
+        require(openStore(peerDir, true, items), "模拟设备 B 打开同基线快照");
+        auto g3 = item("records/items/test/remote_only.dbr", 333);
+        g3.timeMs = 3003;
+        require(gdia::storeAppend(g3) == 2, "设备 B 从同基线写入 g3（同 ID 不同装备）");
+        const auto remoteForkWal = steamWalFile;
+
+        // 切回本机，Steam 下发 remoteForkWal，而本机保留着 localForkWal 备份
+        steamFile = baseMain;
+        steamWalFile = remoteForkWal;
+        require(openStore(dir, true, items) && !gdia::storeWritable() && gdia::storeWalConflict().active,
+                "检测到同基线 WAL 分叉，拒绝静默覆盖并进入冲突保护");
+        require(fileBytes(bakWalPath) == localForkWal, "未覆盖本机分叉 WAL 备份");
+        require(gdia::storeWalConflict().addCount == 2, "双端分叉的新增装备（g2 与 g3）均进入可抢救清单");
+        std::vector<gdia::ItemRecord> rescued;
+        require(gdia::storeResolveWalConflict(true, rescued) && rescued.size() == 2 && gdia::storeWritable(),
+                "抢救合并双端新增后恢复可写");
+        require(openStore(dir, true, items) && items.size() == 3, "重启后基线 1 件 + 双端分叉 2 件全部保住");
+    }
+
+    puts("GSV2 全字段保真与评审关键机制测试通过");
+}
+
+void testGsv2CorruptionAndRescue(const std::string& root) {
+    createDir(root);
+
+    // C1: 仅 Header 损坏、Footer 与记录流 100% 完整 → 自动重建头，0 丢件
+    {
+        const std::string dir = root + "\\bad-header";
+        createDir(dir);
+        std::vector<gdia::ItemRecord> items;
+        require(openStore(dir, false, items), "建头损坏测试库");
+        for (uint32_t i = 1; i <= 3; ++i) {
+            auto g = item("records/items/test/bh.dbr", i);
+            require(gdia::storeAppend(g) == i, "入库 3 件");
+        }
+        require(gdia::storeCheckpointNow(), "合并 3 件");
         const auto path = gdia::storePath();
         gdia::prepareStore(dir + "\\release", false);
         auto raw = fileBytes(path);
-        raw[0] = 'X';   // 破坏 magic，使文件头失效
+        raw[0] ^= 0xFF;
+        raw[20] ^= 0x55;
         writeRawFile(path, raw);
 
-        require(openStore(dir, false, items) && items.size() == 2 && items[0].seed == 11 && items[1].seed == 22,
-                "主库头损坏时仍完整救回 2 件装备");
-        const auto repaired = fileBytes(path);
-        require(memcmp(repaired.data(), "GDIASV01", 8) == 0, "载入后已自动重写并刷盘有效文件头");
-        require(openStore(dir, false, items) && items.size() == 2 && gdia::storeWritable(),
-                "修复头后再次重启正常");
+        require(openStore(dir, false, items) && items.size() == 3 && gdia::storeWritable() &&
+                    !gdia::storeRescueInfo().active,
+                "仅 Header 损坏且流完整：自动修复 0 丢件并保持可写");
+        require(isGsv2Bytes(fileBytes(path)), "已自动重写有效 Header");
     }
 
-    // M2 + M3 + M4: 主库单块损坏 + 垃圾槽状态 + 尾部未对齐残片 → 只丢损坏块、截断尾片、其余完整
+    // C2: 仅 Footer 损坏、Header 与记录流 100% 完整 → 自动重建尾，0 丢件
     {
-        const std::string dir = root + "\\main-slot-tail";
+        const std::string dir = root + "\\bad-footer";
         createDir(dir);
         std::vector<gdia::ItemRecord> items;
-        require(openStore(dir, false, items), "创建主库槽位测试库");
+        require(openStore(dir, false, items), "建尾损坏测试库");
+        for (uint32_t i = 1; i <= 3; ++i) {
+            auto g = item("records/items/test/bf.dbr", i);
+            require(gdia::storeAppend(g) == i, "入库 3 件");
+        }
+        require(gdia::storeCheckpointNow(), "合并 3 件");
+        const auto path = gdia::storePath();
+        gdia::prepareStore(dir + "\\release", false);
+        auto raw = fileBytes(path);
+        raw[raw.size() - 5] ^= 0xAA;
+        writeRawFile(path, raw);
+
+        require(openStore(dir, false, items) && items.size() == 3 && gdia::storeWritable() &&
+                    !gdia::storeRescueInfo().active,
+                "仅 Footer 损坏且流完整：自动修复 0 丢件并保持可写");
+        require(isGsv2Bytes(fileBytes(path)), "已自动重写有效 Footer");
+    }
+
+    // C3: 中间 1 件载荷位翻转 → 只丢该 1 件，进入只读抢救（不静默覆写原文件），确认后留 .corrupt 并恢复可写
+    {
+        const std::string dir = root + "\\single-bitflip";
+        createDir(dir);
+        std::vector<gdia::ItemRecord> items;
+        require(openStore(dir, false, items), "建位翻转测试库");
+        for (uint32_t i = 1; i <= 5; ++i) {
+            auto g = item("records/items/test/sf.dbr", i);
+            require(gdia::storeAppend(g) == i, "入库 5 件");
+        }
+        require(gdia::storeCheckpointNow(), "合并 5 件");
+        const auto path = gdia::storePath();
+        gdia::prepareStore(dir + "\\release", false);
+        auto raw = fileBytes(path);
+        const size_t f3 = findGsv2FrameOffset(raw, 2);   // id=3
+        raw[f3 + 20] ^= 0xFF;
+        writeRawFile(path, raw);
+
+        require(openStore(dir, false, items) && items.size() == 4 &&
+                    items[0].id == 1 && items[1].id == 2 && items[2].id == 4 && items[3].id == 5,
+                "单件位翻转精确隔离仅丢 1 件（id=3），保住 1,2,4,5");
+        require(!gdia::storeWritable() && gdia::storeRescueInfo().active &&
+                    gdia::storeRescueInfo().damagedFrames == 1 && fileBytes(path) == raw,
+                "缺件未自动覆写原主档，进入只读抢救态");
+        require(gdia::storeConfirmRescue() && gdia::storeWritable() && !gdia::storeRescueInfo().active &&
+                    exists(path + ".corrupt"),
+                "用户确认后留存 .corrupt 并发布新一代主档恢复可写");
+        require(openStore(dir, false, items) && items.size() == 4 && gdia::storeWritable(),
+                "确认抢救后重启稳定加载 4 件");
+    }
+
+    // C4: 载荷内部删减 3 字节造成偏移错位 → 绝不跨过下一帧，依然只丢该 1 件！
+    {
+        const std::string dir = root + "\\payload-shift";
+        createDir(dir);
+        std::vector<gdia::ItemRecord> items;
+        require(openStore(dir, false, items), "建载荷偏移错位测试库");
+        for (uint32_t i = 1; i <= 5; ++i) {
+            auto g = item("records/items/test/shift_item.dbr", i);
+            require(gdia::storeAppend(g) == i, "入库 5 件");
+        }
+        require(gdia::storeCheckpointNow(), "合并 5 件");
+        const auto path = gdia::storePath();
+        gdia::prepareStore(dir + "\\release", false);
+        auto raw = fileBytes(path);
+        const size_t f2 = findGsv2FrameOffset(raw, 1);   // id=2
+        raw.erase(raw.begin() + static_cast<ptrdiff_t>(f2 + 20),
+                  raw.begin() + static_cast<ptrdiff_t>(f2 + 23));   // 载荷内部删 3 字节
+        writeRawFile(path, raw);
+
+        require(openStore(dir, false, items) && items.size() == 4 &&
+                    items[0].id == 1 && items[1].id == 3 && items[2].id == 4 && items[3].id == 5,
+                "载荷内部删字节错位仍精确只丢 id=2，紧随其后的 id=3 完整救回");
+        require(!gdia::storeWritable() && gdia::storeRescueInfo().active, "进入只读抢救待确认");
+    }
+
+    // C5: 帧头损坏 + 双端锚点全坏 → 仍裸扫救出其余全部装备，且因无法证明历史 nextId 上界强制只读抢救
+    {
+        const std::string dir = root + "\\both-anchors-bad";
+        createDir(dir);
+        std::vector<gdia::ItemRecord> items;
+        require(openStore(dir, false, items), "建双端锚点损坏测试库");
         for (uint32_t i = 1; i <= 4; ++i) {
-            auto g = item("records/items/test/ms.dbr", i);
+            auto g = item("records/items/test/ba.dbr", i);
             require(gdia::storeAppend(g) == i, "入库 4 件");
         }
-        require(gdia::storeCheckpointNow(), "合并 4 件进主库");
+        require(gdia::storeCheckpointNow(), "合并 4 件");
         const auto path = gdia::storePath();
         gdia::prepareStore(dir + "\\release", false);
         auto raw = fileBytes(path);
-        raw[header + 1 * slot + 20] ^= 0xFF;                 // 破坏槽 1（id=2）的载荷
-        const uint32_t badState = 0xDEADBEEFu;
-        memcpy(raw.data() + header + 2 * slot, &badState, 4); // 破坏槽 2（id=3）的 state
-        raw.insert(raw.end(), 77, 0xCC);                      // 追加 77 字节未对齐尾片
+        const size_t f2 = findGsv2FrameOffset(raw, 1);
+        memset(raw.data(), 0xEE, 16);                        // 破坏 Header
+        memset(raw.data() + raw.size() - 16, 0xEE, 16);      // 破坏 Footer
+        memset(raw.data() + f2, 0xCC, 12);                   // 破坏第 2 帧头
         writeRawFile(path, raw);
 
-        require(openStore(dir, false, items) && items.size() == 2 &&
-                    items[0].id == 1 && items[1].id == 4,
-                "主库槽 1/2 损坏时只丢损坏槽，保住 id=1 和 id=4");
-        require(fileSize(path) == header + 4 * slot, "主库尾部未对齐残片已截断清理");
+        require(openStore(dir, false, items) && items.size() == 3 &&
+                    items[0].id == 1 && items[1].id == 3 && items[2].id == 4,
+                "头尾双坏 + 第 2 帧头损坏：仍裸扫救出 1,3,4 共 3 件");
+        require(!gdia::storeWritable() && gdia::storeRescueInfo().active &&
+                    gdia::storeRescueInfo().anchorUnverified,
+                "头尾双坏强制进只读抢救态并标记锚点未验证");
+        require(gdia::storeConfirmRescue() && gdia::storeWritable(), "用户确认后发布新主档恢复可写");
     }
 
-    // M5: 主库过短（< 64 字节）+ 本地 0 字节 WAL → 重建空头且仍可写
+    // C6: Steam 云主档坏 1 帧，但本机留有同快照健康备份 → 自动 0 丢件还原并自愈！
     {
-        const std::string dir = root + "\\main-short-zero-wal";
+        const std::string dir = root + "\\steam-backup-heal";
         createDir(dir);
-        writeRawFile(dir + "\\items.gsv", std::vector<uint8_t>(20, 0x55));
-        writeRawFile(dir + "\\items.wal", {});
+        steamFile.clear();
+        steamWalFile.clear();
         std::vector<gdia::ItemRecord> items;
-        require(openStore(dir, false, items) && items.empty() && gdia::storeWritable(),
-                "过短主库和 0 字节 WAL 能安全自愈并保持可写");
-        auto g = item("records/items/test/after.dbr", 99);
-        require(gdia::storeAppend(g) == 1, "自愈后可正常入库");
+        require(openStore(dir, true, items), "建 Steam 备份还原测试库");
+        for (uint32_t i = 1; i <= 4; ++i) {
+            auto g = item("records/items/test/sh.dbr", i);
+            require(gdia::storeAppend(g) == i, "入库 4 件");
+        }
+        require(gdia::storeCheckpointNow(), "合并 4 件建立本机健康备份");
+        const auto healthySnap = steamFile;
+        const size_t f3 = findGsv2FrameOffset(steamFile, 2);
+        steamFile[f3 + 20] ^= 0xFF;   // 损坏云端主档第 3 件
+
+        require(openStore(dir, true, items) && items.size() == 4 && gdia::storeWritable() &&
+                    !gdia::storeRescueInfo().active,
+                "云主档局部损坏时自动从同快照本机健康备份 0 丢件还原并自愈");
+        require(exists(gdia::storePath() + ".corrupt") && openStore(dir, true, items) && items.size() == 4,
+                "留存损坏云主档副本且自愈后重启稳定载入 4 件");
+        (void)healthySnap;
     }
 
-    // M6: 主库出现重复 ID 槽位 → 载入自动去重，不返回双份相同 ID
+    puts("GSV2 单件隔离、错位重同步、备份还原与只读抢救测试通过（C1~C6）");
+}
+
+void testV1AutoUpgradeAndOneWay(const std::string& root, bool cloud) {
+    createDir(root);
+    steamFile.clear();
+    steamWalFile.clear();
+
+    // 1) 构造全字段 v1 主档 + 未合并 v1 WAL → 首次启动自动单向升级至 v2，27 项字段比特级保真
     {
-        const std::string dir = root + "\\main-dup-id";
+        const std::string dir = root + "\\upgrade-basic";
         createDir(dir);
-        std::vector<gdia::ItemRecord> items;
-        require(openStore(dir, false, items), "创建重复 ID 测试库");
-        auto g1 = item("records/items/test/dup1.dbr", 10);
-        auto g2 = item("records/items/test/dup2.dbr", 20);
-        require(gdia::storeAppend(g1) == 1 && gdia::storeAppend(g2) == 2 && gdia::storeCheckpointNow(),
-                "合并 2 件进主库");
-        const auto path = gdia::storePath();
-        gdia::prepareStore(dir + "\\release", false);
-        auto raw = fileBytes(path);
-        // 把槽 0 整块复制到槽 1（制造两个合法但同 id=1 的槽）
-        memcpy(raw.data() + header + slot, raw.data() + header, slot);
-        writeRawFile(path, raw);
+        auto v1Item1 = item("records/items/gearweapons/swords1h/a12_sword001.dbr", 0x12345678u);
+        v1Item1.id = 1;
+        v1Item1.rawFlags = 0x55000001u;
+        v1Item1.hardcore = true;
+        v1Item1.materiaCombines = 8;
+        v1Item1.prefixRarity = 4;
+        v1Item1.reserved0 = 777;
+        v1Item1.reserved1 = 888;
+        v1Item1.mod = "v1-mod";
+        v1Item1.cloudId = "pickup:{AAAA-BBBB}";
+        v1Item1.timeMs = 1700000000123ULL;
 
-        require(openStore(dir, false, items) && items.size() == 1 && items[0].id == 1,
-                "主库重复 ID 槽位自动去重，不会返回重复装备");
+        auto v1Item2 = item("records/items/test/to_remove.dbr", 200);
+        v1Item2.id = 2;
+
+        const uint64_t createMs = 987654321ULL;
+        const auto v1Main = makeV1MainFile({v1Item1, v1Item2}, 5, createMs);
+        auto v1Wal = makeV1WalHeader(createMs, testCrc32(v1Main.data(), v1Main.size()), 2, 5);
+        auto v1WalAdd = item("records/items/lootaffixes/prefix/wal_add.dbr", 300);
+        v1WalAdd.id = 5;
+        v1WalAdd.reserved0 = 999;
+        appendV1WalRecord(v1Wal, 1, 1, 5, encodeV1ItemPayload(v1WalAdd));
+        appendV1WalRecord(v1Wal, 2, 2, 2, {});   // 删除 id=2
+
+        if (cloud) {
+            steamFile = v1Main;
+            steamWalFile = v1Wal;
+        } else {
+            writeRawFile(dir + "\\items.gsv", v1Main);
+            writeRawFile(dir + "\\items.wal", v1Wal);
+        }
+
+        std::vector<gdia::ItemRecord> items;
+        require(openStore(dir, cloud, items) && gdia::storeWritable() && items.size() == 2,
+                "首次加载 v1 主档+v1 WAL 自动单向升级至 v2");
+        require(items[0].id == 1 && items[0].rawFlags == 0x55000001u && items[0].hardcore &&
+                    items[0].materiaCombines == 8 && items[0].prefixRarity == 4 &&
+                    items[0].reserved0 == 777 && items[0].reserved1 == 888 &&
+                    items[0].mod == "v1-mod" && items[0].cloudId == "pickup:{AAAA-BBBB}" &&
+                    items[1].id == 5 && items[1].reserved0 == 999,
+                "v1→v2 升级全部 27 项字段完整保真");
+
+        const auto upgradedMain = cloud ? steamFile : fileBytes(gdia::storePath());
+        const auto upgradedWal = cloud ? steamWalFile : fileBytes(gdia::walPath());
+        require(isGsv2Bytes(upgradedMain), "升级后主档已变为 GSV2");
+        require(upgradedWal.size() == 64 && memcmp(upgradedWal.data(), "GDIAWH02", 8) == 0,
+                "升级后 WAL 已重置为 v2 空头（GDIAWH02）");
+        require(exists(gdia::storePath() + ".v1.bak"), "本机已自动留存 .v1.bak 升级前备份");
+
+        // 确认升级后写入绝不退回 v1，且 nextId 连续不复用
+        auto g6 = item("records/items/test/after_v2.dbr", 600);
+        require(gdia::storeAppend(g6) == 6 && gdia::storeCheckpointNow(), "升级后正常以 v2 入库并合并");
+        const auto afterMain = cloud ? steamFile : fileBytes(gdia::storePath());
+        require(isGsv2Bytes(afterMain) && openStore(dir, cloud, items) && items.size() == 3 && items[2].id == 6,
+                "v2 持久化后重启稳定保持 v2，绝不退回 v1");
     }
 
-    puts("主存档异常处理审计测试通过（M1~M6）");
+    // 2) v1 兼容读取旧 2048B pickup.pending
+    if (!cloud) {
+        const std::string dir = root + "\\v1-pickup";
+        createDir(dir);
+        std::vector<gdia::ItemRecord> items;
+        require(openStore(dir, false, items), "创建 v1 拾取过渡测试库");
+        auto pk = item("records/items/test/old_pickup.dbr", 77);
+        pk.id = 1;
+        pk.cloudId = "pickup:{OLD-V1}";
+        pk.hardcore = true;
+        const auto v1Blk = makeV1Slot(1, encodeV1ItemPayload(pk));
+        writeRawFile(dir + "\\pickup.pending", v1Blk);
+        gdia::ItemRecord got;
+        require(gdia::storeReadPickup(got) == gdia::PickupFile::Readable && got.id == 0 &&
+                    got.cloudId == pk.cloudId && got.hardcore && got.seed == 77,
+                "兼容读取升级前遗留的 v1 2048B pickup.pending");
+    }
+
+    // 3) Steam 存在未确认 v1 return.pending 时：暂缓自动升级，原 v1 文件一字不改
+    if (cloud) {
+        const std::string dir = root + "\\v1-return-guard";
+        createDir(dir);
+        auto v1Item = item("records/items/test/ret.dbr", 99);
+        v1Item.id = 1;
+        std::vector<uint32_t> slotCrcs;
+        const auto v1Main = makeV1MainFile({v1Item}, 2, 123456ULL, &slotCrcs);
+        steamFile = v1Main;
+        steamWalFile.clear();
+
+        // 提前在账号目录放置绑定 v1 槽位 CRC 的 return.pending
+        const std::string accDir = dir + "\\steam\\" + std::to_string(steamAccount);
+        createDir(dir + "\\steam");
+        createDir(accDir);
+        struct { uint32_t id; uint32_t crc; } intent{1, slotCrcs[0]};
+        std::vector<uint8_t> intentBytes(sizeof(intent));
+        memcpy(intentBytes.data(), &intent, sizeof(intent));
+        writeRawFile(accDir + "\\return.pending", intentBytes);
+
+        std::vector<gdia::ItemRecord> items;
+        require(openStore(dir, true, items) && items.size() == 1 && !gdia::storeWritable() &&
+                    gdia::storeInterruptedReturn() == 1 && steamFile == v1Main,
+                "存在未确认 v1 return.pending 时暂缓自动升级，保护原 v1 主档且锁定取回");
+    }
+
+    printf("%s v1 自动单向升级测试通过\n", cloud ? "Steam" : "本地");
+}
+
+void testFutureVersionGuard(const std::string& root, bool cloud) {
+    createDir(root);
+    auto checkMainRejected = [&](const std::string& name, const std::vector<uint8_t>& futureMain, uint32_t expectVer) {
+        const std::string dir = root + "\\" + name;
+        createDir(dir);
+        steamFile.clear();
+        steamWalFile.clear();
+        const std::string mainPath = dir + "\\items.gsv";
+        if (cloud) steamFile = futureMain;
+        else writeRawFile(mainPath, futureMain);
+
+        std::vector<gdia::ItemRecord> items;
+        require(!openStore(dir, cloud, items) && items.empty() && !gdia::storeWritable() &&
+                    gdia::storeUnsupportedVersion() == expectVer,
+                "高版本主档必须被拦截并报告准确版本号");
+        const auto after = cloud ? steamFile : fileBytes(mainPath);
+        require(after == futureMain, "高版本主档原文件必须一字节都不改（绝不判无效覆盖）");
+    };
+
+    // F1: GSV2 家族魔数 + formatVer = 3
+    {
+        std::vector<uint8_t> v3(128, 0x42);
+        memcpy(v3.data(), kGsv2HeaderMagic, 8);
+        const uint16_t ver = 3;
+        memcpy(v3.data() + 8, &ver, 2);
+        checkMainRejected("future-v3-header", v3, 3);
+    }
+
+    // F2: 头损坏但 Footer 为 formatVer = 4
+    {
+        std::vector<uint8_t> v4(128, 0x11);
+        memcpy(v4.data() + 64, kGsv2FooterMagic, 8);
+        const uint16_t ver = 4;
+        memcpy(v4.data() + 64 + 8, &ver, 2);
+        checkMainRejected("future-v4-footer", v4, 4);
+    }
+
+    // F3: 旧魔数升版 GDIASV05
+    {
+        std::vector<uint8_t> v5(64, 0);
+        memcpy(v5.data(), "GDIASV05", 8);
+        const uint32_t ver = 5;
+        memcpy(v5.data() + 8, &ver, 4);
+        checkMainRejected("future-v5-legacy-magic", v5, 5);
+    }
+
+    // F4: 未来版本 WAL（GDIAWH03, version=3）
+    {
+        const std::string dir = root + "\\future-wal-v3";
+        createDir(dir);
+        steamFile.clear();
+        steamWalFile.clear();
+        std::vector<uint8_t> walV3(64, 0);
+        memcpy(walV3.data(), "GDIAWH03", 8);
+        const uint32_t ver = 3;
+        memcpy(walV3.data() + 8, &ver, 4);
+        const std::string walPath = dir + "\\items.wal";
+        if (cloud) steamWalFile = walV3;
+        else writeRawFile(walPath, walV3);
+
+        std::vector<gdia::ItemRecord> items;
+        require(!openStore(dir, cloud, items) && !gdia::storeWritable() && gdia::storeUnsupportedVersion() == 3,
+                "高版本 WAL 必须被拦截并报告准确版本号");
+        const auto afterWal = cloud ? steamWalFile : fileBytes(walPath);
+        require(afterWal == walV3, "高版本 WAL 原文件不得被覆盖");
+    }
+
+    printf("%s 未来新版本前向兼容拦截测试通过（v3/v4/v5）\n", cloud ? "Steam" : "本地");
+}
+
+// 附加破坏性场景独立执行，既有测试入口保持原样。夹具错误仍立即退出，行为断言则汇总。
+int edgeFailures = 0;
+
+void expectEdge(bool ok, const char* message) {
+    if (!ok) {
+        ++edgeFailures;
+        printf("  失败：%s\n", message);
+    }
+}
+
+uint32_t readU32(const std::vector<uint8_t>& bytes, size_t off) {
+    require(off + 4 <= bytes.size(), "读取测试夹具 u32");
+    uint32_t value = 0;
+    memcpy(&value, bytes.data() + off, 4);
+    return value;
+}
+
+uint16_t readU16(const std::vector<uint8_t>& bytes, size_t off) {
+    require(off + 2 <= bytes.size(), "读取测试夹具 u16");
+    uint16_t value = 0;
+    memcpy(&value, bytes.data() + off, 2);
+    return value;
+}
+
+template<class T>
+void setBytes(std::vector<uint8_t>& bytes, size_t off, T value) {
+    require(off + sizeof(T) <= bytes.size(), "修改测试夹具字段");
+    memcpy(bytes.data() + off, &value, sizeof(T));
+}
+
+bool hasIds(const std::vector<gdia::ItemRecord>& items, const std::vector<uint32_t>& ids) {
+    std::vector<uint32_t> actual;
+    for (const auto& record : items) actual.push_back(record.id);
+    std::sort(actual.begin(), actual.end());
+    return actual == ids;
+}
+
+struct EdgeStore {
+    std::string dir;
+    bool cloud;
+    std::vector<gdia::ItemRecord> items;
+
+    EdgeStore(const std::string& path, bool cloudMode = false) : dir(path), cloud(cloudMode) {
+        createDir(dir);
+        steamFile.clear();
+        steamWalFile.clear();
+    }
+
+    void open() {
+        require(openStore(dir, cloud, items), "打开边界测试库");
+    }
+
+    std::vector<uint8_t> mainBytes() const {
+        return cloud ? steamFile : fileBytes(dir + "\\items.gsv");
+    }
+
+    std::vector<uint8_t> walBytes() const {
+        return cloud ? steamWalFile : fileBytes(dir + "\\items.wal");
+    }
+
+    void setMain(const std::vector<uint8_t>& bytes) {
+        if (cloud) steamFile = bytes;
+        else {
+            gdia::prepareStore(dir, false);
+            writeRawFile(dir + "\\items.gsv", bytes);
+        }
+    }
+
+    void setWal(const std::vector<uint8_t>& bytes) {
+        if (cloud) steamWalFile = bytes;
+        else {
+            gdia::prepareStore(dir, false);
+            writeRawFile(dir + "\\items.wal", bytes);
+        }
+    }
+
+    void makeMain(unsigned count = 3) {
+        open();
+        for (unsigned i = 1; i <= count; ++i) {
+            auto entry = item("records/items/test/edge.dbr", 100 + i);
+            require(gdia::storeAppend(entry) == i, "构造边界测试库存");
+        }
+        require(gdia::storeCheckpointNow(), "提交边界测试主档");
+    }
+
+    void makeV1WithWal() {
+        auto first = item("records/items/test/v1-first.dbr", 41);
+        first.id = 3;
+        auto added = item("records/items/test/v1-wal.dbr", 90);
+        added.id = 70;
+        added.rawFlags = 0xFFFFFFFEu;
+        added.reserved0 = 0xFFFFFFFFu;
+        added.reserved1 = 0x80000000u;
+        added.mod.assign(128, 'm');
+        const auto main = makeV1MainFile({first}, 70, 15000);
+        auto wal = makeV1WalHeader(15000, testCrc32(main.data(), main.size()), 1, 70);
+        appendV1WalRecord(wal, 1, 1, added.id, encodeV1ItemPayload(added));
+        appendV1WalRecord(wal, 2, 2, first.id, {});
+        setMain(main);
+        setWal(wal);
+    }
+};
+
+struct EdgeCase {
+    const char* id;
+    void (*run)(const std::string&);
+};
+
+void edgeMainBitFlips(const std::string& path) {
+    EdgeStore original(path);
+    original.makeMain();
+    const auto bytes = original.mainBytes();
+    const size_t footer = bytes.size() - 64;
+    const size_t second = findGsv2FrameOffset(bytes, 1);
+    const size_t third = findGsv2FrameOffset(bytes, 2);
+    size_t tested = 0, failed = 0;
+    for (size_t at = 0; at < bytes.size(); ++at) {
+        if (at == 8 || at == 9 || at == footer + 8 || at == footer + 9) continue;
+        EdgeStore trial(path + "\\flip-" + std::to_string(at));
+        auto damaged = bytes;
+        damaged[at] ^= 1u << (at % 8);
+        trial.setMain(damaged);
+        trial.open();
+        const bool anchorByte = at < 64 || at >= footer;
+        std::vector<uint32_t> expected{1, 2, 3};
+        if (!anchorByte) {
+            const size_t index = at < second ? 0 : (at < third ? 1 : 2);
+            expected.erase(expected.begin() + index);
+        }
+        const bool correct = hasIds(trial.items, expected) && gdia::storeWritable() == anchorByte &&
+            gdia::storeRescueInfo().active != anchorByte &&
+            (anchorByte ? isGsv2Bytes(trial.mainBytes()) : trial.mainBytes() == damaged);
+        ++tested;
+        if (!correct && failed++ < 4) printf("  首批失败偏移：%zu\n", at);
+    }
+    printf("  单比特变体 %zu，失败 %zu（版本号字节交由现有高版本用例测试）\n", tested, failed);
+    expectEdge(failed == 0, "锚点可自动修复，逐帧位损坏仅隔离所属装备");
+}
+
+void edgeMainTruncations(const std::string& path) {
+    EdgeStore original(path);
+    original.makeMain();
+    const auto bytes = original.mainBytes();
+    const size_t footer = bytes.size() - 64;
+    size_t failed = 0;
+    for (size_t end = 1; end < bytes.size(); ++end) {
+        EdgeStore trial(path + "\\cut-" + std::to_string(end));
+        const std::vector<uint8_t> truncated(bytes.begin(), bytes.begin() + end);
+        trial.setMain(truncated);
+        trial.open();
+        std::vector<uint32_t> expected;
+        for (int i = 0; i < 3; ++i) {
+            const size_t frameEnd = i == 2 ? footer : findGsv2FrameOffset(bytes, i + 1);
+            if (frameEnd <= end) expected.push_back(i + 1);
+        }
+        const bool footerOnly = end >= footer;
+        const bool correct = hasIds(trial.items, expected) && gdia::storeWritable() == footerOnly &&
+            gdia::storeRescueInfo().active != footerOnly &&
+            (footerOnly ? isGsv2Bytes(trial.mainBytes()) : trial.mainBytes() == truncated);
+        if (!correct && failed++ < 4) printf("  首批失败截断长度：%zu\n", end);
+    }
+    printf("  非空真前缀 %zu，失败 %zu\n", bytes.size() - 1, failed);
+    expectEdge(failed == 0, "逐字节截断只能恢复完整帧，纯文件尾缺失可自动修复");
+}
+
+void edgeInvalidCompactPayloads(const std::string& path) {
+    EdgeStore original(path);
+    original.makeMain();
+    const auto bytes = original.mainBytes();
+    const size_t second = findGsv2FrameOffset(bytes, 1);
+    const size_t third = findGsv2FrameOffset(bytes, 2);
+    const std::vector<uint8_t> common{0, 1, 0, 0, 0, 0, 0, 1, 'x'};
+    std::vector<uint8_t> overflowTime{0, 1, 0, 0, 0};
+    overflowTime.insert(overflowTime.end(), 9, 0x80);
+    overflowTime.insert(overflowTime.end(), {2, 0, 1, 'x'});
+    const std::vector<std::vector<uint8_t>> payloads{
+        {0x80, 0x80, 0x80, 0x80, 0x10, 0, 0, 0, 0},    // u32 掩码溢出
+        {0x80, 0x80, 0x80, 0x04, 1, 0, 0, 0, 0, 0, 1, 'x'}, // 保留 bit 23
+        overflowTime,
+        {0, 1, 0, 0, 0, 0, 0x7e, 1, 'x'},                  // 未知前缀
+        {0, 1, 0, 0, 0, 0, 0x7f, 1, 2},                    // 截断的拾取 GUID
+        {0, 1, 0, 0, 0, 0, 0, 255, 'x'},                   // 字符串长度超出剩余字节
+        {0, 1, 0, 0, 0, 0, 0, 0, 'x'},                     // 空底材与剩余字节
+        {0x80, 0x80, 0x80, 0x80, 8, 1, 0, 0, 0, 0, 0, 1, 'x', 1, 2, 0xbe},
+        {0, 1, 0, 0, 0, 0, 0, 1, 'x', 0xbe},               // 多余尾字节
+    };
+    for (size_t i = 0; i < payloads.size(); ++i) {
+        EdgeStore trial(path + "\\bad-" + std::to_string(i));
+        auto damaged = bytes;
+        auto payload = payloads[i];
+        if (i == 5) {                                     // 解码后的长度大于 255
+            payload = common;
+            payload[6] = 0x80;
+            payload[7] = 255;
+            payload.resize(8 + 255, 'x');
+        }
+        std::vector<uint8_t> frame(bytes.begin() + second, bytes.begin() + second + 16);
+        setBytes(frame, 6, static_cast<uint16_t>(payload.size()));
+        setBytes(frame, 12, testCrc32(frame.data(), 12));
+        frame.insert(frame.end(), payload.begin(), payload.end());
+        putU32(frame, testCrc32(frame.data(), frame.size()));
+        damaged.erase(damaged.begin() + second, damaged.begin() + third);
+        damaged.insert(damaged.begin() + second, frame.begin(), frame.end());
+        trial.setMain(damaged);
+        trial.open();
+        if (!hasIds(trial.items, {1, 3}) || gdia::storeWritable() || trial.mainBytes() != damaged) {
+            printf("  非法载荷索引：%zu\n", i);
+            expectEdge(false, "CRC 正确的非法载荷应被隔离并保留原文件");
+        }
+    }
+    printf("  CRC 合法的非法载荷变体 %zu\n", payloads.size());
+}
+
+void edgePayloadLengthLimits(const std::string& path) {
+    EdgeStore trial(path);
+    trial.open();
+    auto entry = item("x");
+    entry.mod.assign(256, 'a');
+    expectEdge(gdia::storeAppend(entry) == 0 && !exists(gdia::walPath()), "256 B 字符串应在写 WAL 前被拒绝");
+    entry.mod.assign(255, 'a');
+    require(gdia::storeAppend(entry) == 1, "255 B 字符串可入库");
+    entry.mod.clear();
+    entry.unknownExt = {1, 0xf0, 0x1f}; // TLV 长度 4080，加必选载荷和掩码总计 4096 B
+    entry.unknownExt.resize(4083, 0x42);
+    const auto ext = entry.unknownExt;
+    require(gdia::storeAppend(entry) == 2, "4096 B 载荷可入库");
+    const auto before = trial.walBytes();
+    entry.unknownExt[1] = 0xf1;
+    entry.unknownExt.push_back(0x42);
+    expectEdge(gdia::storeAppend(entry) == 0 && trial.walBytes() == before, "4097 B 载荷应被拒绝且 WAL 不变");
+    trial.open();
+    expectEdge(hasIds(trial.items, {1, 2}) && trial.items[0].mod.size() == 255 &&
+               trial.items[1].unknownExt == ext, "WAL 重放保留 255 B 字符串与 4096 B 载荷");
+    require(gdia::storeCheckpointNow(), "提交最大合法载荷");
+    const auto main = trial.mainBytes();
+    expectEdge(readU16(main, findGsv2FrameOffset(main, 1) + 6) == 4096, "主档确实写入 4096 B 载荷");
+    trial.open();
+    expectEdge(hasIds(trial.items, {1, 2}) && trial.items[1].unknownExt == ext,
+               "从主档重读后 TLV 原字节一致");
+}
+
+void edgeConflictingAnchors(const std::string& path) {
+    EdgeStore trial(path);
+    trial.makeMain();
+    auto bytes = trial.mainBytes();
+    const size_t footer = bytes.size() - 64;
+    bytes[footer + 32] ^= 0x80;
+    setBytes(bytes, footer + 60, testCrc32(bytes.data() + footer, 60));
+    trial.setMain(bytes);
+    trial.open();
+    expectEdge(hasIds(trial.items, {1, 2, 3}) && gdia::storeRescueInfo().anchorUnverified &&
+               !gdia::storeWritable() && trial.mainBytes() == bytes, "两端 CRC 正常但快照 ID 矛盾时必须只读");
+}
+
+void edgeV1UpgradeSteamFailures(const std::string& path) {
+    createDir(path);
+    for (int step = 1; step <= 3; ++step) {
+        const std::string label = "M0" + std::to_string(step);
+        EdgeStore trial(path + "\\" + label, true);
+        trial.makeV1WithWal();
+        const auto main = trial.mainBytes();
+        const auto wal = trial.walBytes();
+        writeWalFails = step == 1;
+        writeMainFails = step == 2;
+        failWalResetOnce = step == 3;
+        trial.open();
+        writeWalFails = writeMainFails = failWalResetOnce = false;
+        expectEdge(hasIds(trial.items, {70}), "失败当次仍展示重放后的库存");
+        expectEdge(fileBytes(gdia::storePath() + ".v1.bak") == main &&
+                   fileBytes(gdia::walPath() + ".v1.bak") == wal, "保留逐字节 v1 备份");
+        if (step < 3) {
+            expectEdge(!gdia::storeWritable() && trial.mainBytes() == main, "主档提交前失败保留 v1 且只读");
+            expectEdge(step == 1 ? trial.walBytes() == wal : trial.walBytes().size() == wal.size() + 32,
+                       "WAL 中只在标记提交成功后出现过渡检查点");
+        } else {
+            expectEdge(isGsv2Bytes(trial.mainBytes()) && trial.walBytes().size() == wal.size() + 32,
+                       "重置失败时保留已提交 v2 和带过渡检查点的 v1 WAL");
+        }
+        trial.open();
+        expectEdge(gdia::storeWritable() && hasIds(trial.items, {70}) && isGsv2Bytes(trial.mainBytes()) &&
+                   trial.walBytes().size() == 64, "重开后完整升级且无重复、无删除复活");
+        if (hasIds(trial.items, {70})) {
+            const auto& record = trial.items[0];
+            expectEdge(record.rawFlags == 0xFFFFFFFEu && record.reserved0 == 0xFFFFFFFFu &&
+                       record.reserved1 == 0x80000000u && record.mod.size() == 128, "v1 WAL 非默认字段完整保留");
+        }
+        auto next = item("next");
+        expectEdge(gdia::storeAppend(next) == 71, "升级恢复后沿用 WAL 中分配过的 ID 上界");
+        expectEdge(batchDepth == 0, "三步升级失败与重试后 Steam 批次配对");
+        printf("  %s 升级步骤 %d 故障注入已完成\n", label.c_str(), step);
+    }
+}
+
+void edgeV1UpgradeLocalBlocked(const std::string& path) {
+    EdgeStore trial(path);
+    trial.makeV1WithWal();
+    const auto v1 = trial.mainBytes();
+    const auto temp = path + "\\items.gsv.tmp";
+    createDir(temp);
+    trial.open();
+    expectEdge(hasIds(trial.items, {70}) && !gdia::storeWritable() && trial.mainBytes() == v1,
+               "本地临时文件无法创建时保留 v1 主档和重放结果");
+    require(RemoveDirectoryA(temp.c_str()), "解除对测试临时文件的阻塞");
+    trial.open();
+    expectEdge(gdia::storeWritable() && hasIds(trial.items, {70}) && isGsv2Bytes(trial.mainBytes()) &&
+               trial.walBytes().size() == 64, "本地解除故障后可重新升级");
+}
+
+void edgeV1TruncatedMain(const std::string& path) {
+    EdgeStore trial(path);
+    auto first = item("first");
+    first.id = 3;
+    auto last = item("last");
+    last.id = 30;
+    auto v1 = makeV1MainFile({first, last}, 80, 15000);
+    v1.resize(v1.size() - 1);
+    trial.setMain(v1);
+    trial.open();
+    const auto observed = trial.mainBytes();
+    printf("  观察：可见=%zu，可写=%d，已升级=%d，主档原样=%d\n", trial.items.size(),
+           gdia::storeWritable(), isGsv2Bytes(observed), observed == v1);
+    expectEdge(hasIds(trial.items, {3}) && gdia::storeRescueInfo().active && !gdia::storeWritable() &&
+               observed == v1, "v1 尾槽缺失 1 字节应先保留原档并等待抢救确认");
+}
+
+void edgeV1HeaderDamaged(const std::string& path) {
+    EdgeStore trial(path);
+    auto entry = item("one");
+    entry.id = 3;
+    auto v1 = makeV1MainFile({entry}, 80, 15000);
+    v1[20] ^= 1;
+    trial.setMain(v1);
+    trial.open();
+    if (isGsv2Bytes(trial.mainBytes()))
+        printf("  观察：升级后的 nextId=%u（旧提示 80）\n", readU32(trial.mainBytes(), 12));
+    expectEdge(hasIds(trial.items, {3}) && !gdia::storeWritable() && trial.mainBytes() == v1,
+               "v1 头失信且无法证明历史 ID 上界时禁止自动升级");
+}
+
+void edgeV1OlderThanWal(const std::string& path) {
+    EdgeStore trial(path, true);
+    trial.makeMain(1);
+    auto added = item("only-v2-wal");
+    require(gdia::storeAppend(added) == 2, "创建待提交的 WAL v2 记录");
+    const auto wal = trial.walBytes();
+    auto first = item("old-main");
+    first.id = 1;
+    const auto olderMain = makeV1MainFile({first}, 2, 15000);
+    trial.setMain(olderMain);
+    trial.open();
+    printf("  观察：可见=%zu，可写=%d，WAL %zu → %zu B\n", trial.items.size(),
+           gdia::storeWritable(), wal.size(), trial.walBytes().size());
+    expectEdge(!gdia::storeWritable() && trial.mainBytes() == olderMain && trial.walBytes() == wal,
+               "v1 主档与含业务操作的 v2 WAL 混配应保留两份原件");
+}
+
+void edgeV1TransitionIdentity(const std::string& path) {
+    createDir(path);
+    EdgeStore trial(path + "\\transition", true);
+    trial.makeV1WithWal();
+    failWalResetOnce = true;
+    trial.open();
+    require(!failWalResetOnce && isGsv2Bytes(trial.mainBytes()), "构造已提交 GSV2 但尚未清 WAL v1 的过渡状态");
+    const auto target = trial.mainBytes();
+    const auto oldWal = trial.walBytes();
+
+    EdgeStore other(path + "\\different-vault", true);
+    other.makeV1WithWal();
+    auto foreignItem = item("records/items/test/v1-wal.dbr", 91);
+    foreignItem.id = 70;
+    foreignItem.rawFlags = 0xFFFFFFFEu;
+    foreignItem.reserved0 = 0xFFFFFFFFu;
+    foreignItem.reserved1 = 0x80000000u;
+    foreignItem.mod.assign(128, 'm');
+    const auto foreignV1 = makeV1MainFile({foreignItem}, 71, 15001);
+    other.setMain(foreignV1);
+    other.setWal({});
+    other.open();
+    const auto replacement = other.mainBytes();
+    require(replacement != target && replacement.size() == target.size(), "装载真实写入的等长异库快照");
+    printf("  两主档 CRC32：%08X / %08X\n", testCrc32(target.data(), target.size()),
+           testCrc32(replacement.data(), replacement.size()));
+    trial.setMain(replacement);
+    trial.setWal(oldWal);
+    trial.open();
+    printf("  观察：冲突=%d，可写=%d，WAL %zu → %zu B\n", gdia::storeWalConflict().active,
+           gdia::storeWritable(), oldWal.size(), trial.walBytes().size());
+    expectEdge(gdia::storeWalConflict().active && !gdia::storeWritable() && trial.walBytes() == oldWal,
+               "旧过渡检查点不得将异库的等长 GSV2 当作目标主档并清 WAL");
+}
+
+void edgeV1BackupBlocked(const std::string& path) {
+    EdgeStore trial(path);
+    trial.makeV1WithWal();
+    const auto main = trial.mainBytes();
+    const auto wal = trial.walBytes();
+    createDir(path + "\\items.gsv.v1.bak");
+    createDir(path + "\\items.wal.v1.bak");
+    trial.open();
+    printf("  观察：无可用备份时已升级=%d，WAL=%zu B\n", isGsv2Bytes(trial.mainBytes()), trial.walBytes().size());
+    expectEdge(!gdia::storeWritable() && trial.mainBytes() == main && trial.walBytes() == wal,
+               "备份路径无法保存 v1 原件时暂停升级");
+}
+
+void edgeV1EmptySlots(const std::string& path) {
+    EdgeStore trial(path);
+    auto entry = item("filled");
+    entry.id = 29;
+    auto v1 = makeV1MainFile({entry}, 101, 15000);
+    const auto freeSlot = makeV1Slot(0, {});
+    v1.insert(v1.begin() + 64, freeSlot.begin(), freeSlot.end());
+    v1.insert(v1.end(), freeSlot.begin(), freeSlot.end());
+    setBytes(v1, 16, uint32_t{3});
+    setBytes(v1, 20, testCrc32(v1.data(), 20));
+    trial.setMain(v1);
+    trial.open();
+    expectEdge(hasIds(trial.items, {29}) && isGsv2Bytes(trial.mainBytes()) &&
+               fileBytes(gdia::storePath() + ".v1.bak") == v1, "v1 空闲槽不会转成装备且原档逐字节备份");
+    auto next = item("next");
+    expectEdge(gdia::storeAppend(next) == 101, "升级保留高于现存最大装备 ID 的 nextId");
+}
+
+std::vector<uint8_t> checkpointTarget(const std::vector<uint8_t>& wal, int index) {
+    const size_t offset = findWalRecordOffset(wal, index);
+    require(wal[offset + 12] == 3 && readU16(wal, offset + 14) == 24 &&
+            wal.size() >= offset + 52, "提取 WAL v2 检查点目标");
+    return {wal.begin() + offset + 28, wal.begin() + offset + 52};
+}
+
+void edgeWalSameCheckpointOnRetry(const std::string& path) {
+    EdgeStore trial(path, true);
+    trial.makeMain(1);
+    auto entry = item("checkpoint");
+    require(gdia::storeAppend(entry) == 2, "创建检查点重试样本");
+    writeMainFails = true;
+    require(!gdia::storeCheckpointNow(), "第一次主档提交注入失败");
+    const auto first = checkpointTarget(trial.walBytes(), 1);
+    require(!gdia::storeCheckpointNow(), "同一会话再次注入失败");
+    expectEdge(checkpointTarget(trial.walBytes(), 2) == first, "同一会话重试沿用原检查点目标");
+    trial.open();
+    require(!gdia::storeCheckpointNow(), "重启后再次注入失败");
+    const auto restarted = checkpointTarget(trial.walBytes(), 3);
+    printf("  观察：代数一致=%d，快照 ID 一致=%d，内容摘要一致=%d\n",
+           memcmp(first.data(), restarted.data(), 8) == 0,
+           memcmp(first.data() + 8, restarted.data() + 8, 8) == 0,
+           memcmp(first.data() + 16, restarted.data() + 16, 8) == 0);
+    expectEdge(restarted == first, "重启后同一次失败提交继续使用原检查点目标");
+    writeMainFails = false;
+    require(gdia::storeCheckpointNow(), "解除失败后提交");
+    trial.open();
+    expectEdge(hasIds(trial.items, {1, 2}) && trial.walBytes().size() == 64, "最终提交只有一份新增装备");
+}
+
+template<bool shorterRemote>
+void edgeWalPrefix(const std::string& path) {
+    EdgeStore trial(path, true);
+    trial.makeMain(1);
+    auto entry = item("prefix");
+    require(gdia::storeAppend(entry) == 2, "写入 WAL 共同前缀");
+    const auto shortWal = trial.walBytes();
+    require(gdia::storeAppend(entry) == 3, "写入 WAL 后缀");
+    const auto longWal = trial.walBytes();
+    const auto backup = gdia::walPath();
+    if (shorterRemote) trial.setWal(shortWal);
+    else writeRawFile(backup, shortWal);
+    trial.open();
+    const bool allVisible = hasIds(trial.items, {1, 2, 3});
+    printf("  观察：可见=%zu，可写=%d，备份保留完整后缀=%d\n",
+           trial.items.size(), gdia::storeWritable(), fileBytes(backup) == longWal);
+    expectEdge((allVisible || !gdia::storeWritable()) && fileBytes(backup) == longWal,
+               "两份同基线 WAL 为前缀关系时已确认的后缀不能丢失");
+    if (!shorterRemote)
+        expectEdge(allVisible && gdia::storeWritable() && !gdia::storeWalConflict().active,
+                   "云 WAL 扩展本机前缀应正常重放");
+}
+
+void edgeWalHealthyBackup(const std::string& path) {
+    EdgeStore trial(path, true);
+    trial.makeMain(1);
+    auto entry = item("backup-only");
+    require(gdia::storeAppend(entry) == 2 && gdia::storeAppend(entry) == 3, "生成有健康备份的 WAL");
+    const auto goodWal = trial.walBytes();
+    const auto backup = gdia::walPath();
+    auto damaged = goodWal;
+    damaged[findWalRecordOffset(damaged, 0) + 28] ^= 1;
+    trial.setWal(damaged);
+    trial.open();
+    const bool allVisible = hasIds(trial.items, {1, 2, 3});
+    printf("  观察：可见=%zu，可写=%d，WAL %zu → %zu B，原健康备份保留=%d\n",
+           trial.items.size(), gdia::storeWritable(), damaged.size(), trial.walBytes().size(),
+           fileBytes(backup) == goodWal);
+    expectEdge(allVisible || (!gdia::storeWritable() && fileBytes(backup) == goodWal),
+               "坏云 WAL 有健康本机副本时必须能找回所有已确认新增");
+}
+
+void edgeWalForeignRemove(const std::string& path) {
+    createDir(path);
+    EdgeStore one(path + "\\local-vault");
+    one.makeMain(2);
+    const auto main = one.mainBytes();
+    EdgeStore two(path + "\\foreign-vault");
+    two.makeMain(2);
+    require(gdia::storeRemove(1), "另一份库已完成取回");
+    auto foreign = two.walBytes();
+    foreign[12] ^= 1;
+    one.setWal(foreign);
+    one.open();
+    printf("  观察：剩余=%zu，可写=%d，主档原样=%d\n",
+           one.items.size(), gdia::storeWritable(), one.mainBytes() == main);
+    expectEdge(hasIds(one.items, {1, 2}) && one.mainBytes() == main,
+               "失去可信基线的异库 WAL 删除不得作用于本机同号装备");
+}
+
+void edgeWalBoundHashMismatch(const std::string& path) {
+    EdgeStore trial(path);
+    trial.makeMain(1);
+    auto entry = item("not-on-base");
+    require(gdia::storeAppend(entry) == 2, "写入 WAL 测试新增");
+    auto wal = trial.walBytes();
+    wal[40] ^= 1;
+    setBytes(wal, 12, uint32_t{0});
+    setBytes(wal, 12, testCrc32(wal.data(), 64));
+    trial.setWal(wal);
+    trial.open();
+    expectEdge(hasIds(trial.items, {1}) && !gdia::storeWritable() && gdia::storeWalConflict().active &&
+               gdia::storeWalConflict().addCount == 1 && trial.walBytes() == wal,
+               "仅基线内容摘要不匹配也应锁住，保留待抢救新增");
+}
+
+void edgeWalTruncatedRemove(const std::string& path) {
+    EdgeStore trial(path);
+    trial.makeMain(2);
+    auto entry = item("kept-add");
+    require(gdia::storeAppend(entry) == 3 && gdia::storeRemove(1), "生成新增和已确认取回");
+    auto wal = trial.walBytes();
+    wal.resize(wal.size() - 1);
+    trial.setWal(wal);
+    trial.open();
+    printf("  观察：取回的装备重新可见=%d，可写=%d，WAL 副本保留=%d\n",
+           hasIds(trial.items, {1, 2, 3}), gdia::storeWritable(), exists(gdia::walPath() + ".corrupt"));
+    expectEdge(!hasIds(trial.items, {1, 2, 3}) || !gdia::storeWritable(),
+               "截断曾持久化的取回记录后，不能静默让原装备再次可取回");
+}
+
+void edgeWalSequenceOverflow(const std::string& path) {
+    EdgeStore trial(path);
+    trial.makeMain(1);
+    auto added = item("seq");
+    require(gdia::storeAppend(added) == 2, "写入 WAL 边界序号样本");
+    auto wal = trial.walBytes();
+    const size_t offset = findWalRecordOffset(wal, 0);
+    setBytes(wal, offset + 8, uint32_t{0xFFFFFFFFu});
+    setBytes(wal, offset + 20, testCrc32(wal.data() + offset, 20));
+    trial.setWal(wal);
+    trial.open();
+    if (gdia::storeAppend(added) != 0) {
+        const auto after = trial.walBytes();
+        const uint32_t seq = readU32(after, findWalRecordOffset(after, after.size() > wal.size() ? 1 : 0) + 8);
+        printf("  观察：后续入库成功，写入 seq=%u\n", seq);
+        expectEdge(seq != 0, "WAL seq 不允许回绕并写入 0");
+    }
+}
+
+void edgeWalPostCheckpointSuffix(const std::string& path) {
+    EdgeStore trial(path, true);
+    trial.makeMain(1);
+    auto added = item("merged");
+    require(gdia::storeAppend(added) == 2, "写入即将合并的新增");
+    failWalResetOnce = true;
+    require(gdia::storeCheckpointNow() && !failWalResetOnce, "构造新主档和未重置的旧 WAL");
+    const auto oldWal = trial.walBytes();
+
+    auto suffix = item("later");
+    require(gdia::storeAppend(suffix) == 3, "生成一条合法的新增记录供混合文件夹具使用");
+    const auto newWal = trial.walBytes();
+    const size_t offset = findWalRecordOffset(newWal, 0);
+    auto mixed = oldWal;
+    const size_t suffixOffset = mixed.size();
+    mixed.insert(mixed.end(), newWal.begin() + offset, newWal.end());
+    setBytes(mixed, suffixOffset + 8, uint32_t{3});
+    setBytes(mixed, suffixOffset + 20, testCrc32(mixed.data() + suffixOffset, 20));
+    trial.setWal(mixed);
+    trial.open();
+    printf("  观察：可见=%zu，可写=%d，WAL %zu → %zu B\n",
+           trial.items.size(), gdia::storeWritable(), mixed.size(), trial.walBytes().size());
+    expectEdge(hasIds(trial.items, {1, 2, 3}) || (!gdia::storeWritable() && trial.walBytes() == mixed),
+               "命中旧检查点只能确认其之前的业务操作，必须保护其后的有效新增");
+}
+
+void edgeWalRescueResetFailure(const std::string& path) {
+    EdgeStore trial(path, true);
+    trial.makeMain(3);
+    auto entry = item("wal-add");
+    require(gdia::storeAppend(entry) == 4, "在抢救前写入一条 WAL");
+    auto damaged = trial.mainBytes();
+    damaged[findGsv2FrameOffset(damaged, 1) + 16] ^= 1;
+    require(DeleteFileA(gdia::storePath().c_str()), "测试夹具模拟缺少健康主档备份");
+    trial.setMain(damaged);
+    trial.open();
+    require(gdia::storeRescueInfo().active && hasIds(trial.items, {1, 3, 4}), "进入可见匹配 WAL 的抢救状态");
+    failWalResetOnce = true;
+    require(gdia::storeConfirmRescue() && !failWalResetOnce, "发布抢救结果后注入 WAL 重置失败");
+    trial.open();
+    printf("  观察：可见=%zu，可写=%d，WAL 冲突=%d，WAL=%zu B\n",
+           trial.items.size(), gdia::storeWritable(), gdia::storeWalConflict().active, trial.walBytes().size());
+    expectEdge(hasIds(trial.items, {1, 3, 4}) && gdia::storeWritable() && trial.walBytes().size() == 64,
+               "已确认抢救且主档交付后，重启应识别已合并 WAL 并重置");
+}
+
+void edgeCloudSnapshotRollback(const std::string& path) {
+    EdgeStore trial(path, true);
+    trial.makeMain(1);
+    const auto older = trial.mainBytes();
+    const auto olderWal = trial.walBytes();
+    auto added = item("newer-remote");
+    require(gdia::storeAppend(added) == 2 && gdia::storeCheckpointNow(), "生成同库更高代主档");
+    const auto newer = trial.mainBytes();
+    const auto backup = gdia::storePath();
+    trial.setMain(older);
+    trial.setWal(olderWal);
+    trial.open();
+    printf("  观察：可见=%zu，可写=%d，更新备份保留=%d\n",
+           trial.items.size(), gdia::storeWritable(), fileBytes(backup) == newer);
+    expectEdge((hasIds(trial.items, {1, 2}) || !gdia::storeWritable()) && fileBytes(backup) == newer,
+               "Steam 回退到自洽但更旧的同库快照时应保护较新备份");
+}
+
+
+void edgeDuplicateGsv2Id(const std::string& path) {
+    EdgeStore trial(path);
+    trial.makeMain();
+    auto bytes = trial.mainBytes();
+    const size_t first = findGsv2FrameOffset(bytes, 0);
+    const size_t second = findGsv2FrameOffset(bytes, 1);
+    const std::vector<uint8_t> duplicate(bytes.begin() + first, bytes.begin() + second);
+    bytes.insert(bytes.begin() + second, duplicate.begin(), duplicate.end());
+    trial.setMain(bytes);
+    trial.open();
+    expectEdge(hasIds(trial.items, {1, 2, 3}) && gdia::storeRescueInfo().active &&
+               !gdia::storeWritable() && trial.mainBytes() == bytes,
+               "重复合法装备帧应被识别，原档在只读状态下受到保护");
+}
+
+template<bool cloud>
+void edgeMixedOperations(const std::string& path) {
+    EdgeStore trial(path, cloud);
+    trial.open();
+    std::map<uint32_t, uint32_t> model;
+    std::minstd_rand random(61729);
+    uint32_t nextId = 1;
+    unsigned adds = 0, removes = 0, reloads = 0, checkpoints = 0;
+    for (unsigned step = 1; step <= 180; ++step) {
+        if (model.empty() || random() % 5 < 3) {
+            const uint32_t seed = random();
+            auto added = item("mixed", seed);
+            const auto id = gdia::storeAppend(added);
+            expectEdge(id == nextId, "重启与合并之间每次入库应继续递增 ID");
+            model.emplace(nextId++, seed);
+            ++adds;
+        } else {
+            auto selected = model.begin();
+            std::advance(selected, random() % model.size());
+            expectEdge(gdia::storeRemove(selected->first), "混合操作中的已存在装备应成功删除");
+            model.erase(selected);
+            ++removes;
+        }
+        if (step % 17 == 0) {
+            expectEdge(gdia::storeCheckpointNow(), "混合操作的定期合并应成功");
+            ++checkpoints;
+        }
+        if (step % 13 == 0 || step == 180) {
+            trial.open();
+            std::map<uint32_t, uint32_t> found;
+            for (const auto& entry : trial.items) found.emplace(entry.id, entry.seed);
+            if (found != model || found.size() != trial.items.size() || !gdia::storeWritable()) {
+                printf("  首个不一致重启点=%u，期望=%zu，实际=%zu\n", step, model.size(), trial.items.size());
+                expectEdge(false, "重启后库存 ID 和种子应与内存参考模型相同");
+                break;
+            }
+            ++reloads;
+        }
+    }
+    printf("  模型种子 61729，新增 %u、删除 %u、主动检查点 %u、重开核对 %u\n", adds, removes, checkpoints, reloads);
+}
+
+void edgeV1ConflictWithPendingReturn(const std::string& path) {
+    EdgeStore trial(path, true);
+    auto base = item("pending");
+    base.id = 3;
+    std::vector<uint32_t> slotCrcs;
+    const auto main = makeV1MainFile({base}, 70, 15000, &slotCrcs);
+    auto wal = makeV1WalHeader(14999, testCrc32(main.data(), main.size()), 1, 70);
+    auto added = item("foreign-add");
+    added.id = 70;
+    appendV1WalRecord(wal, 1, 1, 70, encodeV1ItemPayload(added));
+    const auto accountDir = gdia::prepareStore(path, true);
+    std::vector<uint8_t> pending;
+    putU32(pending, base.id);
+    putU32(pending, slotCrcs[0]);
+    writeRawFile(accountDir + "\\return.pending", pending);
+    trial.setMain(main);
+    trial.setWal(wal);
+    trial.open();
+    const auto interruptedId = gdia::storeInterruptedReturn();
+    std::vector<gdia::ItemRecord> rescued;
+    const bool accepted = gdia::storeResolveWalConflict(false, rescued);
+    const bool published = isGsv2Bytes(trial.mainBytes());
+    printf("  观察：待确认取回 ID=%u，冲突处理成功=%d，已发布 v2=%d\n", interruptedId, accepted, published);
+    expectEdge(interruptedId == 3 && !accepted && trial.mainBytes() == main && trial.walBytes() == wal,
+               "v1 WAL 冲突不得绕过在途取回保护并升级");
+    if (published) {
+        trial.open();
+        printf("  再开：ID 3 可见=%d，可写=%d，原 v1 标记存在=%d\n", hasIds(trial.items, {3}),
+               gdia::storeWritable(), exists(accountDir + "\\return.pending"));
+    }
+}
+
+void edgePendingReturnWithBrokenFrame(const std::string& path) {
+    EdgeStore trial(path, true);
+    trial.makeMain(2);
+    const auto original = trial.mainBytes();
+    require(gdia::storeBeginReturn(1), "创建已落盘的待确认取回");
+    const auto pending = gdia::storePath().substr(0, gdia::storePath().find_last_of('\\')) + "\\return.pending";
+    const auto marker = fileBytes(pending);
+    auto damaged = original;
+    damaged[findGsv2FrameOffset(damaged, 0) + 16] ^= 1;
+    require(DeleteFileA(gdia::storePath().c_str()), "模拟健康本机主档备份暂不可用");
+    trial.setMain(damaged);
+    trial.open();
+    const bool markerPreserved = exists(pending) && fileBytes(pending) == marker;
+    expectEdge(gdia::storeRescueInfo().active && markerPreserved,
+               "不完整抢救结果不能据装备缺失清除待确认取回");
+    trial.setMain(original);
+    trial.open();
+    printf("  观察：抢救时标记仍存在=%d，原档恢复后待确认 ID=%u，可写=%d\n",
+           markerPreserved, gdia::storeInterruptedReturn(), gdia::storeWritable());
+    expectEdge(hasIds(trial.items, {1, 2}) && gdia::storeInterruptedReturn() == 1 && !gdia::storeWritable(),
+               "主档恢复后待确认的装备仍须禁止第二次取回");
+}
+
+int runEdgeCases(const std::string& root, const char* selected) {
+    const EdgeCase cases[] = {
+        {"G01", edgeMainBitFlips},
+        {"G02", edgeMainTruncations},
+        {"G03", edgeInvalidCompactPayloads},
+        {"G04", edgePayloadLengthLimits},
+        {"G05", edgeConflictingAnchors},
+        {"G06", edgeDuplicateGsv2Id},
+        {"G07", edgeMixedOperations<false>},
+        {"G08", edgeMixedOperations<true>},
+        {"M01-M03", edgeV1UpgradeSteamFailures},
+        {"M04", edgeV1UpgradeLocalBlocked},
+        {"M05", edgeV1TruncatedMain},
+        {"M06", edgeV1HeaderDamaged},
+        {"M07", edgeV1OlderThanWal},
+        {"M08", edgeV1TransitionIdentity},
+        {"M09", edgeV1BackupBlocked},
+        {"M10", edgeV1EmptySlots},
+        {"M11", edgeV1ConflictWithPendingReturn},
+        {"W01", edgeWalSameCheckpointOnRetry},
+        {"W02", edgeWalPrefix<false>},
+        {"W03", edgeWalPrefix<true>},
+        {"W04", edgeWalHealthyBackup},
+        {"W05", edgeWalForeignRemove},
+        {"W06", edgeWalBoundHashMismatch},
+        {"W07", edgeWalTruncatedRemove},
+        {"W08", edgeWalSequenceOverflow},
+        {"W09", edgeWalPostCheckpointSuffix},
+        {"W10", edgeWalRescueResetFailure},
+        {"W11", edgeCloudSnapshotRollback},
+        {"W12", edgePendingReturnWithBrokenFrame},
+    };
+
+    quiet = true;
+    unsigned passed = 0, failed = 0;
+    for (const auto& test : cases) {
+        if (selected && strcmp(test.id, selected) != 0) continue;
+        printf("[%s] 开始\n", test.id);
+        const int previous = edgeFailures;
+        test.run(root + "\\" + test.id);
+        expectEdge(batchDepth == 0, "模拟 Steam 批次应关闭");
+        if (edgeFailures == previous) {
+            ++passed;
+            printf("[%s] PASS\n", test.id);
+        } else {
+            ++failed;
+            printf("[%s] FAIL（%d 项断言）\n", test.id, edgeFailures - previous);
+        }
+    }
+
+    require(passed + failed != 0, "未找到指定边界用例");
+    printf("边界套件：%u 组通过，%u 组失败，%d 项断言失败\n", passed, failed, edgeFailures);
+    return failed == 0 ? 0 : 1;
 }
 
 }  // namespace
@@ -709,17 +2066,19 @@ bool endBatch() {
 }  // namespace gdia
 
 int main(int argc, char** argv) {
-    require(argc == 2, "需要指定测试产物目录");
+    const bool edge = argc >= 3 && strcmp(argv[2], "--edge") == 0;
+    require(argc == 2 || (edge && argc <= 4), "需要指定测试产物目录，可追加 --edge [用例编号]");
     const std::string root = std::string(argv[1]) + "\\steam-store-" +
                              std::to_string(GetCurrentProcessId()) + "-" +
                              std::to_string(GetTickCount64());
     createDir(root);
+    if (edge) return runEdgeCases(root, argc == 4 ? argv[3] : nullptr);
     const auto legacyPath = root + "\\items.gsv";
     std::vector<gdia::ItemRecord> items;
 
     require(openStore(root, false, items) && connects == 0, "游戏关闭云存档时跳过 Steam");
     auto legacy = item("records/items/test/legacy.dbr");
-    require(gdia::storeAppend(legacy) == 1 && gdia::storeCheckpointNow(), "旧本地库入库并落主库");
+    require(gdia::storeAppend(legacy) == 1 && gdia::storeCheckpointNow(), "本地库入库并落 GSV2 主库");
 
     auto pickup = item("records/items/test/ground-pickup.dbr", 1234);
     pickup.cloudId = "pickup:{01234567-89AB-CDEF-0123-456789ABCDEF}";
@@ -749,7 +2108,7 @@ int main(int argc, char** argv) {
     const auto backupPath = gdia::storePath();
     require(mainWrites == 1 && steamFile == legacyBytes && fileBytes(backupPath) == steamFile &&
                 items.size() == 1 && items[0].baseRecord == legacy.baseRecord,
-            "无 Steam 文件时导入旧库并保留本地原件");
+            "无 Steam 文件时导入旧本地库并保留本地原件");
 
     steamEnabled = false;
     require(!gdia::storeStagePickup(pickup), "Steam 关闭时保留角色身上的装备");
@@ -817,11 +2176,16 @@ int main(int argc, char** argv) {
             "以 Steam 已选副本为准，不覆盖它也不继承旧取回记录");
     require(!exists(oldDesc) && !exists(oldIcon), "Steam 副本不同后清理过期描述和图标");
 
-    steamFile = selected;
-    steamFile[70] ^= 0x80;
-    require(!openStore(root, true, items) && !gdia::storeWritable() && writes == writesBeforeRestart &&
-                fileBytes(backupPath) == selected,
-            "损坏的 Steam 副本不覆盖本地备份");
+    // 陌生快照损坏且无同快照本机健康备份 → 只读抢救，不覆盖本机备份也不自动提交
+    auto foreignDamaged = selected;
+    foreignDamaged[20] ^= 0xFF;   // 改变 vaultId，使其不属于当前本机快照
+    foreignDamaged[60] ^= 0xFF;   // 同时破坏 Header CRC
+    foreignDamaged[foreignDamaged.size() - 4] ^= 0xFF;   // 破坏 Footer CRC
+    steamFile = foreignDamaged;
+    require(openStore(root, true, items) && !gdia::storeWritable() && gdia::storeRescueInfo().active &&
+                writes == writesBeforeRestart && fileBytes(backupPath) == selected,
+            "无匹配健康备份的损坏 Steam 副本进入只读抢救，不覆盖本地备份");
+
     steamFile.clear();
     require(!openStore(root, true, items) && !gdia::storeWritable() && writes == writesBeforeRestart &&
                 fileBytes(backupPath) == selected,
@@ -861,7 +2225,12 @@ int main(int argc, char** argv) {
     testWalThresholds(root + "\\wal-thresh-steam", true);
     testWalCorruptionAndCrash(root + "\\wal-corrupt-local", false);
     testWalCorruptionAndCrash(root + "\\wal-corrupt-steam", true);
-    testMainStoreAuditFixes(root + "\\main-audit");
+    testGsv2FidelityAndDesignReviewFixes(root + "\\gsv2-fidelity");
+    testGsv2CorruptionAndRescue(root + "\\gsv2-corrupt");
+    testV1AutoUpgradeAndOneWay(root + "\\v1-upgrade-local", false);
+    testV1AutoUpgradeAndOneWay(root + "\\v1-upgrade-steam", true);
+    testFutureVersionGuard(root + "\\future-local", false);
+    testFutureVersionGuard(root + "\\future-steam", true);
     require(batchDepth == 0, "Steam 批处理嵌套必须成对关闭");
-    puts("Steam/本地 WAL 与主库离线测试全部通过");
+    puts("GSV2 主库、WAL v2、v1 自动升级与高版本拦截离线测试全部通过");
 }

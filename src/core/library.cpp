@@ -60,6 +60,10 @@ ItemRecord copyWithoutLines(const ItemRecord& src) {
     dst.cloudId = src.cloudId;
     dst.materiaCombines = src.materiaCombines;
     dst.prefixRarity = src.prefixRarity;
+    dst.rawFlags = src.rawFlags;
+    dst.reserved0 = src.reserved0;
+    dst.reserved1 = src.reserved1;
+    dst.unknownExt = src.unknownExt;
     dst.hardcore = src.hardcore;
     dst.seed = src.seed;
     dst.relicSeed = src.relicSeed;

@@ -52,6 +52,17 @@ struct StoreConflictView {
 StoreConflictView storeConflictView();
 void requestStoreConflictResolution(bool rescueAdds);
 
+struct StoreRescueView {
+    bool active = false;
+    bool pending = false;
+    bool failed = false;
+    size_t rescuedCount = 0;
+    int damagedFrames = 0;
+    bool anchorUnverified = false;
+};
+StoreRescueView storeRescueView();
+void requestStoreRescueConfirm();
+
 enum class DeleteStatus { Ready, Pending, Failed };
 DeleteStatus deleteStatus();
 void requestDelete(uint32_t id);

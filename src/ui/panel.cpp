@@ -277,6 +277,37 @@ static void drawStoreConflict(bool busy) {
     }
 }
 
+static void drawStoreRescue(bool busy) {
+    const StoreRescueView rescue = storeRescueView();
+    if (!rescue.active) return;
+
+    ImGui::SameLine(0.0f, 16.0f);
+    ImGui::BeginDisabled(busy || rescue.pending);
+    if (ImGui::Button(rescue.pending ? "正在发布抢救结果..." : "确认抢救结果"))
+        ImGui::OpenPopup("存档损坏抢救确认");
+    ImGui::EndDisabled();
+    if (rescue.failed)
+        ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.40f, 1.0f), "发布抢救结果失败，请检查日志或云存档状态。");
+
+    if (ImGui::BeginPopup("存档损坏抢救确认")) {
+        ImGui::TextUnformatted("检测到主存档（items.gsv）存在未能自动补齐的损坏，当前以只读模式展示抢救结果。");
+        ImGui::Text("已抢救完好装备 %zu 件，隔离损坏位置 %d 处%s。",
+                    rescue.rescuedCount, rescue.damagedFrames,
+                    rescue.anchorUnverified ? "（文件头尾锚点未通过校验）" : "");
+        ImGui::TextUnformatted("确认发布前会自动留存 *.corrupt 诊断副本；确认后将生成新一代主存档并恢复可写。");
+        ImGui::Separator();
+        ImGui::BeginDisabled(busy || rescue.pending);
+        if (ImGui::Button("确认以此抢救结果发布新主存档")) {
+            requestStoreRescueConfirm();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("取消（继续保持只读）")) ImGui::CloseCurrentPopup();
+        ImGui::EndDisabled();
+        ImGui::EndPopup();
+    }
+}
+
 static void drawGroundPickup(bool busy) {
     const PickupState state = groundPickupState();
     const bool available = groundPickupAvailable();
@@ -392,6 +423,7 @@ void drawPanel(bool* visible) {
     if (issue) {
         ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.40f, 1.0f), "%s", issue);
         drawStoreConflict(busy);
+        drawStoreRescue(busy);
     }
     if (deletion == DeleteStatus::Failed)
         ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.40f, 1.0f), "删除装备失败，详情见 gdia.log。");

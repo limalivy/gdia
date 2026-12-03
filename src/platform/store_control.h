@@ -36,6 +36,19 @@ WalConflictInfo storeWalConflict();
 // 解决主库与 WAL 不匹配：rescueAdds=true 抢救新增装备并入主库，false 仅保留主库并重置 WAL。
 bool storeResolveWalConflict(bool rescueAdds, std::vector<ItemRecord>& rescued);
 
+// 检测到更新版本存档（formatVer > 2 或 WAL version > 2）时返回对应版本号，0 表示无。
+uint32_t storeUnsupportedVersion();
+
+// 主存档存在无法自动补齐的损坏帧或双端锚点损坏时，只读展示抢救结果，待用户确认后再发布新一代。
+struct StoreRescueInfo {
+    bool active = false;
+    size_t rescuedCount = 0;
+    int damagedFrames = 0;
+    bool anchorUnverified = false;
+};
+StoreRescueInfo storeRescueInfo();
+bool storeConfirmRescue();
+
 enum class PickupFile { Missing, Readable, Unreadable };
 bool storeStagePickup(const ItemRecord& item);
 PickupFile storeReadPickup(ItemRecord& item);

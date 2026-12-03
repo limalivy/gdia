@@ -35,11 +35,18 @@ namespace {
 static bool g_inserting = false;   // 取回时抑制捕获（见 processInserts）
 static std::atomic<bool> g_storeInitialized{false};
 static std::atomic<const char*> g_storeIssue{nullptr};
+static char g_unsupportedMsg[192] = "";
 static std::atomic<bool> g_conflictActive{false};
 static std::atomic<size_t> g_conflictAddCount{0};
 static std::atomic<size_t> g_conflictRemoveCount{0};
 static std::atomic<int> g_conflictResolution{0};   // 1=抢救 WAL 新增，-1=放弃冲突 WAL
 static std::atomic<bool> g_conflictFailed{false};
+static std::atomic<bool> g_rescueActive{false};
+static std::atomic<size_t> g_rescueCount{0};
+static std::atomic<int> g_rescueDamaged{0};
+static std::atomic<bool> g_rescueAnchorUnverified{false};
+static std::atomic<bool> g_rescuePending{false};
+static std::atomic<bool> g_rescueFailed{false};
 static std::atomic<uint32_t> g_deleteRequest{0};
 static std::atomic<bool> g_deleteFailed{false};
 static bool g_gameCloudAtStart = false;
@@ -190,10 +197,27 @@ void initStore(bool gameCloudEnabled) {
     g_conflictRemoveCount.store(conflict.removeCount, std::memory_order_relaxed);
     g_conflictResolution.store(0, std::memory_order_relaxed);
     g_conflictFailed.store(false, std::memory_order_relaxed);
-    if (conflict.active)
+
+    const StoreRescueInfo rescue = storeRescueInfo();
+    g_rescueActive.store(rescue.active, std::memory_order_release);
+    g_rescueCount.store(rescue.rescuedCount, std::memory_order_relaxed);
+    g_rescueDamaged.store(rescue.damagedFrames, std::memory_order_relaxed);
+    g_rescueAnchorUnverified.store(rescue.anchorUnverified, std::memory_order_relaxed);
+    g_rescuePending.store(false, std::memory_order_relaxed);
+    g_rescueFailed.store(false, std::memory_order_relaxed);
+
+    if (const uint32_t unsupported = storeUnsupportedVersion()) {
+        snprintf(g_unsupportedMsg, sizeof(g_unsupportedMsg),
+                 "检测到更新版本的装备存档（v%u），当前 GDIA 仅支持到 v2，请升级 GDIA 工具后再使用（已保护现有存档）",
+                 unsupported);
+        g_storeIssue.store(g_unsupportedMsg);
+    } else if (conflict.active) {
         g_storeIssue.store("主存档与 WAL 不匹配，当前只读，请点击「处理存档冲突」");
-    else if (!storeWritable())
+    } else if (rescue.active) {
+        g_storeIssue.store("主存档存在损坏，已只读抢救完好装备并保护原文件，请点击「确认抢救结果」");
+    } else if (!storeWritable()) {
         g_storeIssue.store(storeUsesSteam() ? "Steam 装备库暂不可写，请检查日志" : "本地装备库暂不可写");
+    }
 
     // store_test.txt：自检 items.gsv 的追加 / 读回 / 删除（一次性，跑完自动删标记）
     if (!storeUsesSteam() &&
@@ -285,6 +309,24 @@ void requestStoreConflictResolution(bool rescueAdds) {
     int idle = 0;
     if (g_conflictResolution.compare_exchange_strong(idle, rescueAdds ? 1 : -1))
         g_conflictFailed.store(false, std::memory_order_release);
+}
+
+StoreRescueView storeRescueView() {
+    StoreRescueView view;
+    view.active = g_rescueActive.load(std::memory_order_acquire);
+    view.pending = g_rescuePending.load(std::memory_order_acquire);
+    view.failed = g_rescueFailed.load(std::memory_order_acquire);
+    view.rescuedCount = g_rescueCount.load(std::memory_order_relaxed);
+    view.damagedFrames = g_rescueDamaged.load(std::memory_order_relaxed);
+    view.anchorUnverified = g_rescueAnchorUnverified.load(std::memory_order_relaxed);
+    return view;
+}
+
+void requestStoreRescueConfirm() {
+    if (!g_rescueActive.load(std::memory_order_acquire)) return;
+    bool idle = false;
+    if (g_rescuePending.compare_exchange_strong(idle, true))
+        g_rescueFailed.store(false, std::memory_order_release);
 }
 
 static bool storeModeUnchanged() {
@@ -743,6 +785,23 @@ void processDelete() {
 
 void processStoreConflictResolution() {
     if (!storeInitialized() || refreshBusy()) return;
+    if (g_rescuePending.load(std::memory_order_acquire)) {
+        if (!storeModeUnchanged() || !storeConfirmRescue()) {
+            g_rescueFailed.store(true, std::memory_order_release);
+            g_rescuePending.store(false, std::memory_order_release);
+            return;
+        }
+        g_rescueActive.store(false, std::memory_order_release);
+        g_rescueCount.store(0, std::memory_order_relaxed);
+        g_rescueDamaged.store(0, std::memory_order_relaxed);
+        g_rescueAnchorUnverified.store(false, std::memory_order_relaxed);
+        g_rescueFailed.store(false, std::memory_order_release);
+        g_rescuePending.store(false, std::memory_order_release);
+        g_storeIssue.store(storeWritable() ? nullptr
+                                           : (storeUsesSteam() ? "Steam 装备库暂不可写，请检查日志" : "本地装备库暂不可写"),
+                           std::memory_order_release);
+        return;
+    }
     const int action = g_conflictResolution.load(std::memory_order_acquire);
     if (!action) return;
     if (!storeModeUnchanged()) {

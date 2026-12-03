@@ -33,6 +33,9 @@ struct ItemRecord {
     std::string cloudId;  // 预留：云同步 id
 
     uint32_t materiaCombines = 0, prefixRarity = 0;   // iagd 字段，本版本恒 0
+    uint32_t rawFlags = 0;                            // 持久化 32 位标志（bit0=hardcore，其余位透传保真）
+    uint32_t reserved0 = 0, reserved1 = 0;            // 持久化保留字段（透传保真）
+    std::vector<uint8_t> unknownExt;                  // 未知扩展 TLV 原始字节（透传保真）
     bool hardcore = false;                            // 专家模式（HC），捕获时按当前角色写
 
     uint32_t seed = 0, relicSeed = 0, enchantmentLevel = 0, enchantmentSeed = 0, var1 = 0;
