@@ -487,22 +487,59 @@ void testReplica() {
     CHECK(s.size == 40 && s.cap == 40);
     CHECK(gdia::readMsvcString(s) == longName);
     gdia::freeMsvcString(s);
-    CHECK(s.size == 0 && s.cap == 0);
+    CHECK(s.size == 0 && s.cap == 15);
     gdia::freeMsvcString(s);   // 重复释放应安全无副作用
 
+    // >= 4096 B 大块（MSVC _Allocate<16> 32 字节对齐头）分配与释放
+    const std::string hugeStr(5000, 'h');
+    gdia::writeMsvcString(s, hugeStr);
+    CHECK(s.size == 5000 && s.cap == 5000 && (reinterpret_cast<uintptr_t>(s.ptr) & 0x1Fu) == 0);
+    gdia::freeMsvcString(s);
+    CHECK(s.size == 0 && s.cap == 15);
+
     gdia::Replica rep{};
+    gdia::initReplica(rep);
+    CHECK(rep.baseRecord.cap == 15 && rep.ascendant2.cap == 15);
     gdia::writeMsvcString(rep.baseRecord, longName);
     gdia::writeMsvcString(rep.prefixRecord, "short");
     gdia::freeReplica(rep);
-    CHECK(rep.baseRecord.size == 0 && rep.baseRecord.cap == 0 &&
-          rep.prefixRecord.size == 0 && rep.prefixRecord.cap == 0);
+    CHECK(rep.baseRecord.size == 0 && rep.baseRecord.cap == 15 &&
+          rep.prefixRecord.size == 0 && rep.prefixRecord.cap == 15);
 
     gdia::MsvcWString w{};
     w.size = 3;
+    w.cap = 7;
     w.buf[0] = L'a';
     w.buf[1] = L'b';
     w.buf[2] = L'c';
     CHECK(gdia::toUtf8(w) == "abc");
+
+    // mem::vector<GameTextLine>（>= 64 槽即 >= 4096 B，命中 MSVC 大块对齐路径）复用与彻底释放
+    constexpr size_t kCap = 80;
+    auto* buf = static_cast<gdia::GameTextLineW*>(gdia::msvcAllocate(kCap * sizeof(gdia::GameTextLineW)));
+    CHECK(buf != nullptr && (reinterpret_cast<uintptr_t>(buf) & 0x1Fu) == 0);
+    std::memset(buf, 0, kCap * sizeof(gdia::GameTextLineW));
+    gdia::MsvcGameTextVector vec{buf, buf + 2, buf + kCap};
+    buf[0].textClass = 1;
+    buf[0].text.cap = 7;
+    buf[0].text.size = 2;
+    buf[0].text.buf[0] = L'O';
+    buf[0].text.buf[1] = L'K';
+    buf[1].textClass = 2;
+    buf[1].text.cap = 64;
+    buf[1].text.size = 16;
+    buf[1].text.ptr = static_cast<wchar_t*>(gdia::msvcAllocate((buf[1].text.cap + 1) * sizeof(wchar_t)));
+    CHECK(buf[1].text.ptr != nullptr);
+    for (size_t i = 0; i < 16; ++i) buf[1].text.ptr[i] = L'Z';
+    buf[1].text.ptr[16] = 0;
+    CHECK(gdia::toUtf8(buf[1].text) == std::string(16, 'Z'));
+
+    gdia::clearGameTextVector(vec);
+    CHECK(vec.begin == buf && vec.end == buf && vec.capEnd == buf + kCap);
+    CHECK(buf[1].text.size == 0 && buf[1].text.cap == 7);
+    gdia::freeGameTextVector(vec);
+    CHECK(vec.begin == nullptr && vec.end == nullptr && vec.capEnd == nullptr);
+    gdia::freeGameTextVector(vec);   // 重复释放安全
 }
 
 void testSession() {

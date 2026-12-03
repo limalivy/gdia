@@ -77,6 +77,12 @@ struct Api {
     GtGetTextureFn gtGetTexture = nullptr;
     GtReadyFn gtReady = nullptr;
 
+    // ---- Engine.dll：ObjectManager 托管生命周期（谁托管、谁回收；缺了则自动降级）
+    void* (*getObjectManager)() = nullptr;
+    void (*destroyObjectEx)(void* objectManager, void* object, const char* file, int line) = nullptr;
+    void (*destroyPendingObjects)(void* objectManager, uint32_t maxCount) = nullptr;
+    uint32_t (*getNumDeletedObjects)(const void* objectManager) = nullptr;
+
     // ---- Engine.dll：暂停 + 音频
     PauseGameTimeFn pauseGameTime = nullptr;
     UnpauseGameTimeFn unpauseGameTime = nullptr;

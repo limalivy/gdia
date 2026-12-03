@@ -51,9 +51,11 @@ GDIA 由 x64 `winmm.dll` 代理和 `GDIA.dll` 组成。代理随 Grim Dawn 进�
 
 重建物品时将游戏运行时对象 ID 置为 0，单件装备的 `stackSize` 置为 1。早期直接保存含指针的副本，或者把旧 object ID 填回原版工厂，均曾导致跨会话取回故障。
 
-**保留 `CreateItem` 创建对象的游戏侧生命周期。** 游戏未提供导出的单件销毁接口。内部 MSVC scalar deleting destructor 的调用约定和对象注册状态缺少足够保证。原版拾取移除命令负责它自己的游戏对象生命周期。
+**遵循「谁托管、谁回收」原则处理 `CreateItem` 临时对象。** `Item::CreateItem` 底层经 `Engine.dll` 的 `ObjectManager::CreateObjectFromFile` 创建并登记对象；游戏内部（仓库清空、交易销毁、属性对比、物品析构）均通过 `Engine.dll` 公开导出的 `ObjectManager::DestroyObjectEx(om, obj, nullptr, 0)` 将对象移出活动表、触发 `OnDestroy` 并排入待销毁队列，再由引擎在 `Engine::Update` 的 `ObjectManager::DestroyPendingObjects` 中完成真正析构与子对象级联清理。
 
-历史布局中 `ItemEquipment` 对象约 5.7 KB，另有记录字符串分配。缓存重建和图标探测使用的临时对象随游戏进程退出一起释放。该取舍也适用于由游戏填充、缺少可靠释放路径的文本结果。
+GDIA 仅对**自己创建且从未交付给游戏世界或仓库**的临时物品（刷新缓存、冲突抢救、拾取恢复、图标探测、取回放弃对象）通过统一 RAII 句柄调用 `ObjectManager::DestroyObjectEx` 交还引擎回收；批量刷新期间在帧预算内按需调用 `DestroyPendingObjects` 控制待销毁队列峰值。所有 `ObjectManager` 导出按 `required=false` 登记，缺失时自动降级。严禁通过内部虚表直接调用析构，原版拾取移除命令仍由其自身负责对象生命周期。
+
+`Game.dll`、`Engine.dll` 与 `GDIA.dll` 共享动态 UCRT 堆（`api-ms-win-crt-heap-l1-1-0.dll`）。游戏写入的 `mem::vector<GameTextLine>` 与 `MsvcString` 均遵循 MSVC `_Allocate<16>` / `_Deallocate<16>` 布局（`< 4096 B` 直接 `free`，`>= 4096 B` 按 `[ptr - 8]` 校验 32 字节对齐后释放原始指针），由 `replica.h` 中的匹配释放函数统一回收。
 
 ## 文字、图标与存档
 

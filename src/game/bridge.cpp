@@ -305,12 +305,77 @@ PickupState groundPickupState() { return g_pickupState.load(); }
 bool groundPickupRecordLocked(uint32_t id) { return id && id == g_pickupStoredId.load(); }
 void requestGroundPickupResolution(bool restore) { g_pickupResolution.store(restore ? 1 : -1); }
 
+// ---------------------------------------------------------------- 托管临时对象与游戏堆回收
+
+// 谁托管、谁回收：CreateItem 创建的临时物品由 Engine.dll 的 ObjectManager 托管，
+// 仅允许对 GDIA 创建且从未交付给游戏世界/仓库的临时对象调用 DestroyObjectEx 交还引擎回收。
+static bool destroyTempItem(void* item) {
+    if (!item) return false;
+    const auto& a = game::api();
+    if (!a.getObjectManager || !a.destroyObjectEx) return false;
+    void* om = a.getObjectManager();
+    if (!om) return false;
+    a.destroyObjectEx(om, item, nullptr, 0);
+    return true;
+}
+
+static uint32_t pendingDeletedObjects() {
+    const auto& a = game::api();
+    if (!a.getObjectManager || !a.getNumDeletedObjects) return 0;
+    void* om = a.getObjectManager();
+    return om ? a.getNumDeletedObjects(om) : 0;
+}
+
+static void drainDeletedObjects(uint32_t maxCount) {
+    const auto& a = game::api();
+    if (!a.getObjectManager || !a.destroyPendingObjects) return;
+    void* om = a.getObjectManager();
+    if (om) a.destroyPendingObjects(om, maxCount);
+}
+
+// RAII 临时物品句柄：把「创建 → 读属性 → 离域交还 ObjectManager 回收」收口在同一作用域。
+class TempItem {
+public:
+    TempItem() = default;
+    explicit TempItem(void* item) : item_(item) {}
+    ~TempItem() { reset(); }
+    TempItem(const TempItem&) = delete;
+    TempItem& operator=(const TempItem&) = delete;
+
+    void* get() const { return item_; }
+    explicit operator bool() const { return item_ != nullptr; }
+    void* release() {
+        void* p = item_;
+        item_ = nullptr;
+        return p;
+    }
+    bool reset(void* next = nullptr) {
+        bool destroyed = false;
+        if (item_ && item_ != next) destroyed = destroyTempItem(item_);
+        item_ = next;
+        return destroyed;
+    }
+
+private:
+    void* item_ = nullptr;
+};
+
+struct ScopedReplica {
+    Replica rep;
+    ScopedReplica() { initReplica(rep); }
+    ~ScopedReplica() { freeReplica(rep); }
+    ScopedReplica(const ScopedReplica&) = delete;
+    ScopedReplica& operator=(const ScopedReplica&) = delete;
+};
+
 // ---------------------------------------------------------------- 捕获
 
 // 调游戏自己的 GetUIDisplayText —— 名称/属性/词缀都是游戏按当前语言生成的，
 // 我们只负责存字符串，不做任何语言表或资源映射。
 // quiet：批量重建时上千件不能每件都写日志（logf 逐行 flush，会拖慢游戏线程）。
-static void fillDisplayText(void* item, ItemRecord& r, bool quiet = false) {
+// scratchVec：批量刷新时复用外层 vector 缓冲，每次调用后释放各行 wstring 并重置长度。
+static void fillDisplayText(void* item, ItemRecord& r, bool quiet = false,
+                            MsvcGameTextVector* scratchVec = nullptr) {
     if (!game::api().getMainPlayer || !g_engine) {
         if (!quiet) logf("display-text: 没有角色/引擎，跳过");
         return;
@@ -321,24 +386,30 @@ static void fillDisplayText(void* item, ItemRecord& r, bool quiet = false) {
         return;
     }
     void* character = game::api().getMainPlayer(g_engine);
-    void* vec[3] = {nullptr, nullptr, nullptr};   // MSVC vector<GameTextLine>
+    MsvcGameTextVector localVec = {};
+    MsvcGameTextVector* vec = scratchVec ? scratchVec : &localVec;
+    clearGameTextVector(*vec);
     typedef void (*Fn)(void*, void*, void*, bool);
     void** vt = *(void***)item;
     ((Fn)vt[slot])(item, character, vec, true);
 
-    const uint8_t* b = (const uint8_t*)vec[0];
-    const uint8_t* e = (const uint8_t*)vec[1];
+    const GameTextLineW* b = vec->begin;
+    const GameTextLineW* e = vec->end;
     if (!b || !e || e <= b) {
+        if (scratchVec) clearGameTextVector(*vec);
+        else freeGameTextVector(*vec);
         if (!quiet) logf("display-text: 游戏返回 0 行");
         return;
     }
-    size_t n = (size_t)(e - b) / sizeof(GameTextLineW);
+    size_t n = static_cast<size_t>(e - b);
     if (n > 400) n = 400;
     for (size_t i = 0; i < n; ++i) {
-        const GameTextLineW* line = (const GameTextLineW*)(b + i * sizeof(GameTextLineW));
+        const GameTextLineW* line = b + i;
         std::string text = toUtf8(line->text);
         if (!text.empty()) r.lines.push_back({line->textClass, text});
     }
+    if (scratchVec) clearGameTextVector(*vec);
+    else freeGameTextVector(*vec);
     if (!quiet) logf("display-text: 生成 %zu 行", r.lines.size());
 }
 
@@ -378,16 +449,22 @@ static std::string bitmapNameOf(void* item) {
     if (!item) return {};
     const int slot = game::bitmapNameSlot(item);
     if (slot >= 0) {
-        MsvcString nm = {};
+        MsvcString nm;
+        initMsvcString(nm);
         typedef void (*NameFn)(void*, MsvcString*);
         void** vt = *(void***)item;
         ((NameFn)vt[slot])(item, &nm);
-        return readMsvcString(nm);
+        std::string out = readMsvcString(nm);
+        freeMsvcString(nm);
+        return out;
     }
     if (game::api().getBitmapName) {   // 兜底：基类实现（多数子类返回空）
-        MsvcString nm = {};
+        MsvcString nm;
+        initMsvcString(nm);
         game::api().getBitmapName(item, &nm);
-        return readMsvcString(nm);
+        std::string out = readMsvcString(nm);
+        freeMsvcString(nm);
+        return out;
     }
     return {};
 }
@@ -431,7 +508,8 @@ static bool canArchiveItem(void* item) {
 
 static bool readCaptureRecord(void* item, ItemRecord& r) {
     const auto started = PerfClock::now();
-    Replica rep = {};
+    ScopedReplica scopedRep;
+    Replica& rep = scopedRep.rep;
     game::api().getReplica(item, &rep);
 
     r.itemId = rep.id;   // 只用于日志，不再持久化
@@ -523,7 +601,7 @@ static bool captureItem(void* item) {
          r.hardcore ? "专家" : "普通", r.baseRecord.c_str());
     logf("       prefix=%s suffix=%s modifier=%s", r.prefixRecord.c_str(), r.suffixRecord.c_str(),
          r.modifierRecord.c_str());
-    logf("       已写块 slot 存储=%s", storePath().c_str());
+    logf("       存储=%s", storePath().c_str());
     return true;
 }
 
@@ -618,17 +696,17 @@ void processGroundPickupRecovery() {
             g_pickupStoredId.store(0);
         }
         if (resolution > 0 && !storedId) {
-            // 重启后副本只有装备本体，复用原版物品生成接口恢复派生显示信息。
+            // 重启后副本只有装备本体，复用原版物品生成接口恢复派生显示信息；临时对象离域交还 ObjectManager 回收。
             auto& record = g_pickupRecord;
-            if (record.name.empty()) {
+            if (record.name.empty() && game::api().createItem) {
                 Replica rep = {};
                 buildReplica(record, rep);
-                void* item = game::api().createItem(&rep);
+                TempItem item(game::api().createItem(&rep));
                 freeReplica(rep);
                 if (item) {
-                    if (game::api().getItemLevel) record.level = game::api().getItemLevel(item);
-                    record.bitmapName = bitmapNameOf(item);
-                    fillDisplayText(item, record, true);
+                    if (game::api().getItemLevel) record.level = game::api().getItemLevel(item.get());
+                    record.bitmapName = bitmapNameOf(item.get());
+                    fillDisplayText(item.get(), record, true);
                 }
                 record.name = text::displayName(record);
             }
@@ -689,12 +767,12 @@ void processStoreConflictResolution() {
             if (canGenText) {
                 Replica rep = {};
                 buildReplica(record, rep);
-                void* item = game::api().createItem(&rep);
+                TempItem item(game::api().createItem(&rep));
                 freeReplica(rep);
                 if (item) {
-                    if (game::api().getItemLevel) record.level = game::api().getItemLevel(item);
-                    record.bitmapName = bitmapNameOf(item);
-                    fillDisplayText(item, record, true);
+                    if (game::api().getItemLevel) record.level = game::api().getItemLevel(item.get());
+                    record.bitmapName = bitmapNameOf(item.get());
+                    fillDisplayText(item.get(), record, true);
                 }
             }
             record.name = text::displayName(record);
@@ -733,11 +811,21 @@ void processStoreCheckpoint() {
 
 static uint64_t g_lastInsertMs = 0;
 static uint32_t g_pendingCloudRemoval = 0;  // 已交付游戏，重试时只提交 Steam 清块
-// 取回失败时保留已经 CreateItem 出来的对象，下次重试直接复用：
-// 游戏没有导出销毁接口（红线），每秒重建一个 Item* 会持续泄漏。
+// 取回失败时保留已经 CreateItem 出来的临时对象，下次重试直接复用；
+// 若队列变更或丢弃该请求，通过 ObjectManager::DestroyObjectEx 交还引擎回收（谁托管、谁回收）。
 static void* g_pendingItem = nullptr;
 static uint32_t g_pendingItemId = 0;
 static uint64_t g_lastInsertFailLogMs = 0;
+
+static void discardPendingItem(const char* reason) {
+    if (g_pendingItem) {
+        const bool recycled = destroyTempItem(g_pendingItem);
+        logf("INSERT 清理未插入的旧对象 id=%u（%s，%s）", g_pendingItemId, reason,
+             recycled ? "已交还 ObjectManager 回收" : "回收接口缺失，降级保留");
+    }
+    g_pendingItem = nullptr;
+    g_pendingItemId = 0;
+}
 
 // 从 ItemRecord 重建 ItemReplicaInfo：只填 iagd 的 Deserialize 会填的字段，
 // id 留 0、stackSize 强制 1（游戏自己的构造也置 1），其余清零。
@@ -797,24 +885,19 @@ void processInserts() {
 
     uint32_t id = 0;
     if (!lib::pendingFront(id)) {
-        if (g_pendingItem) logf("INSERT 放弃未插入的旧对象 id=%u（无法销毁）", g_pendingItemId);
-        g_pendingItem = nullptr;
-        g_pendingItemId = 0;
+        discardPendingItem("队列已空");
         return;
     }
     if (groundPickupRecordLocked(id)) return;
     if (g_pendingItemId != id) {
-        // 队首换了：上一次没插进去的对象无法销毁，只能放弃引用（红线）
-        if (g_pendingItem) logf("INSERT 放弃未插入的旧对象 id=%u（无法销毁）", g_pendingItemId);
-        g_pendingItem = nullptr;
+        discardPendingItem("队首变更");
         g_pendingItemId = id;
     }
 
     ItemRecord r;
     if (!lib::read(id, r) || r.returnState == ReturnState::Returned) {
         lib::pendingDrop(id);
-        g_pendingItem = nullptr;
-        g_pendingItemId = 0;
+        discardPendingItem("记录已取回或不存在");
         return;
     }
 
@@ -830,9 +913,7 @@ void processInserts() {
         return;
     }
     if (r.hardcore != (mode == 1)) {
-        if (g_pendingItem) logf("INSERT 放弃未插入的旧对象 id=%u（模式不匹配，无法销毁）", g_pendingItemId);
-        g_pendingItem = nullptr;
-        g_pendingItemId = 0;
+        discardPendingItem("模式不匹配");
         lib::pendingDrop(id);
         logf("INSERT 丢弃 id=%u：这件属于%s模式，当前是%s模式", id, r.hardcore ? "专家" : "普通",
              modeName(mode));
@@ -921,12 +1002,10 @@ void processInserts() {
 // ---------------------------------------------------------------- 缓存重建
 // 面板「刷新缓存」：按当前游戏数据重新生成每件装备的文本（名称 + 属性行）。
 // 文本只能由游戏自己生成，所以必须把物品再造一次（CreateItem + GetUIDisplayText）。
-// 造出来的 Item* **不主动析构**：游戏没有导出单件销毁接口，唯一可行的是虚表第 0 槽的
-// scalar deleting destructor，属于未公开的内部 ABI；万一释放方式与分配器不匹配、
-// 或对象在游戏内部被登记过，代价是游戏崩溃/存档损坏，远大于这点内存。
-// 代价：每件约 5.7KB（ItemEquipment，0x1650），1000 件约 5.8MB，游戏退出才归还。
-// 详见 DESIGN.md「游戏对象生命周期」。
-// 全流程在游戏线程分帧跑，每帧最多约 2ms：上千件也不会卡住画面。
+// 遵循「谁托管、谁回收」：临时 Item* 读完文本和等级后立刻经 TempItem 交还 Engine.dll 的
+// ObjectManager::DestroyObjectEx，并在每帧预算内按需排空待销毁队列；同时复用并释放
+// GetUIDisplayText 的 mem::vector<GameTextLine> 缓冲。详见 DESIGN.md「游戏对象生命周期」。
+// 全流程在游戏线程分帧跑，每帧最多约 2ms：上万件也不会卡住画面或导致内存暴涨。
 static volatile long g_refreshReq = 0;
 static volatile long g_refreshBusy = 0;
 static volatile long g_refreshDone = 0;
@@ -936,12 +1015,14 @@ static long g_refreshFailedLast = 0;        // 上一次（给面板显示）
 static unsigned long long g_refreshStartMs = 0;
 static std::vector<uint32_t> g_refreshIds;
 static size_t g_refreshIdx = 0;
+static MsvcGameTextVector g_refreshTextVec = {};
 
 struct RefreshPerf {
-    PerfClock::duration read{}, replica{}, create{}, text{}, update{}, longestFrame{};
+    PerfClock::duration read{}, replica{}, create{}, text{}, recycle{}, drain{}, update{}, longestFrame{};
     unsigned long long nextSampleMs = 0;
     size_t frames = 0;
     size_t created = 0;
+    size_t recycled = 0;
     size_t lines = 0;
     size_t skipped = 0;
 };
@@ -955,23 +1036,23 @@ static void logRefreshMemory(const char* phase) {
         return;
     }
     constexpr double mib = 1024.0 * 1024.0;
-    logf("PERF REFRESH 内存 %s 进度=%ld/%ld 用时=%llums 私有=%.1fMiB 工作集=%.1fMiB",
+    logf("PERF REFRESH 内存 %s 进度=%ld/%ld 用时=%llums 私有=%.1fMiB 工作集=%.1fMiB 待销毁=%u",
          phase, g_refreshDone, g_refreshTotal, GetTickCount64() - g_refreshStartMs,
-         mem.PrivateUsage / mib, mem.WorkingSetSize / mib);
+         mem.PrivateUsage / mib, mem.WorkingSetSize / mib, pendingDeletedObjects());
 }
 
 static void logRefreshProgress(const char* phase) {
     const auto& p = g_refreshPerf;
-    logf("PERF REFRESH %s 进度=%ld/%ld 已创建=%zu 文本行=%zu 失败=%ld 跳过=%zu "
-         "帧数=%zu 最慢批次=%.3fms 累计读取=%.3fms 副本=%.3fms 造物=%.3fms 文本=%.3fms 更新记录=%.3fms",
-         phase, g_refreshDone, g_refreshTotal, p.created, p.lines, g_refreshFailed, p.skipped,
+    logf("PERF REFRESH %s 进度=%ld/%ld 已创建=%zu 已交还=%zu 文本行=%zu 失败=%ld 跳过=%zu "
+         "帧数=%zu 最慢批次=%.3fms 累计读取=%.3fms 副本=%.3fms 造物=%.3fms 文本=%.3fms 交还=%.3fms 排空=%.3fms 更新记录=%.3fms",
+         phase, g_refreshDone, g_refreshTotal, p.created, p.recycled, p.lines, g_refreshFailed, p.skipped,
          p.frames, perfMs(p.longestFrame), perfMs(p.read), perfMs(p.replica), perfMs(p.create),
-         perfMs(p.text), perfMs(p.update));
+         perfMs(p.text), perfMs(p.recycle), perfMs(p.drain), perfMs(p.update));
     logRefreshMemory(phase);
 }
 
 // 重建一件：保留原 id / timeMs（选中/固定/排序都不会乱），只换文本。
-// 造出来的 Item* 保留到游戏进程退出，见 DESIGN.md。
+// 临时 Item* 由 TempItem 在离域前交还 ObjectManager 回收，见 DESIGN.md。
 static bool refreshOne(uint32_t id) {
     const auto started = PerfClock::now();
     ItemRecord record;
@@ -986,7 +1067,7 @@ static bool refreshOne(uint32_t id) {
     Replica rep = {};
     buildReplica(record, rep);
     const auto replica = PerfClock::now();
-    void* item = game::api().createItem(&rep);
+    TempItem item(game::api().createItem(&rep));
     freeReplica(rep);
     const auto created = PerfClock::now();
     g_refreshPerf.replica += replica - read;
@@ -998,12 +1079,16 @@ static bool refreshOne(uint32_t id) {
     }
     ++g_refreshPerf.created;
     const auto textStarted = PerfClock::now();
-    fillDisplayText(item, record, true);
+    fillDisplayText(item.get(), record, true, &g_refreshTextVec);
     const auto textDone = PerfClock::now();
     g_refreshPerf.update += textStarted - created;
     g_refreshPerf.text += textDone - textStarted;
-    if (game::api().getItemLevel) record.level = game::api().getItemLevel(item);   // level 属于描述，跟着一起刷新
-    // item 不析构，内存取舍见 DESIGN.md「游戏对象生命周期」。
+    if (game::api().getItemLevel) record.level = game::api().getItemLevel(item.get());   // level 属于描述，跟着一起刷新
+
+    const auto recycleStarted = PerfClock::now();
+    if (item.reset()) ++g_refreshPerf.recycled;
+    const auto recycleDone = PerfClock::now();
+    g_refreshPerf.recycle += recycleDone - recycleStarted;
 
     if (record.lines.empty()) {
         if (g_refreshFailed < 5)
@@ -1014,7 +1099,7 @@ static bool refreshOne(uint32_t id) {
     record.name = text::displayName(record);
     // 文本只进内存；整库重建在 stepRefresh 收尾时统一写 items.desc.db
     lib::updateDisplay(id, record.level, std::move(record.name), std::move(record.lines));
-    g_refreshPerf.update += PerfClock::now() - textDone;
+    g_refreshPerf.update += PerfClock::now() - recycleDone;
     return true;
 }
 
@@ -1047,13 +1132,20 @@ void startRefresh() {
 void stepRefresh() {
     if (!g_refreshBusy) return;
     const auto started = PerfClock::now();
+    constexpr auto kFrameBudget = std::chrono::milliseconds(2);
     PerfClock::duration duration{};
     while (g_refreshIdx < g_refreshIds.size()) {
         if (!refreshOne(g_refreshIds[g_refreshIdx])) g_refreshFailed++;
         g_refreshIdx++;
         g_refreshDone++;
+        // 单件装备析构会再级联产生 3~7 个子对象；待销毁队列偏高时在帧预算内随手排空，控住峰值内存。
+        if (pendingDeletedObjects() >= 128 && (PerfClock::now() - started) < kFrameBudget) {
+            const auto drainStarted = PerfClock::now();
+            drainDeletedObjects(64);
+            g_refreshPerf.drain += PerfClock::now() - drainStarted;
+        }
         duration = PerfClock::now() - started;
-        if (duration >= std::chrono::milliseconds(2)) break;   // 每帧预算约 2ms
+        if (duration >= kFrameBudget) break;   // 每帧预算约 2ms
     }
     ++g_refreshPerf.frames;
     g_refreshPerf.longestFrame = (std::max)(g_refreshPerf.longestFrame, duration);
@@ -1065,6 +1157,15 @@ void stepRefresh() {
         }
         return;
     }
+
+    // 释放复用文本缓冲，并在受控时间窗内把尾部待销毁对象及其级联子对象尽量排空。
+    freeGameTextVector(g_refreshTextVec);
+    const auto finalDrainStarted = PerfClock::now();
+    for (int round = 0; round < 16 && pendingDeletedObjects() > 0; ++round) {
+        drainDeletedObjects(512);
+        if (PerfClock::now() - finalDrainStarted >= std::chrono::milliseconds(80)) break;
+    }
+    g_refreshPerf.drain += PerfClock::now() - finalDrainStarted;
     logRefreshProgress("文本生成结束");
 
     g_refreshBusy = 0;
@@ -1102,7 +1203,7 @@ void stepRefresh() {
 }
 
 // 图标自测：用 CreateItem 造一件临时物品，走真实的 GetBitmap→RenderTexture→SRV 路径。
-// 全程在游戏线程，且不销毁临时物品（销毁接口的风险不值得为一根测试引入）。
+// 全程在游戏线程，探测完成后经 TempItem 交还 ObjectManager 回收。
 static bool g_probeTriedMenu = false;
 static bool g_probeTriedWorld = false;
 
@@ -1127,18 +1228,19 @@ void runIconProbe() {
     }
     Replica rep = {};
     buildReplica(r, rep);
-    void* item = game::api().createItem(&rep);
+    TempItem item(game::api().createItem(&rep));
     freeReplica(rep);
-    logf("ICON 探测：CreateItem -> %p (base=%s)", item, r.baseRecord.c_str());
+    logf("ICON 探测：CreateItem -> %p (base=%s)", item.get(), r.baseRecord.c_str());
     if (!item) return;
-    grabIcon(item, r.id, r.materiaRecord.c_str());   // 真实路径：GetBitmap → RenderTexture → SRV
+    grabIcon(item.get(), r.id, r.materiaRecord.c_str());   // 真实路径：GetBitmap → RenderTexture → SRV
     if (alive) {
         ItemRecord tmp = r;
         tmp.lines.clear();
-        fillDisplayText(item, tmp);
+        fillDisplayText(item.get(), tmp);
         logf("ICON 探测：合成物品的文本 = %zu 行", tmp.lines.size());
     }
-    logf("ICON 探测：完成（临时物品不销毁）");
+    const bool recycled = item.reset();
+    logf("ICON 探测：完成（%s）", recycled ? "临时物品已交还 ObjectManager 回收" : "回收接口缺失，降级保留");
 }
 // ---------------------------------------------------------------- 面板接口
 std::string storeDir() { return g_storeDir; }
