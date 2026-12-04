@@ -1,4 +1,4 @@
-# 编译 GDIA.dll（x64，MinGW-w64）
+﻿# 编译 GDIA.dll（x64，MinGW-w64）
 #   .\build.ps1
 param(
     [string]$Compiler = 'C:\ProgramData\mingw64\mingw64\bin\g++.exe',
@@ -86,16 +86,16 @@ if ($leak) {
     throw 'core 层禁止依赖平台/UI/游戏头'
 }
 
-Write-Host "== 编译 GDIA.dll =="
+Write-Host "== 编译 GDIB.dll =="
 & $Compiler @flags -shared -static -static-libgcc -static-libstdc++ `
-    -o (Join-Path $build 'GDIA.dll') @sources @mhObjs $sqliteObj `
+    -o (Join-Path $build 'GDIB.dll') @sources @mhObjs $sqliteObj `
     -ld3d11 -ldxgi -ld3dcompiler -lole32 -loleaut32 -luuid -lgdi32 -luser32 -ldwmapi -limm32
-if ($LASTEXITCODE -ne 0) { throw "GDIA.dll 编译失败" }
+if ($LASTEXITCODE -ne 0) { throw "GDIB.dll 编译失败" }
 
-$dll = Get-Item (Join-Path $build 'GDIA.dll')
-Write-Host ("GDIA.dll  {0:N0} bytes  {1}" -f $dll.Length, $dll.LastWriteTime)
+$dll = Get-Item (Join-Path $build 'GDIB.dll')
+Write-Host ("GDIB.dll  {0:N0} bytes  {1}" -f $dll.Length, $dll.LastWriteTime)
 
-# ---------- 3) winmm 代理（Steam 启动游戏时由加载器带入，负责加载 GDIA.dll）
+# ---------- 3) winmm 代理（Steam 启动游戏时由加载器带入，负责加载 GDIB.dll）
 # -Wno-attributes：Windows 头里 timeGetTime 等被声明成 dllimport，我们这里要重新定义并导出，
 # 编译器会提示「previous dllimport ignored」，是预期行为（导出表已用 objdump 核对过）。
 Write-Host "== 编译 winmm 代理 =="
@@ -109,7 +109,7 @@ Write-Host ("winmm.dll {0:N0} bytes  {1}" -f $proxy.Length, $proxy.LastWriteTime
 # ---------- 4) core 层离线单测（不需要游戏）
 if ($Test) {
     Write-Host "== 运行 core 单测 =="
-    $testExe = Join-Path $build 'gdia_tests.exe'
+    $testExe = Join-Path $build 'gdib_tests.exe'
     & $Compiler @flags -static -static-libgcc -static-libstdc++ `
         -o $testExe (Join-Path $root 'tests\main.cpp') `
         (Join-Path $root 'src\core\text.cpp') (Join-Path $root 'src\core\query.cpp') `
@@ -119,8 +119,8 @@ if ($Test) {
     & $testExe
     if ($LASTEXITCODE -ne 0) { throw "单测未通过" }
 
-    Write-Host "== 运行 Steam 装备库离线测试 =="
-    $steamTestExe = Join-Path $build 'gdia_steam_store_tests.exe'
+    Write-Host "== 运行 Steam 装备库离线测试（基础 + 边界 + GDIA→GDIB 迁移） =="
+    $steamTestExe = Join-Path $build 'gdib_steam_store_tests.exe'
     $steamTestSources = @(
         (Join-Path $root 'tests\steam_store.cpp'),
         (Join-Path $root 'src\platform\store.cpp'),
@@ -128,6 +128,21 @@ if ($Test) {
     )
     & $Compiler @flags -static -static-libgcc -static-libstdc++ -o $steamTestExe @steamTestSources $sqliteObj
     if ($LASTEXITCODE -ne 0) { throw "Steam 装备库测试编译失败" }
-    & $steamTestExe $objDir
-    if ($LASTEXITCODE -ne 0) { throw "Steam 装备库测试未通过" }
+    $testWork = Join-Path $env:TEMP ("gdib-build-test-" + $PID)
+    New-Item -ItemType Directory -Force -Path $testWork | Out-Null
+    try {
+        & $steamTestExe $testWork
+        if ($LASTEXITCODE -ne 0) { throw "Steam 装备库基础测试未通过" }
+        & $steamTestExe $testWork --edge
+        if ($LASTEXITCODE -ne 0) { throw "Steam 装备库边界测试未通过" }
+    } finally {
+        Remove-Item -LiteralPath $testWork -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    $hasOriginMain = (& git -C $root rev-parse --verify 'origin/main^{commit}' 2>$null)
+    if ($LASTEXITCODE -eq 0 -and $hasOriginMain) {
+        $objdump = Join-Path (Split-Path -Parent $Compiler) 'objdump.exe'
+        & (Join-Path $root 'tools\test_v1_interop.ps1') -Compiler $Compiler -Objdump $objdump
+        if ($LASTEXITCODE -ne 0) { throw "真实线上 v1 交叉迁移测试未通过" }
+    }
 }

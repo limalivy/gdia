@@ -16,7 +16,7 @@ void logInit() {
     char tmp[MAX_PATH] = {};
     if (!GetTempPathA(MAX_PATH, tmp)) return;
     char path[MAX_PATH] = {};
-    snprintf(path, sizeof(path), "%sgdia.log", tmp);
+    snprintf(path, sizeof(path), "%sgdib.log", tmp);
     g_log = fopen(path, "w");
 }
 

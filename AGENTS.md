@@ -23,7 +23,7 @@
 
 接到环境搭建请求时，按[开发环境搭建指南](docs/development-setup.md)实际执行。先探测并复用已有的 PowerShell 7、原生 x64 MinGW-w64 和 MinHook 1.3.3，只补齐缺失项。用离线构建和测试验收，汇报工具路径与版本、复用项和补齐项。
 
-先退出游戏，再编译或替换 DLL。构建产物为 `build/GDIA.dll` 与 `build/winmm.dll`。编译器的默认路径在 `C:\ProgramData\mingw64\mingw64\bin`，其他安装位置用 `-Compiler` 和 `-Gcc` 指定。
+先退出游戏，再编译或替换 DLL。构建产物为 `build/GDIB.dll` 与 `build/winmm.dll`。编译器的默认路径在 `C:\ProgramData\mingw64\mingw64\bin`，其他安装位置用 `-Compiler` 和 `-Gcc` 指定。
 
 ```powershell
 .\build.ps1
@@ -32,11 +32,11 @@
 .\tools\install_proxy.ps1 -Status
 ```
 
-- `-Test` 运行核心层和存储离线测试。
+- `-Test` 运行核心层单测、GSV2/WAL v2 与 GDIA→GDIB 迁移离线测试、`--edge` 边界套件及真实线上 v1 交叉测试。
 - `main` 每次收到推送后，GitHub Actions 校验版本、编译、测试、打包并发布。发布命名与本地打包见 [开发环境搭建指南](docs/development-setup.md#自动构建与发布)。
-- 安装脚本写入游戏的 `x64\winmm.dll` 与 `%LOCALAPPDATA%\GDIA\GDIA.dll`。常见的 Steam 游戏目录是 `C:\Program Files (x86)\Steam\steamapps\common\Grim Dawn`。找不到时传入 `-GameDir`。
-- `install_proxy.ps1 -Uninstall` 移除这两个 DLL，保留装备数据。
-- 已启动游戏并进入角色时，可用 `.\run.ps1` 手工调试。使用同一套 GDIA 载入路径，避免重复载入。
+- 安装脚本写入游戏的 `x64\winmm.dll` 与 `%LOCALAPPDATA%\GDIB\GDIB.dll`。常见的 Steam 游戏目录是 `C:\Program Files (x86)\Steam\steamapps\common\Grim Dawn`。找不到时传入 `-GameDir`。
+- `install_proxy.ps1 -Uninstall` 在核验代理归属后移除这两个 DLL，保留装备数据。
+- 已启动游戏并进入角色时，可用 `.\run.ps1` 手工调试。使用同一套 GDIB 载入路径，避免重复载入或与旧版 GDIA.dll 同进程混装。
 
 ## 验证
 
@@ -46,7 +46,7 @@
 4. 冒烟脚本为 `.\tools\e2e_smoke.ps1`。可附加 `-NoLaunch` 复用运行中的游戏。游戏需要在前台，面板交互需要进入角色世界。遵照用户指定的手动验证方式。
 5. 仅改文档时，校验命令、相对链接、标题锚点和图片路径。汇报实际完成的验证和待验证项。
 
-日志在 `%TEMP%\gdia_proxy.log`（代理和 DLL 载入）与 `%TEMP%\gdia.log`（预检、面板和装备存取）。优先检查精确的预期值、实际值和失败操作。
+日志在 `%TEMP%\gdib_proxy.log`（代理和 DLL 载入）与 `%TEMP%\gdib.log`（预检、面板和装备存取）。优先检查精确的预期值、实际值和失败操作。
 
 ## 变更约定
 

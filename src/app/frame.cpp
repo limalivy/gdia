@@ -24,7 +24,10 @@ void onGameFrame(void* engine) {
         g_engine = engine;
         logf("GameEngine = %p", engine);
         const auto getCloudStorage = game::api().getCloudStorage;
-        initStore(getCloudStorage && getCloudStorage(engine));
+        const GameCloudState cloudState =
+            !getCloudStorage ? GameCloudState::Unknown
+                             : (getCloudStorage(engine) ? GameCloudState::Enabled : GameCloudState::Disabled);
+        initStore(cloudState);
     }
     if (!g_updateLogged) {
         g_updateLogged = true;

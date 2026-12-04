@@ -1,4 +1,4 @@
-# 游戏内自动化冒烟测试（无需 CU 工具）：
+﻿# 游戏内自动化冒烟测试（无需 CU 工具）：
 #   启动/附着游戏 → 等注入 → 断言日志关键节点 → 按 F8/ESC → 断言面板开合与暂停 → 截图
 #
 # 用法：
@@ -10,11 +10,11 @@
 param(
     [switch]$NoLaunch,
     [int]$TimeoutSec = 120,
-    [string]$Shot = "$env:TEMP\gdia-e2e.png"
+    [string]$Shot = "$env:TEMP\gdib-e2e.png"
 )
 
 $ErrorActionPreference = 'Stop'
-$log = Join-Path $env:TEMP 'gdia.log'
+$log = Join-Path $env:TEMP 'gdib.log'
 $fail = 0
 
 function Info($m) { Write-Host "[e2e] $m" }

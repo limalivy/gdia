@@ -47,9 +47,12 @@ static std::atomic<int> g_rescueDamaged{0};
 static std::atomic<bool> g_rescueAnchorUnverified{false};
 static std::atomic<bool> g_rescuePending{false};
 static std::atomic<bool> g_rescueFailed{false};
+static std::mutex g_legacyGuardMu;
+static StoreLegacyGuardView g_legacyGuardView;
+static std::atomic<bool> g_legacyRelockPending{false};
 static std::atomic<uint32_t> g_deleteRequest{0};
 static std::atomic<bool> g_deleteFailed{false};
-static bool g_gameCloudAtStart = false;
+static GameCloudState g_gameCloudAtStart = GameCloudState::Unknown;
 static std::atomic<bool> g_groundPickupEnabled{false};
 static std::atomic<PickupState> g_pickupState{PickupState::Ready};
 static std::atomic<uint32_t> g_pickupStoredId{0};
@@ -57,7 +60,7 @@ static std::atomic<int> g_pickupResolution{0};
 static ItemRecord g_pickupRecord;
 static uint64_t g_pickupRetryMs = 0;
 
-// 测试开关（%LOCALAPPDATA%\GDIA 下的标记文件），initStore 时读取
+// 测试开关（%LOCALAPPDATA%\GDIB 下的标记文件），initStore 时读取
 static bool g_forceTest = false;            // autotest.txt：忽略"仓库打开"门槛
 static bool g_iconProbe = false;            // icon_probe.txt：用合成物品验证图标路径
 static bool g_refreshTest = false;          // refresh_test.txt：进世界后自动触发一次重建
@@ -172,21 +175,34 @@ static void loadPickupRecovery() {
          g_pickupRecord.baseRecord.c_str(), g_pickupStoredId.load());
 }
 
-void initStore(bool gameCloudEnabled) {
-    g_gameCloudAtStart = gameCloudEnabled;
+static void syncLegacyGuardView(bool failed = false) {
+    const LegacyGuardInfo info = storeLegacyGuardInfo();
+    std::lock_guard<std::mutex> lk(g_legacyGuardMu);
+    g_legacyGuardView.active = info.active;
+    g_legacyGuardView.pending = g_legacyRelockPending.load(std::memory_order_acquire);
+    g_legacyGuardView.failed = failed;
+    g_legacyGuardView.kind = info.kind;
+    g_legacyGuardView.addedCount = info.addedCount;
+    g_legacyGuardView.missingCount = info.missingCount;
+    g_legacyGuardView.backupPath = info.backupPath;
+}
+
+void initStore(GameCloudState gameCloudState) {
+    g_gameCloudAtStart = gameCloudState;
     const char* local = getenv("LOCALAPPDATA");
     if (!local) {
         logf("FATAL 取不到 LOCALAPPDATA");
         g_storeIssue.store("打开装备库失败");
         return;
     }
-    g_storeDir = std::string(local) + "\\GDIA";
+    g_storeDir = std::string(local) + "\\GDIB";
+    const std::string legacyGdiaDir = std::string(local) + "\\GDIA";
     ensureDir(g_storeDir);
-    const std::string cacheDir = prepareStore(g_storeDir, gameCloudEnabled);
+    const std::string cacheDir = prepareStore(g_storeDir, gameCloudState, legacyGdiaDir);
     ensureDir(cacheDir + "\\icons");
     icons::init(cacheDir);
 
-    // 装备本体（单文件、定长块、每块 CRC）+ 描述缓存（SQLite，可重建）：都由 core::lib 打开
+    // 装备本体（GSV2 + WAL v2）+ 描述缓存（SQLite，可重建）：都由 core::lib 打开
     const lib::InitResult loaded = lib::init(cacheDir);
     const std::string& descStamp = loaded.descStamp;
     if (const uint32_t id = storeInterruptedReturn()) lib::markReturned(id);
@@ -206,9 +222,12 @@ void initStore(bool gameCloudEnabled) {
     g_rescuePending.store(false, std::memory_order_relaxed);
     g_rescueFailed.store(false, std::memory_order_relaxed);
 
+    g_legacyRelockPending.store(false, std::memory_order_relaxed);
+    syncLegacyGuardView(false);
+
     if (const uint32_t unsupported = storeUnsupportedVersion()) {
         snprintf(g_unsupportedMsg, sizeof(g_unsupportedMsg),
-                 "检测到更新版本的装备存档（v%u），当前 GDIA 仅支持到 v2，请升级 GDIA 工具后再使用（已保护现有存档）",
+                 "检测到更新版本的装备存档（v%u），当前 GDIB 仅支持到 v2，请升级 GDIB 工具后再使用（已保护现有存档）",
                  unsupported);
         g_storeIssue.store(g_unsupportedMsg);
     } else if (conflict.active) {
@@ -216,7 +235,8 @@ void initStore(bool gameCloudEnabled) {
     } else if (rescue.active) {
         g_storeIssue.store("主存档存在损坏，已只读抢救完好装备并保护原文件，请点击「确认抢救结果」");
     } else if (!storeWritable()) {
-        g_storeIssue.store(storeUsesSteam() ? "Steam 装备库暂不可写，请检查日志" : "本地装备库暂不可写");
+        const char* reason = storeBlockReason();
+        g_storeIssue.store(reason ? reason : (storeUsesSteam() ? "Steam 装备库暂不可写，请检查日志" : "本地装备库暂不可写"));
     }
 
     // store_test.txt：自检 items.gsv 的追加 / 读回 / 删除（一次性，跑完自动删标记）
@@ -329,12 +349,37 @@ void requestStoreRescueConfirm() {
         g_rescueFailed.store(false, std::memory_order_release);
 }
 
+StoreLegacyGuardView storeLegacyGuardView() {
+    std::lock_guard<std::mutex> lk(g_legacyGuardMu);
+    StoreLegacyGuardView view = g_legacyGuardView;
+    view.pending = g_legacyRelockPending.load(std::memory_order_acquire);
+    return view;
+}
+
+void requestStoreLegacyRelock() {
+    {
+        std::lock_guard<std::mutex> lk(g_legacyGuardMu);
+        if (!g_legacyGuardView.active) return;
+        g_legacyGuardView.failed = false;
+    }
+    bool idle = false;
+    g_legacyRelockPending.compare_exchange_strong(idle, true);
+}
+
 static bool storeModeUnchanged() {
     if (!storeInitialized()) return false;
+    if (g_gameCloudAtStart == GameCloudState::Unknown) return false;
     static bool changed = false;
     if (changed) return false;
     const auto getCloudStorage = game::api().getCloudStorage;
-    if (!getCloudStorage || getCloudStorage(g_engine) == g_gameCloudAtStart) return true;
+    if (!getCloudStorage) {
+        changed = true;
+        logf("STEAM 游戏云存档开关接口不可用，已暂停装备操作");
+        g_storeIssue.store("无法读取云存档开关，已暂停装备操作");
+        return false;
+    }
+    const GameCloudState cur = getCloudStorage(g_engine) ? GameCloudState::Enabled : GameCloudState::Disabled;
+    if (cur == g_gameCloudAtStart) return true;
     changed = true;
     logf("STEAM 游戏内云存档开关已变更，重启游戏后切换装备库");
     g_storeIssue.store("云存档设置已变更，重启游戏后切换装备库");
@@ -785,6 +830,12 @@ void processDelete() {
 
 void processStoreConflictResolution() {
     if (!storeInitialized() || refreshBusy()) return;
+    if (g_legacyRelockPending.load(std::memory_order_acquire)) {
+        const bool ok = storeModeUnchanged() && storeRelockLegacyTombstone();
+        g_legacyRelockPending.store(false, std::memory_order_release);
+        syncLegacyGuardView(!ok);
+        return;
+    }
     if (g_rescuePending.load(std::memory_order_acquire)) {
         if (!storeModeUnchanged() || !storeConfirmRescue()) {
             g_rescueFailed.store(true, std::memory_order_release);

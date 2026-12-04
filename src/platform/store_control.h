@@ -8,8 +8,12 @@ namespace gdia {
 
 struct ItemRecord;
 
+enum class GameCloudState { Disabled, Enabled, Unknown };
+
 // 在打开库前选定存储，返回本次会话的本机描述和图标缓存目录。
-std::string prepareStore(const std::string& root, bool gameCloudEnabled);
+// legacyRoot 为只读旧版 GDIA 根目录（如 %LOCALAPPDATA%\GDIA），空字符串表示不执行旧目录迁移。
+std::string prepareStore(const std::string& root, GameCloudState gameCloudState,
+                         const std::string& legacyRoot = {});
 bool storeUsesSteam();
 bool storeWritable();
 void requestIconCachePrune();   // 图标删除受阻后，请求按有效装备重试清理
@@ -48,6 +52,22 @@ struct StoreRescueInfo {
 };
 StoreRescueInfo storeRescueInfo();
 bool storeConfirmRescue();
+
+// 旧版 GDIA 云存档保护标记（gdia/items.gsv）异常状态：不影响 GDIB 正式主档安全。
+enum class LegacyGuardKind { None, TombstoneMissing, LegacyChanged, UnknownSource };
+struct LegacyGuardInfo {
+    bool active = false;
+    LegacyGuardKind kind = LegacyGuardKind::None;
+    size_t addedCount = 0;     // 旧档中存在但当前 GDIB 库没有的装备数（可解析时）
+    size_t missingCount = 0;   // 当前 GDIB 库存在但旧档没有的装备数（可解析时）
+    std::string backupPath;    // 已保全的旧档冲突副本路径
+};
+LegacyGuardInfo storeLegacyGuardInfo();
+// 用户确认后重锁旧版 gdia/items.gsv 墓碑（写回前复读校验，若期间再次变化则中止并刷新状态）。
+bool storeRelockLegacyTombstone();
+
+// 迁移或打开库时因保护护栏而暂停（如先收到墓碑未收到新主档、双本地库冲突等），返回简短原因。
+const char* storeBlockReason();
 
 enum class PickupFile { Missing, Readable, Unreadable };
 bool storeStagePickup(const ItemRecord& item);

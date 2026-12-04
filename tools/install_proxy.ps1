@@ -1,8 +1,8 @@
-# 安装 / 卸载 winmm 代理：让 Steam 启动 Grim Dawn 时自动注入 GDIA
+﻿# 安装 / 卸载 winmm 代理：让 Steam 启动 Grim Dawn 时自动注入 GDIB（恐怖黎明装备盒子）
 #
-#   .\tools\install_proxy.ps1            # 安装（写 x64\winmm.dll + %LOCALAPPDATA%\GDIA\GDIA.dll）
+#   .\tools\install_proxy.ps1            # 安装（先部署 %LOCALAPPDATA%\GDIB\GDIB.dll，再写 x64\winmm.dll）
 #   .\tools\install_proxy.ps1 -Status    # 查看当前状态
-#   .\tools\install_proxy.ps1 -Uninstall # 卸载（只删这两个文件，物品数据不动）
+#   .\tools\install_proxy.ps1 -Uninstall # 卸载（核验代理归属后移除 x64\winmm.dll 和 GDIB.dll，物品数据不动）
 param(
     [switch]$Uninstall,
     [switch]$Status,
@@ -38,21 +38,35 @@ function Find-GameDir {
     return $null
 }
 
+function Get-ProxyOwner([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '未安装' }
+    $raw = [IO.File]::ReadAllBytes($Path)
+    $ascii = [Text.Encoding]::ASCII.GetString($raw)
+    if ($ascii.Contains('GDIB_WINMM_PROXY_V1')) { return 'GDIB' }
+    if ($ascii.Contains('gdia_proxy.log') -or $ascii.Contains('GDIA.dll')) { return '旧版 GDIA' }
+    return '未知/第三方'
+}
+
 if (-not $GameDir) {
     $GameDir = Find-GameDir
     if (-not $GameDir) { throw '没找到 Grim Dawn 安装目录（可用 -GameDir 手动指定）' }
 }
 
 $proxyDst = Join-Path $GameDir 'x64\winmm.dll'
-$dllDst = Join-Path $env:LOCALAPPDATA 'GDIA\GDIA.dll'
+$dllDst = Join-Path $env:LOCALAPPDATA 'GDIB\GDIB.dll'
+$legacyDll = Join-Path $env:LOCALAPPDATA 'GDIA\GDIA.dll'
 $proxySrc = Join-Path $root 'build\winmm.dll'
-$dllSrc = Join-Path $root 'build\GDIA.dll'
+$dllSrc = Join-Path $root 'build\GDIB.dll'
 
 function Show-Status {
+    $owner = Get-ProxyOwner $proxyDst
     "游戏目录   : $GameDir"
-    "代理文件   : $proxyDst  -> " + $(if (Test-Path $proxyDst) { "已安装 $((Get-Item $proxyDst).Length) 字节" } else { '未安装' })
-    "GDIA.dll   : $dllDst  -> " + $(if (Test-Path $dllDst) { "已安装 $((Get-Item $dllDst).Length) 字节" } else { '未安装' })
-    foreach ($log in @((Join-Path $env:TEMP 'gdia_proxy.log'), (Join-Path $env:TEMP 'gdia.log'))) {
+    "代理文件   : $proxyDst  -> " + $(if (Test-Path $proxyDst) { "已安装 $((Get-Item $proxyDst).Length) 字节（归属：$owner）" } else { '未安装' })
+    "GDIB.dll   : $dllDst  -> " + $(if (Test-Path $dllDst) { "已安装 $((Get-Item $dllDst).Length) 字节" } else { '未安装' })
+    if (Test-Path $legacyDll) {
+        "旧版残留   : $legacyDll（可手动删除该旧 DLL；%LOCALAPPDATA%\GDIA 存档目录会自动只读迁移，请勿误删）"
+    }
+    foreach ($log in @((Join-Path $env:TEMP 'gdib_proxy.log'), (Join-Path $env:TEMP 'gdib.log'))) {
         if (Test-Path $log) {
             "---- $log（末 5 行）----"
             Get-Content $log -Tail 5
@@ -63,23 +77,58 @@ function Show-Status {
 if ($Status) { Show-Status; return }
 
 if (Get-Process -Name 'grim dawn' -ErrorAction SilentlyContinue) {
-    throw '游戏正在运行：先退出游戏（代理文件和 GDIA.dll 都被占用）'
+    throw '游戏正在运行：先退出游戏（代理文件和 GDIB.dll 都被占用）'
 }
 
 if ($Uninstall) {
-    Remove-Item $proxyDst -Force -ErrorAction SilentlyContinue
+    $owner = Get-ProxyOwner $proxyDst
+    if (Test-Path $proxyDst) {
+        if ($owner -eq 'GDIB') {
+            Remove-Item $proxyDst -Force -ErrorAction SilentlyContinue
+        } else {
+            Write-Warning "跳过删除 $proxyDst（当前归属：$owner，非 GDIB 代理）"
+        }
+    }
     Remove-Item $dllDst -Force -ErrorAction SilentlyContinue
-    '已卸载：删除了 x64\winmm.dll 和 %LOCALAPPDATA%\GDIA\GDIA.dll（物品数据保留）'
+    '已卸载 GDIB：已移除 GDIB 代理和 %LOCALAPPDATA%\GDIB\GDIB.dll（物品数据保留）'
     return
 }
 
 if (-not (Test-Path $proxySrc)) { throw "找不到 $proxySrc，先跑 .\build.ps1" }
 if (-not (Test-Path $dllSrc)) { throw "找不到 $dllSrc，先跑 .\build.ps1" }
 
+# 先部署并校验 GDIB.dll，再切换共享的 x64\winmm.dll；任一步失败则回滚上一套组合
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dllDst) | Out-Null
-Copy-Item $proxySrc $proxyDst -Force
-Copy-Item $dllSrc $dllDst -Force
+$dllBackup = if (Test-Path $dllDst) { "$dllDst.prev.tmp" } else { $null }
+$proxyBackup = if (Test-Path $proxyDst) { "$proxyDst.prev.tmp" } else { $null }
+$srcDllHash = (Get-FileHash -LiteralPath $dllSrc -Algorithm SHA256).Hash
+$srcProxyHash = (Get-FileHash -LiteralPath $proxySrc -Algorithm SHA256).Hash
+
+try {
+    if ($dllBackup) { Copy-Item -LiteralPath $dllDst -Destination $dllBackup -Force }
+    if ($proxyBackup) { Copy-Item -LiteralPath $proxyDst -Destination $proxyBackup -Force }
+
+    Copy-Item -LiteralPath $dllSrc -Destination $dllDst -Force
+    if ((Get-FileHash -LiteralPath $dllDst -Algorithm SHA256).Hash -ne $srcDllHash) {
+        throw 'GDIB.dll 写入校验失败'
+    }
+
+    Copy-Item -LiteralPath $proxySrc -Destination $proxyDst -Force
+    if ((Get-FileHash -LiteralPath $proxyDst -Algorithm SHA256).Hash -ne $srcProxyHash) {
+        throw 'winmm.dll 写入校验失败'
+    }
+
+    if ($dllBackup) { Remove-Item -LiteralPath $dllBackup -Force -ErrorAction SilentlyContinue }
+    if ($proxyBackup) { Remove-Item -LiteralPath $proxyBackup -Force -ErrorAction SilentlyContinue }
+} catch {
+    if ($dllBackup -and (Test-Path $dllBackup)) { Move-Item -LiteralPath $dllBackup -Destination $dllDst -Force }
+    if ($proxyBackup -and (Test-Path $proxyBackup)) { Move-Item -LiteralPath $proxyBackup -Destination $proxyDst -Force }
+    throw
+}
 
 Show-Status
 ''
-'安装完成：下次从 Steam 点「开始游戏」就会自动注入（启动后应出现「GDIA 注入成功」提示）。'
+'安装完成：下次从 Steam 点「开始游戏」就会自动注入（启动后应出现「GDIB 注入成功」提示）。'
+if (Test-Path $legacyDll) {
+    '提示：检测到旧版 %LOCALAPPDATA%\GDIA\GDIA.dll。请勿再运行旧版卸载脚本（以免误删共用的 x64\winmm.dll）；首次运行 GDIB 迁移完成后可自行删除该旧 DLL。'
+}

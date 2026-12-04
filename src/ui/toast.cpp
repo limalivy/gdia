@@ -49,12 +49,12 @@ void drawIfDue(long exclusiveFs) {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16.0f, 10.0f));
-    ImGui::Begin("##gdia_toast", nullptr,
+    ImGui::Begin("##gdib_toast", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
                      ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
                      ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing);
-    ImGui::TextUnformatted("GDIA 注入成功");
-    ImGui::TextDisabled("F8 打开物品仓库（游戏内、共享仓库关闭时可用）");
+    ImGui::TextUnformatted("GDIB 注入成功");
+    ImGui::TextDisabled("F8 打开恐怖黎明装备盒子（游戏内、共享仓库关闭时可用）");
     ImGui::End();
     ImGui::PopStyleVar(4);
 }

@@ -14,6 +14,7 @@
 
 #include "core/item.h"
 #include "platform/log.h"
+#include "platform/store_control.h"
 
 namespace gdia {
 
@@ -21,14 +22,14 @@ namespace gdia {
 bool preflight();       // 版本指纹 + 符号/地址自检：不通过就完全不注入
 bool resolveSymbols();
 bool installHooks();
-void initStore(bool gameCloudEnabled);
+void initStore(GameCloudState gameCloudState);
 bool storeInitialized();
 
 // ---- 游戏主线程（由 GameEngine::Update 钩子调用）
 void onGameTick();
 
 // ---- 图标：见 icons.h（单一 owner：文件、GPU 纹理、队列都在那里）
-std::string storeDir();   // %LOCALAPPDATA%\GDIA
+std::string storeDir();   // %LOCALAPPDATA%\GDIB
 
 // ---- 面板侧
 // 渲染线程每帧不该深拷贝整个库（1200 件 ≈ 3.2ms，且拷贝时还持着 g_mutex）：
@@ -62,6 +63,18 @@ struct StoreRescueView {
 };
 StoreRescueView storeRescueView();
 void requestStoreRescueConfirm();
+
+struct StoreLegacyGuardView {
+    bool active = false;
+    bool pending = false;
+    bool failed = false;
+    LegacyGuardKind kind = LegacyGuardKind::None;
+    size_t addedCount = 0;
+    size_t missingCount = 0;
+    std::string backupPath;
+};
+StoreLegacyGuardView storeLegacyGuardView();
+void requestStoreLegacyRelock();
 
 enum class DeleteStatus { Ready, Pending, Failed };
 DeleteStatus deleteStatus();

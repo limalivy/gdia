@@ -33,7 +33,12 @@ namespace {
 const uint8_t kGsv2HeaderMagic[8] = {0x89, 'G', 'D', 'S', 'V', 0x00, 0x0D, 0x0A};
 const uint8_t kGsv2FooterMagic[8] = {0x89, 'G', 'D', 'E', 'N', 'D', 0x0D, 0x0A};
 const uint16_t kGsv2Version = 2;
+const uint16_t kGsv2TombstoneVersion = 0xFFFEu;   // 永久保留：GDIA→GDIB 已迁移墓碑版本号（同时拦截线上 v1 与旧开发版 v2）
 const size_t kGsv2AnchorSize = 64;
+const char kGdibTombTag[8] = {'G', 'D', 'I', 'B', 'T', 'O', 'M', 'B'};
+const uint16_t kGdibTombVer = 1;
+const char kMigMetaMagic[8] = {'G', 'D', 'I', 'B', 'M', 'I', 'G', '1'};
+const uint32_t kMigMetaVersion = 1;
 const uint8_t kFrameSync[4] = {0x89, 'G', 'I', 0x0A};
 const uint8_t kFrameVersion = 1;
 const size_t kFrameHeaderSize = 16;
@@ -154,6 +159,60 @@ struct WalRecordHeader {   // 28 字节（v1 与 v2 帧头布局相同，仅 syn
 #pragma pack(pop)
 static_assert(sizeof(WalRecordHeader) == 28, "WAL 帧头必须是 28 字节");
 
+// 128 字节旧云键禁写墓碑（写到 gdia/items.gsv）：
+// - 线上 v1 冷启动因魔数/块对齐不符直接暂停只读；
+// - 旧开发版 7d21429 因 formatVer=0xFFFE > 2 直接暂停只读；
+// - GDIB 可解析账号、目标库 ID 与原始源摘要，并校验整块 CRC32。
+struct GdibTombstone {
+    uint8_t magic[8];        // 0..8:   kGsv2HeaderMagic
+    uint16_t formatVer;      // 8..10:  0xFFFE（永久保留）
+    uint16_t tombVer;        // 10..12: 1
+    uint32_t crc32;          // 12..16: 覆盖全 128 字节（计算时置 0）
+    char tag[8];             // 16..24: "GDIBTOMB"
+    uint64_t steamAccount;   // 24..32
+    uint64_t targetVaultId;  // 32..40
+    uint64_t sourceMainHash; // 40..48
+    uint64_t sourceWalHash;  // 48..56
+    uint64_t sourceMainSize; // 56..64
+    char notice[64];         // 64..128: 人类可读提示
+};
+static_assert(sizeof(GdibTombstone) == 128, "GDIBTOMB 必须是 128 字节");
+
+enum MigrationStage : uint32_t {
+    kMigStageArchived = 1,      // 已归档原件，待提交目标主档
+    kMigStageTargetWritten = 2, // 目标主档/WAL/meta 已提交，待写旧键墓碑
+    kMigStageCompleted = 3,     // 墓碑已写，迁移闭环
+};
+
+enum MigrationFlags : uint32_t {
+    kMigFlagSourceWasV1 = 1u << 0,
+    kMigFlagExpectEmptyWal = 1u << 1,
+    kMigFlagFromLocalLegacy = 1u << 2,
+};
+
+// 128 字节迁移凭据（本机 migration.receipt 与云端 gdib/migration.meta 共享布局）
+struct MigrationMeta {
+    char magic[8];             // 0..8:   "GDIBMIG1"
+    uint32_t version;          // 8..12:  1
+    uint32_t crc32;            // 12..16: 覆盖全 128 字节（计算时置 0）
+    uint64_t steamAccount;     // 16..24
+    uint64_t sourceMainHash;   // 24..32
+    uint64_t sourceWalHash;    // 32..40
+    uint64_t sourceMainSize;   // 40..48
+    uint64_t targetVaultId;    // 48..56
+    uint64_t targetGeneration; // 56..64
+    uint64_t targetSnapshotId; // 64..72
+    uint64_t targetContentHash;// 72..80
+    uint32_t targetNextId;     // 80..84
+    uint32_t stage;            // 84..88
+    uint32_t sourceWalSize;    // 88..92
+    uint32_t flags;            // 92..96
+    uint64_t sourceMainHash2;  // 96..104: 第二独立 64 位摘要通道（合计 128 位）
+    uint64_t sourceWalHash2;   // 104..112
+    uint8_t reserved[16];      // 112..128
+};
+static_assert(sizeof(MigrationMeta) == 128, "MigrationMeta 必须是 128 字节");
+
 // GSV2 规范固化的只读静态路径前缀表（基于 27,487 件真实装备存档统计定稿，永久冻结索引，0x7F 留给 pickup:{GUID}）
 constexpr const char* kStaticPrefixes[] = {
     "",                                                 // 0x00: 无前缀兜底
@@ -269,7 +328,39 @@ bool g_walMismatch = false;
 uint32_t g_unsupportedVersion = 0;
 uint64_t g_steamAccount = 0;
 std::string g_root;
+std::string g_legacyRoot;      // 只读旧版 GDIA 根目录（绝不向此目录写入或删除）
 std::string g_storeDir;
+std::string g_legacyStoreDir;  // 只读旧版 GDIA 当前模式目录（本地=g_legacyRoot，Steam=g_legacyRoot\steam\<id>）
+bool g_storeModeUnknown = false;
+std::string g_blockReason;
+
+// Steam 迁移与旧云键保护状态
+bool g_needFirstCommitTombstone = false;
+bool g_hasCloudMigrationMeta = false;
+MigrationMeta g_cloudMigrationMeta{};
+bool g_hasLocalReceipt = false;
+MigrationMeta g_localReceipt{};
+bool g_hasPendingLegacyMigration = false;
+std::vector<uint8_t> g_pendingLegacyMain;
+std::vector<uint8_t> g_pendingLegacyWal;
+bool g_pendingLegacyWalPresent = false;
+bool g_pendingLegacyWalReadOk = true;
+bool g_pendingLegacyFromLocal = false;
+
+struct LegacyGuardState {
+    bool active = false;
+    LegacyGuardKind kind = LegacyGuardKind::None;
+    size_t addedCount = 0;
+    size_t missingCount = 0;
+    std::string backupPath;
+    uint64_t observedHash1 = 0;
+    uint64_t observedHash2 = 0;
+    size_t observedSize = 0;
+};
+LegacyGuardState g_legacyGuard;
+
+std::string g_pendingLegacyPickupHash;
+std::string g_pendingLegacyPickupCloudId;
 
 // Steam 内存快照与待定备份状态（推迟到完整校验后才决定是否更新本机备份）
 std::vector<uint8_t> g_steamBytes;
@@ -519,6 +610,215 @@ bool removeDiskFile(const std::string& path) {
     return DeleteFileA(path.c_str()) || missingFile(GetLastError());
 }
 
+// ---------------------------------------------------------------- 强摘要、墓碑、迁移凭据与严格归档
+
+struct Hash128 {
+    uint64_t h1 = 0;
+    uint64_t h2 = 0;
+    bool operator==(const Hash128& o) const { return h1 == o.h1 && h2 == o.h2; }
+    bool operator!=(const Hash128& o) const { return !(*this == o); }
+};
+
+Hash128 computeStrongHash128(const std::vector<uint8_t>& bytes) {
+    uint64_t a = 0xCBF29CE484222325ULL ^ splitMix64(bytes.size());
+    uint64_t b = 0x9E3779B97F4A7C15ULL ^ splitMix64(bytes.size() ^ 0xA5A5A5A5A5A5A5A5ULL);
+    size_t i = 0;
+    while (i + 8 <= bytes.size()) {
+        uint64_t w = 0;
+        memcpy(&w, bytes.data() + i, 8);
+        a ^= splitMix64(w + i);
+        a *= 0x100000001B3ULL;
+        b ^= splitMix64(w ^ (b >> 17) ^ static_cast<uint64_t>(i * 0x9E3779B9ULL));
+        b = (b << 29) | (b >> 35);
+        i += 8;
+    }
+    for (; i < bytes.size(); ++i) {
+        a ^= bytes[i];
+        a *= 0x100000001B3ULL;
+        b ^= splitMix64(static_cast<uint64_t>(bytes[i]) + (i << 8));
+    }
+    const uint32_t c = crc32(bytes.data(), bytes.size());
+    return {splitMix64(a ^ c), splitMix64(b ^ (static_cast<uint64_t>(c) << 32) ^ bytes.size())};
+}
+
+std::string hashHex16(uint64_t h) {
+    char buf[17] = {};
+    snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
+    return buf;
+}
+
+std::vector<uint8_t> makeGdibTombstone(uint64_t steamAccount, uint64_t targetVaultId,
+                                       uint64_t sourceMainHash, uint64_t sourceWalHash,
+                                       uint64_t sourceMainSize) {
+    GdibTombstone t{};
+    memcpy(t.magic, kGsv2HeaderMagic, 8);
+    t.formatVer = kGsv2TombstoneVersion;
+    t.tombVer = kGdibTombVer;
+    t.crc32 = 0;
+    memcpy(t.tag, kGdibTombTag, 8);
+    t.steamAccount = steamAccount;
+    t.targetVaultId = targetVaultId;
+    t.sourceMainHash = sourceMainHash;
+    t.sourceWalHash = sourceWalHash;
+    t.sourceMainSize = sourceMainSize;
+    snprintf(t.notice, sizeof(t.notice), "GDIB: migrated to gdib/items.gsv. Update GDIB.dll.");
+    t.crc32 = crc32(reinterpret_cast<const uint8_t*>(&t), sizeof(t));
+    std::vector<uint8_t> out(sizeof(t));
+    memcpy(out.data(), &t, sizeof(t));
+    return out;
+}
+
+bool parseGdibTombstone(const std::vector<uint8_t>& bytes, GdibTombstone& out) {
+    if (bytes.size() != sizeof(GdibTombstone)) return false;
+    memcpy(&out, bytes.data(), sizeof(out));
+    if (memcmp(out.magic, kGsv2HeaderMagic, 8) != 0) return false;
+    if (out.formatVer != kGsv2TombstoneVersion || out.tombVer != kGdibTombVer) return false;
+    if (memcmp(out.tag, kGdibTombTag, 8) != 0) return false;
+    GdibTombstone tmp = out;
+    tmp.crc32 = 0;
+    return crc32(reinterpret_cast<const uint8_t*>(&tmp), sizeof(tmp)) == out.crc32;
+}
+
+bool isGdibTombstone(const std::vector<uint8_t>& bytes) {
+    GdibTombstone t{};
+    return parseGdibTombstone(bytes, t);
+}
+
+std::vector<uint8_t> makeMigrationMetaBytes(const MigrationMeta& in) {
+    MigrationMeta m = in;
+    memcpy(m.magic, kMigMetaMagic, 8);
+    m.version = kMigMetaVersion;
+    m.crc32 = 0;
+    m.crc32 = crc32(reinterpret_cast<const uint8_t*>(&m), sizeof(m));
+    std::vector<uint8_t> out(sizeof(m));
+    memcpy(out.data(), &m, sizeof(m));
+    return out;
+}
+
+bool parseMigrationMetaBytes(const std::vector<uint8_t>& bytes, MigrationMeta& out) {
+    if (bytes.size() != sizeof(MigrationMeta)) return false;
+    memcpy(&out, bytes.data(), sizeof(out));
+    if (memcmp(out.magic, kMigMetaMagic, 8) != 0 || out.version != kMigMetaVersion) return false;
+    MigrationMeta tmp = out;
+    tmp.crc32 = 0;
+    return crc32(reinterpret_cast<const uint8_t*>(&tmp), sizeof(tmp)) == out.crc32;
+}
+
+std::string localReceiptPath(const std::string& dir) { return dir + "\\migration.receipt"; }
+
+bool readLocalReceipt(const std::string& dir, MigrationMeta& out) {
+    std::vector<uint8_t> raw;
+    bool missing = false;
+    if (!readDiskBytesAllowEmpty(localReceiptPath(dir), raw, missing) || missing) return false;
+    return parseMigrationMetaBytes(raw, out);
+}
+
+bool writeLocalReceipt(const std::string& dir, const MigrationMeta& meta) {
+    const auto bytes = makeMigrationMetaBytes(meta);
+    const std::string path = localReceiptPath(dir);
+    if (!writeDiskBytes(path, bytes.data(), static_cast<DWORD>(bytes.size()))) return false;
+    std::vector<uint8_t> check;
+    bool missing = false;
+    return readDiskBytesAllowEmpty(path, check, missing) && !missing && check == bytes;
+}
+
+// 严格归档原件：逐字节校验已有归档，若已有同名无关文件则按摘要另存，写后必须回读校验一致。
+bool archiveOriginalBytes(const std::string& dir, const std::string& stem, const std::string& ext,
+                          const std::vector<uint8_t>& bytes, std::string* outPath = nullptr) {
+    if (dir.empty() || bytes.empty()) return false;
+    const Hash128 h = computeStrongHash128(bytes);
+    const std::string basePath = dir + "\\" + stem + ext;
+    auto tryPath = [&](const std::string& p, bool& alreadyMatched) -> bool {
+        alreadyMatched = false;
+        const DWORD attrs = GetFileAttributesA(p.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES) {
+            if (attrs & FILE_ATTRIBUTE_DIRECTORY) return false;
+            std::vector<uint8_t> existing;
+            bool missing = false;
+            if (!readDiskBytesAllowEmpty(p, existing, missing) || missing) return false;
+            if (existing == bytes) {
+                alreadyMatched = true;
+                if (outPath) *outPath = p;
+                return true;
+            }
+            return false;
+        }
+        if (!missingFile(GetLastError())) return false;
+        if (!writeDiskBytes(p, bytes.data(), static_cast<DWORD>(bytes.size()))) return false;
+        std::vector<uint8_t> check;
+        bool missing = false;
+        if (!readDiskBytesAllowEmpty(p, check, missing) || missing || check != bytes) {
+            removeDiskFile(p);
+            return false;
+        }
+        if (outPath) *outPath = p;
+        return true;
+    };
+
+    const DWORD baseAttrs = GetFileAttributesA(basePath.c_str());
+    if (baseAttrs != INVALID_FILE_ATTRIBUTES && (baseAttrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        return false;
+    }
+
+    bool matched = false;
+    if (tryPath(basePath, matched)) return true;
+
+    const std::string hashTag = hashHex16(h.h1);
+    const std::string hashedBase = dir + "\\" + stem + "." + hashTag + ext;
+    if (tryPath(hashedBase, matched)) return true;
+    for (int idx = 2; idx <= 32; ++idx) {
+        const std::string candidate = dir + "\\" + stem + "." + hashTag + "." + std::to_string(idx) + ext;
+        if (tryPath(candidate, matched)) return true;
+    }
+    return false;
+}
+
+bool isLegacyLibraryLocked(const std::string& legacyDir) {
+    if (legacyDir.empty()) return false;
+    const std::string lockPath = legacyDir + "\\library.lock";
+    const DWORD attrs = GetFileAttributesA(lockPath.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES && missingFile(GetLastError())) return false;
+    const HANDLE h = CreateFileA(lockPath.c_str(), GENERIC_READ, 0, nullptr,
+                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        CloseHandle(h);
+        return false;
+    }
+    const DWORD err = GetLastError();
+    return err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION;
+}
+
+std::string pickupHandledPath(const std::string& dir) { return dir + "\\pickup.handled"; }
+
+std::string pickupScopeTag() {
+    return g_steamMode ? ("steam:" + std::to_string(g_steamAccount)) : "local";
+}
+
+bool isLegacyPickupHandled(const std::string& dir, const std::string& hashHex, const std::string& cloudId) {
+    std::vector<uint8_t> raw;
+    bool missing = false;
+    if (!readDiskBytesAllowEmpty(pickupHandledPath(dir), raw, missing) || missing || raw.empty()) return false;
+    const std::string text(reinterpret_cast<const char*>(raw.data()), raw.size());
+    const std::string needle = pickupScopeTag() + "|" + hashHex + "|" + cloudId + "\n";
+    return text.find(needle) != std::string::npos;
+}
+
+bool recordLegacyPickupHandled(const std::string& dir, const std::string& hashHex, const std::string& cloudId) {
+    if (dir.empty() || hashHex.empty()) return true;
+    if (isLegacyPickupHandled(dir, hashHex, cloudId)) return true;
+    std::vector<uint8_t> raw;
+    bool missing = false;
+    if (!readDiskBytesAllowEmpty(pickupHandledPath(dir), raw, missing)) return false;
+    std::string text = missing ? std::string() : std::string(reinterpret_cast<const char*>(raw.data()), raw.size());
+    text += pickupScopeTag() + "|" + hashHex + "|" + cloudId + "\n";
+    const std::string path = pickupHandledPath(dir);
+    if (!writeDiskBytes(path, text.data(), static_cast<DWORD>(text.size()))) return false;
+    std::vector<uint8_t> check;
+    bool checkMissing = false;
+    return readDiskBytesAllowEmpty(path, check, checkMissing) && !checkMissing &&
+           check.size() == text.size() && memcmp(check.data(), text.data(), text.size()) == 0;
+}
+
 // ---------------------------------------------------------------- 版本前向兼容探测（v3+ 拦截）
 
 bool parseTwoDigits(uint8_t hi, uint8_t lo, uint32_t& out) {
@@ -566,7 +866,8 @@ uint32_t detectUnsupportedMainVersion(const std::vector<uint8_t>& bytes) {
 }
 
 uint32_t detectUnsupportedWalVersion(const std::vector<uint8_t>& bytes) {
-    if (bytes.size() >= 12 && memcmp(bytes.data(), "GDIAWH", 6) == 0) {
+    if (bytes.size() >= 12 &&
+        (memcmp(bytes.data(), "GDIAWH", 6) == 0 || memcmp(bytes.data(), "GDIBWH", 6) == 0)) {
         uint32_t magicVer = 0;
         const bool hasMagicVer = parseTwoDigits(bytes[6], bytes[7], magicVer);
         uint32_t hdrVer = 0;
@@ -1547,27 +1848,19 @@ void saveCorruptCopy(const std::string& path, const std::vector<uint8_t>& bytes,
         logf("%s 已保留损坏诊断副本：%s（%zu 字节）", tag, copyPath.c_str(), bytes.size());
 }
 
-bool saveV1UpgradeBackup(const std::string& path, const std::vector<uint8_t>& bytes) {
+bool saveV1UpgradeBackup(const std::string& path, const std::vector<uint8_t>& bytes,
+                         std::string* outArchivedPath = nullptr) {
     if (path.empty() || bytes.empty()) return true;
-    const std::string bak = path + ".v1.bak";
-    const DWORD attrs = GetFileAttributesA(bak.c_str());
-    if (attrs != INVALID_FILE_ATTRIBUTES) {
-        if (attrs & FILE_ATTRIBUTE_DIRECTORY) {
-            logf("STORE 升级备份路径被目录占用，暂缓升级：%s", bak.c_str());
-            return false;
-        }
-        std::vector<uint8_t> existing;
-        bool missing = false;
-        if (readDiskBytesAllowEmpty(bak, existing, missing) && !missing && !existing.empty())
-            return true;
-        logf("STORE 既有升级备份不可读，暂缓升级：%s", bak.c_str());
+    const size_t slash = path.find_last_of("\\/");
+    const std::string dir = (slash == std::string::npos) ? std::string(".") : path.substr(0, slash);
+    const std::string fileName = (slash == std::string::npos) ? path : path.substr(slash + 1);
+    std::string archived;
+    if (!archiveOriginalBytes(dir, fileName, ".v1.bak", bytes, &archived)) {
+        logf("STORE 留存升级原件备份失败（可能被目录占用、不可读或写入校验失败），暂缓升级：%s", path.c_str());
         return false;
     }
-    if (!writeDiskBytes(bak, bytes.data(), static_cast<DWORD>(bytes.size()))) {
-        logf("STORE 写入 v1 升级备份失败，暂缓升级：%s", bak.c_str());
-        return false;
-    }
-    logf("STORE 升级前已留存 v1 备份：%s（%zu 字节）", bak.c_str(), bytes.size());
+    if (outArchivedPath) *outArchivedPath = archived;
+    logf("STORE 升级前已留存原件备份：%s（%zu 字节）", archived.c_str(), bytes.size());
     return true;
 }
 
@@ -1623,8 +1916,36 @@ void retryIconPrune() {
         logf("ICON 孤儿图标清理失败，本次暂停新增磁盘图标");
 }
 
-bool claimLegacyStore() {
+enum class OwnerCheck { Missing, OwnedBySelf, OwnedByOther, Invalid };
+
+OwnerCheck inspectLegacyOwnerFile(const std::string& path) {
+    std::vector<uint8_t> saved;
+    bool missing = false;
+    if (!readDiskBytesAllowEmpty(path, saved, missing)) return OwnerCheck::Invalid;
+    if (missing) return OwnerCheck::Missing;
+    if (saved.size() != sizeof(g_steamAccount)) return OwnerCheck::Invalid;
+    uint64_t owner = 0;
+    memcpy(&owner, saved.data(), sizeof(owner));
+    if (owner == 0) return OwnerCheck::Invalid;
+    return owner == g_steamAccount ? OwnerCheck::OwnedBySelf : OwnerCheck::OwnedByOther;
+}
+
+bool claimLegacyStore(bool checkLegacyGdiaOwner) {
+    if (checkLegacyGdiaOwner && !g_legacyRoot.empty() && g_legacyRoot != g_root) {
+        const OwnerCheck oldOwner = inspectLegacyOwnerFile(g_legacyRoot + "\\steam\\legacy-owner");
+        if (oldOwner == OwnerCheck::OwnedByOther || oldOwner == OwnerCheck::Invalid) {
+            logf("STEAM 旧版 GDIA legacy-owner 属于其他账号或已损坏，拒绝自动认领旧本地库");
+            return false;
+        }
+    }
     const std::string path = g_root + "\\steam\\legacy-owner";
+    const OwnerCheck cur = inspectLegacyOwnerFile(path);
+    if (cur == OwnerCheck::OwnedByOther || cur == OwnerCheck::Invalid) {
+        logf("STEAM 当前 GDIB legacy-owner 属于其他账号或已损坏，拒绝自动认领本地库");
+        return false;
+    }
+    if (cur == OwnerCheck::OwnedBySelf) return true;
+
     const HANDLE file = CreateFileA(path.c_str(), GENERIC_WRITE, 0, nullptr,
                                     CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file != INVALID_HANDLE_VALUE) {
@@ -1634,9 +1955,7 @@ bool claimLegacyStore() {
         CloseHandle(file);
         return ok;
     }
-    std::vector<uint8_t> saved;
-    return readDiskBytes(path, saved) && saved.size() == sizeof(g_steamAccount) &&
-           memcmp(saved.data(), &g_steamAccount, sizeof(g_steamAccount)) == 0;
+    return inspectLegacyOwnerFile(path) == OwnerCheck::OwnedBySelf;
 }
 
 bool backupSteamSnapshot() {
@@ -1770,8 +2089,11 @@ bool appendWalRecordV2(WalOp op, uint32_t itemId, const std::vector<uint8_t>& pa
     const auto started = PerfClock::now();
     if (g_steamMode) {
         if (!g_steamLoaded) return false;
-        if (!g_steamMainCommitted) {
+        const bool firstCommit = !g_steamMainCommitted;
+        if (firstCommit) steam_cloud::beginBatch();
+        if (firstCommit) {
             if (!steam_cloud::writeFile(steam_cloud::kMainFile, g_steamBytes)) {
+                steam_cloud::endBatch();
                 logf("STEAM 首次提交主装备库失败，放弃本次%s", action);
                 return false;
             }
@@ -1779,7 +2101,10 @@ bool appendWalRecordV2(WalOp op, uint32_t itemId, const std::vector<uint8_t>& pa
             g_steamMainCommitted = true;
         }
         const auto frame = encodeWalRecordRaw(kWalV2RecordMagic, g_walSeq + 1, op, itemId, payload, kMaxPayloadLen);
-        if (frame.empty()) return false;
+        if (frame.empty()) {
+            if (firstCommit) steam_cloud::endBatch();
+            return false;
+        }
 
         const size_t oldSize = g_walBytes.size();
         const bool needHeader = !g_walFileInitialized || g_walBytes.size() < kWalHeaderSize;
@@ -1790,6 +2115,7 @@ bool appendWalRecordV2(WalOp op, uint32_t itemId, const std::vector<uint8_t>& pa
         }
         if (g_walBytes.size() + frame.size() > steam_cloud::kMaxBytes) {
             g_walBytes.resize(oldSize);
+            if (firstCommit) steam_cloud::endBatch();
             return false;
         }
         const size_t appendOffset = g_walBytes.size();
@@ -1800,10 +2126,28 @@ bool appendWalRecordV2(WalOp op, uint32_t itemId, const std::vector<uint8_t>& pa
         const auto written = PerfClock::now();
         if (!ok) {
             g_walBytes.resize(oldSize);
+            if (firstCommit) steam_cloud::endBatch();
             logf("STEAM WAL %s提交失败（%zu 字节） 准备=%.3fms Steam写入=%.3fms",
                  action, appendOffset + frame.size(), perfMs(prepared - started), perfMs(written - prepared));
             return false;
         }
+        // 全新空库首次真实业务提交成功后，若旧云键仍为空，则补写 GDIBTOMB 防止其他电脑旧版 GDIA 误建空库
+        if (g_needFirstCommitTombstone && op != kWalOpCheckpoint) {
+            std::vector<uint8_t> oldKeyNow;
+            if (steam_cloud::readFile(steam_cloud::kLegacyMainFile, oldKeyNow)) {
+                if (oldKeyNow.empty()) {
+                    const auto tomb = makeGdibTombstone(g_steamAccount, g_vaultId, 0, 0, 0);
+                    if (steam_cloud::writeFile(steam_cloud::kLegacyMainFile, tomb)) {
+                        g_needFirstCommitTombstone = false;
+                        logf("STEAM 新建 GDIB 库首次业务提交完成，已为旧云键写入 GDIBTOMB 保护标记");
+                    }
+                } else {
+                    g_needFirstCommitTombstone = false;
+                    logf("STEAM 首次业务提交时检测到旧云键已非空（%zu 字节），保留旧键未覆盖", oldKeyNow.size());
+                }
+            }
+        }
+        if (firstCommit) steam_cloud::endBatch();
         bool incremental = false;
         if (!needHeader && g_walBackupSynced)
             appendWalBackup(appendOffset, frame.data(), static_cast<DWORD>(frame.size()), incremental);
@@ -2095,16 +2439,21 @@ int loadAndUpgradeV1(const std::vector<uint8_t>& v1MainRaw, const std::vector<ui
     V1LoadResult mainRes = parseV1Main(v1MainRaw);
     if (!mainRes.valid) return 0;
 
-    // 1) 如果 v1 主档不完整或有损坏且 Steam 本机留有同一份完好 v1 备份，优先用本机健康备份还原
+    // 1) v1 没有单调 generation，createTimeMs 仅是开机毫秒且增删不更新：
+    //    云主档受损时绝不凭 createTimeMs 自动拿本机旧备份替代发布（否则可能复活已删装备/丢新增装备）。
+    //    改为分别归档损坏云原件与候选本机镜像，进入只读抢救待确认。
     std::vector<uint8_t> effectiveMainRaw = v1MainRaw;
-    if ((!mainRes.complete || mainRes.damagedSlots > 0) && g_steamMode &&
-        g_steamDiskBackupReadable && isV1MainBytes(g_steamDiskBackup)) {
-        V1LoadResult bakRes = parseV1Main(g_steamDiskBackup);
-        if (bakRes.valid && bakRes.complete && bakRes.damagedSlots == 0 &&
-            bakRes.createTimeMs == mainRes.createTimeMs) {
-            logf("STORE v1 升级检测到云主档损坏，改用本机健康 v1 备份还原（%zu 件）", bakRes.items.size());
-            mainRes = std::move(bakRes);
-            effectiveMainRaw = g_steamDiskBackup;
+    if ((!mainRes.complete || mainRes.damagedSlots > 0) && g_steamMode) {
+        std::string corruptArchived;
+        if (archiveOriginalBytes(g_storeDir, "items.gsv.cloud", ".corrupt", v1MainRaw, &corruptArchived)) {
+            logf("STORE v1 云主档损坏，已独立保全损坏云原件：%s", corruptArchived.c_str());
+        }
+        if (g_steamDiskBackupReadable && !g_steamDiskBackup.empty() && g_steamDiskBackup != v1MainRaw) {
+            std::string bakArchived;
+            if (archiveOriginalBytes(g_storeDir, "items.gsv.mirror", ".v1.bak", g_steamDiskBackup, &bakArchived)) {
+                logf("STORE v1 存在不同的本机旧镜像，已独立保全以供人工核对（绝不自动替代发布）：%s",
+                     bakArchived.c_str());
+            }
         }
     }
 
@@ -2328,6 +2677,769 @@ int loadAndUpgradeV1(const std::vector<uint8_t>& v1MainRaw, const std::vector<ui
     return static_cast<int>(out.size());
 }
 
+// ---------------------------------------------------------------- GDIA → GDIB 只读旧源解析、迁移与墓碑守护
+
+enum class LegacySourceKind {
+    Empty,
+    Tombstone,
+    FutureVersion,
+    WalOnly,
+    V1Healthy,
+    V1DamagedOrConflict,
+    Gsv2Healthy,
+    Gsv2DamagedOrConflict,
+    Unrecognized,
+};
+
+struct LegacyParseResult {
+    LegacySourceKind kind = LegacySourceKind::Empty;
+    uint32_t unsupportedVersion = 0;
+    GdibTombstone tombstone{};
+    std::vector<ItemRecord> items;
+    std::unordered_map<uint32_t, std::vector<uint8_t>> payloads;
+    std::unordered_map<uint32_t, uint32_t> v1SlotCrcs;
+    uint32_t nextId = 1;
+    bool sourceWasV1 = false;
+    int damagedCount = 0;
+    size_t conflictRemoveCount = 0;
+    std::vector<ItemRecord> conflictRescueItems;
+};
+
+LegacyParseResult parseLegacySourceReadOnly(const std::vector<uint8_t>& mainRaw,
+                                            const std::vector<uint8_t>& walRaw,
+                                            bool walPresent, bool walReadOk) {
+    LegacyParseResult res;
+    if (!walReadOk) {
+        res.kind = LegacySourceKind::Unrecognized;
+        return res;
+    }
+    if (mainRaw.empty() && (!walPresent || walRaw.empty())) {
+        res.kind = LegacySourceKind::Empty;
+        return res;
+    }
+    if (!mainRaw.empty() && parseGdibTombstone(mainRaw, res.tombstone)) {
+        res.kind = LegacySourceKind::Tombstone;
+        return res;
+    }
+    if (!mainRaw.empty()) {
+        if (const uint32_t ver = detectUnsupportedMainVersion(mainRaw)) {
+            res.kind = LegacySourceKind::FutureVersion;
+            res.unsupportedVersion = ver;
+            return res;
+        }
+    }
+    if (walPresent && !walRaw.empty()) {
+        if (const uint32_t ver = detectUnsupportedWalVersion(walRaw)) {
+            res.kind = LegacySourceKind::FutureVersion;
+            res.unsupportedVersion = ver;
+            return res;
+        }
+    }
+    if (mainRaw.empty()) {
+        res.kind = LegacySourceKind::WalOnly;
+        return res;
+    }
+
+    if (isV1MainBytes(mainRaw)) {
+        V1LoadResult v1 = parseV1Main(mainRaw);
+        if (!v1.valid) {
+            res.kind = LegacySourceKind::Unrecognized;
+            return res;
+        }
+        res.sourceWasV1 = true;
+        res.items = std::move(v1.items);
+        res.payloads = std::move(v1.compactPayloads);
+        res.v1SlotCrcs = std::move(v1.v1SlotCrcs);
+        res.nextId = std::max(v1.maxItemId + 1, v1.nextIdHint);
+        res.damagedCount = v1.damagedSlots;
+        if (!v1.complete || v1.damagedSlots > 0) {
+            res.kind = LegacySourceKind::V1DamagedOrConflict;
+            return res;
+        }
+
+        if (walPresent && !walRaw.empty()) {
+            WalHeaderV2 wh2{};
+            const bool isV2Wal = walRaw.size() >= kWalHeaderSize &&
+                                 (memcpy(&wh2, walRaw.data(), sizeof(wh2)), validWalHeaderV2(wh2));
+            if (isV2Wal) {
+                const WalParseResult p2 = parseWalRecords(walRaw, kWalHeaderSize, true);
+                if (p2.businessRecords > 0 || p2.damaged > 0) {
+                    res.kind = LegacySourceKind::V1DamagedOrConflict;
+                    collectConflictRescueItems(res.items, p2.records, res.conflictRescueItems, res.conflictRemoveCount);
+                    res.nextId = std::max(res.nextId, p2.maxSeenItemId + 1);
+                    return res;
+                }
+            } else {
+                WalHeaderV1 wh1{};
+                const bool wh1Ok = walRaw.size() >= kWalHeaderSize &&
+                                   (memcpy(&wh1, walRaw.data(), sizeof(wh1)), validWalHeaderV1(wh1));
+                const WalParseResult p1 = parseWalRecords(walRaw, wh1Ok ? kWalHeaderSize : 0, false);
+                if (!wh1Ok || p1.damaged > 0) {
+                    res.kind = LegacySourceKind::V1DamagedOrConflict;
+                    res.damagedCount += p1.damaged + (wh1Ok ? 0 : 1);
+                    collectConflictRescueItems(res.items, p1.records, res.conflictRescueItems, res.conflictRemoveCount);
+                    return res;
+                }
+                if (p1.businessRecords > 0) {
+                    const bool baseMatches = (wh1.baseCrc32 == v1.rawMainCrc && wh1.baseCreateTimeMs == v1.createTimeMs);
+                    if (!baseMatches) {
+                        if (p1.hasCheckpointV1 && !p1.hasPostCheckpointV1Biz && p1.checkpointV1Crc == v1.rawMainCrc) {
+                            // 已合并完毕的旧 v1 WAL，忽略
+                        } else {
+                            res.kind = LegacySourceKind::V1DamagedOrConflict;
+                            collectConflictRescueItems(res.items, p1.records, res.conflictRescueItems, res.conflictRemoveCount);
+                            return res;
+                        }
+                    } else if (!(p1.hasCheckpointV1 && !p1.hasPostCheckpointV1Biz && p1.checkpointV1Crc == v1.rawMainCrc)) {
+                        std::unordered_map<uint32_t, size_t> idx;
+                        for (size_t i = 0; i < res.items.size(); ++i) idx[res.items[i].id] = i;
+                        std::unordered_set<uint32_t> removed;
+                        for (const auto& rec : p1.records) {
+                            if (rec.op == kWalOpAdd) {
+                                res.nextId = std::max(res.nextId, rec.item.id + 1);
+                                removed.erase(rec.item.id);
+                                res.payloads[rec.item.id] = rec.payload;
+                                res.v1SlotCrcs[rec.item.id] = rec.payCrc;
+                                auto it = idx.find(rec.item.id);
+                                if (it != idx.end()) res.items[it->second] = rec.item;
+                                else {
+                                    idx.emplace(rec.item.id, res.items.size());
+                                    res.items.push_back(rec.item);
+                                }
+                            } else if (rec.op == kWalOpRemove) {
+                                res.nextId = std::max(res.nextId, rec.itemId + 1);
+                                res.payloads.erase(rec.itemId);
+                                res.v1SlotCrcs.erase(rec.itemId);
+                                removed.insert(rec.itemId);
+                            }
+                        }
+                        if (!removed.empty()) {
+                            res.items.erase(std::remove_if(res.items.begin(), res.items.end(),
+                                                           [&](const ItemRecord& x) { return removed.count(x.id) > 0; }),
+                                            res.items.end());
+                        }
+                        res.nextId = std::max({res.nextId, wh1.baseNextId, p1.maxSeenItemId + 1});
+                    }
+                }
+            }
+        }
+        res.kind = LegacySourceKind::V1Healthy;
+        return res;
+    }
+
+    // 尝试解析旧目录/旧云键中的 GSV2 + WAL v2（例如开发期 7d21429 产物）
+    Gsv2ParseResult g2 = parseGsv2File(mainRaw);
+    if (!g2.exactComplete) {
+        if (g2.headerValid || g2.footerValid || !g2.items.empty()) {
+            res.kind = LegacySourceKind::Gsv2DamagedOrConflict;
+            res.items = std::move(g2.items);
+            res.payloads = std::move(g2.payloads);
+            res.nextId = std::max(g2.maxItemId + 1, g2.anchorTrusted ? g2.anchor.nextId : 1u);
+            res.damagedCount = std::max(g2.damagedFrames, 1);
+        } else {
+            res.kind = LegacySourceKind::Unrecognized;
+        }
+        return res;
+    }
+
+    res.items = std::move(g2.items);
+    res.payloads = std::move(g2.payloads);
+    res.nextId = std::max(g2.maxItemId + 1, g2.anchor.nextId);
+    if (walPresent && !walRaw.empty()) {
+        WalHeaderV2 wh2{};
+        const bool wh2Ok = walRaw.size() >= kWalHeaderSize &&
+                           (memcpy(&wh2, walRaw.data(), sizeof(wh2)), validWalHeaderV2(wh2));
+        if (!wh2Ok) {
+            res.kind = LegacySourceKind::Gsv2DamagedOrConflict;
+            res.damagedCount = 1;
+            const WalParseResult pw = parseWalRecords(walRaw, 0, true);
+            collectConflictRescueItems(res.items, pw.records, res.conflictRescueItems, res.conflictRemoveCount);
+            return res;
+        }
+        const WalParseResult pw = parseWalRecords(walRaw, kWalHeaderSize, true);
+        if (pw.damaged > 0) {
+            res.kind = LegacySourceKind::Gsv2DamagedOrConflict;
+            res.damagedCount = pw.damaged;
+            collectConflictRescueItems(res.items, pw.records, res.conflictRescueItems, res.conflictRemoveCount);
+            return res;
+        }
+        const bool baseMatches = (wh2.baseVaultId == g2.anchor.vaultId &&
+                                  wh2.baseGeneration == g2.anchor.generation &&
+                                  wh2.baseSnapshotId == g2.anchor.snapshotId &&
+                                  wh2.baseContentHash == g2.anchor.contentHash);
+        if (!baseMatches) {
+            const bool doneCp = pw.hasCheckpointV2 && !pw.hasPostCheckpointV2Biz &&
+                                pw.checkpointV2.targetGeneration == g2.anchor.generation &&
+                                pw.checkpointV2.targetSnapshotId == g2.anchor.snapshotId &&
+                                pw.checkpointV2.targetContentHash == g2.anchor.contentHash;
+            if (!doneCp && pw.businessRecords > 0) {
+                res.kind = LegacySourceKind::Gsv2DamagedOrConflict;
+                collectConflictRescueItems(res.items, pw.records, res.conflictRescueItems, res.conflictRemoveCount);
+                return res;
+            }
+        } else if (pw.businessRecords > 0) {
+            std::unordered_map<uint32_t, size_t> idx;
+            idx.reserve(res.items.size() * 2 + 1);
+            for (size_t i = 0; i < res.items.size(); ++i) idx[res.items[i].id] = i;
+            std::unordered_set<uint32_t> removed;
+            for (const auto& rec : pw.records) {
+                if (rec.op == kWalOpAdd) {
+                    res.nextId = std::max(res.nextId, rec.item.id + 1);
+                    removed.erase(rec.item.id);
+                    res.payloads[rec.item.id] = rec.payload;
+                    auto it = idx.find(rec.item.id);
+                    if (it != idx.end()) res.items[it->second] = rec.item;
+                    else {
+                        idx.emplace(rec.item.id, res.items.size());
+                        res.items.push_back(rec.item);
+                    }
+                } else if (rec.op == kWalOpRemove) {
+                    res.nextId = std::max(res.nextId, rec.itemId + 1);
+                    res.payloads.erase(rec.itemId);
+                    removed.insert(rec.itemId);
+                }
+            }
+            if (!removed.empty()) {
+                res.items.erase(std::remove_if(res.items.begin(), res.items.end(),
+                                               [&](const ItemRecord& x) { return removed.count(x.id) > 0; }),
+                                res.items.end());
+            }
+            res.nextId = std::max({res.nextId, wh2.baseNextId, pw.maxSeenItemId + 1});
+        }
+    }
+    res.kind = LegacySourceKind::Gsv2Healthy;
+    return res;
+}
+
+bool parsePickupBuffer(const std::vector<uint8_t>& raw, ItemRecord& item) {
+    if (raw.empty()) return false;
+    if (raw.size() >= kFrameOverhead + kMinPayloadLen && memcmp(raw.data(), kFrameSync, 4) == 0) {
+        Gsv2FrameHeader hdr{};
+        uint32_t payCrc = 0;
+        if (!validCompleteFrameAt(raw, 0, raw.size(), hdr, item, payCrc) ||
+            kFrameOverhead + hdr.payLen != raw.size() || hdr.itemId != 1 ||
+            item.baseRecord.empty() || item.cloudId.rfind("pickup:", 0) != 0)
+            return false;
+        item.id = 0;
+        return true;
+    }
+    if (raw.size() == kV1BlockSize) {
+        uint8_t blk[kV1BlockSize];
+        memcpy(blk, raw.data(), kV1BlockSize);
+        uint32_t state = 0;
+        memcpy(&state, blk, sizeof(state));
+        if (state != kV1SlotUsed || decodeV1UsedSlot(blk, item) != nullptr || item.id != 1 ||
+            item.baseRecord.empty() || item.cloudId.rfind("pickup:", 0) != 0)
+            return false;
+        item.id = 0;
+        return true;
+    }
+    return false;
+}
+
+// 绝不在迁移时自动合入 pickup.pending（避免前两步间崩溃时复制角色身上的装备）：
+// 将未处理过的旧 pickup.pending 原样带入 GDIB 目录走人工核对流程，并用 pickup.handled 防重复导入。
+void stageLegacyPickupForReview() {
+    g_pendingLegacyPickupHash.clear();
+    g_pendingLegacyPickupCloudId.clear();
+    if (g_legacyStoreDir.empty() || g_storeDir.empty() || g_pickupFile.empty() || g_legacyStoreDir == g_storeDir)
+        return;
+
+    const std::string legacyPickup = g_legacyStoreDir + "\\pickup.pending";
+    std::vector<uint8_t> legacyRaw;
+    bool legacyMissing = false;
+    if (!readDiskBytesAllowEmpty(legacyPickup, legacyRaw, legacyMissing)) {
+        logf("STORE 旧目录 pickup.pending 无法读取，保留原件等待排查：%s", legacyPickup.c_str());
+        return;
+    }
+    if (legacyMissing || legacyRaw.empty()) return;
+
+    const Hash128 h = computeStrongHash128(legacyRaw);
+    const std::string hashHex = hashHex16(h.h1);
+    ItemRecord parsed{};
+    const std::string cloudId = parsePickupBuffer(legacyRaw, parsed) ? parsed.cloudId : "unreadable";
+
+    // 若 GDIB 目录已有待核对副本且内容与旧副本一致，记录追踪信息以便清理时登记 pickup.handled
+    std::vector<uint8_t> curRaw;
+    bool curMissing = false;
+    if (readDiskBytesAllowEmpty(g_pickupFile, curRaw, curMissing) && !curMissing) {
+        if (curRaw == legacyRaw) {
+            g_pendingLegacyPickupHash = hashHex;
+            g_pendingLegacyPickupCloudId = cloudId;
+        }
+        return;
+    }
+    if (isLegacyPickupHandled(g_storeDir, hashHex, cloudId)) return;
+
+    if (!writeDiskBytes(g_pickupFile, legacyRaw.data(), static_cast<DWORD>(legacyRaw.size()))) {
+        logf("STORE 迁入旧目录 pickup.pending 失败，原件保留在旧目录");
+        return;
+    }
+    std::vector<uint8_t> verify;
+    bool verifyMissing = false;
+    if (!readDiskBytesAllowEmpty(g_pickupFile, verify, verifyMissing) || verifyMissing || verify != legacyRaw) {
+        removeDiskFile(g_pickupFile);
+        logf("STORE 迁入旧目录 pickup.pending 回读校验失败，已清理目标并保留旧目录原件");
+        return;
+    }
+    g_pendingLegacyPickupHash = hashHex;
+    g_pendingLegacyPickupCloudId = cloudId;
+    logf("STORE 已将旧目录待核对地面拾取原样带入 GDIB 目录（cloudId=%s），等待人工核对", cloudId.c_str());
+}
+
+// 检查旧目录 return.pending（只读不删旧文件）：返回 true 表示发现不可读或仍在旧库内的未确认取回，应暂缓迁移。
+bool checkLegacyReturnIntentBlocks(const std::string& legacyDir, const LegacyParseResult& parsed) {
+    if (legacyDir.empty()) return false;
+    const std::string path = legacyDir + "\\return.pending";
+    std::vector<uint8_t> bytes;
+    bool missing = false;
+    if (!readDiskBytesAllowEmpty(path, bytes, missing)) {
+        g_unreadableIntent = true;
+        logf("STEAM 旧版 GDIA return.pending 无法读取，暂缓迁移并锁定只读");
+        return true;
+    }
+    if (missing) return false;
+    if (bytes.size() != sizeof(ReturnIntent)) {
+        g_unreadableIntent = true;
+        logf("STEAM 旧版 GDIA return.pending 格式异常（%zu 字节），暂缓迁移并锁定只读", bytes.size());
+        return true;
+    }
+    ReturnIntent saved{};
+    memcpy(&saved, bytes.data(), sizeof(saved));
+    if (parsed.kind != LegacySourceKind::V1Healthy && parsed.kind != LegacySourceKind::Gsv2Healthy) {
+        g_returnIntent = saved.id;
+        logf("STEAM 旧档不完整且存在旧版 return.pending id=%u，暂缓迁移并锁定只读", saved.id);
+        return true;
+    }
+    if (parsed.sourceWasV1) {
+        const auto it = parsed.v1SlotCrcs.find(saved.id);
+        if (it != parsed.v1SlotCrcs.end() && it->second == saved.slotCrc) {
+            g_returnIntent = saved.id;
+            logf("STEAM 旧版 GDIA 存在未确认取回 id=%u（匹配旧 v1 槽 CRC），暂缓自动迁移，请先核对共享仓库",
+                 saved.id);
+            return true;
+        }
+    } else {
+        const auto it = parsed.payloads.find(saved.id);
+        if (it != parsed.payloads.end() && computeFramePayCrc(saved.id, it->second) == saved.slotCrc) {
+            g_returnIntent = saved.id;
+            logf("STEAM 旧版 GDIA 存在未确认取回 id=%u（匹配旧 GSV2 帧 CRC），暂缓自动迁移，请先核对共享仓库",
+                 saved.id);
+            return true;
+        }
+    }
+    return false;
+}
+
+void computeLegacyDiffStats(const std::vector<ItemRecord>& legacyItems, size_t& addedInLegacy, size_t& missingInLegacy) {
+    addedInLegacy = 0;
+    missingInLegacy = 0;
+    std::unordered_map<std::string, size_t> gdibCounts;
+    for (const auto& kv : g_mainPayloads) {
+        if (g_walRemoved.count(kv.first) || g_walItems.count(kv.first)) continue;
+        ++gdibCounts[std::string(reinterpret_cast<const char*>(kv.second.data()), kv.second.size())];
+    }
+    for (const auto& kv : g_walItems) {
+        ++gdibCounts[std::string(reinterpret_cast<const char*>(kv.second.data()), kv.second.size())];
+    }
+    std::unordered_map<std::string, size_t> legacyCounts;
+    std::vector<uint8_t> enc;
+    for (const auto& it : legacyItems) {
+        if (encodeCompactPayload(it, enc)) {
+            ++legacyCounts[std::string(reinterpret_cast<const char*>(enc.data()), enc.size())];
+        }
+    }
+    for (const auto& kv : legacyCounts) {
+        const auto it = gdibCounts.find(kv.first);
+        const size_t have = (it == gdibCounts.end()) ? 0 : it->second;
+        if (kv.second > have) addedInLegacy += (kv.second - have);
+    }
+    for (const auto& kv : gdibCounts) {
+        const auto it = legacyCounts.find(kv.first);
+        const size_t have = (it == legacyCounts.end()) ? 0 : it->second;
+        if (kv.second > have) missingInLegacy += (kv.second - have);
+    }
+}
+
+void inspectAndHandleLegacyCloudKey() {
+    g_legacyGuard = {};
+    if (!g_steamMode || !g_steamMainCommitted || g_vaultId == 0) return;
+
+    std::vector<uint8_t> legacyRaw;
+    if (!steam_cloud::readFile(steam_cloud::kLegacyMainFile, legacyRaw)) {
+        g_legacyGuard.active = true;
+        g_legacyGuard.kind = LegacyGuardKind::UnknownSource;
+        logf("STEAM 无法读取旧云键 gdia/items.gsv，标记来源待核对（GDIB 主档完好）");
+        return;
+    }
+
+    const MigrationMeta* activeMeta = nullptr;
+    if (g_hasCloudMigrationMeta && g_cloudMigrationMeta.steamAccount == g_steamAccount &&
+        g_cloudMigrationMeta.targetVaultId == g_vaultId) {
+        activeMeta = &g_cloudMigrationMeta;
+    } else if (g_hasLocalReceipt && g_localReceipt.steamAccount == g_steamAccount &&
+               g_localReceipt.targetVaultId == g_vaultId) {
+        activeMeta = &g_localReceipt;
+    }
+
+    // 1) 有效 GDIBTOMB 且归属当前账号与目标库
+    GdibTombstone tomb{};
+    if (parseGdibTombstone(legacyRaw, tomb) &&
+        tomb.steamAccount == g_steamAccount && tomb.targetVaultId == g_vaultId) {
+        if (g_hasLocalReceipt && g_localReceipt.targetVaultId == g_vaultId &&
+            g_localReceipt.stage != kMigStageCompleted) {
+            g_localReceipt.stage = kMigStageCompleted;
+            writeLocalReceipt(g_storeDir, g_localReceipt);
+        }
+        return;
+    }
+
+    // 2) 旧云键缺失：仅当有迁移凭据证明来源且可写时自动补写墓碑，否则标记「保护标记缺失」待用户核对
+    if (legacyRaw.empty()) {
+        if (activeMeta && !g_steamReadOnly && steam_cloud::enabled()) {
+            const auto newTomb = makeGdibTombstone(g_steamAccount, g_vaultId, activeMeta->sourceMainHash,
+                                                   activeMeta->sourceWalHash, activeMeta->sourceMainSize);
+            std::vector<uint8_t> recheck;
+            if (steam_cloud::readFile(steam_cloud::kLegacyMainFile, recheck) && recheck.empty() &&
+                steam_cloud::writeFile(steam_cloud::kLegacyMainFile, newTomb)) {
+                logf("STEAM 旧云键保护标记缺失，已按迁移凭据恢复 GDIBTOMB 墓碑");
+                return;
+            }
+        }
+        g_legacyGuard.active = true;
+        g_legacyGuard.kind = LegacyGuardKind::TombstoneMissing;
+        g_legacyGuard.observedHash1 = 0;
+        g_legacyGuard.observedHash2 = 0;
+        g_legacyGuard.observedSize = 0;
+        logf("STEAM 旧云键 gdia/items.gsv 保护标记缺失（GDIB 主档完好），请核对并重新锁定");
+        return;
+    }
+
+    // 3) 若旧云键仍逐字节匹配迁移凭据记录的原始源摘要（上次写完新库后在写墓碑前崩溃），先归档再幂等补写墓碑
+    const Hash128 legacyHash = computeStrongHash128(legacyRaw);
+    if (activeMeta && activeMeta->sourceMainSize > 0 &&
+        legacyRaw.size() == activeMeta->sourceMainSize &&
+        legacyHash.h1 == activeMeta->sourceMainHash &&
+        legacyHash.h2 == activeMeta->sourceMainHash2) {
+        std::string archived;
+        if (archiveOriginalBytes(g_storeDir, "gdia_items", ".v1.bak", legacyRaw, &archived) &&
+            !g_steamReadOnly && steam_cloud::enabled()) {
+            std::vector<uint8_t> recheck;
+            if (steam_cloud::readFile(steam_cloud::kLegacyMainFile, recheck) && recheck == legacyRaw) {
+                const auto newTomb = makeGdibTombstone(g_steamAccount, g_vaultId, activeMeta->sourceMainHash,
+                                                       activeMeta->sourceWalHash, activeMeta->sourceMainSize);
+                if (steam_cloud::writeFile(steam_cloud::kLegacyMainFile, newTomb)) {
+                    if (g_hasLocalReceipt && g_localReceipt.targetVaultId == g_vaultId) {
+                        g_localReceipt.stage = kMigStageCompleted;
+                        writeLocalReceipt(g_storeDir, g_localReceipt);
+                    }
+                    logf("STEAM 检测到上次迁移尚未写墓碑且旧云键未变更，已归档原件（%s）并幂等补写 GDIBTOMB 墓碑",
+                         archived.c_str());
+                    return;
+                }
+            }
+        }
+    }
+
+    // 4) 旧云键发生变更（活跃旧版 v1 会话覆盖、离线回传、旧 GSV2 或其他未知内容）：按摘要保全多份副本，绝不触碰 GDIB 主档
+    std::string conflictPath;
+    if (!archiveOriginalBytes(g_storeDir, "gdia_items", ".conflict", legacyRaw, &conflictPath)) {
+        logf("STEAM 旧云键变更副本归档失败，将拒绝重锁直到归档成功");
+    }
+    const LegacyParseResult lp = parseLegacySourceReadOnly(legacyRaw, {}, false, true);
+    const bool parseable = (lp.kind == LegacySourceKind::V1Healthy || lp.kind == LegacySourceKind::V1DamagedOrConflict ||
+                            lp.kind == LegacySourceKind::Gsv2Healthy || lp.kind == LegacySourceKind::Gsv2DamagedOrConflict);
+    g_legacyGuard.active = true;
+    g_legacyGuard.kind = parseable ? LegacyGuardKind::LegacyChanged : LegacyGuardKind::UnknownSource;
+    g_legacyGuard.backupPath = conflictPath;
+    g_legacyGuard.observedHash1 = legacyHash.h1;
+    g_legacyGuard.observedHash2 = legacyHash.h2;
+    g_legacyGuard.observedSize = legacyRaw.size();
+    if (parseable) {
+        computeLegacyDiffStats(lp.items, g_legacyGuard.addedCount, g_legacyGuard.missingCount);
+    }
+    logf("STEAM 检测到旧云键 gdia/items.gsv 发生变更（%zu 字节，旧档多出 %zu 件、缺少 %zu 件，副本=%s；GDIB 主档完好）",
+         legacyRaw.size(), g_legacyGuard.addedCount, g_legacyGuard.missingCount,
+         conflictPath.empty() ? "<归档失败>" : conflictPath.c_str());
+}
+
+int executeLegacyMigration(std::vector<ItemRecord>& out) {
+    const std::vector<uint8_t> srcMain = std::move(g_pendingLegacyMain);
+    const std::vector<uint8_t> srcWal = std::move(g_pendingLegacyWal);
+    const bool srcWalPresent = g_pendingLegacyWalPresent;
+    const bool srcWalReadOk = g_pendingLegacyWalReadOk;
+    const bool fromLocal = g_pendingLegacyFromLocal;
+    g_hasPendingLegacyMigration = false;
+    g_pendingLegacyMain.clear();
+    g_pendingLegacyWal.clear();
+    g_pendingLegacyWalPresent = false;
+    g_pendingLegacyWalReadOk = true;
+    g_pendingLegacyFromLocal = false;
+
+    const LegacyParseResult parsed = parseLegacySourceReadOnly(srcMain, srcWal, srcWalPresent, srcWalReadOk);
+    if (parsed.kind == LegacySourceKind::FutureVersion) {
+        g_unsupportedVersion = parsed.unsupportedVersion;
+        logf("STORE 旧源为更新版本（v%u > v%u），暂停迁移并保护原文件", parsed.unsupportedVersion, kGsv2Version);
+        if (g_steamMode) g_steamReadOnly = true;
+        return 0;
+    }
+    if (parsed.kind == LegacySourceKind::WalOnly || parsed.kind == LegacySourceKind::Unrecognized ||
+        parsed.kind == LegacySourceKind::Empty || parsed.kind == LegacySourceKind::Tombstone) {
+        if (!srcMain.empty()) archiveOriginalBytes(g_storeDir, "legacy_source_main", ".corrupt", srcMain);
+        if (!srcWal.empty()) archiveOriginalBytes(g_storeDir, "legacy_source_wal", ".corrupt", srcWal);
+        g_blockReason = "旧版存档无法辨认或缺少主档，已保留原件并暂停迁移";
+        logf("STORE 旧源状态异常（kind=%d），已保全原件并暂停自动迁移", static_cast<int>(parsed.kind));
+        if (g_steamMode) g_steamReadOnly = true;
+        return 0;
+    }
+
+    // 分别保全受损云原件与不同的旧本机镜像（绝不凭 createTimeMs 自动替换发布）
+    if (parsed.kind == LegacySourceKind::V1DamagedOrConflict || parsed.kind == LegacySourceKind::Gsv2DamagedOrConflict) {
+        if (!srcMain.empty()) archiveOriginalBytes(g_storeDir, "legacy_source_main", ".corrupt", srcMain);
+        if (!srcWal.empty()) archiveOriginalBytes(g_storeDir, "legacy_source_wal", ".corrupt", srcWal);
+        if (g_steamMode && !fromLocal && !g_legacyStoreDir.empty()) {
+            std::vector<uint8_t> legacyMirror;
+            bool lmMissing = false;
+            if (readDiskBytesAllowEmpty(g_legacyStoreDir + "\\items.gsv", legacyMirror, lmMissing) &&
+                !lmMissing && !legacyMirror.empty() && legacyMirror != srcMain) {
+                std::string mPath;
+                if (archiveOriginalBytes(g_storeDir, "legacy_mirror", ".bak", legacyMirror, &mPath)) {
+                    logf("STORE 旧云档受损，已另行保全本机旧镜像供人工核对（绝不自动替代发布）：%s", mPath.c_str());
+                }
+            }
+        }
+        out = parsed.items;
+        g_mainPayloads = parsed.payloads;
+        g_nextId = parsed.nextId;
+        g_damaged = parsed.damagedCount;
+        if (!parsed.conflictRescueItems.empty() || parsed.conflictRemoveCount > 0) {
+            g_walMismatch = true;
+            g_walConflict = {};
+            g_walConflict.active = true;
+            g_walConflict.rescueItems = parsed.conflictRescueItems;
+            g_walConflict.removeCount = parsed.conflictRemoveCount;
+            g_walConflict.rawMain = srcMain;
+            g_walConflict.rawWal = srcWal;
+            g_walConflict.sourceIsV1 = parsed.sourceWasV1;
+            logf("STORE 旧源主档与 WAL 存在冲突，已只读展示并保护原档（可抢救新增 %zu 件）",
+                 g_walConflict.rescueItems.size());
+        } else {
+            g_rescue = {};
+            g_rescue.active = true;
+            g_rescue.rescuedCount = out.size();
+            g_rescue.damagedFrames = std::max(parsed.damagedCount, 1);
+            g_rescue.anchorUnverified = true;
+            g_rescue.rawMain = srcMain;
+            g_rescue.rawWal = srcWal;
+            g_rescue.sourceIsV1 = parsed.sourceWasV1;
+            logf("STORE 旧源主档存在损坏，已只读救回 %zu 件并保留原档（待用户确认后发布到 GDIB）", out.size());
+        }
+        return static_cast<int>(out.size());
+    }
+
+    // 检查旧目录在途 return.pending（只读检查，绝不静默放行）
+    if (g_steamMode && !fromLocal && checkLegacyReturnIntentBlocks(g_legacyStoreDir, parsed)) {
+        out = parsed.items;
+        g_mainPayloads = parsed.payloads;
+        g_nextId = parsed.nextId;
+        g_blockReason = "检测到旧版 GDIA 未确认的取回记录，请先核对共享仓库后再迁移";
+        return static_cast<int>(out.size());
+    }
+
+    // 1) 迁移前必须先严格归档原件（回读逐字节校验），失败则暂缓迁移
+    std::string archivedMain, archivedWal;
+    const bool mainBakOk = archiveOriginalBytes(g_storeDir, "items.gsv", parsed.sourceWasV1 ? ".v1.bak" : ".gdia.bak",
+                                                srcMain, &archivedMain);
+    const bool walBakOk = srcWal.empty() ||
+                          archiveOriginalBytes(g_storeDir, "items.wal", parsed.sourceWasV1 ? ".v1.bak" : ".gdia.bak",
+                                               srcWal, &archivedWal);
+    if (!mainBakOk || !walBakOk) {
+        out = parsed.items;
+        g_mainPayloads = parsed.payloads;
+        g_nextId = parsed.nextId;
+        g_blockReason = "迁移前留底原件失败（可能磁盘空间不足或备份路径异常），已暂停迁移";
+        logf("STORE GDIA → GDIB 迁移前归档失败，暂缓迁移并维持只读");
+        if (g_steamMode) g_steamReadOnly = true;
+        return static_cast<int>(out.size());
+    }
+
+    // 2) 若本机已有同源中断凭据（migration.receipt），复用其目标身份；否则生成新身份并落盘凭据
+    const Hash128 srcMainH = computeStrongHash128(srcMain);
+    const Hash128 srcWalH = srcWal.empty() ? Hash128{} : computeStrongHash128(srcWal);
+    uint64_t targetVaultId = 0;
+    uint64_t targetSnapId = 0;
+    const uint64_t targetGen = 1;
+    uint64_t targetContentHash = computeContentHashFromMap(parsed.payloads);
+
+    if (g_hasLocalReceipt &&
+        g_localReceipt.steamAccount == (g_steamMode ? g_steamAccount : 0ULL) &&
+        g_localReceipt.sourceMainSize == srcMain.size() &&
+        g_localReceipt.sourceMainHash == srcMainH.h1 &&
+        g_localReceipt.sourceMainHash2 == srcMainH.h2 &&
+        g_localReceipt.sourceWalSize == srcWal.size() &&
+        g_localReceipt.sourceWalHash == srcWalH.h1 &&
+        g_localReceipt.sourceWalHash2 == srcWalH.h2 &&
+        g_localReceipt.targetVaultId != 0 && g_localReceipt.targetSnapshotId != 0) {
+        targetVaultId = g_localReceipt.targetVaultId;
+        targetSnapId = g_localReceipt.targetSnapshotId;
+        logf("STORE 复用上次中断的迁移目标身份（vault=%016llx snap=%016llx）",
+             static_cast<unsigned long long>(targetVaultId), static_cast<unsigned long long>(targetSnapId));
+    } else {
+        targetVaultId = generateRandom64();
+        targetSnapId = generateRandom64();
+    }
+
+    const std::vector<uint8_t> newMain = buildGsv2Snapshot(parsed.payloads, parsed.nextId, targetVaultId,
+                                                           targetGen, targetSnapId, &targetContentHash);
+    const std::vector<uint8_t> emptyWal = makeEmptyWalV2Bytes(targetVaultId, targetGen, targetSnapId, targetContentHash,
+                                                              static_cast<uint32_t>(parsed.payloads.size()), parsed.nextId);
+    if (g_steamMode && newMain.size() > steam_cloud::kMaxBytes) {
+        out = parsed.items;
+        g_blockReason = "迁移后主存档超出 Steam 100 MiB 上限，已维持只读";
+        g_steamReadOnly = true;
+        return static_cast<int>(out.size());
+    }
+
+    MigrationMeta meta{};
+    meta.steamAccount = g_steamMode ? g_steamAccount : 0ULL;
+    meta.sourceMainHash = srcMainH.h1;
+    meta.sourceMainHash2 = srcMainH.h2;
+    meta.sourceWalHash = srcWalH.h1;
+    meta.sourceWalHash2 = srcWalH.h2;
+    meta.sourceMainSize = srcMain.size();
+    meta.sourceWalSize = static_cast<uint32_t>(srcWal.size());
+    meta.targetVaultId = targetVaultId;
+    meta.targetGeneration = targetGen;
+    meta.targetSnapshotId = targetSnapId;
+    meta.targetContentHash = targetContentHash;
+    meta.targetNextId = parsed.nextId;
+    meta.stage = kMigStageArchived;
+    meta.flags = (parsed.sourceWasV1 ? kMigFlagSourceWasV1 : 0u) | kMigFlagExpectEmptyWal |
+                 (fromLocal ? kMigFlagFromLocalLegacy : 0u);
+    if (!writeLocalReceipt(g_storeDir, meta)) {
+        out = parsed.items;
+        g_blockReason = "写入迁移凭据失败，已暂停迁移";
+        if (g_steamMode) g_steamReadOnly = true;
+        return static_cast<int>(out.size());
+    }
+    g_localReceipt = meta;
+    g_hasLocalReceipt = true;
+
+    // 3) 提交目标 GDIB 主档 + 64 B 有效空 WAL +（Steam）migration.meta，写后回读校验
+    if (g_steamMode) {
+        const auto metaBytes = makeMigrationMetaBytes(meta);
+        steam_cloud::beginBatch();
+        bool ok = steam_cloud::writeFile(steam_cloud::kMainFile, newMain);
+        if (ok) ok = steam_cloud::writeFile(steam_cloud::kWalFile, emptyWal);
+        if (ok) {
+            MigrationMeta cloudMeta = meta;
+            cloudMeta.stage = kMigStageTargetWritten;
+            ok = steam_cloud::writeFile(steam_cloud::kMigrationMetaFile, makeMigrationMetaBytes(cloudMeta));
+        }
+        const bool batchEndOk = steam_cloud::endBatch();
+        std::vector<uint8_t> rbMain, rbWal;
+        if (!ok || !batchEndOk ||
+            !steam_cloud::readFile(steam_cloud::kMainFile, rbMain) || rbMain != newMain ||
+            !steam_cloud::readFile(steam_cloud::kWalFile, rbWal) || rbWal != emptyWal) {
+            out = parsed.items;
+            g_blockReason = "提交新 GDIB 云存档失败或回读校验不一致，已保留旧存档并暂停写入";
+            logf("STEAM GDIA → GDIB 提交失败（ok=%d batchEnd=%d），旧云键未改动", ok ? 1 : 0, batchEndOk ? 1 : 0);
+            g_steamReadOnly = true;
+            return static_cast<int>(out.size());
+        }
+
+        meta.stage = kMigStageTargetWritten;
+        writeLocalReceipt(g_storeDir, meta);
+        g_localReceipt = meta;
+        g_cloudMigrationMeta = meta;
+        g_hasCloudMigrationMeta = true;
+
+        g_steamBytes = newMain;
+        g_walBytes = emptyWal;
+        g_steamMainCommitted = true;
+        g_walFileInitialized = true;
+        backupSteamSnapshot();
+        backupWalSnapshot();
+
+        // 4) 仅在目标新库与归档全部校验通过、且复读旧云键仍等于原始源后，才写 128 B GDIBTOMB 墓碑
+        if (!fromLocal) {
+            std::vector<uint8_t> oldNow;
+            if (steam_cloud::readFile(steam_cloud::kLegacyMainFile, oldNow) && oldNow == srcMain) {
+                const auto tomb = makeGdibTombstone(g_steamAccount, targetVaultId, srcMainH.h1, srcWalH.h1, srcMain.size());
+                if (steam_cloud::writeFile(steam_cloud::kLegacyMainFile, tomb)) {
+                    meta.stage = kMigStageCompleted;
+                    writeLocalReceipt(g_storeDir, meta);
+                    g_localReceipt = meta;
+                    logf("STEAM 已对旧云键 gdia/items.gsv 写入 128 B GDIBTOMB 保护墓碑");
+                } else {
+                    logf("STEAM 写入旧云键 GDIBTOMB 墓碑失败（新 GDIB 主档已完好，下次启动将自动幂等补写）");
+                }
+            } else {
+                logf("STEAM 写入墓碑前复读发现旧云键已变化，保留变更副本并交由冲突核对");
+            }
+        } else {
+            // 从本地迁移上云：若旧云键仍为空，也写墓碑防其他电脑旧 GDIA 误建空库
+            std::vector<uint8_t> oldNow;
+            if (steam_cloud::readFile(steam_cloud::kLegacyMainFile, oldNow) && oldNow.empty()) {
+                const auto tomb = makeGdibTombstone(g_steamAccount, targetVaultId, 0, 0, 0);
+                if (steam_cloud::writeFile(steam_cloud::kLegacyMainFile, tomb)) {
+                    meta.stage = kMigStageCompleted;
+                    writeLocalReceipt(g_storeDir, meta);
+                    g_localReceipt = meta;
+                }
+            }
+        }
+    } else {
+        if (!writeDiskBytes(g_storeFile, newMain.data(), static_cast<DWORD>(newMain.size())) ||
+            !writeDiskBytes(g_walFilePath, emptyWal.data(), static_cast<DWORD>(emptyWal.size()))) {
+            out = parsed.items;
+            g_blockReason = "写入本地 GDIB 新存档失败，旧 GDIA 存档保持完好";
+            return static_cast<int>(out.size());
+        }
+        std::vector<uint8_t> rbMain, rbWal;
+        bool mMiss = false, wMiss = false;
+        if (!readDiskBytesAllowEmpty(g_storeFile, rbMain, mMiss) || mMiss || rbMain != newMain ||
+            !readDiskBytesAllowEmpty(g_walFilePath, rbWal, wMiss) || wMiss || rbWal != emptyWal) {
+            out = parsed.items;
+            g_blockReason = "本地 GDIB 新存档回读校验失败，旧 GDIA 存档保持完好";
+            return static_cast<int>(out.size());
+        }
+        g_file = openLocalMainFile(OPEN_EXISTING);
+        g_walFile = openLocalWalFile(OPEN_EXISTING);
+        g_walFileInitialized = (g_walFile != INVALID_HANDLE_VALUE);
+        meta.stage = kMigStageCompleted;
+        writeLocalReceipt(g_storeDir, meta);
+        g_localReceipt = meta;
+    }
+
+    // 5) 更新内存状态并带入旧目录待核对 pickup.pending（绝不自动合入快照）
+    out = parsed.items;
+    g_mainPayloads = parsed.payloads;
+    g_vaultId = targetVaultId;
+    g_generation = targetGen;
+    g_snapshotId = targetSnapId;
+    g_contentHash = targetContentHash;
+    g_mainItemCount = static_cast<uint32_t>(g_mainPayloads.size());
+    g_nextId = parsed.nextId;
+    g_mainBaseNextId = parsed.nextId;
+    g_itemCrcOfId.clear();
+    g_itemCrcOfId.reserve(g_mainPayloads.size() * 2 + 1);
+    for (const auto& kv : g_mainPayloads) g_itemCrcOfId[kv.first] = computeFramePayCrc(kv.first, kv.second);
+    g_layoutVerified = true;
+
+    if (g_steamMode) {
+        discardCloudCache(g_storeDir);
+        inspectAndHandleLegacyCloudKey();
+    }
+    stageLegacyPickupForReview();
+    logf("STORE 已自动完成 GDIA → GDIB 迁移：%u 件（%zu → %zu 字节，nextId=%u，vault=%016llx，原件归档=%s）",
+         g_mainItemCount, srcMain.size(), newMain.size(), g_nextId,
+         static_cast<unsigned long long>(g_vaultId), archivedMain.c_str());
+    requestIconCachePrune();
+    retryIconPrune();
+    return static_cast<int>(out.size());
+}
+
 // ---------------------------------------------------------------- Steam 打开流程
 
 bool openSteamStore(const std::string& dir) {
@@ -2336,26 +3448,42 @@ bool openSteamStore(const std::string& dir) {
     g_steamDiskBackupReadable = false;
     g_walDiskBackupReadable = false;
     g_steamMigratedLegacy = false;
+    g_needFirstCommitTombstone = false;
+    g_hasCloudMigrationMeta = false;
+    g_cloudMigrationMeta = {};
+    g_hasLocalReceipt = readLocalReceipt(dir, g_localReceipt);
+    g_hasPendingLegacyMigration = false;
+    g_pendingLegacyMain.clear();
+    g_pendingLegacyWal.clear();
+    g_pendingLegacyWalPresent = false;
+    g_pendingLegacyWalReadOk = true;
+    g_pendingLegacyFromLocal = false;
+    g_legacyGuard = {};
 
-    std::vector<uint8_t> snapshot, walSnapshot;
+    std::vector<uint8_t> snapshot, walSnapshot, metaRaw;
     if (!steam_cloud::readFile(steam_cloud::kMainFile, snapshot)) {
+        g_blockReason = "无法读取 Steam 云端装备库 gdib/items.gsv";
         logf("STEAM 读取装备库失败，本次暂停装备操作");
         return false;
     }
     if (!steam_cloud::readFile(steam_cloud::kWalFile, walSnapshot)) {
+        g_blockReason = "无法读取 Steam 云端 WAL 日志 gdib/items.wal";
         logf("STEAM 读取 WAL 日志失败，本次暂停装备操作");
         return false;
+    }
+    if (steam_cloud::readFile(steam_cloud::kMigrationMetaFile, metaRaw) && !metaRaw.empty()) {
+        g_hasCloudMigrationMeta = parseMigrationMetaBytes(metaRaw, g_cloudMigrationMeta);
     }
 
     // 1) 最高优先级：检测 Steam 主档或 WAL 是否为更新版本（v3+）
     if (const uint32_t ver = detectUnsupportedMainVersion(snapshot)) {
         g_unsupportedVersion = ver;
-        logf("STEAM 检测到更新版本的主存档（v%u > v%u），已暂停操作，请升级 GDIA 工具", ver, kGsv2Version);
+        logf("STEAM 检测到更新版本的主存档（v%u > v%u），已暂停操作，请升级 GDIB 工具", ver, kGsv2Version);
         return false;
     }
     if (const uint32_t ver = detectUnsupportedWalVersion(walSnapshot)) {
         g_unsupportedVersion = ver;
-        logf("STEAM 检测到更新版本的 WAL 日志（v%u > v%u），已暂停操作，请升级 GDIA 工具", ver, kWalV2Version);
+        logf("STEAM 检测到更新版本的 WAL 日志（v%u > v%u），已暂停操作，请升级 GDIB 工具", ver, kWalV2Version);
         return false;
     }
 
@@ -2372,82 +3500,159 @@ bool openSteamStore(const std::string& dir) {
         logf("STEAM 本地 WAL 备份无法读取");
     }
 
-    // 同样检查本机备份是否已由更新版本 GDIA 写过（防止降级运行旧工具覆盖）
+    // 同样检查本机备份是否已由更新版本 GDIB 写过（防止降级运行旧工具覆盖）
     if (const uint32_t ver = detectUnsupportedMainVersion(g_steamDiskBackup)) {
         g_unsupportedVersion = ver;
-        logf("STEAM 本机备份为更新版本主存档（v%u > v%u），已暂停操作，请升级 GDIA 工具", ver, kGsv2Version);
+        logf("STEAM 本机备份为更新版本主存档（v%u > v%u），已暂停操作，请升级 GDIB 工具", ver, kGsv2Version);
         return false;
     }
     if (const uint32_t ver = detectUnsupportedWalVersion(g_walDiskBackup)) {
         g_unsupportedVersion = ver;
-        logf("STEAM 本机备份为更新版本 WAL（v%u > v%u），已暂停操作，请升级 GDIA 工具", ver, kWalV2Version);
+        logf("STEAM 本机备份为更新版本 WAL（v%u > v%u），已暂停操作，请升级 GDIB 工具", ver, kWalV2Version);
         return false;
     }
 
-    bool migrate = false;
-    if (snapshot.empty()) {
-        if (!walSnapshot.empty()) {
-            logf("STEAM 存在 WAL 日志但缺少主装备库，本次暂停装备操作");
-            return false;
-        }
-        if (!g_steamDiskBackupReadable || !g_steamDiskBackup.empty() || g_steamReadOnly) {
-            logf("STEAM 装备库缺失，已保留本机备份，本次暂停装备操作");
-            return false;
-        }
-        std::vector<uint8_t> legacy;
-        bool legacyMissing = false;
-        if (!readDiskBytesAllowEmpty(g_root + "\\items.gsv", legacy, legacyMissing)) {
-            logf("STEAM 旧装备库无法读取，本次暂停装备操作");
-            return false;
-        }
-        if (!legacy.empty()) {
-            if (const uint32_t ver = detectUnsupportedMainVersion(legacy)) {
-                g_unsupportedVersion = ver;
-                logf("STEAM 旧本地库为更新版本（v%u > v%u），请升级 GDIA 工具", ver, kGsv2Version);
-                return false;
-            }
-            if (claimLegacyStore()) {
-                std::vector<uint8_t> legacyWal;
-                bool legacyWalMissing = false;
-                if (readDiskBytesAllowEmpty(g_root + "\\items.wal", legacyWal, legacyWalMissing) &&
-                    !legacyWal.empty()) {
-                    if (const uint32_t wver = detectUnsupportedWalVersion(legacyWal)) {
-                        g_unsupportedVersion = wver;
-                        logf("STEAM 旧本地 WAL 为更新版本（v%u > v%u），请升级 GDIA 工具", wver, kWalV2Version);
-                        return false;
-                    }
-                    walSnapshot = std::move(legacyWal);
+    // 2) Steam Cloud 关闭时的只读模式：禁止静默回落共享本地库，优先展示已验证的本机云镜像
+    if (g_steamReadOnly && snapshot.empty()) {
+        if (g_steamDiskBackupReadable && !g_steamDiskBackup.empty()) {
+            snapshot = g_steamDiskBackup;
+            if (g_walDiskBackupReadable) walSnapshot = g_walDiskBackup;
+            logf("STEAM 云同步已关闭，当前以只读模式展示 GDIB 本机账号镜像");
+        } else if (!g_legacyStoreDir.empty()) {
+            std::vector<uint8_t> legacyMirror;
+            bool lmMissing = false;
+            if (readDiskBytesAllowEmpty(g_legacyStoreDir + "\\items.gsv", legacyMirror, lmMissing) &&
+                !lmMissing && !legacyMirror.empty()) {
+                if (const uint32_t ver = detectUnsupportedMainVersion(legacyMirror)) {
+                    g_unsupportedVersion = ver;
+                    logf("STEAM 旧版账号镜像为更新版本（v%u > v%u），请升级 GDIB 工具", ver, kGsv2Version);
+                    return false;
                 }
-                snapshot = std::move(legacy);
-                migrate = true;
-            }
-        }
-    }
-
-    if (migrate) {
-        // 导入旧本地库时先确认其有效可读；如果是 v1 则直接交给 loadAndUpgradeV1 一步升级并提交云端
-        if (isV1MainBytes(snapshot)) {
-            V1LoadResult checkV1 = parseV1Main(snapshot);
-            if (!checkV1.valid || !checkV1.complete || checkV1.damagedSlots > 0) {
-                logf("STEAM 旧本地 v1 装备库校验失败，本次暂停导入");
+                const LegacyParseResult check = parseLegacySourceReadOnly(legacyMirror, {}, false, true);
+                if (check.kind == LegacySourceKind::V1Healthy || check.kind == LegacySourceKind::Gsv2Healthy) {
+                    snapshot = std::move(legacyMirror);
+                    logf("STEAM 云同步已关闭，当前以只读模式展示旧版 GDIA 本机镜像（开启云同步后将自动迁移至 GDIB）");
+                } else {
+                    g_blockReason = "Steam Cloud 已关闭且旧版账号镜像无法验证，无法确认装备库状态";
+                    logf("STEAM %s", g_blockReason.c_str());
+                    return false;
+                }
+            } else {
+                g_blockReason = "Steam Cloud 已关闭且缺少或无法读取本机账号镜像，无法确认装备库状态";
+                logf("STEAM %s", g_blockReason.c_str());
                 return false;
             }
         } else {
-            Gsv2ParseResult checkV2 = parseGsv2File(snapshot);
-            if (!checkV2.exactComplete) {
-                logf("STEAM 旧本地 v2 装备库校验失败，本次暂停导入");
-                return false;
-            }
-            steam_cloud::beginBatch();
-            const bool okMain = steam_cloud::writeFile(steam_cloud::kMainFile, snapshot);
-            const bool okWal = okMain && (walSnapshot.empty() || steam_cloud::writeFile(steam_cloud::kWalFile, walSnapshot));
-            steam_cloud::endBatch();
-            if (!okWal) {
-                logf("STEAM 旧装备库提交失败，旧本地库保留");
+            g_blockReason = "Steam Cloud 已关闭且缺少本机账号镜像，无法确认装备库状态";
+            logf("STEAM %s", g_blockReason.c_str());
+            return false;
+        }
+    }
+
+    // 3) gdib/items.gsv 缺失时：检查保护护栏 → 云端旧 GDIA 迁移 → 旧账号镜像保护 → 本地库认领迁移
+    if (snapshot.empty()) {
+        if (!walSnapshot.empty()) {
+            g_blockReason = "Steam 云端存在 WAL 日志但缺少主装备库 gdib/items.gsv，已暂停操作";
+            logf("STEAM 存在 WAL 日志但缺少主装备库，本次暂停装备操作");
+            return false;
+        }
+        if (!g_steamDiskBackupReadable || !g_steamDiskBackup.empty()) {
+            g_blockReason = "Steam 云端主存档缺失，已保留本机 GDIB 备份并暂停操作";
+            logf("STEAM 装备库缺失，已保留本机备份，本次暂停装备操作");
+            return false;
+        }
+
+        // 3a) 探测旧云键 gdia/items.gsv 与 gdia/items.wal
+        std::vector<uint8_t> legacyCloudMain, legacyCloudWal;
+        if (!steam_cloud::readFile(steam_cloud::kLegacyMainFile, legacyCloudMain)) {
+            g_blockReason = "无法读取旧版 Steam 云存档 gdia/items.gsv，暂停迁移";
+            logf("STEAM 读取旧云键 gdia/items.gsv 失败，本次暂停装备操作");
+            return false;
+        }
+        const bool legacyWalReadOk = steam_cloud::readFile(steam_cloud::kLegacyWalFile, legacyCloudWal);
+        if (isGdibTombstone(legacyCloudMain)) {
+            g_blockReason = "检测到旧云档迁移墓碑但新主档 gdib/items.gsv 尚未同步到达，请等待 Steam 同步完成并重试";
+            logf("STEAM %s", g_blockReason.c_str());
+            return false;
+        }
+        if (!legacyCloudMain.empty() || !legacyCloudWal.empty() || !legacyWalReadOk) {
+            g_hasPendingLegacyMigration = true;
+            g_pendingLegacyMain = std::move(legacyCloudMain);
+            g_pendingLegacyWal = std::move(legacyCloudWal);
+            g_pendingLegacyWalPresent = !g_pendingLegacyWal.empty();
+            g_pendingLegacyWalReadOk = legacyWalReadOk;
+            g_pendingLegacyFromLocal = false;
+            g_steamMigratedLegacy = true;
+            g_steamLoaded = true;
+            return true;
+        }
+
+        // 3b) 新旧云键均为空：若本机仍留有旧版 GDIA 账号镜像，必须保护之，绝不误导入 Windows 共享本地库
+        if (!g_legacyStoreDir.empty()) {
+            const DWORD oldMirrorAttrs = GetFileAttributesA((g_legacyStoreDir + "\\items.gsv").c_str());
+            if (oldMirrorAttrs != INVALID_FILE_ATTRIBUTES || !missingFile(GetLastError())) {
+                g_blockReason = "云端无存档但检测到旧版 GDIA 账号镜像，已暂停操作以防误导入共享本地库";
+                logf("STEAM %s（%s\\items.gsv）", g_blockReason.c_str(), g_legacyStoreDir.c_str());
                 return false;
             }
         }
-        g_steamMigratedLegacy = true;
+
+        // 3c) 检查本机 GDIB 与旧版 GDIA 共享本地库候选（两者同时存在且内容不同时拒绝自动二选一）
+        std::vector<uint8_t> localGdib, localGdia;
+        bool gdibMissing = true, gdiaMissing = true;
+        if (!readDiskBytesAllowEmpty(g_root + "\\items.gsv", localGdib, gdibMissing)) {
+            g_blockReason = "本地 GDIB 装备库无法读取，暂停自动上云";
+            logf("STEAM 本地 GDIB 装备库无法读取，本次暂停装备操作");
+            return false;
+        }
+        const bool hasLegacyRoot = !g_legacyRoot.empty() && g_legacyRoot != g_root;
+        if (hasLegacyRoot && !readDiskBytesAllowEmpty(g_legacyRoot + "\\items.gsv", localGdia, gdiaMissing)) {
+            g_blockReason = "旧版 GDIA 本地装备库无法读取，暂停自动上云";
+            logf("STEAM 旧版 GDIA 本地库无法读取，本次暂停装备操作");
+            return false;
+        }
+        if (!localGdib.empty() && !localGdia.empty() && localGdib != localGdia) {
+            g_blockReason = "同时检测到内容不同的 GDIB 与旧版 GDIA 本地库，已暂停自动上云，请人工核对";
+            logf("STEAM %s", g_blockReason.c_str());
+            return false;
+        }
+
+        const bool useGdiaLocal = localGdib.empty() && !localGdia.empty();
+        const std::string& chosenRoot = useGdiaLocal ? g_legacyRoot : g_root;
+        std::vector<uint8_t>& chosenMain = useGdiaLocal ? localGdia : localGdib;
+        if (!chosenMain.empty()) {
+            if (const uint32_t ver = detectUnsupportedMainVersion(chosenMain)) {
+                g_unsupportedVersion = ver;
+                logf("STEAM 本地库为更新版本（v%u > v%u），请升级 GDIB 工具", ver, kGsv2Version);
+                return false;
+            }
+            if (useGdiaLocal && isLegacyLibraryLocked(g_legacyRoot)) {
+                g_blockReason = "旧版 GDIA 正在运行并占用旧本地库，请先退出旧版后再启动 GDIB";
+                logf("STEAM %s", g_blockReason.c_str());
+                return false;
+            }
+            if (claimLegacyStore(useGdiaLocal)) {
+                std::vector<uint8_t> localWal;
+                bool localWalMissing = true;
+                const bool localWalReadOk = readDiskBytesAllowEmpty(chosenRoot + "\\items.wal", localWal, localWalMissing);
+                if (localWalReadOk && !localWal.empty()) {
+                    if (const uint32_t wver = detectUnsupportedWalVersion(localWal)) {
+                        g_unsupportedVersion = wver;
+                        logf("STEAM 本地 WAL 为更新版本（v%u > v%u），请升级 GDIB 工具", wver, kWalV2Version);
+                        return false;
+                    }
+                }
+                g_hasPendingLegacyMigration = true;
+                g_pendingLegacyMain = std::move(chosenMain);
+                g_pendingLegacyWal = std::move(localWal);
+                g_pendingLegacyWalPresent = !localWalMissing;
+                g_pendingLegacyWalReadOk = localWalReadOk;
+                g_pendingLegacyFromLocal = true;
+                g_steamMigratedLegacy = true;
+                g_steamLoaded = true;
+                return true;
+            }
+        }
     }
 
     if (snapshot.empty()) {
@@ -2460,14 +3665,15 @@ bool openSteamStore(const std::string& dir) {
         g_mainBaseNextId = 1;
         g_steamBytes = buildGsv2Snapshot({}, g_nextId, g_vaultId, g_generation, g_snapshotId, &g_contentHash);
         g_steamMainCommitted = false;
+        g_needFirstCommitTombstone = true;
         g_steamBackupSynced = false;
         g_walBytes.clear();
         g_walBackupSynced = false;
-        logf("STEAM 首次使用，装备库为空（GSV2）");
+        logf("STEAM 首次使用，GDIB 装备库为空（GSV2）");
     } else {
         g_steamBytes = std::move(snapshot);
         g_walBytes = std::move(walSnapshot);
-        g_steamMainCommitted = !(migrate && isV1MainBytes(g_steamBytes));
+        g_steamMainCommitted = true;
         g_steamBackupSynced = false;
         g_walBackupSynced = false;
     }
@@ -2571,7 +3777,7 @@ bool storeConfirmRescue() {
     if (g_steamMode) {
         if (!g_steamLoaded || g_steamReadOnly || g_unreadableIntent || g_returnIntent || !steam_cloud::enabled())
             return false;
-    } else if (g_file == INVALID_HANDLE_VALUE) {
+    } else if (g_file == INVALID_HANDLE_VALUE && g_storeLock == INVALID_HANDLE_VALUE) {
         return false;
     }
 
@@ -2649,7 +3855,7 @@ bool storeResolveWalConflict(bool rescueAdds, std::vector<ItemRecord>& rescued) 
     if (g_steamMode) {
         if (!g_steamLoaded || g_steamReadOnly || g_unreadableIntent || g_returnIntent || !steam_cloud::enabled())
             return false;
-    } else if (g_file == INVALID_HANDLE_VALUE) {
+    } else if (g_file == INVALID_HANDLE_VALUE && g_storeLock == INVALID_HANDLE_VALUE) {
         return false;
     }
 
@@ -2721,16 +3927,92 @@ bool storeResolveWalConflict(bool rescueAdds, std::vector<ItemRecord>& rescued) 
     return true;
 }
 
+LegacyGuardInfo storeLegacyGuardInfo() {
+    LegacyGuardInfo info;
+    info.active = g_legacyGuard.active;
+    info.kind = g_legacyGuard.kind;
+    info.addedCount = g_legacyGuard.addedCount;
+    info.missingCount = g_legacyGuard.missingCount;
+    info.backupPath = g_legacyGuard.backupPath;
+    return info;
+}
+
+const char* storeBlockReason() {
+    return g_blockReason.empty() ? nullptr : g_blockReason.c_str();
+}
+
+bool storeRelockLegacyTombstone() {
+    if (!g_steamMode || !g_steamLoaded || g_steamReadOnly || !steam_cloud::enabled() || g_vaultId == 0)
+        return false;
+    if (!g_legacyGuard.active) return true;
+
+    // 写回前必须重新读取旧云键，确保与用户刚核对的版本完全一致（防止并发/新同步竞态）
+    std::vector<uint8_t> currentLegacy;
+    if (!steam_cloud::readFile(steam_cloud::kLegacyMainFile, currentLegacy)) {
+        logf("STEAM 重锁旧云键前复读失败，中止写回");
+        return false;
+    }
+    const Hash128 curHash = currentLegacy.empty() ? Hash128{} : computeStrongHash128(currentLegacy);
+    if (currentLegacy.size() != g_legacyGuard.observedSize ||
+        curHash.h1 != g_legacyGuard.observedHash1 ||
+        curHash.h2 != g_legacyGuard.observedHash2) {
+        // 期间旧云键再次变化：保全新版本并刷新冲突状态，要求重新核对
+        logf("STEAM 重锁旧云键前复读发现内容已再次变化（原=%zu 字节，现=%zu 字节），中止写回并重新保全",
+             g_legacyGuard.observedSize, currentLegacy.size());
+        inspectAndHandleLegacyCloudKey();
+        return false;
+    }
+
+    // 若旧云键非空，先确保本次版本已被严格归档并可读回
+    if (!currentLegacy.empty()) {
+        std::string verifiedPath;
+        if (!archiveOriginalBytes(g_storeDir, "gdia_items", ".conflict", currentLegacy, &verifiedPath)) {
+            logf("STEAM 重锁前校验/归档旧云键副本失败，中止写回");
+            return false;
+        }
+        g_legacyGuard.backupPath = verifiedPath;
+    }
+
+    const uint64_t srcH = g_hasCloudMigrationMeta ? g_cloudMigrationMeta.sourceMainHash
+                          : (g_hasLocalReceipt ? g_localReceipt.sourceMainHash : 0ULL);
+    const uint64_t srcWH = g_hasCloudMigrationMeta ? g_cloudMigrationMeta.sourceWalHash
+                           : (g_hasLocalReceipt ? g_localReceipt.sourceWalHash : 0ULL);
+    const uint64_t srcSz = g_hasCloudMigrationMeta ? g_cloudMigrationMeta.sourceMainSize
+                           : (g_hasLocalReceipt ? g_localReceipt.sourceMainSize : 0ULL);
+    const auto tomb = makeGdibTombstone(g_steamAccount, g_vaultId, srcH, srcWH, srcSz);
+    if (!steam_cloud::writeFile(steam_cloud::kLegacyMainFile, tomb)) {
+        logf("STEAM 写回旧云键 GDIBTOMB 墓碑失败");
+        return false;
+    }
+    std::vector<uint8_t> rb;
+    if (!steam_cloud::readFile(steam_cloud::kLegacyMainFile, rb) || rb != tomb) {
+        logf("STEAM 写回旧云键 GDIBTOMB 墓碑回读校验失败");
+        return false;
+    }
+    g_legacyGuard = {};
+    if (g_hasLocalReceipt && g_localReceipt.targetVaultId == g_vaultId) {
+        g_localReceipt.stage = kMigStageCompleted;
+        writeLocalReceipt(g_storeDir, g_localReceipt);
+    }
+    logf("STEAM 已确认并重新锁定旧云键 gdia/items.gsv（128 B GDIBTOMB 墓碑）");
+    return true;
+}
+
 void requestIconCachePrune() { ++g_iconPruneRequested; }
 bool iconCacheWritable() { return g_iconPruneRequested.load() == g_iconPruneCompleted.load(); }
 
-std::string prepareStore(const std::string& root, bool gameCloudEnabled) {
+std::string prepareStore(const std::string& root, GameCloudState gameCloudState,
+                         const std::string& legacyRoot) {
     closeLocalMainFile();
     closeLocalWalFile();
     if (g_storeLock != INVALID_HANDLE_VALUE) CloseHandle(g_storeLock);
     g_storeLock = INVALID_HANDLE_VALUE;
     g_root = root;
+    g_legacyRoot = legacyRoot;
     g_storeDir = root;
+    g_legacyStoreDir = legacyRoot;
+    g_storeModeUnknown = false;
+    g_blockReason.clear();
     g_steamMode = false;
     g_steamAvailable = false;
     g_steamLoaded = false;
@@ -2748,6 +4030,20 @@ std::string prepareStore(const std::string& root, bool gameCloudEnabled) {
     g_walBackupSynced = false;
     g_walFileInitialized = false;
     g_steamMigratedLegacy = false;
+    g_needFirstCommitTombstone = false;
+    g_hasCloudMigrationMeta = false;
+    g_cloudMigrationMeta = {};
+    g_hasLocalReceipt = false;
+    g_localReceipt = {};
+    g_hasPendingLegacyMigration = false;
+    g_pendingLegacyMain.clear();
+    g_pendingLegacyWal.clear();
+    g_pendingLegacyWalPresent = false;
+    g_pendingLegacyWalReadOk = true;
+    g_pendingLegacyFromLocal = false;
+    g_legacyGuard = {};
+    g_pendingLegacyPickupHash.clear();
+    g_pendingLegacyPickupCloudId.clear();
     g_vaultId = 0;
     g_generation = 0;
     g_snapshotId = 0;
@@ -2770,23 +4066,41 @@ std::string prepareStore(const std::string& root, bool gameCloudEnabled) {
     g_returnIntent = 0;
     g_unreadableIntent = false;
 
-    if (!gameCloudEnabled) {
-        logf("STEAM 装备库模式：本地（游戏内云存档关闭或接口不可用）");
+    if (gameCloudState == GameCloudState::Unknown) {
+        g_storeModeUnknown = true;
+        g_blockReason = "无法读取游戏云存档开关接口，已暂停装备操作以防误切存储模式";
+        logf("STEAM %s", g_blockReason.c_str());
+        return root;
+    }
+
+    if (gameCloudState == GameCloudState::Disabled) {
+        logf("STEAM 装备库模式：本地（游戏内云存档已关闭）");
         return root;
     }
 
     const auto status = steam_cloud::connect(g_steamAccount);
     if (status == steam_cloud::Status::Unavailable) {
         g_steamMode = true;
+        g_blockReason = "Steam 会话或云接口不可用，本次暂停装备操作";
         logf("STEAM 会话或接口不可用，本次暂停装备操作");
         return root;
     }
 
     const std::string steamDir = root + "\\steam";
     const std::string dir = steamDir + "\\" + std::to_string(g_steamAccount);
+    const std::string legacyAccDir =
+        (!legacyRoot.empty() && legacyRoot != root)
+            ? (legacyRoot + "\\steam\\" + std::to_string(g_steamAccount))
+            : std::string();
     if (status == steam_cloud::Status::Disabled) {
-        const auto attrs = GetFileAttributesA((dir + "\\items.gsv").c_str());
-        if (attrs == INVALID_FILE_ATTRIBUTES && missingFile(GetLastError())) {
+        const auto gdibAttrs = GetFileAttributesA((dir + "\\items.gsv").c_str());
+        const bool hasGdibMirror = !(gdibAttrs == INVALID_FILE_ATTRIBUTES && missingFile(GetLastError()));
+        bool hasLegacyMirror = false;
+        if (!legacyAccDir.empty()) {
+            const auto oldAttrs = GetFileAttributesA((legacyAccDir + "\\items.gsv").c_str());
+            hasLegacyMirror = !(oldAttrs == INVALID_FILE_ATTRIBUTES && missingFile(GetLastError()));
+        }
+        if (!hasGdibMirror && !hasLegacyMirror) {
             logf("STEAM 装备库模式：本地（Steam Cloud 开关关闭且无本机云库记录）");
             return root;
         }
@@ -2794,16 +4108,19 @@ std::string prepareStore(const std::string& root, bool gameCloudEnabled) {
     }
     g_steamMode = true;
     g_storeDir = dir;
+    g_legacyStoreDir = legacyAccDir;
     CreateDirectoryA(steamDir.c_str(), nullptr);
     CreateDirectoryA(dir.c_str(), nullptr);
     g_storeLock = CreateFileA((dir + "\\library.lock").c_str(), GENERIC_READ | GENERIC_WRITE,
                               0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     g_steamAvailable = g_storeLock != INVALID_HANDLE_VALUE;
-    if (!g_steamAvailable)
+    if (!g_steamAvailable) {
+        g_blockReason = "无法锁定 Steam 装备库（可能已有另一实例运行）";
         logf("STEAM 无法锁定装备库（err=%lu），本次暂停装备操作", GetLastError());
-    else
-        logf("STEAM 装备库模式：云端%s（AppID=219990，文件=gdia/items.gsv）",
+    } else {
+        logf("STEAM 装备库模式：云端%s（AppID=219990，文件=gdib/items.gsv）",
              g_steamReadOnly ? "只读，Steam Cloud 开关关闭" : "");
+    }
     g_returnFile = dir + "\\return.pending";
     return dir;
 }
@@ -2811,7 +4128,7 @@ std::string prepareStore(const std::string& root, bool gameCloudEnabled) {
 bool storeUsesSteam() { return g_steamMode; }
 
 bool storeWritable() {
-    if (g_unsupportedVersion != 0 || g_walMismatch || g_rescue.active) return false;
+    if (g_storeModeUnknown || g_unsupportedVersion != 0 || g_walMismatch || g_rescue.active) return false;
     return g_steamMode ? (g_steamLoaded && !g_steamReadOnly && !g_returnIntent && !g_unreadableIntent)
                        : (g_file != INVALID_HANDLE_VALUE);
 }
@@ -2896,7 +4213,16 @@ bool storeClearPickup() {
     const bool localFlushed = g_steamMode ||
                               ((g_walFile == INVALID_HANDLE_VALUE || FlushFileBuffers(g_walFile) != 0) &&
                                (g_file == INVALID_HANDLE_VALUE || FlushFileBuffers(g_file) != 0));
-    return !g_pickupFile.empty() && localFlushed && removeDiskFile(g_pickupFile);
+    if (g_pickupFile.empty() || !localFlushed) return false;
+    if (!g_pendingLegacyPickupHash.empty()) {
+        if (!recordLegacyPickupHandled(g_storeDir, g_pendingLegacyPickupHash, g_pendingLegacyPickupCloudId)) {
+            logf("STORE 登记旧目录 pickup.handled 失败，暂不删除待核对副本以防重复导入");
+            return false;
+        }
+        g_pendingLegacyPickupHash.clear();
+        g_pendingLegacyPickupCloudId.clear();
+    }
+    return removeDiskFile(g_pickupFile);
 }
 
 bool storeInit(const std::string& dir) {
@@ -2919,6 +4245,7 @@ bool storeInit(const std::string& dir) {
     g_descNeedsPrune = true;
     g_iconPruneCompleted.store(g_iconPruneRequested.load());
 
+    if (g_storeModeUnknown) return false;
     if (g_steamMode) {
         return g_steamAvailable && openSteamStore(dir);
     }
@@ -2926,6 +4253,7 @@ bool storeInit(const std::string& dir) {
     g_storeLock = CreateFileA((dir + "\\library.lock").c_str(), GENERIC_READ | GENERIC_WRITE,
                               0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (g_storeLock == INVALID_HANDLE_VALUE) {
+        g_blockReason = "无法锁定本地装备库（可能已有另一实例运行）";
         logf("STORE 无法锁定 %s（err=%lu），本次只用内存", g_storeFile.c_str(), GetLastError());
         return false;
     }
@@ -2934,6 +4262,7 @@ bool storeInit(const std::string& dir) {
     std::vector<uint8_t> existingMain, existingWal;
     bool mainMissing = false, walMissing = false;
     if (!readDiskBytesAllowEmpty(g_storeFile, existingMain, mainMissing)) {
+        g_blockReason = "无法读取本地装备库 items.gsv";
         logf("STORE 无法读取 %s（err=%lu），本次只用内存", g_storeFile.c_str(), GetLastError());
         CloseHandle(g_storeLock);
         g_storeLock = INVALID_HANDLE_VALUE;
@@ -2942,19 +4271,52 @@ bool storeInit(const std::string& dir) {
     if (readDiskBytesAllowEmpty(g_walFilePath, existingWal, walMissing)) {
         if (const uint32_t ver = detectUnsupportedWalVersion(existingWal)) {
             g_unsupportedVersion = ver;
-            logf("STORE 检测到更新版本的 WAL 日志（v%u > v%u），已暂停操作，请升级 GDIA 工具", ver, kWalV2Version);
+            logf("STORE 检测到更新版本的 WAL 日志（v%u > v%u），已暂停操作，请升级 GDIB 工具", ver, kWalV2Version);
             return false;
         }
     }
     if (!mainMissing) {
         if (const uint32_t ver = detectUnsupportedMainVersion(existingMain)) {
             g_unsupportedVersion = ver;
-            logf("STORE 检测到更新版本的主存档（v%u > v%u），已暂停操作，请升级 GDIA 工具", ver, kGsv2Version);
+            logf("STORE 检测到更新版本的主存档（v%u > v%u），已暂停操作，请升级 GDIB 工具", ver, kGsv2Version);
             return false;
         }
     }
 
+    // 本地 GDIA → GDIB 自动迁移：GDIB 尚无主档与 WAL，但只读旧目录存在存档
+    if (mainMissing && walMissing && !g_legacyRoot.empty() && g_legacyRoot != dir) {
+        std::vector<uint8_t> legacyMain, legacyWal;
+        bool lmMissing = true, lwMissing = true;
+        const bool lmReadOk = readDiskBytesAllowEmpty(g_legacyRoot + "\\items.gsv", legacyMain, lmMissing);
+        const bool lwReadOk = readDiskBytesAllowEmpty(g_legacyRoot + "\\items.wal", legacyWal, lwMissing);
+        if (!lmReadOk) {
+            g_blockReason = "无法读取旧版 GDIA 本地存档，已暂停迁移";
+            logf("STORE %s", g_blockReason.c_str());
+            return false;
+        }
+        if (!lmMissing || !lwMissing) {
+            if (isLegacyLibraryLocked(g_legacyRoot)) {
+                g_blockReason = "检测到旧版 GDIA 正在运行并占用旧库，请先退出旧版后再启动 GDIB";
+                logf("STORE %s", g_blockReason.c_str());
+                return false;
+            }
+            g_hasLocalReceipt = readLocalReceipt(dir, g_localReceipt);
+            g_hasPendingLegacyMigration = true;
+            g_pendingLegacyMain = std::move(legacyMain);
+            g_pendingLegacyWal = std::move(legacyWal);
+            g_pendingLegacyWalPresent = !lwMissing;
+            g_pendingLegacyWalReadOk = lwReadOk;
+            g_pendingLegacyFromLocal = true;
+            return true;
+        }
+    }
+
     if (mainMissing) {
+        if (!walMissing && !existingWal.empty()) {
+            g_blockReason = "本地目录存在 WAL 但缺少主存档 items.gsv，已暂停写入以防丢失增量记录";
+            logf("STORE %s", g_blockReason.c_str());
+            return false;
+        }
         // 全新空库：直接创建 128 B 的 GSV2 空主档
         g_vaultId = generateRandom64();
         g_generation = 1;
@@ -3003,6 +4365,9 @@ int storeLoadAll(std::vector<ItemRecord>& out) {
     g_pendingTargetSnap = 0;
 
     if (g_unsupportedVersion != 0) return 0;
+    if (g_hasPendingLegacyMigration) {
+        return executeLegacyMigration(out);
+    }
 
     std::vector<uint8_t> mainRaw, walRaw;
     bool walPresent = false;
@@ -3407,7 +4772,34 @@ int storeLoadAll(std::vector<ItemRecord>& out) {
     } else if (storeWritable() && !g_returnIntent) {
         if (needAutoSelfHeal || g_walNeedsCheckpoint || (g_walRecordCount > 0 && g_itemCrcOfId.empty())) {
             checkpointStore(true);
+        } else if ((!walPresent || walRaw.empty()) && parsed.exactComplete && !cloudRollback) {
+            // 迁移半途崩溃恢复：若迁移凭据证明本次应写 64 B 空 WAL 且无后续业务，则补写空 WAL 头
+            const MigrationMeta* m = nullptr;
+            if (g_hasCloudMigrationMeta && g_cloudMigrationMeta.targetVaultId == g_vaultId &&
+                g_cloudMigrationMeta.targetGeneration == g_generation &&
+                g_cloudMigrationMeta.targetSnapshotId == g_snapshotId &&
+                g_cloudMigrationMeta.targetContentHash == g_contentHash &&
+                (g_cloudMigrationMeta.flags & kMigFlagExpectEmptyWal)) {
+                m = &g_cloudMigrationMeta;
+            } else if (g_hasLocalReceipt && g_localReceipt.targetVaultId == g_vaultId &&
+                       g_localReceipt.targetGeneration == g_generation &&
+                       g_localReceipt.targetSnapshotId == g_snapshotId &&
+                       g_localReceipt.targetContentHash == g_contentHash &&
+                       (g_localReceipt.flags & kMigFlagExpectEmptyWal)) {
+                m = &g_localReceipt;
+            }
+            if (m && resetWalToEmpty(false)) {
+                logf("STORE 按迁移凭据补写了 64 B 有效空 WAL 头（vault=%016llx gen=%llu）",
+                     static_cast<unsigned long long>(g_vaultId), static_cast<unsigned long long>(g_generation));
+            }
         }
+    }
+
+    if (g_steamMode && !g_walMismatch && !g_rescue.active && !cloudRollback) {
+        inspectAndHandleLegacyCloudKey();
+    }
+    if (!g_walMismatch && !g_rescue.active && !cloudRollback) {
+        stageLegacyPickupForReview();
     }
 
     if (g_layoutVerified) {

@@ -1,4 +1,4 @@
-name: 构建并发布 GDIA
+name: 构建并发布 GDIB
 
 on:
   push:
@@ -8,7 +8,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: gdia-main-release
+  group: gdib-main-release
   queue: max
 
 jobs:
@@ -18,7 +18,7 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - name: 检出 GDIA
+      - name: 检出 GDIB
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
@@ -51,7 +51,7 @@ jobs:
           $gdiaGcc = Join-Path $gdiaBin 'gcc.exe'
           .\build.ps1 -Test -Compiler $gdiaCompiler -Gcc $gdiaGcc
 
-      - name: 打包 GDIA
+      - name: 打包 GDIB
         id: package
         run: |
           $gdiaZip = .\tools\package.ps1

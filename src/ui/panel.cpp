@@ -153,7 +153,7 @@ static void drawDetailPane(const ItemRecord* it, int side, bool deleteBlocked) {
         requestDelete(it->id);
     }
     ImGui::EndDisabled();
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("永久从 GDIA 删除这件装备。");
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("永久从 GDIB 删除这件装备。");
     ImGui::PopID();
     ImGui::Separator();
 
@@ -308,13 +308,52 @@ static void drawStoreRescue(bool busy) {
     }
 }
 
+static void drawStoreLegacyGuard(bool busy) {
+    const StoreLegacyGuardView guard = storeLegacyGuardView();
+    if (!guard.active) return;
+
+    const char* title = guard.kind == LegacyGuardKind::TombstoneMissing
+                            ? "旧版 GDIA 云存档保护标记缺失（当前 GDIB 装备库完好）"
+                            : "检测到旧版 GDIA 云存档发生变更（当前 GDIB 装备库完好）";
+    ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.35f, 1.0f), "%s", title);
+    ImGui::SameLine(0.0f, 16.0f);
+    ImGui::BeginDisabled(busy || guard.pending);
+    if (ImGui::Button(guard.pending ? "正在重锁旧云档..." : "核对并重锁旧云档"))
+        ImGui::OpenPopup("旧版 GDIA 云档核对");
+    ImGui::EndDisabled();
+    if (guard.failed)
+        ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.40f, 1.0f), "重锁失败或旧云档再次变化，请重新核对（见 gdib.log）。");
+
+    if (ImGui::BeginPopup("旧版 GDIA 云档核对")) {
+        ImGui::TextUnformatted("当前 GDIB 正式装备库（gdib/items.gsv）完全未受影响。");
+        ImGui::TextUnformatted("旧版 GDIA 云存档（gdia/items.gsv）缺少保护墓碑或已被旧版客户端改写。");
+        ImGui::TextUnformatted("请先退出其他电脑上的旧版 GDIA 并将其升级到 GDIB，再执行重锁。");
+        if (guard.kind == LegacyGuardKind::LegacyChanged) {
+            ImGui::Text("与当前 GDIB 库对比：旧档多出 %zu 件，缺少 %zu 件。", guard.addedCount, guard.missingCount);
+        }
+        if (!guard.backupPath.empty()) {
+            ImGui::TextWrapped("已自动保全旧档副本：%s", guard.backupPath.c_str());
+        }
+        ImGui::Separator();
+        ImGui::BeginDisabled(busy || guard.pending);
+        if (ImGui::Button("确认已核对，重新写入 GDIB 保护墓碑")) {
+            requestStoreLegacyRelock();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("稍后处理")) ImGui::CloseCurrentPopup();
+        ImGui::EndDisabled();
+        ImGui::EndPopup();
+    }
+}
+
 static void drawGroundPickup(bool busy) {
     const PickupState state = groundPickupState();
     const bool available = groundPickupAvailable();
     const bool writable = !storeIssue();
     bool enabled = groundPickupEnabled();
     ImGui::BeginDisabled(!available || !writable || busy || state != PickupState::Ready);
-    if (ImGui::Checkbox("捡起装备时自动存入 GDIA", &enabled)) setGroundPickupEnabled(enabled);
+    if (ImGui::Checkbox("捡起装备时自动存入 GDIB", &enabled)) setGroundPickupEnabled(enabled);
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
         ImGui::SetTooltip(available ? "单人游戏中，从地面成功拾取的未绑定装备自动入库。每次启动默认关闭。"
@@ -331,7 +370,7 @@ static void drawGroundPickup(bool busy) {
         ImGui::TextDisabled("正在清理地面拾取的恢复副本。");
         break;
     case PickupState::Unreadable:
-        ImGui::TextDisabled("地面拾取的恢复文件无法读取。文件已保留，详情见 gdia.log。");
+        ImGui::TextDisabled("地面拾取的恢复文件无法读取。文件已保留，详情见 gdib.log。");
         break;
     case PickupState::Review:
         ImGui::SameLine(0.0f, 20.0f);
@@ -341,7 +380,7 @@ static void drawGroundPickup(bool busy) {
         break;
     }
     if (ImGui::BeginPopup("地面拾取待核对")) {
-        ImGui::TextUnformatted("请根据 gdia.log 核对对应装备是否仍在原角色的背包或装备栏。");
+        ImGui::TextUnformatted("请根据 gdib.log 核对对应装备是否仍在原角色的背包或装备栏。");
         ImGui::BeginDisabled(state != PickupState::Review || !writable || busy);
         if (ImGui::Button("原件已移除，确认入库")) {
             requestGroundPickupResolution(true);
@@ -398,7 +437,7 @@ void drawPanel(bool* visible) {
     // 固定全屏：不要标题栏（不能拖动）、不可移动/缩放/折叠
     ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);
     ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize, ImGuiCond_Always);
-    ImGui::Begin("GD 装备助手 (GDIA)", visible,
+    ImGui::Begin("恐怖黎明装备盒子 (GDIB)", visible,
                  ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
                      ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings);
     {
@@ -414,7 +453,7 @@ void drawPanel(bool* visible) {
                        hc ? "专家模式（HC）" : "普通模式", g_modeCount, g_returned);
     if (refreshFailed() > 0) {
         ImGui::SameLine(0.0f, 16.0f);
-        ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.40f, 1.0f), "上次重建 %ld 件失败（见 gdia.log）",
+        ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.40f, 1.0f), "上次重建 %ld 件失败（见 gdib.log）",
                            refreshFailed());
     }
     ImGui::SameLine(0.0f, 20.0f);
@@ -425,8 +464,9 @@ void drawPanel(bool* visible) {
         drawStoreConflict(busy);
         drawStoreRescue(busy);
     }
+    drawStoreLegacyGuard(busy);
     if (deletion == DeleteStatus::Failed)
-        ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.40f, 1.0f), "删除装备失败，详情见 gdia.log。");
+        ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.40f, 1.0f), "删除装备失败，详情见 gdib.log。");
     drawGroundPickup(busy);
     ImGui::Separator();
 

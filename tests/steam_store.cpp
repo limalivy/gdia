@@ -14,6 +14,7 @@
 #include <iterator>
 #include <map>
 #include <random>
+#include <set>
 #include <vector>
 
 namespace {
@@ -32,11 +33,46 @@ bool writeFails = false;
 bool writeMainFails = false;
 bool writeWalFails = false;
 bool failWalResetOnce = false;
+bool failBatchEnd = false;
 bool shrinkFails = false;
 bool steamEnabled = true;
 bool quiet = false;
-std::vector<uint8_t> steamFile;
-std::vector<uint8_t> steamWalFile;
+std::string steamCloudDiskDir;   // 非空时按完整键映射到磁盘文件，供双二进制真实 v1 交叉测试共用
+std::set<std::string> failReadKeys;
+std::set<std::string> failWriteKeys;
+std::vector<std::string> steamWriteLog;
+std::map<std::string, std::vector<uint8_t>> steamCloudMap = {
+    {gdia::steam_cloud::kMainFile, {}},
+    {gdia::steam_cloud::kWalFile, {}},
+    {gdia::steam_cloud::kMigrationMetaFile, {}},
+    {gdia::steam_cloud::kLegacyMainFile, {}},
+    {gdia::steam_cloud::kLegacyWalFile, {}},
+};
+std::vector<uint8_t>& steamFile = steamCloudMap[gdia::steam_cloud::kMainFile];
+std::vector<uint8_t>& steamWalFile = steamCloudMap[gdia::steam_cloud::kWalFile];
+std::vector<uint8_t>& steamMigrationMeta = steamCloudMap[gdia::steam_cloud::kMigrationMetaFile];
+std::vector<uint8_t>& steamLegacyMain = steamCloudMap[gdia::steam_cloud::kLegacyMainFile];
+std::vector<uint8_t>& steamLegacyWal = steamCloudMap[gdia::steam_cloud::kLegacyWalFile];
+
+void clearAllSteamCloudKeys() {
+    for (auto& kv : steamCloudMap) kv.second.clear();
+    failReadKeys.clear();
+    failWriteKeys.clear();
+    failBatchEnd = false;
+    steamWriteLog.clear();
+}
+
+bool isKnownSteamKey(const char* name) {
+    return name && steamCloudMap.find(name) != steamCloudMap.end();
+}
+
+std::string diskPathForSteamKey(const char* name) {
+    std::string safe = name;
+    for (char& ch : safe) {
+        if (ch == '/' || ch == '\\') ch = '_';
+    }
+    return steamCloudDiskDir + "\\" + safe;
+}
 
 const uint8_t kGsv2HeaderMagic[8] = {0x89, 'G', 'D', 'S', 'V', 0x00, 0x0D, 0x0A};
 const uint8_t kGsv2FooterMagic[8] = {0x89, 'G', 'D', 'E', 'N', 'D', 0x0D, 0x0A};
@@ -194,8 +230,18 @@ gdia::ItemRecord item(const char* record, uint32_t seed = 100) {
     return r;
 }
 
-bool openStore(const std::string& root, bool gameCloud, std::vector<gdia::ItemRecord>& items) {
-    const auto dir = gdia::prepareStore(root, gameCloud);
+bool openStore(const std::string& root, bool gameCloud, std::vector<gdia::ItemRecord>& items,
+               const std::string& legacyRoot = {}) {
+    const auto dir = gdia::prepareStore(
+        root, gameCloud ? gdia::GameCloudState::Enabled : gdia::GameCloudState::Disabled, legacyRoot);
+    const bool opened = gdia::storeInit(dir);
+    gdia::storeLoadAll(items);
+    return opened;
+}
+
+bool openStoreState(const std::string& root, gdia::GameCloudState state, std::vector<gdia::ItemRecord>& items,
+                    const std::string& legacyRoot = {}) {
+    const auto dir = gdia::prepareStore(root, state, legacyRoot);
     const bool opened = gdia::storeInit(dir);
     gdia::storeLoadAll(items);
     return opened;
@@ -261,8 +307,7 @@ void testStoreChurn(const std::string& root, bool cloud) {
     constexpr size_t emptyGsv2Size = 128;
     constexpr uint32_t cycles = 96;
     createDir(root);
-    steamFile.clear();
-    steamWalFile.clear();
+    clearAllSteamCloudKeys();
     std::vector<gdia::ItemRecord> items;
     require(openStore(root, cloud, items) && items.empty(), "打开循环测试库");
     const auto store = gdia::storePath();
@@ -373,8 +418,7 @@ void testStoreChurn(const std::string& root, bool cloud) {
 
 void testWalThresholds(const std::string& root, bool cloud) {
     createDir(root);
-    steamFile.clear();
-    steamWalFile.clear();
+    clearAllSteamCloudKeys();
     std::vector<gdia::ItemRecord> items;
     require(openStore(root, cloud, items) && items.empty(), "打开 WAL 阈值测试库");
 
@@ -420,8 +464,7 @@ void testWalCorruptionAndCrash(const std::string& root, bool cloud) {
     {
         const std::string dir = root + "\\payload-corrupt";
         createDir(dir);
-        steamFile.clear();
-        steamWalFile.clear();
+        clearAllSteamCloudKeys();
         std::vector<gdia::ItemRecord> items;
         require(openStore(dir, cloud, items), "打开载荷损坏测试库");
         for (uint32_t i = 1; i <= 5; ++i) {
@@ -436,7 +479,7 @@ void testWalCorruptionAndCrash(const std::string& root, bool cloud) {
             DeleteFileA(walPath.c_str());   // 模拟无本机健康 WAL 备份，专测单条损坏隔离
             steamWalFile = walBytes;
         } else {
-            gdia::prepareStore(dir + "\\release", false);
+            gdia::prepareStore(dir + "\\release", gdia::GameCloudState::Disabled);
             writeRawFile(walPath, walBytes);
         }
         require(openStore(dir, cloud, items) && items.size() == 4, "载荷损坏只丢 1 条（保住 4 条）");
@@ -451,8 +494,7 @@ void testWalCorruptionAndCrash(const std::string& root, bool cloud) {
     {
         const std::string dir = root + "\\header-resync";
         createDir(dir);
-        steamFile.clear();
-        steamWalFile.clear();
+        clearAllSteamCloudKeys();
         std::vector<gdia::ItemRecord> items;
         require(openStore(dir, cloud, items), "打开帧头损坏测试库");
         for (uint32_t i = 1; i <= 5; ++i) {
@@ -467,7 +509,7 @@ void testWalCorruptionAndCrash(const std::string& root, bool cloud) {
             DeleteFileA(walPath.c_str());
             steamWalFile = walBytes;
         } else {
-            gdia::prepareStore(dir + "\\release", false);
+            gdia::prepareStore(dir + "\\release", gdia::GameCloudState::Disabled);
             writeRawFile(walPath, walBytes);
         }
         require(openStore(dir, cloud, items) && items.size() == 4, "帧头损坏重同步只丢第 2 条");
@@ -480,8 +522,7 @@ void testWalCorruptionAndCrash(const std::string& root, bool cloud) {
     {
         const std::string dir = root + "\\tail-trunc";
         createDir(dir);
-        steamFile.clear();
-        steamWalFile.clear();
+        clearAllSteamCloudKeys();
         std::vector<gdia::ItemRecord> items;
         require(openStore(dir, cloud, items), "打开尾部截断测试库");
         for (uint32_t i = 1; i <= 3; ++i) {
@@ -495,7 +536,7 @@ void testWalCorruptionAndCrash(const std::string& root, bool cloud) {
             DeleteFileA(walPath.c_str());
             steamWalFile = walBytes;
         } else {
-            gdia::prepareStore(dir + "\\release", false);
+            gdia::prepareStore(dir + "\\release", gdia::GameCloudState::Disabled);
             writeRawFile(walPath, walBytes);
         }
         require(openStore(dir, cloud, items) && items.size() == 2 && items[0].id == 1 && items[1].id == 2,
@@ -506,8 +547,7 @@ void testWalCorruptionAndCrash(const std::string& root, bool cloud) {
     {
         const std::string dir = root + "\\wal-head-corrupt";
         createDir(dir);
-        steamFile.clear();
-        steamWalFile.clear();
+        clearAllSteamCloudKeys();
         std::vector<gdia::ItemRecord> items;
         require(openStore(dir, cloud, items), "打开 WAL 文件头损坏测试库");
         for (uint32_t i = 1; i <= 2; ++i) {
@@ -526,7 +566,7 @@ void testWalCorruptionAndCrash(const std::string& root, bool cloud) {
         if (cloud) {
             steamWalFile = walBytes;
         } else {
-            gdia::prepareStore(dir + "\\release", false);
+            gdia::prepareStore(dir + "\\release", gdia::GameCloudState::Disabled);
             writeRawFile(walPath, walBytes);
         }
         require(openStore(dir, cloud, items) && items.size() == 5 && items[4].id == 5,
@@ -538,8 +578,7 @@ void testWalCorruptionAndCrash(const std::string& root, bool cloud) {
     {
         const std::string dir = root + "\\cp-crash";
         createDir(dir);
-        steamFile.clear();
-        steamWalFile.clear();
+        clearAllSteamCloudKeys();
         std::vector<gdia::ItemRecord> items;
         require(openStore(dir, cloud, items), "打开合并崩溃测试库");
         for (uint32_t i = 1; i <= 4; ++i) {
@@ -581,7 +620,7 @@ void testWalCorruptionAndCrash(const std::string& root, bool cloud) {
             const auto walWithMark = fileBytes(walPath);
             CloseHandle(b2);
             require(gdia::storeCheckpointNow(), "正常完成 Step 2 主库提交（沿用同一 targetSnapshotId）");
-            gdia::prepareStore(dir + "\\release", false);
+            gdia::prepareStore(dir + "\\release", gdia::GameCloudState::Disabled);
             writeRawFile(walPath, walWithMark);
         }
         require(openStore(dir, cloud, items) && items.size() == 3 &&
@@ -594,8 +633,7 @@ void testWalCorruptionAndCrash(const std::string& root, bool cloud) {
     {
         const std::string dir = root + "\\divergence-rescue";
         createDir(dir);
-        steamFile.clear();
-        steamWalFile.clear();
+        clearAllSteamCloudKeys();
         std::vector<gdia::ItemRecord> items;
         require(openStore(dir, cloud, items), "打开分叉抢救测试库");
         auto g1 = item("records/items/test/d1.dbr", 101);
@@ -623,7 +661,7 @@ void testWalCorruptionAndCrash(const std::string& root, bool cloud) {
             steamFile = baseMain;
             steamWalFile.clear();
         } else {
-            gdia::prepareStore(dir + "\\release", false);
+            gdia::prepareStore(dir + "\\release", gdia::GameCloudState::Disabled);
             writeRawFile(storePath, baseMain);
             DeleteFileA(walPath.c_str());
         }
@@ -634,7 +672,7 @@ void testWalCorruptionAndCrash(const std::string& root, bool cloud) {
         if (cloud) {
             steamWalFile = branchWal;
         } else {
-            gdia::prepareStore(dir + "\\release", false);
+            gdia::prepareStore(dir + "\\release", gdia::GameCloudState::Disabled);
             writeRawFile(walPath, branchWal);
         }
         require(openStore(dir, cloud, items) && items.size() == 3 && !gdia::storeWritable(),
@@ -663,8 +701,7 @@ void testWalCorruptionAndCrash(const std::string& root, bool cloud) {
         // 6b: 放弃冲突 WAL
         const std::string dir2 = root + "\\divergence-discard";
         createDir(dir2);
-        steamFile.clear();
-        steamWalFile.clear();
+        clearAllSteamCloudKeys();
         require(openStore(dir2, cloud, items), "打开分叉放弃测试库");
         require(gdia::storeAppend(g1) == 1 && gdia::storeCheckpointNow(), "建立初始主库");
         require(gdia::storeAppend(g2) == 2, "写 WAL 记录 g2");
@@ -674,7 +711,7 @@ void testWalCorruptionAndCrash(const std::string& root, bool cloud) {
         if (cloud) {
             steamWalFile = staleWal2;
         } else {
-            gdia::prepareStore(dir2 + "\\release", false);
+            gdia::prepareStore(dir2 + "\\release", gdia::GameCloudState::Disabled);
             writeRawFile(walPath2, staleWal2);
         }
         require(openStore(dir2, cloud, items) && items.size() == 2 && !gdia::storeWritable() &&
@@ -817,8 +854,7 @@ void testGsv2FidelityAndDesignReviewFixes(const std::string& root) {
     {
         const std::string dir = root + "\\same-base-fork";
         createDir(dir);
-        steamFile.clear();
-        steamWalFile.clear();
+        clearAllSteamCloudKeys();
         std::vector<gdia::ItemRecord> items;
         require(openStore(dir, true, items), "建立同基线分叉测试库");
         auto g1 = item("records/items/test/base.dbr", 1);
@@ -875,7 +911,7 @@ void testGsv2CorruptionAndRescue(const std::string& root) {
         }
         require(gdia::storeCheckpointNow(), "合并 3 件");
         const auto path = gdia::storePath();
-        gdia::prepareStore(dir + "\\release", false);
+        gdia::prepareStore(dir + "\\release", gdia::GameCloudState::Disabled);
         auto raw = fileBytes(path);
         raw[0] ^= 0xFF;
         raw[20] ^= 0x55;
@@ -899,7 +935,7 @@ void testGsv2CorruptionAndRescue(const std::string& root) {
         }
         require(gdia::storeCheckpointNow(), "合并 3 件");
         const auto path = gdia::storePath();
-        gdia::prepareStore(dir + "\\release", false);
+        gdia::prepareStore(dir + "\\release", gdia::GameCloudState::Disabled);
         auto raw = fileBytes(path);
         raw[raw.size() - 5] ^= 0xAA;
         writeRawFile(path, raw);
@@ -922,7 +958,7 @@ void testGsv2CorruptionAndRescue(const std::string& root) {
         }
         require(gdia::storeCheckpointNow(), "合并 5 件");
         const auto path = gdia::storePath();
-        gdia::prepareStore(dir + "\\release", false);
+        gdia::prepareStore(dir + "\\release", gdia::GameCloudState::Disabled);
         auto raw = fileBytes(path);
         const size_t f3 = findGsv2FrameOffset(raw, 2);   // id=3
         raw[f3 + 20] ^= 0xFF;
@@ -953,7 +989,7 @@ void testGsv2CorruptionAndRescue(const std::string& root) {
         }
         require(gdia::storeCheckpointNow(), "合并 5 件");
         const auto path = gdia::storePath();
-        gdia::prepareStore(dir + "\\release", false);
+        gdia::prepareStore(dir + "\\release", gdia::GameCloudState::Disabled);
         auto raw = fileBytes(path);
         const size_t f2 = findGsv2FrameOffset(raw, 1);   // id=2
         raw.erase(raw.begin() + static_cast<ptrdiff_t>(f2 + 20),
@@ -978,7 +1014,7 @@ void testGsv2CorruptionAndRescue(const std::string& root) {
         }
         require(gdia::storeCheckpointNow(), "合并 4 件");
         const auto path = gdia::storePath();
-        gdia::prepareStore(dir + "\\release", false);
+        gdia::prepareStore(dir + "\\release", gdia::GameCloudState::Disabled);
         auto raw = fileBytes(path);
         const size_t f2 = findGsv2FrameOffset(raw, 1);
         memset(raw.data(), 0xEE, 16);                        // 破坏 Header
@@ -999,8 +1035,7 @@ void testGsv2CorruptionAndRescue(const std::string& root) {
     {
         const std::string dir = root + "\\steam-backup-heal";
         createDir(dir);
-        steamFile.clear();
-        steamWalFile.clear();
+        clearAllSteamCloudKeys();
         std::vector<gdia::ItemRecord> items;
         require(openStore(dir, true, items), "建 Steam 备份还原测试库");
         for (uint32_t i = 1; i <= 4; ++i) {
@@ -1025,8 +1060,7 @@ void testGsv2CorruptionAndRescue(const std::string& root) {
 
 void testV1AutoUpgradeAndOneWay(const std::string& root, bool cloud) {
     createDir(root);
-    steamFile.clear();
-    steamWalFile.clear();
+    clearAllSteamCloudKeys();
 
     // 1) 构造全字段 v1 主档 + 未合并 v1 WAL → 首次启动自动单向升级至 v2，27 项字段比特级保真
     {
@@ -1141,8 +1175,7 @@ void testFutureVersionGuard(const std::string& root, bool cloud) {
     auto checkMainRejected = [&](const std::string& name, const std::vector<uint8_t>& futureMain, uint32_t expectVer) {
         const std::string dir = root + "\\" + name;
         createDir(dir);
-        steamFile.clear();
-        steamWalFile.clear();
+        clearAllSteamCloudKeys();
         const std::string mainPath = dir + "\\items.gsv";
         if (cloud) steamFile = futureMain;
         else writeRawFile(mainPath, futureMain);
@@ -1186,8 +1219,7 @@ void testFutureVersionGuard(const std::string& root, bool cloud) {
     {
         const std::string dir = root + "\\future-wal-v3";
         createDir(dir);
-        steamFile.clear();
-        steamWalFile.clear();
+        clearAllSteamCloudKeys();
         std::vector<uint8_t> walV3(64, 0);
         memcpy(walV3.data(), "GDIAWH03", 8);
         const uint32_t ver = 3;
@@ -1231,6 +1263,14 @@ uint16_t readU16(const std::vector<uint8_t>& bytes, size_t off) {
 }
 
 template<class T>
+T readBytes(const std::vector<uint8_t>& bytes, size_t off) {
+    require(off + sizeof(T) <= bytes.size(), "读取测试夹具字段");
+    T value{};
+    memcpy(&value, bytes.data() + off, sizeof(T));
+    return value;
+}
+
+template<class T>
 void setBytes(std::vector<uint8_t>& bytes, size_t off, T value) {
     require(off + sizeof(T) <= bytes.size(), "修改测试夹具字段");
     memcpy(bytes.data() + off, &value, sizeof(T));
@@ -1250,8 +1290,7 @@ struct EdgeStore {
 
     EdgeStore(const std::string& path, bool cloudMode = false) : dir(path), cloud(cloudMode) {
         createDir(dir);
-        steamFile.clear();
-        steamWalFile.clear();
+        clearAllSteamCloudKeys();
     }
 
     void open() {
@@ -1269,7 +1308,7 @@ struct EdgeStore {
     void setMain(const std::vector<uint8_t>& bytes) {
         if (cloud) steamFile = bytes;
         else {
-            gdia::prepareStore(dir, false);
+            gdia::prepareStore(dir, gdia::GameCloudState::Disabled);
             writeRawFile(dir + "\\items.gsv", bytes);
         }
     }
@@ -1277,7 +1316,7 @@ struct EdgeStore {
     void setWal(const std::vector<uint8_t>& bytes) {
         if (cloud) steamWalFile = bytes;
         else {
-            gdia::prepareStore(dir, false);
+            gdia::prepareStore(dir, gdia::GameCloudState::Disabled);
             writeRawFile(dir + "\\items.wal", bytes);
         }
     }
@@ -1901,7 +1940,7 @@ void edgeV1ConflictWithPendingReturn(const std::string& path) {
     auto added = item("foreign-add");
     added.id = 70;
     appendV1WalRecord(wal, 1, 1, 70, encodeV1ItemPayload(added));
-    const auto accountDir = gdia::prepareStore(path, true);
+    const auto accountDir = gdia::prepareStore(path, gdia::GameCloudState::Enabled);
     std::vector<uint8_t> pending;
     putU32(pending, base.id);
     putU32(pending, slotCrcs[0]);
@@ -2001,6 +2040,467 @@ int runEdgeCases(const std::string& root, const char* selected) {
     return failed == 0 ? 0 : 1;
 }
 
+// ---------------------------------------------------------------- GDIA → GDIB 品牌升级与防覆盖专项测试
+
+void testGdibRebrandAndMigration(const std::string& base) {
+    createDir(base);
+
+    // G1 + G2：Steam 旧 gdia/items.gsv (v1) → gdib/items.gsv + 64B gdib/items.wal + migration.meta + 128B GDIBTOMB(0xFFFE)
+    //          且预置 1B 假 .v1.bak 绝不能欺骗归档校验（真实 v1 必须按摘要另存并回读一致）
+    {
+        const std::string dir = base + "\\g1-g2";
+        const std::string gdibRoot = dir + "\\GDIB";
+        const std::string gdiaRoot = dir + "\\GDIA";
+        createDir(dir);
+        createDir(gdibRoot);
+        createDir(gdiaRoot);
+        createDir(gdibRoot + "\\steam");
+        createDir(gdibRoot + "\\steam\\" + std::to_string(steamAccount));
+        clearAllSteamCloudKeys();
+
+        // 预置 1 字节假备份，模拟评审表「已有 1B 无关 .v1.bak」场景
+        const std::string fakeBak = gdibRoot + "\\steam\\" + std::to_string(steamAccount) + "\\items.gsv.v1.bak";
+        writeRawFile(fakeBak, {0x42});
+
+        auto a = item("records/items/gearweapons/swords1h/mig_a.dbr", 701);
+        a.id = 10;
+        a.prefixRecord = "records/items/lootaffixes/prefix/mig_pre.dbr";
+        a.suffixRecord = "records/items/lootaffixes/suffix/mig_suf.dbr";
+        a.rawFlags = 0x12345679u;
+        a.hardcore = true;
+        a.materiaCombines = 3;
+        a.prefixRarity = 2;
+        a.mod = "mig-mod";
+        a.cloudId = "pickup:{ABCDEF01-2345-6789-ABCD-EF0123456789}";
+        a.reserved0 = 0xCAFEBABEu;
+        a.reserved1 = 0xDEADBEEFu;
+        auto b = item("records/items/gearaccessories/rings/mig_b.dbr", 702);
+        b.id = 25;
+        b.stackSize = 4;
+        const auto v1Main = makeV1MainFile({a, b}, 99, 55555);
+        steamLegacyMain = v1Main;
+
+        std::vector<gdia::ItemRecord> items;
+        require(openStore(gdibRoot, true, items, gdiaRoot) && gdia::storeWritable(), "G1: Steam v1 自动迁移到 GDIB 成功");
+        require(items.size() == 2 && items[0].id == 10 && items[1].id == 25, "G1: ID 与件数完整保留");
+        require(items[0].rawFlags == a.rawFlags && items[0].reserved0 == a.reserved0 &&
+                    items[0].reserved1 == a.reserved1 && items[0].mod == a.mod &&
+                    items[0].cloudId == a.cloudId && items[1].stackSize == 4,
+                "G1: v1 全字段无损迁移");
+        require(!steamFile.empty() && memcmp(steamFile.data(), kGsv2HeaderMagic, 8) == 0, "G1: 新主档写入 gdib/items.gsv");
+        require(steamWalFile.size() == 64 && memcmp(steamWalFile.data(), "GDIAWH02", 8) == 0,
+                "G1: 新空 WAL 为 64 B 有效 GDIAWH02 头");
+        require(steamMigrationMeta.size() == 128 && memcmp(steamMigrationMeta.data(), "GDIBMIG1", 8) == 0,
+                "G1: 同步写入 128 B migration.meta");
+        require(steamLegacyMain.size() == 128 && memcmp(steamLegacyMain.data(), kGsv2HeaderMagic, 8) == 0 &&
+                    readBytes<uint16_t>(steamLegacyMain, 8) == 0xFFFEu &&
+                    memcmp(steamLegacyMain.data() + 16, "GDIBTOMB", 8) == 0,
+                "G1: 旧云键 gdia/items.gsv 已写入 128 B GDIBTOMB(formatVer=0xFFFE) 墓碑");
+        require(!gdia::storeLegacyGuardInfo().active, "G1: 迁移完成后旧云键守护状态正常");
+        // 验证 1B 假备份未被覆盖，且真实 v1 已被另存为摘要后缀 .v1.bak
+        require(fileBytes(fakeBak) == std::vector<uint8_t>{0x42}, "G2: 原有 1B 假 .v1.bak 保持不动");
+        WIN32_FIND_DATAA fd{};
+        const std::string accDir = gdibRoot + "\\steam\\" + std::to_string(steamAccount);
+        HANDLE find = FindFirstFileA((accDir + "\\items.gsv.*.v1.bak").c_str(), &fd);
+        require(find != INVALID_HANDLE_VALUE, "G2: 真实 v1 原件已按摘要另存为新 .v1.bak");
+        const std::string realBak = accDir + "\\" + fd.cFileName;
+        FindClose(find);
+        require(fileBytes(realBak) == v1Main, "G2: 摘要后缀 .v1.bak 与真实 v1 逐字节一致");
+        // 下一个新装备 ID 必须 >= 99
+        auto c = item("records/items/test/next_after_mig.dbr", 703);
+        require(gdia::storeAppend(c) == 99, "G1: 迁移后 nextId 单调不回退");
+    }
+
+    // G3：云端 v1 损坏（ID 2、3，尾槽截断 1B）+ 本机旧镜像（ID 1、2，相同 createTimeMs）
+    //     绝不能凭 createTimeMs 自动发布本机旧镜像（防止 ID 1 复活、ID 3 丢失）
+    {
+        const std::string dir = base + "\\g3-no-createtime-replace";
+        const std::string gdibRoot = dir + "\\GDIB";
+        const std::string gdiaRoot = dir + "\\GDIA";
+        createDir(dir);
+        createDir(gdibRoot);
+        createDir(gdiaRoot);
+        createDir(gdiaRoot + "\\steam");
+        createDir(gdiaRoot + "\\steam\\" + std::to_string(steamAccount));
+        clearAllSteamCloudKeys();
+
+        auto i1 = item("records/items/test/deleted_id1.dbr", 1); i1.id = 1;
+        auto i2 = item("records/items/test/keep_id2.dbr", 2); i2.id = 2;
+        auto i3 = item("records/items/test/new_id3.dbr", 3); i3.id = 3;
+        const auto staleMirror = makeV1MainFile({i1, i2}, 3, 88888);
+        auto damagedCloud = makeV1MainFile({i2, i3}, 4, 88888);
+        damagedCloud.pop_back();   // 尾槽截断 1 字节
+        writeRawFile(gdiaRoot + "\\steam\\" + std::to_string(steamAccount) + "\\items.gsv", staleMirror);
+        steamLegacyMain = damagedCloud;
+
+        std::vector<gdia::ItemRecord> items;
+        require(openStore(gdibRoot, true, items, gdiaRoot) && !gdia::storeWritable(),
+                "G3: 云端 v1 损坏时绝不凭 createTimeMs 自动发布旧镜像");
+        require(gdia::storeRescueInfo().active, "G3: 进入只读抢救态");
+        require(items.size() == 1 && items[0].id == 2, "G3: 只展示云原件完好槽位（ID 1 绝不复活）");
+        require(steamFile.empty(), "G3: 未自动提交新 gdib/items.gsv");
+        const std::string accDir = gdibRoot + "\\steam\\" + std::to_string(steamAccount);
+        require(exists(accDir + "\\legacy_source_main.corrupt") && exists(accDir + "\\legacy_mirror.bak"),
+                "G3: 损坏云原件与候选本机旧镜像均独立保全");
+    }
+
+    // G4：部分成功重启恢复协议（a: 缺 WAL 按凭据补 64B 空头；b: 缺墓碑由第三台无备份电脑幂等补锁；c: 先收到墓碑缺新主档拒绝建空库；d: 归档后重试复用同一目标身份）
+    {
+        const std::string dir = base + "\\g4-partial";
+        const std::string pcA = dir + "\\pcA_GDIB";
+        const std::string pcC = dir + "\\pcC_GDIB";
+        const std::string gdiaRoot = dir + "\\GDIA";
+        createDir(dir);
+        createDir(pcA);
+        createDir(pcC);
+        createDir(gdiaRoot);
+        clearAllSteamCloudKeys();
+
+        auto x = item("records/items/test/partial_x.dbr", 801); x.id = 5;
+        const auto v1Src = makeV1MainFile({x}, 20, 12345);
+        steamLegacyMain = v1Src;
+
+        // 4d: 首次迁移写主档失败 → 已写 migration.receipt(Archived)，重试应复用同一 targetVaultId/snapshotId
+        failWriteKeys.insert(gdia::steam_cloud::kMainFile);
+        std::vector<gdia::ItemRecord> items;
+        require(openStore(pcA, true, items, gdiaRoot) && !gdia::storeWritable(), "G4d: 写主档失败暂停且保留凭据");
+        const std::string receiptPath = pcA + "\\steam\\" + std::to_string(steamAccount) + "\\migration.receipt";
+        require(exists(receiptPath), "G4d: 已落盘 migration.receipt");
+        const auto receiptBytes1 = fileBytes(receiptPath);
+        const uint64_t plannedVaultId = readBytes<uint64_t>(receiptBytes1, 48);
+        const uint64_t plannedSnapId = readBytes<uint64_t>(receiptBytes1, 64);
+
+        // 4b: 放行新库写入，但故意让写旧键墓碑失败（模拟写完新库后在写墓碑前崩溃）
+        failWriteKeys.clear();
+        failWriteKeys.insert(gdia::steam_cloud::kLegacyMainFile);
+        require(openStore(pcA, true, items, gdiaRoot) && gdia::storeWritable(), "G4b: 重试提交新库成功");
+        require(readBytes<uint64_t>(steamFile, 16) == plannedVaultId &&
+                    readBytes<uint64_t>(steamFile, 32) == plannedSnapId,
+                "G4d: 重试严格复用了首次凭据的目标 vaultId/snapshotId");
+        require(steamLegacyMain == v1Src, "G4b: 模拟崩溃点——旧云键仍是原始 v1");
+
+        // 4a: 模拟 WAL 尚未抵达（清空 gdib/items.wal）+ 第三台完全无本地备份的 PC C 接入
+        failWriteKeys.clear();
+        steamWalFile.clear();
+        require(openStore(pcC, true, items, gdiaRoot) && gdia::storeWritable() && items.size() == 1,
+                "G4a/b: 第三台无备份电脑 PC C 接入成功");
+        require(steamWalFile.size() == 64 && memcmp(steamWalFile.data(), "GDIAWH02", 8) == 0,
+                "G4a: 按 migration.meta 自动补写 64 B 有效空 WAL");
+        require(steamLegacyMain.size() == 128 && memcmp(steamLegacyMain.data() + 16, "GDIBTOMB", 8) == 0,
+                "G4b: 第三台无备份电脑凭 migration.meta 幂等补写 GDIBTOMB 墓碑");
+
+        // 4c: 另一台机器先收到墓碑、新主档尚未抵达 → 必须拒绝建空库并暂停
+        const auto savedMain = steamFile;
+        const auto savedWal = steamWalFile;
+        steamFile.clear();
+        steamWalFile.clear();
+        const std::string pcD = dir + "\\pcD_GDIB";
+        createDir(pcD);
+        require(!openStore(pcD, true, items, gdiaRoot) && !gdia::storeWritable() && steamFile.empty() &&
+                    gdia::storeBlockReason() != nullptr,
+                "G4c: 先收到墓碑但缺新主档时拒绝建空库并给出阻塞提示");
+        steamFile = savedMain;
+        steamWalFile = savedWal;
+    }
+
+    // G5：旧云键后续缺失 / 被活跃旧版 v1 覆写 / 重锁前再次变更的竞态防护
+    {
+        const std::string dir = base + "\\g5-legacy-guard";
+        const std::string gdibRoot = dir + "\\GDIB";
+        const std::string gdiaRoot = dir + "\\GDIA";
+        createDir(dir);
+        createDir(gdibRoot);
+        createDir(gdiaRoot);
+        clearAllSteamCloudKeys();
+
+        auto a = item("records/items/test/g5_a.dbr", 901); a.id = 1;
+        steamLegacyMain = makeV1MainFile({a}, 2, 22222);
+        std::vector<gdia::ItemRecord> items;
+        require(openStore(gdibRoot, true, items, gdiaRoot) && gdia::storeWritable(), "G5: 初始迁移成功");
+        const auto intactMain = steamFile;
+
+        // 5a: 旧云键被删（有 migration.meta → 自动恢复墓碑）
+        steamLegacyMain.clear();
+        require(openStore(gdibRoot, true, items, gdiaRoot) && !gdia::storeLegacyGuardInfo().active &&
+                    steamLegacyMain.size() == 128 && memcmp(steamLegacyMain.data() + 16, "GDIBTOMB", 8) == 0,
+                "G5a: 有凭据时旧云键消失自动恢复墓碑");
+
+        // 5a2: 无迁移凭据且旧云键消失 → 标记 TombstoneMissing 待核对
+        steamLegacyMain.clear();
+        steamMigrationMeta.clear();
+        DeleteFileA((gdibRoot + "\\steam\\" + std::to_string(steamAccount) + "\\migration.receipt").c_str());
+        require(openStore(gdibRoot, true, items, gdiaRoot) && gdia::storeLegacyGuardInfo().active &&
+                    gdia::storeLegacyGuardInfo().kind == gdia::LegacyGuardKind::TombstoneMissing,
+                "G5a2: 无凭据时旧云键消失标记 TombstoneMissing");
+        require(gdia::storeRelockLegacyTombstone() && !gdia::storeLegacyGuardInfo().active &&
+                    steamLegacyMain.size() == 128,
+                "G5a2: 确认后重锁墓碑成功");
+
+        // 5b: 旧云键被活跃旧版 v1 会话覆盖为 2 件（新增 b）
+        auto b = item("records/items/test/g5_b_old_v1.dbr", 902); b.id = 2;
+        steamLegacyMain = makeV1MainFile({a, b}, 3, 22222);
+        require(openStore(gdibRoot, true, items, gdiaRoot) && steamFile == intactMain,
+                "G5b: 旧云键被改写时 GDIB 主档 100% 完好未受影响");
+        const auto guard1 = gdia::storeLegacyGuardInfo();
+        require(guard1.active && guard1.kind == gdia::LegacyGuardKind::LegacyChanged &&
+                    guard1.addedCount == 1 && guard1.missingCount == 0 && !guard1.backupPath.empty() &&
+                    exists(guard1.backupPath),
+                "G5b: 精准检出旧档多出 1 件并保全冲突副本");
+
+        // 5c: 重锁前竞态——旧云键又被另一台旧机改写（新增 c）→ 重锁必须中止、另存第二份副本并刷新 diff
+        auto c = item("records/items/test/g5_c_race.dbr", 903); c.id = 3;
+        steamLegacyMain = makeV1MainFile({a, b, c}, 4, 22222);
+        require(!gdia::storeRelockLegacyTombstone(), "G5c: 重锁前复读发现旧云键二次变更必须中止写回");
+        const auto guard2 = gdia::storeLegacyGuardInfo();
+        require(guard2.active && guard2.addedCount == 2 && guard2.backupPath != guard1.backupPath &&
+                    exists(guard1.backupPath) && exists(guard2.backupPath),
+                "G5c: 两次冲突版本均独立保全且刷新 diff 为 2 件");
+        // 用户再次核对后无进一步变化 → 重锁成功
+        require(gdia::storeRelockLegacyTombstone() && !gdia::storeLegacyGuardInfo().active &&
+                    steamLegacyMain.size() == 128 && memcmp(steamLegacyMain.data() + 16, "GDIBTOMB", 8) == 0,
+                "G5c: 再次确认后成功重锁为 GDIBTOMB");
+    }
+
+    // G6：旧云键为开发版 GSV2 + 业务 WAL（含 ADD/REMOVE/unknownExt TLV）成对迁移
+    {
+        const std::string dir = base + "\\g6-legacy-gsv2-wal";
+        const std::string devRoot = dir + "\\dev";
+        const std::string gdibRoot = dir + "\\GDIB";
+        const std::string gdiaRoot = dir + "\\GDIA";
+        createDir(dir);
+        createDir(devRoot);
+        createDir(gdibRoot);
+        createDir(gdiaRoot);
+        clearAllSteamCloudKeys();
+
+        std::vector<gdia::ItemRecord> items;
+        require(openStore(devRoot, false, items), "G6: 构造旧开发版 GSV2+WAL");
+        auto i1 = item("records/items/test/g6_keep.dbr", 11);
+        i1.unknownExt = {0x09, 0x03, 0xAA, 0xBB, 0xCC};
+        auto i2 = item("records/items/test/g6_del.dbr", 22);
+        require(gdia::storeAppend(i1) == 1 && gdia::storeAppend(i2) == 2 && gdia::storeCheckpointNow(),
+                "G6: 落旧 GSV2 主档");
+        auto i3 = item("records/items/test/g6_wal_add.dbr", 33);
+        i3.unknownExt = {0x0A, 0x02, 0x11, 0x22};
+        require(gdia::storeAppend(i3) == 3 && gdia::storeRemove(2), "G6: 在旧 WAL 中追加 ADD(3) 与 REMOVE(2)");
+        gdia::prepareStore(dir + "\\rel", gdia::GameCloudState::Disabled);
+        const auto oldGsv2Main = fileBytes(devRoot + "\\items.gsv");
+        const auto oldGsv2Wal = fileBytes(devRoot + "\\items.wal");
+
+        clearAllSteamCloudKeys();
+        steamLegacyMain = oldGsv2Main;
+        steamLegacyWal = oldGsv2Wal;
+        require(openStore(gdibRoot, true, items, gdiaRoot) && gdia::storeWritable(),
+                "G6: 旧 GSV2 + 业务 WAL 成对迁移到 GDIB 成功");
+        require(items.size() == 2 && hasIds(items, {1, 3}), "G6: WAL 中的 ADD 与 REMOVE 均准确生效（未复活 2，未丢 3）");
+        for (const auto& it : items) {
+            if (it.id == 1) require(it.unknownExt == i1.unknownExt, "G6: 主档 unknownExt TLV 完整保留");
+            if (it.id == 3) require(it.unknownExt == i3.unknownExt, "G6: WAL unknownExt TLV 完整保留");
+        }
+        auto i4 = item("records/items/test/g6_next.dbr", 44);
+        require(gdia::storeAppend(i4) == 4, "G6: 迁移后 nextId 单调递增");
+    }
+
+    // G7 + G8：pickup.pending 绝不自动合入（走人工核对 + pickup.handled 防复现）；return.pending 匹配时暂缓迁移
+    {
+        const std::string dir = base + "\\g7-g8-pending";
+        const std::string gdibRoot = dir + "\\GDIB";
+        const std::string gdiaRoot = dir + "\\GDIA";
+        createDir(dir);
+        createDir(gdibRoot);
+        createDir(gdiaRoot);
+        const std::string oldAccDir = gdiaRoot + "\\steam\\" + std::to_string(steamAccount);
+        createDir(gdiaRoot + "\\steam");
+        createDir(oldAccDir);
+        clearAllSteamCloudKeys();
+
+        auto baseItem = item("records/items/test/g7_base.dbr", 501); baseItem.id = 7;
+        uint32_t baseSlotCrc = 0;
+        const auto slot = makeV1Slot(1, encodeV1ItemPayload(baseItem), &baseSlotCrc);
+        std::vector<uint8_t> v1File(64, 0);
+        memcpy(v1File.data(), "GDIASV01", 8);
+        setBytes<uint32_t>(v1File, 8, 1);
+        setBytes<uint32_t>(v1File, 12, 2048);
+        setBytes<uint32_t>(v1File, 16, 1);
+        setBytes<uint32_t>(v1File, 20, testCrc32(v1File.data(), 20));
+        setBytes<uint64_t>(v1File, 24, 9999);
+        setBytes<uint32_t>(v1File, 32, 8);
+        v1File.insert(v1File.end(), slot.begin(), slot.end());
+        steamLegacyMain = v1File;
+
+        // 先放一个匹配旧槽 CRC 的 return.pending → 必须暂缓迁移并锁只读
+        std::vector<uint8_t> retIntent(8, 0);
+        setBytes<uint32_t>(retIntent, 0, baseItem.id);
+        setBytes<uint32_t>(retIntent, 4, baseSlotCrc);
+        writeRawFile(oldAccDir + "\\return.pending", retIntent);
+        std::vector<gdia::ItemRecord> items;
+        require(openStore(gdibRoot, true, items, gdiaRoot) && !gdia::storeWritable() &&
+                    gdia::storeInterruptedReturn() == 7 && steamFile.empty(),
+                "G8: 旧目录存在匹配的 return.pending 时暂缓迁移并锁定条目");
+
+        // 模拟在途取回已核对清理，改为测试旧目录 pickup.pending
+        DeleteFileA((oldAccDir + "\\return.pending").c_str());
+        auto staged = item("records/items/test/g7_pickup.dbr", 502);
+        staged.id = 1;
+        staged.cloudId = "pickup:{11111111-2222-3333-4444-555555555555}";
+        const auto v1PickupBlk = makeV1Slot(1, encodeV1ItemPayload(staged));
+        writeRawFile(oldAccDir + "\\pickup.pending", v1PickupBlk);
+
+        require(openStore(gdibRoot, true, items, gdiaRoot) && gdia::storeWritable(), "G7: 迁移成功");
+        require(items.size() == 1 && items[0].id == 7, "G7: pickup.pending 绝不自动合入正式库（防复制装备）");
+        gdia::ItemRecord rec{};
+        require(gdia::storeReadPickup(rec) == gdia::PickupFile::Readable && rec.cloudId == staged.cloudId,
+                "G7: 旧 pickup.pending 已原样带入 GDIB 目录待人工核对");
+        // 清理后登记 pickup.handled；重启后即使旧目录仍留着 pickup.pending（只读不删）也绝不再次导入
+        require(gdia::storeClearPickup() && gdia::storeReadPickup(rec) == gdia::PickupFile::Missing,
+                "G7: 人工核对清理 pickup.pending 并登记 pickup.handled");
+        require(exists(oldAccDir + "\\pickup.pending"), "G7: 旧目录保持只读未删除");
+        require(openStore(gdibRoot, true, items, gdiaRoot) &&
+                    gdia::storeReadPickup(rec) == gdia::PickupFile::Missing,
+                "G7: 重启后不再重复导入已处理过的旧 pickup.pending");
+    }
+
+    // G9：全新空库首次入库，若空主档成功但首条 ADD 写 WAL 失败，绝不提前写墓碑；重试成功后才写墓碑
+    {
+        const std::string dir = base + "\\g9-fresh-first-commit";
+        const std::string gdibRoot = dir + "\\GDIB";
+        const std::string gdiaRoot = dir + "\\GDIA";
+        createDir(dir);
+        createDir(gdibRoot);
+        createDir(gdiaRoot);
+        clearAllSteamCloudKeys();
+
+        std::vector<gdia::ItemRecord> items;
+        require(openStore(gdibRoot, true, items, gdiaRoot) && gdia::storeWritable() && items.empty(),
+                "G9: 打开全新空库");
+        writeWalFails = true;
+        auto first = item("records/items/test/g9_first.dbr", 601);
+        require(gdia::storeAppend(first) == 0 && steamLegacyMain.empty(),
+                "G9: 首条 ADD 写 WAL 失败时绝不提前给旧云键写墓碑");
+        writeWalFails = false;
+        require(gdia::storeAppend(first) == 1 && steamLegacyMain.size() == 128 &&
+                    memcmp(steamLegacyMain.data() + 16, "GDIBTOMB", 8) == 0,
+                "G9: 首条真实业务提交成功后才为旧云键写入 GDIBTOMB");
+    }
+
+    // G10 + G11 + G12：旧账号镜像防回落、双本地库冲突、GameCloudState::Unknown、Status::Disabled、本地迁移与 library.lock、双账号 legacy-owner
+    {
+        const std::string dir = base + "\\g10-g12";
+        const std::string gdibRoot = dir + "\\GDIB";
+        const std::string gdiaRoot = dir + "\\GDIA";
+        createDir(dir);
+        createDir(gdibRoot);
+        createDir(gdiaRoot);
+        clearAllSteamCloudKeys();
+
+        // GameCloudState::Unknown 禁止回落本地
+        std::vector<gdia::ItemRecord> items;
+        require(!openStoreState(gdibRoot, gdia::GameCloudState::Unknown, items, gdiaRoot) &&
+                    !gdia::storeWritable() && gdia::storeBlockReason() != nullptr,
+                "G10: 游戏云接口缺失（Unknown）时拒绝静默回落本地库");
+
+        // 本地库迁移 + 旧 GDIA\library.lock 占用拦截
+        auto locItem = item("records/items/test/g11_local.dbr", 777); locItem.id = 4;
+        const auto localV1 = makeV1MainFile({locItem}, 12, 33333);
+        writeRawFile(gdiaRoot + "\\items.gsv", localV1);
+        HANDLE oldLock = CreateFileA((gdiaRoot + "\\library.lock").c_str(), GENERIC_READ | GENERIC_WRITE, 0,
+                                     nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        require(oldLock != INVALID_HANDLE_VALUE, "G11: 模拟旧 GDIA 持有 library.lock");
+        require(!openStore(gdibRoot, false, items, gdiaRoot) && !gdia::storeWritable(),
+                "G11: 旧 GDIA 运行中占用锁时暂停本地迁移");
+        CloseHandle(oldLock);
+        require(openStore(gdibRoot, false, items, gdiaRoot) && gdia::storeWritable() &&
+                    items.size() == 1 && items[0].id == 4,
+                "G11: 旧 GDIA 退出后本地自动迁移到 GDIB 成功");
+        require(fileBytes(gdiaRoot + "\\items.gsv") == localV1, "G11: 旧 GDIA 本地文件只读未改动");
+
+        // 双账号 legacy-owner：在 GDIA\steam\legacy-owner 记为账号 A，账号 B 绝不能认领旧本地库
+        const std::string gdibRoot2 = dir + "\\GDIB2";
+        createDir(gdibRoot2);
+        createDir(gdiaRoot + "\\steam");
+        const uint64_t accA = steamAccount;
+        const uint64_t accB = steamAccount + 100;
+        std::vector<uint8_t> ownerA(8, 0);
+        memcpy(ownerA.data(), &accA, 8);
+        writeRawFile(gdiaRoot + "\\steam\\legacy-owner", ownerA);
+        steamAccount = accB;
+        clearAllSteamCloudKeys();
+        require(openStore(gdibRoot2, true, items, gdiaRoot) && gdia::storeWritable() && items.empty(),
+                "G12: 账号 B 绝不盗领已归属账号 A 的旧本地库");
+
+        // 云端为空但存在旧账号镜像 GDIA\steam\<accB>\items.gsv → 保护之，绝不误导入共享本地库
+        const std::string oldMirrorDir = gdiaRoot + "\\steam\\" + std::to_string(accB);
+        createDir(oldMirrorDir);
+        writeRawFile(oldMirrorDir + "\\items.gsv", localV1);
+        const std::string gdibRoot3 = dir + "\\GDIB3";
+        createDir(gdibRoot3);
+        clearAllSteamCloudKeys();
+        require(!openStore(gdibRoot3, true, items, gdiaRoot) && !gdia::storeWritable(),
+                "G10: 云端无存档但存在旧账号镜像时暂停保护");
+
+        // Steam Cloud Disabled 且存在旧账号镜像 → 只读展示旧镜像，不回落本地共享库
+        steamStatus = Status::Disabled;
+        require(openStore(gdibRoot3, true, items, gdiaRoot) && gdia::storeUsesSteam() &&
+                    !gdia::storeWritable() && items.size() == 1 && items[0].id == 4,
+                "G10: Steam Cloud 关闭时只读展示旧账号镜像");
+        steamStatus = Status::Ready;
+        steamAccount = accA;
+    }
+
+    puts("GDIA → GDIB 品牌升级、防覆盖迁移与多机边界测试（G1-G12）全部通过");
+}
+
+// 供双二进制真实 origin/main v1 交叉测试调用的 CLI 探针模式
+int runInteropCli(int argc, char** argv) {
+    // --interop <cloudDir> <gdibRoot> <gdiaRoot> <mode:steam|local|disabled|unknown> <account> <action> [arg]
+    require(argc >= 8, "interop 参数不足");
+    steamCloudDiskDir = argv[2];
+    const std::string gdibRoot = argv[3];
+    const std::string gdiaRoot = argv[4];
+    const std::string mode = argv[5];
+    steamAccount = std::strtoull(argv[6], nullptr, 10);
+    const std::string action = argv[7];
+    quiet = true;
+    clearAllSteamCloudKeys();
+
+    gdia::GameCloudState state = gdia::GameCloudState::Enabled;
+    steamStatus = Status::Ready;
+    if (mode == "local") state = gdia::GameCloudState::Disabled;
+    else if (mode == "unknown") state = gdia::GameCloudState::Unknown;
+    else if (mode == "disabled") {
+        state = gdia::GameCloudState::Enabled;
+        steamStatus = Status::Disabled;
+    }
+
+    std::vector<gdia::ItemRecord> items;
+    const bool opened = openStoreState(gdibRoot, state, items, gdiaRoot == "-" ? std::string() : gdiaRoot);
+    if (action == "append" && gdia::storeWritable()) {
+        auto it = item(argc >= 9 ? argv[8] : "records/items/test/gdib_interop.dbr", 4242);
+        gdia::storeAppend(it);
+        gdia::storeLoadAll(items);
+    } else if (action == "relock") {
+        const bool ok = gdia::storeRelockLegacyTombstone();
+        printf("RELOCK=%d\n", ok ? 1 : 0);
+    } else if (action == "clear_pickup") {
+        const bool ok = gdia::storeClearPickup();
+        printf("CLEAR_PICKUP=%d\n", ok ? 1 : 0);
+    }
+
+    gdia::ItemRecord pRec{};
+    const auto pState = gdia::storeReadPickup(pRec);
+    const auto guard = gdia::storeLegacyGuardInfo();
+    const auto rescue = gdia::storeRescueInfo();
+    printf("OPENED=%d WRITABLE=%d STEAM=%d COUNT=%zu INTERRUPTED_RET=%u RESCUE=%d GUARD=%d GUARD_KIND=%d GUARD_ADD=%zu GUARD_MISS=%zu PICKUP=%d WRITES=%d\n",
+           opened ? 1 : 0, gdia::storeWritable() ? 1 : 0, gdia::storeUsesSteam() ? 1 : 0, items.size(),
+           gdia::storeInterruptedReturn(), rescue.active ? 1 : 0, guard.active ? 1 : 0,
+           static_cast<int>(guard.kind), guard.addedCount, guard.missingCount, static_cast<int>(pState), writes);
+    printf("IDS=");
+    for (size_t i = 0; i < items.size(); ++i) printf("%s%u", i ? "," : "", items[i].id);
+    printf("\n");
+    if (!guard.backupPath.empty()) printf("GUARD_BACKUP=%s\n", guard.backupPath.c_str());
+    return 0;
+}
+
 }  // namespace
 
 namespace gdia {
@@ -2025,30 +2525,48 @@ Status connect(uint64_t& account) {
 bool enabled() { return steamEnabled; }
 
 bool readFile(const char* name, std::vector<uint8_t>& bytes) {
-    if (strcmp(name, kWalFile) == 0) {
-        bytes = steamWalFile;
-        return !readFails && !readWalFails;
+    bytes.clear();
+    require(isKnownSteamKey(name), "Steam 替身拒绝未知读键");
+    const std::string key(name);
+    if (readFails || (key == kWalFile && readWalFails) || failReadKeys.count(key)) return false;
+    if (!steamCloudDiskDir.empty()) {
+        const std::string p = diskPathForSteamKey(name);
+        if (!exists(p)) {
+            steamCloudMap[key].clear();
+            return true;
+        }
+        bytes = fileBytes(p);
+        steamCloudMap[key] = bytes;
+        return true;
     }
-    bytes = steamFile;
-    return !readFails;
+    bytes = steamCloudMap[key];
+    return true;
 }
 
 bool writeFile(const char* name, const std::vector<uint8_t>& bytes) {
+    require(isKnownSteamKey(name), "Steam 替身拒绝未知写键");
+    const std::string key(name);
     ++writes;
-    const bool isWal = strcmp(name, kWalFile) == 0;
-    if (isWal) {
+    steamWriteLog.push_back(key);
+    if (key == kWalFile) {
         ++walWrites;
-        if (writeFails || writeWalFails) return false;
+        if (writeFails || writeWalFails || failWriteKeys.count(key)) return false;
         if (failWalResetOnce && bytes.size() == 64) {
             failWalResetOnce = false;
             return false;
         }
-        steamWalFile = bytes;
-        return true;
+    } else if (key == kMainFile) {
+        ++mainWrites;
+        if (writeFails || writeMainFails || failWriteKeys.count(key) ||
+            (shrinkFails && bytes.size() < steamCloudMap[key].size()))
+            return false;
+    } else {
+        if (writeFails || failWriteKeys.count(key)) return false;
     }
-    ++mainWrites;
-    if (writeFails || writeMainFails || (shrinkFails && bytes.size() < steamFile.size())) return false;
-    steamFile = bytes;
+    steamCloudMap[key] = bytes;
+    if (!steamCloudDiskDir.empty()) {
+        writeRawFile(diskPathForSteamKey(name), bytes);
+    }
     return true;
 }
 
@@ -2059,13 +2577,14 @@ bool beginBatch() {
 
 bool endBatch() {
     if (batchDepth > 0) --batchDepth;
-    return true;
+    return !failBatchEnd;
 }
 
 }  // namespace steam_cloud
 }  // namespace gdia
 
 int main(int argc, char** argv) {
+    if (argc >= 2 && strcmp(argv[1], "--interop") == 0) return runInteropCli(argc, argv);
     const bool edge = argc >= 3 && strcmp(argv[2], "--edge") == 0;
     require(argc == 2 || (edge && argc <= 4), "需要指定测试产物目录，可追加 --edge [用例编号]");
     const std::string root = std::string(argv[1]) + "\\steam-store-" +
@@ -2106,17 +2625,19 @@ int main(int argc, char** argv) {
             "云库首次打开");
     const auto legacyBytes = fileBytes(legacyPath);
     const auto backupPath = gdia::storePath();
-    require(mainWrites == 1 && steamFile == legacyBytes && fileBytes(backupPath) == steamFile &&
-                items.size() == 1 && items[0].baseRecord == legacy.baseRecord,
-            "无 Steam 文件时导入旧本地库并保留本地原件");
+    const auto migratedCloudMain = steamFile;
+    require(mainWrites == 1 && !migratedCloudMain.empty() && fileBytes(backupPath) == migratedCloudMain &&
+                items.size() == 1 && items[0].baseRecord == legacy.baseRecord &&
+                steamLegacyMain.size() == 128 && memcmp(steamLegacyMain.data() + 16, "GDIBTOMB", 8) == 0,
+            "无 Steam 文件时迁移旧本地库并保留本地原件，同时锁定旧云键");
 
     steamEnabled = false;
     require(!gdia::storeStagePickup(pickup), "Steam 关闭时保留角色身上的装备");
     steamEnabled = true;
     require(gdia::storeStagePickup(pickup) && !exists(localPickupPath), "拾取副本按 Steam 账号隔离");
     writeFails = true;
-    require(gdia::storeAppend(pickup) == 0 && steamFile == legacyBytes &&
-                fileBytes(backupPath) == legacyBytes &&
+    require(gdia::storeAppend(pickup) == 0 && steamFile == migratedCloudMain &&
+                fileBytes(backupPath) == migratedCloudMain &&
                 gdia::storeReadPickup(recovered) == gdia::PickupFile::Readable &&
                 recovered.cloudId == pickup.cloudId,
             "Steam 入库失败保留已接受的 Steam 库与本机拾取恢复副本");
@@ -2200,6 +2721,7 @@ int main(int argc, char** argv) {
     readFails = false;
 
     ++steamAccount;
+    clearAllSteamCloudKeys();
     require(openStore(root, true, items) && gdia::storeWritable() && items.empty() &&
                 writes == writesBeforeRestart,
             "另一个 Steam 账号不会导入已归属首个账号的旧库");
@@ -2219,18 +2741,32 @@ int main(int argc, char** argv) {
     steamStatus = Status::Ready;
 
     quiet = true;
+    clearAllSteamCloudKeys();
     testStoreChurn(root + "\\churn-local", false);
+    clearAllSteamCloudKeys();
     testStoreChurn(root + "\\churn-steam", true);
+    clearAllSteamCloudKeys();
     testWalThresholds(root + "\\wal-thresh-local", false);
+    clearAllSteamCloudKeys();
     testWalThresholds(root + "\\wal-thresh-steam", true);
+    clearAllSteamCloudKeys();
     testWalCorruptionAndCrash(root + "\\wal-corrupt-local", false);
+    clearAllSteamCloudKeys();
     testWalCorruptionAndCrash(root + "\\wal-corrupt-steam", true);
+    clearAllSteamCloudKeys();
     testGsv2FidelityAndDesignReviewFixes(root + "\\gsv2-fidelity");
+    clearAllSteamCloudKeys();
     testGsv2CorruptionAndRescue(root + "\\gsv2-corrupt");
+    clearAllSteamCloudKeys();
     testV1AutoUpgradeAndOneWay(root + "\\v1-upgrade-local", false);
+    clearAllSteamCloudKeys();
     testV1AutoUpgradeAndOneWay(root + "\\v1-upgrade-steam", true);
+    clearAllSteamCloudKeys();
     testFutureVersionGuard(root + "\\future-local", false);
+    clearAllSteamCloudKeys();
     testFutureVersionGuard(root + "\\future-steam", true);
+    clearAllSteamCloudKeys();
+    testGdibRebrandAndMigration(root + "\\gdib-migration");
     require(batchDepth == 0, "Steam 批处理嵌套必须成对关闭");
-    puts("GSV2 主库、WAL v2、v1 自动升级与高版本拦截离线测试全部通过");
+    puts("GSV2 主库、WAL v2、v1 自动升级、高版本拦截与 GDIA→GDIB 迁移离线测试全部通过");
 }

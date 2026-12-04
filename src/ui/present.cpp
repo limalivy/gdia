@@ -431,9 +431,9 @@ void install() {
     WNDCLASSA wc = {};
     wc.lpfnWndProc = DefWindowProcA;
     wc.hInstance = GetModuleHandleA(nullptr);
-    wc.lpszClassName = "GDIA_Dummy";
+    wc.lpszClassName = "GDIB_Dummy";
     RegisterClassA(&wc);
-    HWND hwnd = CreateWindowExA(0, "GDIA_Dummy", "", WS_POPUP, 0, 0, 2, 2, nullptr, nullptr, wc.hInstance,
+    HWND hwnd = CreateWindowExA(0, "GDIB_Dummy", "", WS_POPUP, 0, 0, 2, 2, nullptr, nullptr, wc.hInstance,
                                 nullptr);
     if (!hwnd) {
         logf("OVERLAY 假窗口创建失败");
