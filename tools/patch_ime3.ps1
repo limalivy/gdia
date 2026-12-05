@@ -1,4 +1,4 @@
-$gd = 'src\gdia.cpp'
+$gd = (Join-Path (Split-Path -Parent $PSScriptRoot) 'src\gdia.cpp')
 $t = Get-Content $gd -Raw
 
 # 1) IME 消息：喂给 overlay 之后**放行**（不能吞，否则输入法无法完成组合）
@@ -39,7 +39,7 @@ Set-Content $gd -Value $t -Encoding utf8 -NoNewline
 "gdia.cpp 已更新"
 
 # 3) overlay：WM_IME_COMPOSITION 只读结果串，不再返回（保持放行）；抑制窗口放宽到 200ms
-$ov = 'src\overlay.cpp'
+$ov = (Join-Path (Split-Path -Parent $PSScriptRoot) 'src\overlay.cpp')
 $t2 = Get-Content $ov -Raw
 $t2 = $t2.Replace('if (g_imeCommitAt && GetTickCount64() - g_imeCommitAt < 80) return;',
                   'if (g_imeCommitAt && GetTickCount64() - g_imeCommitAt < 200) return;')

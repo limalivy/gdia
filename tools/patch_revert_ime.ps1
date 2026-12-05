@@ -1,4 +1,4 @@
-$gd = 'src\gdia.cpp'
+$gd = (Join-Path (Split-Path -Parent $PSScriptRoot) 'src\gdia.cpp')
 $t = Get-Content $gd -Raw
 
 # 1) 去掉 isImeMessage 专用分支（IME 消息本来就会走"非鼠标消息 → 放行"的路径）
@@ -39,7 +39,7 @@ Set-Content $gd -Value $t -Encoding utf8 -NoNewline
 "gdia.cpp 已回退"
 
 # 4) overlay：去掉 WM_IME_COMPOSITION 分支与 imeOpen（回到 08:43 的行为）
-$ov = 'src\overlay.cpp'
+$ov = (Join-Path (Split-Path -Parent $PSScriptRoot) 'src\overlay.cpp')
 $t2 = Get-Content $ov -Raw
 $i = $t2.IndexOf('    // 输入法提交：直接从组合串里取**原生 Unicode**')
 $j = $t2.IndexOf('    // WM_CHAR 不交给后端')
@@ -67,7 +67,7 @@ Set-Content $ov -Value $t2 -Encoding utf8 -NoNewline
 "overlay.cpp 已回退"
 
 # 5) gdia.h 去掉 imeOpen 声明
-$h = 'src\gdia.h'
+$h = (Join-Path (Split-Path -Parent $PSScriptRoot) 'src\gdia.h')
 $t3 = Get-Content $h -Raw
 $t3 = $t3.Replace('
 // 输入法是否打开（打开时不要自己 TranslateMessage）

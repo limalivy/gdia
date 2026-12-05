@@ -22,7 +22,7 @@ namespace {
 
 using gdia::steam_cloud::Status;
 Status steamStatus = Status::Ready;
-uint64_t steamAccount = 100000001ULL;
+uint64_t steamAccount = 100000001ULL;  // 测试用虚拟账号 ID（非真实 SteamID）
 int connects = 0;
 int writes = 0;
 int mainWrites = 0;

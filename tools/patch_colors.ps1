@@ -1,4 +1,4 @@
-$f = 'src\overlay.cpp'
+$f = (Join-Path (Split-Path -Parent $PSScriptRoot) 'src\overlay.cpp')
 $t = Get-Content $f -Raw
 
 # 1) 字体：中文常用 2500 字不够（幽/缚/· 都缺，被画成 ?），换成完整 CJK

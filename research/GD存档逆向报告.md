@@ -108,7 +108,7 @@ rename(name.tmp → name);
 
 - 开关就是 `[GameEngine+0x375EA]`（选项 `cloudSaving`）。
 - 云写走 `Engine.dll+0x41C890` 这个单例（Steamworks 包装器）的虚函数；Game.dll 里能看到 `Steamworks::CloudFileExists` / `CloudCopy` 的导入。
-- 本机 `log.html` 里有 `<used>/<total> bytes of cloud storage used` —— **当前是云存档模式**，所以 `Documents\My Games\Grim Dawn\save` 可能不是最新的，最新的是：
+- 日志 `log.html` 中若出现 `<used>/<total> bytes of cloud storage used`，说明**当前是云存档模式**，`Documents\My Games\Grim Dawn\save` 可能不是最新的，最新的是：
   `C:\Program Files (x86)\Steam\userdata\<steamid>\219990\remote\save\`
 
 ---

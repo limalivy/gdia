@@ -1,5 +1,5 @@
 $n = 0
-$ov = 'src\overlay.cpp'
+$ov = (Join-Path (Split-Path -Parent $PSScriptRoot) 'src\overlay.cpp')
 $t = Get-Content $ov -Raw
 $t = $t.Replace("`r`n", "`n")
 
@@ -79,7 +79,7 @@ Set-Content $ov -Value $t -Encoding utf8 -NoNewline
 "overlay.cpp: $n 处"
 
 # ---- 9) gdia.cpp：移除 TSF 按键放行分支与输入追踪 ----
-$gd = 'src\gdia.cpp'
+$gd = (Join-Path (Split-Path -Parent $PSScriptRoot) 'src\gdia.cpp')
 $tg = Get-Content $gd -Raw
 $tg = $tg.Replace("`r`n", "`n")
 $k = 0
@@ -104,14 +104,14 @@ Set-Content $gd -Value $tg -Encoding utf8 -NoNewline
 "gdia.cpp: $k 处"
 
 # ---- 10) gdia.h：移除 tsfActive 声明 ----
-$h = 'src\gdia.h'
+$h = (Join-Path (Split-Path -Parent $PSScriptRoot) 'src\gdia.h')
 $th = Get-Content $h -Raw
 $th = $th.Replace("bool tsfActive();   // TSF 是否已接管（接管时按键必须放行给输入法）`n", "")
 Set-Content $h -Value $th -Encoding utf8 -NoNewline
 "gdia.h 已更新"
 
 # ---- 11) dllmain：去掉 tsf.h 与 detach 逻辑 ----
-$dm = 'src\dllmain.cpp'
+$dm = (Join-Path (Split-Path -Parent $PSScriptRoot) 'src\dllmain.cpp')
 $td = Get-Content $dm -Raw
 $td = $td.Replace("#include " + [char]34 + "tsf.h" + [char]34 + "`n", "")
 $td = $td.Replace(@'
@@ -124,12 +124,12 @@ Set-Content $dm -Value $td -Encoding utf8 -NoNewline
 "dllmain.cpp 已更新"
 
 # ---- 12) build.ps1 移除 tsf.cpp ----
-$b = 'build.ps1'
+$b = (Join-Path (Split-Path -Parent $PSScriptRoot) 'build.ps1')
 $tb = Get-Content $b -Raw
 $tb = $tb.Replace("    (Join-Path `$root 'src\tsf.cpp'),`n", "")
 Set-Content $b -Value $tb -Encoding utf8 -NoNewline
 "build.ps1 已更新"
 
 # ---- 13) 删除源文件 ----
-Remove-Item 'src\tsf.cpp','src\tsf.h' -Force -ErrorAction SilentlyContinue
+Remove-Item (Join-Path (Split-Path -Parent $PSScriptRoot) 'src\tsf.cpp'),(Join-Path (Split-Path -Parent $PSScriptRoot) 'src\tsf.h') -Force -ErrorAction SilentlyContinue
 "已删除 tsf.cpp / tsf.h"

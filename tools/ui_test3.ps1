@@ -36,7 +36,7 @@ function Shot([IntPtr]$hwnd, [string]$name) {
   $bmp = New-Object System.Drawing.Bitmap ($r.R-$r.L), ($r.B-$r.T)
   $g = [System.Drawing.Graphics]::FromImage($bmp)
   $hdc = $g.GetHdc(); [void][U3]::PrintWindow($hwnd, $hdc, 2); $g.ReleaseHdc($hdc); $g.Dispose()
-  $path = "shots\$name-" + (Get-Date -Format 'HHmmss') + ".png"
+  $path = "$(Split-Path -Parent $PSScriptRoot)\shots\$name-" + (Get-Date -Format 'HHmmss') + ".png"
   $bmp.Save($path, [System.Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()
   return $path
 }

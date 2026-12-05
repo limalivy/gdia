@@ -1,7 +1,7 @@
 $n = 0
 
 # ---------------- 1) tsf.cpp：插入点用真实坐标，不再用屏幕外 ----------------
-$f = 'src\tsf.cpp'
+$f = (Join-Path (Split-Path -Parent $PSScriptRoot) 'src\tsf.cpp')
 $t = Get-Content $f -Raw
 $t = $t.Replace("`r`n", "`n")
 
@@ -75,7 +75,7 @@ Set-Content $f -Value $t -Encoding utf8 -NoNewline
 "tsf.cpp: $n 处"
 
 # ---------------- 2) tsf.h ----------------
-$h = 'src\tsf.h'
+$h = (Join-Path (Split-Path -Parent $PSScriptRoot) 'src\tsf.h')
 $th = Get-Content $h -Raw
 $th = $th.Replace("`r`n", "`n")
 $th = $th.Replace('bool ready();', "bool ready();`n`n// 更新输入法插入点（客户区坐标），用于候选/组合定位`nvoid setCaretRect(int x, int y);")
@@ -83,7 +83,7 @@ Set-Content $h -Value $th -Encoding utf8 -NoNewline
 "tsf.h 已更新"
 
 # ---------------- 3) gdia.cpp：把 WM_IME_CHAR 加进分支条件（修死代码） ----------------
-$g = 'src\gdia.cpp'
+$g = (Join-Path (Split-Path -Parent $PSScriptRoot) 'src\gdia.cpp')
 $tg = Get-Content $g -Raw
 $tg = $tg.Replace("`r`n", "`n")
 $old3 = @'
@@ -103,7 +103,7 @@ Set-Content $g -Value $tg -Encoding utf8 -NoNewline
 "gdia.cpp 已更新（WM_IME_CHAR 兜底生效）"
 
 # ---------------- 4) overlay：每帧把搜索框位置告诉 TSF ----------------
-$o = 'src\overlay.cpp'
+$o = (Join-Path (Split-Path -Parent $PSScriptRoot) 'src\overlay.cpp')
 $to = Get-Content $o -Raw
 $to = $to.Replace("`r`n", "`n")
 $old4 = @'

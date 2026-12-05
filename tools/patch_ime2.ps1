@@ -1,4 +1,4 @@
-$ov = 'src\overlay.cpp'
+$ov = (Join-Path (Split-Path -Parent $PSScriptRoot) 'src\overlay.cpp')
 $t = Get-Content $ov -Raw
 
 # 1) 头文件：imm.h
@@ -123,7 +123,7 @@ Set-Content $ov -Value $t -Encoding utf8 -NoNewline
 "overlay.cpp 已更新"
 
 # 5) gdia.cpp：队列钩子放行 WM_IME_COMPOSITION
-$gd = 'src\gdia.cpp'
+$gd = (Join-Path (Split-Path -Parent $PSScriptRoot) 'src\gdia.cpp')
 $t2 = Get-Content $gd -Raw
 $t2 = $t2.Replace('(msg->message == WM_CHAR || msg->message == WM_IME_CHAR || msg->message == WM_KEYDOWN || msg->message == WM_KEYUP ||',
                   '(msg->message == WM_CHAR || msg->message == WM_IME_CHAR || msg->message == WM_IME_COMPOSITION || msg->message == WM_KEYDOWN || msg->message == WM_KEYUP ||')

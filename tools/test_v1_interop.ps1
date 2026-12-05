@@ -66,7 +66,7 @@ $v1Driver = @'
 
 namespace {
 std::string g_cloudDir;
-uint64_t g_acc = 100000001ULL;
+uint64_t g_acc = 100000001ULL;  // 测试用虚拟账号 ID（非真实 SteamID）
 gdia::steam_cloud::Status g_status = gdia::steam_cloud::Status::Ready;
 bool g_enabled = true;
 int g_writes = 0;
