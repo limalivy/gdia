@@ -1,4 +1,5 @@
 #include "core/store_port.h"
+#include "platform/log.h"
 #include "platform/steam_cloud.h"
 #include "platform/store_control.h"
 
@@ -2513,6 +2514,10 @@ void logf(const char* format, ...) {
     va_end(args);
     fputc('\n', stdout);
 }
+
+bool sampleProcessMemory(ProcessMemSample&) { return false; }
+
+void logPerfMem(const char*, double, const char*) {}
 
 namespace steam_cloud {
 

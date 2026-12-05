@@ -1,5 +1,7 @@
 #include "gdia.h"
 
+#include <psapi.h>
+
 #include <cstdarg>
 #include <cstdio>
 
@@ -35,6 +37,36 @@ void logf(const char* fmt, ...) {
     fputc('\n', g_log);
     fflush(g_log);
     LeaveCriticalSection(&g_logLock);
+}
+
+bool sampleProcessMemory(ProcessMemSample& out) {
+    PROCESS_MEMORY_COUNTERS_EX mem{};
+    if (!K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&mem),
+                                 sizeof(mem))) {
+        return false;
+    }
+    constexpr double kMiB = 1024.0 * 1024.0;
+    out.privateMiB = static_cast<double>(mem.PrivateUsage) / kMiB;
+    out.workingSetMiB = static_cast<double>(mem.WorkingSetSize) / kMiB;
+    out.peakWorkingSetMiB = static_cast<double>(mem.PeakWorkingSetSize) / kMiB;
+    return true;
+}
+
+void logPerfMem(const char* phase, double elapsedMs, const char* extra) {
+    ProcessMemSample mem{};
+    const bool ok = sampleProcessMemory(mem);
+    if (ok) {
+        if (extra && extra[0]) {
+            logf("PERF STARTUP [%s] 用时=%.3fms 私有=%.1fMiB 工作集=%.1fMiB 峰值=%.1fMiB %s",
+                 phase, elapsedMs, mem.privateMiB, mem.workingSetMiB, mem.peakWorkingSetMiB, extra);
+        } else {
+            logf("PERF STARTUP [%s] 用时=%.3fms 私有=%.1fMiB 工作集=%.1fMiB 峰值=%.1fMiB",
+                 phase, elapsedMs, mem.privateMiB, mem.workingSetMiB, mem.peakWorkingSetMiB);
+        }
+    } else {
+        logf("PERF STARTUP [%s] 用时=%.3fms 内存采样失败%s%s",
+             phase, elapsedMs, (extra && extra[0]) ? " " : "", (extra && extra[0]) ? extra : "");
+    }
 }
 
 }  // namespace gdia

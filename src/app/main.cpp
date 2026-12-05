@@ -45,22 +45,34 @@ static DWORD WINAPI worker(LPVOID) {
 
     // 预检：游戏版本指纹 / 必需符号 / 地址对不上就什么都不做
     // （不装钩子、不建 overlay），游戏照常可玩。
+    const auto initStarted = gdia::PerfClock::now();
+    gdia::logPerfMem("worker.begin", 0.0);
+
+    const auto tPreflight = gdia::PerfClock::now();
     if (!gdia::preflight()) {
         gdia::logf("预检未通过：GDIB 本次不启用");
         return 0;
     }
+    gdia::logPerfMem("worker.preflight", gdia::perfMs(gdia::PerfClock::now() - tPreflight));
 
+    const auto tSymbols = gdia::PerfClock::now();
     if (gdia::resolveSymbols())
         gdia::logf("符号解析完成");
     else
         gdia::logf("符号解析失败：功能不可用");
+    gdia::logPerfMem("worker.resolveSymbols", gdia::perfMs(gdia::PerfClock::now() - tSymbols));
 
+    const auto tHooks = gdia::PerfClock::now();
     if (gdia::installHooks())
         gdia::logf("钩子安装完成");
     else
         gdia::logf("钩子安装失败");
+    gdia::logPerfMem("worker.installHooks", gdia::perfMs(gdia::PerfClock::now() - tHooks));
 
+    const auto tOverlay = gdia::PerfClock::now();
     gdia::overlay::install();
+    gdia::logPerfMem("worker.overlayInstall", gdia::perfMs(gdia::PerfClock::now() - tOverlay));
+    gdia::logPerfMem("worker.total", gdia::perfMs(gdia::PerfClock::now() - initStarted));
     gdia::logf("等待游戏帧（GameEngine::Update / Present）…");
     return 0;
 }

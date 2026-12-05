@@ -1871,34 +1871,34 @@ uint32_t v1TransitionTag(uint64_t snapshotId, uint64_t contentHash) {
 
 bool pruneIconFiles(const std::string& dir, bool keepLive) {
     const auto root = dir + "\\icons\\";
-    for (const char* ext : {".icon", ".ovl"}) {
-        WIN32_FIND_DATAA data;
-        const HANDLE search = FindFirstFileA((root + "*" + ext).c_str(), &data);
-        if (search == INVALID_HANDLE_VALUE) {
-            if (!missingFile(GetLastError())) return false;
-            continue;
-        }
-        bool ok = true;
-        do {
-            if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-            if (keepLive) {
-                const char* name = data.cFileName;
-                const size_t nameLen = strlen(name);
-                const size_t extLen = strlen(ext);
-                if (nameLen <= extLen) continue;
-                const char* end = name + nameLen - extLen;
-                if (_stricmp(end, ext) != 0) continue;
-                uint32_t id = 0;
-                const auto parsed = std::from_chars(name, end, id);
-                if (parsed.ec != std::errc{} || parsed.ptr != end || g_itemCrcOfId.count(id)) continue;
-            }
-            if (!removeDiskFile(root + data.cFileName)) ok = false;
-        } while (FindNextFileA(search, &data));
-        const DWORD error = GetLastError();
-        FindClose(search);
-        if (!ok || error != ERROR_NO_MORE_FILES) return false;
+    WIN32_FIND_DATAA data;
+    // 单次遍历同时匹配 .icon 和 .ovl，跳过 8.3 短名并开启大缓冲预取
+    const HANDLE search = FindFirstFileExA((root + "*").c_str(), FindExInfoBasic, &data,
+                                           FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (search == INVALID_HANDLE_VALUE) {
+        return missingFile(GetLastError());
     }
-    return true;
+    bool ok = true;
+    do {
+        if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        const char* name = data.cFileName;
+        const size_t nameLen = strlen(name);
+        size_t extLen = 0;
+        if (nameLen > 5 && _stricmp(name + nameLen - 5, ".icon") == 0) extLen = 5;
+        else if (nameLen > 4 && _stricmp(name + nameLen - 4, ".ovl") == 0) extLen = 4;
+        else continue;
+
+        if (keepLive) {
+            const char* end = name + nameLen - extLen;
+            uint32_t id = 0;
+            const auto parsed = std::from_chars(name, end, id);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || g_itemCrcOfId.count(id)) continue;
+        }
+        if (!removeDiskFile(root + name)) ok = false;
+    } while (FindNextFileA(search, &data));
+    const DWORD error = GetLastError();
+    FindClose(search);
+    return ok && error == ERROR_NO_MORE_FILES;
 }
 
 bool discardCloudCache(const std::string& dir) {
@@ -3705,19 +3705,45 @@ bool execId(sqlite3* db, const char* sql, uint32_t id) {
 bool pruneDescriptions(sqlite3* db) {
     if (!g_descNeedsPrune) return true;
     if (!g_layoutVerified) return false;
-    if (!exec(db, "BEGIN")) return false;
-    bool ok = exec(db, "CREATE TEMP TABLE live_items(id INTEGER PRIMARY KEY)");
-    sqlite3_stmt* st = nullptr;
-    if (ok) ok = sqlite3_prepare_v2(db, "INSERT INTO live_items VALUES(?)", -1, &st, nullptr) == SQLITE_OK;
-    for (auto it = g_itemCrcOfId.begin(); ok && it != g_itemCrcOfId.end(); ++it) {
-        sqlite3_bind_int64(st, 1, it->first);
-        ok = sqlite3_step(st) == SQLITE_DONE;
-        sqlite3_reset(st);
+
+    // 先在 C++ 侧按当前有效装备表 O(1) 筛出孤儿 ID，无孤儿时零写事务、零临时表 INSERT。
+    std::unordered_set<uint32_t> orphanSet;
+    auto scanOrphans = [&](const char* sql) -> bool {
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
+        int rc = SQLITE_OK;
+        while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+            const uint32_t id = static_cast<uint32_t>(sqlite3_column_int64(st, 0));
+            if (!g_itemCrcOfId.count(id)) orphanSet.insert(id);
+        }
+        sqlite3_finalize(st);
+        return rc == SQLITE_DONE;
+    };
+    if (!scanOrphans("SELECT id FROM item_desc") || !scanOrphans("SELECT DISTINCT item_id FROM item_line"))
+        return false;
+    if (orphanSet.empty()) {
+        g_descNeedsPrune = false;
+        return true;
     }
-    sqlite3_finalize(st);
-    if (ok) ok = exec(db, "DELETE FROM item_line WHERE NOT EXISTS (SELECT 1 FROM live_items WHERE id=item_id)") &&
-                 exec(db, "DELETE FROM item_desc WHERE id NOT IN (SELECT id FROM live_items)") &&
-                 exec(db, "DROP TABLE live_items");
+
+    if (!exec(db, "BEGIN")) return false;
+    bool ok = true;
+    sqlite3_stmt* delLine = nullptr;
+    sqlite3_stmt* delDesc = nullptr;
+    ok = sqlite3_prepare_v2(db, "DELETE FROM item_line WHERE item_id=?", -1, &delLine, nullptr) == SQLITE_OK &&
+         sqlite3_prepare_v2(db, "DELETE FROM item_desc WHERE id=?", -1, &delDesc, nullptr) == SQLITE_OK;
+    for (uint32_t id : orphanSet) {
+        if (!ok) break;
+        sqlite3_bind_int64(delLine, 1, id);
+        ok = sqlite3_step(delLine) == SQLITE_DONE;
+        sqlite3_reset(delLine);
+        if (!ok) break;
+        sqlite3_bind_int64(delDesc, 1, id);
+        ok = sqlite3_step(delDesc) == SQLITE_DONE;
+        sqlite3_reset(delDesc);
+    }
+    sqlite3_finalize(delLine);
+    sqlite3_finalize(delDesc);
     ok = exec(db, ok ? "COMMIT" : "ROLLBACK") && ok;
     if (ok) g_descNeedsPrune = false;
     return ok;
@@ -4226,6 +4252,7 @@ bool storeClearPickup() {
 }
 
 bool storeInit(const std::string& dir) {
+    const auto started = PerfClock::now();
     closeLocalMainFile();
     closeLocalWalFile();
     g_storeDir = dir;
@@ -4247,7 +4274,12 @@ bool storeInit(const std::string& dir) {
 
     if (g_storeModeUnknown) return false;
     if (g_steamMode) {
-        return g_steamAvailable && openSteamStore(dir);
+        const bool ok = g_steamAvailable && openSteamStore(dir);
+        char extra[160] = {};
+        snprintf(extra, sizeof(extra), "mode=Steam ok=%d steamBytes=%zu walBytes=%zu",
+                 ok ? 1 : 0, g_steamBytes.size(), g_walBytes.size());
+        logPerfMem("store.init", perfMs(PerfClock::now() - started), extra);
+        return ok;
     }
 
     g_storeLock = CreateFileA((dir + "\\library.lock").c_str(), GENERIC_READ | GENERIC_WRITE,
@@ -4345,6 +4377,7 @@ bool storeInit(const std::string& dir) {
 }
 
 int storeLoadAll(std::vector<ItemRecord>& out) {
+    const auto loadStarted = PerfClock::now();
     out.clear();
     g_mainPayloads.clear();
     g_walItems.clear();
@@ -4406,7 +4439,14 @@ int storeLoadAll(std::vector<ItemRecord>& out) {
     }
 
     // 2) 解析 GSV2 主档
+    const auto tParse = PerfClock::now();
     Gsv2ParseResult parsed = parseGsv2File(mainRaw);
+    {
+        char extra[192] = {};
+        snprintf(extra, sizeof(extra), "mainBytes=%zu parsedItems=%zu payloads=%zu",
+                 mainRaw.size(), parsed.items.size(), parsed.payloads.size());
+        logPerfMem("store.load.parseGsv2", perfMs(PerfClock::now() - tParse), extra);
+    }
     bool restoredFromBackup = false;
 
     // 档位 2：主档存在缺帧/坏帧（非单端可修），但本机留有同一快照的健康备份 → 优先从备份还原（0 丢件）
@@ -4803,8 +4843,16 @@ int storeLoadAll(std::vector<ItemRecord>& out) {
     }
 
     if (g_layoutVerified) {
+        const auto tPrune = PerfClock::now();
         requestIconCachePrune();
         retryIconPrune();
+        logPerfMem("store.load.iconPrune", perfMs(PerfClock::now() - tPrune));
+    }
+    {
+        char extra[192] = {};
+        snprintf(extra, sizeof(extra), "out=%zu mainPayloads=%zu crcMap=%zu steamBuf=%zu",
+                 out.size(), g_mainPayloads.size(), g_itemCrcOfId.size(), g_steamBytes.size());
+        logPerfMem("store.load.total", perfMs(PerfClock::now() - loadStarted), extra);
     }
     return static_cast<int>(out.size());
 }
@@ -4889,12 +4937,15 @@ bool storeRemove(uint32_t id) {
 // ---------------------------------------------------------------- 描述缓存
 
 bool descFill(std::vector<ItemRecord>& items, std::string& stamp) {
+    const auto fillStarted = PerfClock::now();
     stamp.clear();
     if (g_layoutVerified) {
+        const auto tPrune = PerfClock::now();
         if (sqlite3* writable = openDescDb(g_descFile, SQLITE_OPEN_READWRITE)) {
             if (pruneDescriptions(writable)) compactDescriptions(writable);
             sqlite3_close(writable);
         }
+        logPerfMem("desc.prune", perfMs(PerfClock::now() - tPrune));
     }
     if (items.empty()) return false;
 
@@ -4918,10 +4969,14 @@ bool descFill(std::vector<ItemRecord>& items, std::string& stamp) {
         }
     }
 
+    const auto tIdx = PerfClock::now();
     std::unordered_map<uint32_t, size_t> idx;
     idx.reserve(items.size() * 2);
     for (size_t i = 0; i < items.size(); ++i) idx[items[i].id] = i;
+    logPerfMem("desc.buildIndex", perfMs(PerfClock::now() - tIdx));
 
+    size_t descRows = 0;
+    const auto tDesc = PerfClock::now();
     {
         sqlite3_stmt* st = nullptr;
         if (sqlite3_prepare_v2(db, "SELECT id,name,level_req,bitmap FROM item_desc", -1, &st, nullptr) ==
@@ -4933,13 +4988,21 @@ bool descFill(std::vector<ItemRecord>& items, std::string& stamp) {
                 if (const unsigned char* nm = sqlite3_column_text(st, 1)) r.name = (const char*)nm;
                 r.level = (uint32_t)sqlite3_column_int64(st, 2);
                 if (const unsigned char* bm = sqlite3_column_text(st, 3)) r.bitmapName = (const char*)bm;
+                ++descRows;
             }
             sqlite3_finalize(st);
         } else {
             ok = false;
         }
     }
+    {
+        char extra[96] = {};
+        snprintf(extra, sizeof(extra), "rows=%zu", descRows);
+        logPerfMem("desc.itemDesc", perfMs(PerfClock::now() - tDesc), extra);
+    }
 
+    size_t lineRows = 0;
+    const auto tLine = PerfClock::now();
     {
         sqlite3_stmt* st = nullptr;
         if (sqlite3_prepare_v2(db, "SELECT item_id,cls,text FROM item_line ORDER BY item_id,ord", -1, &st,
@@ -4951,11 +5014,17 @@ bool descFill(std::vector<ItemRecord>& items, std::string& stamp) {
                 l.cls = (uint32_t)sqlite3_column_int64(st, 1);
                 if (const unsigned char* t = sqlite3_column_text(st, 2)) l.text = (const char*)t;
                 items[it->second].lines.push_back(l);
+                ++lineRows;
             }
             sqlite3_finalize(st);
         } else {
             ok = false;
         }
+    }
+    {
+        char extra[96] = {};
+        snprintf(extra, sizeof(extra), "lines=%zu", lineRows);
+        logPerfMem("desc.itemLine", perfMs(PerfClock::now() - tLine), extra);
     }
 
     sqlite3_close(db);
@@ -4981,6 +5050,11 @@ bool descFill(std::vector<ItemRecord>& items, std::string& stamp) {
     }
     if (renamed) logf("DESC 已按游戏名称行校正 %zu 件名称", renamed);
     logf("DESC 已载入：%zu/%zu 件有文本", withText, items.size());
+    {
+        char extra[128] = {};
+        snprintf(extra, sizeof(extra), "withText=%zu/%zu renamed=%zu", withText, items.size(), renamed);
+        logPerfMem("desc.total", perfMs(PerfClock::now() - fillStarted), extra);
+    }
     return !stamp.empty();
 }
 

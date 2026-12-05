@@ -121,6 +121,8 @@ static bool createRTV(IDXGISwapChain* sc) {
 }
 
 static void initGraphics(IDXGISwapChain* sc) {
+    const auto started = PerfClock::now();
+    logPerfMem("overlay.initGraphics.begin", 0.0);
     g_initTried = true;
     if (FAILED(sc->GetDevice(IID_ID3D11Device, (void**)&g_device)) || !g_device) {
         logf("OVERLAY GetDevice 失败");
@@ -164,6 +166,7 @@ static void initGraphics(IDXGISwapChain* sc) {
     const DWORD winThread = g_hwnd ? GetWindowThreadProcessId(g_hwnd, &pid) : 0;
     logf("OVERLAY ready（%s 字体）· 窗口线程=%lu 当前线程=%lu", g_cjk ? "中文" : "ASCII",
          (unsigned long)winThread, (unsigned long)GetCurrentThreadId());
+    logPerfMem("overlay.initGraphics.done", perfMs(PerfClock::now() - started));
 }
 
 // ---------------------------------------------------------------- 图标
@@ -187,19 +190,37 @@ static std::string findGameDir() {
 static void loadIconsOnce() {
     if (g_iconsLoaded || !g_device) return;
     g_iconsLoaded = true;
+    const auto totalStarted = PerfClock::now();
+    logPerfMem("overlay.loadIconsOnce.begin", 0.0);
     const std::string gameDir = findGameDir();
+
+    const auto tArc = PerfClock::now();
     if (gdia::arc::openAll(gameDir))
         logf("ARC 已打开（%zu 个条目，含资料片包）", gdia::arc::entryCount());
     else
         logf("ARC 打开失败: %s", gameDir.c_str());
+    {
+        char extra[96] = {};
+        snprintf(extra, sizeof(extra), "entries=%zu", gdia::arc::entryCount());
+        logPerfMem("overlay.arcOpenAll", perfMs(PerfClock::now() - tArc), extra);
+    }
 
+    const auto tArz = PerfClock::now();
     if (gdia::arz::openAll(gameDir))
         logf("ARZ 已打开（%zu 条记录，含资料片库）", gdia::arz::recordCount());
     else
         logf("ARZ 打开失败: %s", gameDir.c_str());
+    {
+        char extra[96] = {};
+        snprintf(extra, sizeof(extra), "records=%zu", gdia::arz::recordCount());
+        logPerfMem("overlay.arzOpenAll", perfMs(PerfClock::now() - tArz), extra);
+    }
 
-    // 图标由 icons 模块读取缓存，缺图的按 ARZ 的 bitmap 字段从游戏资源包补。
-    gdia::icons::loadAll(g_device, g_context, snapshot());
+    // 图标改为按贴图路径去重 + 详情页按需懒加载 + LRU 缓存，启动阶段零全库拷贝、零纹理预加载。
+    const auto tPrepare = PerfClock::now();
+    gdia::icons::prepare(g_device, g_context);
+    logPerfMem("overlay.iconsPrepare", perfMs(PerfClock::now() - tPrepare));
+    logPerfMem("overlay.loadIconsOnce.done", perfMs(PerfClock::now() - totalStarted));
 
     // hidden.txt：面板启动即隐藏，供自动化测试"点穿"到游戏 UI
     if (GetFileAttributesA((storeDir() + "\\hidden.txt").c_str()) != INVALID_FILE_ATTRIBUTES) {
@@ -216,6 +237,7 @@ static int g_pinnedSide = -1; // 固定件所在栏：0=左 1=右
 
 // ---------------------------------------------------------------- 每帧
 static void drawFrame(IDXGISwapChain* sc) {
+    const auto frameStarted = PerfClock::now();
     if (sc) {
         BOOL fs = FALSE;
         if (SUCCEEDED(sc->GetFullscreenState(&fs, nullptr))) g_exclusiveFs = fs ? 1 : 0;
@@ -349,7 +371,22 @@ static void drawFrame(IDXGISwapChain* sc) {
         disableOverlay("Present 绘制后设备丢失", dr);
         return;
     }
-    if (++g_frame % 600 == 0) logf("OVERLAY 已绘制 %u 帧", g_frame);
+    ++g_frame;
+    if (g_frame <= 3 || g_frame == 60 || g_frame == 300) {
+        char extra[96] = {};
+        snprintf(extra, sizeof(extra), "frame=%u storeInit=%d iconsLoaded=%d",
+                 g_frame, storeInitialized() ? 1 : 0, g_iconsLoaded ? 1 : 0);
+        logPerfMem("overlay.drawFrame", perfMs(PerfClock::now() - frameStarted), extra);
+    }
+    if (g_frame % 600 == 0) {
+        ProcessMemSample mem{};
+        if (sampleProcessMemory(mem)) {
+            logf("OVERLAY 已绘制 %u 帧（私有=%.1fMiB 工作集=%.1fMiB 峰值=%.1fMiB）",
+                 g_frame, mem.privateMiB, mem.workingSetMiB, mem.peakWorkingSetMiB);
+        } else {
+            logf("OVERLAY 已绘制 %u 帧", g_frame);
+        }
+    }
 }
 
 // ---------------------------------------------------------------- 钩子

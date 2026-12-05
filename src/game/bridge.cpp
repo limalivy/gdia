@@ -188,6 +188,8 @@ static void syncLegacyGuardView(bool failed = false) {
 }
 
 void initStore(GameCloudState gameCloudState) {
+    const auto totalStarted = PerfClock::now();
+    logPerfMem("initStore.begin", 0.0);
     g_gameCloudAtStart = gameCloudState;
     const char* local = getenv("LOCALAPPDATA");
     if (!local) {
@@ -198,12 +200,20 @@ void initStore(GameCloudState gameCloudState) {
     g_storeDir = std::string(local) + "\\GDIB";
     const std::string legacyGdiaDir = std::string(local) + "\\GDIA";
     ensureDir(g_storeDir);
+    const auto tPrepare = PerfClock::now();
     const std::string cacheDir = prepareStore(g_storeDir, gameCloudState, legacyGdiaDir);
+    logPerfMem("initStore.prepareStore", perfMs(PerfClock::now() - tPrepare));
     ensureDir(cacheDir + "\\icons");
     icons::init(cacheDir);
 
     // 装备本体（GSV2 + WAL v2）+ 描述缓存（SQLite，可重建）：都由 core::lib 打开
+    const auto tLibInit = PerfClock::now();
     const lib::InitResult loaded = lib::init(cacheDir);
+    {
+        char extra[128] = {};
+        snprintf(extra, sizeof(extra), "loaded=%zu storeOk=%d", loaded.loaded, loaded.storeOk ? 1 : 0);
+        logPerfMem("initStore.libInit", perfMs(PerfClock::now() - tLibInit), extra);
+    }
     const std::string& descStamp = loaded.descStamp;
     if (const uint32_t id = storeInterruptedReturn()) lib::markReturned(id);
     if (loaded.storeOk) loadPickupRecovery();
@@ -280,6 +290,7 @@ void initStore(GameCloudState gameCloudState) {
 
     // 数据指纹：以描述缓存里记的为准，缺库/不一致都提示刷新
     // 游戏根目录由 platform::gameRoot() 惰性解析
+    const auto tStamp = PerfClock::now();
     if (platform::gameRoot().empty()) {
         logf("WARN 取不到游戏根目录，跳过数据指纹");
     } else {
@@ -299,6 +310,7 @@ void initStore(GameCloudState gameCloudState) {
             }
         }
     }
+    logPerfMem("initStore.dataStamp", perfMs(PerfClock::now() - tStamp));
 
     // 普通/专家库存互不相通：启动时把件数写进日志，手动验证时一眼能看出有没有混
     size_t nNormal = 0, nHard = 0;
@@ -308,6 +320,7 @@ void initStore(GameCloudState gameCloudState) {
     logf("store: %s，已载入 %zu 件（本体 %s / 描述 %s），自动测试=%s", g_storeDir.c_str(),
          loaded.loaded, storePath().c_str(), descStamp.empty() ? "缺失" : "就绪",
          g_forceTest ? "开（忽略仓库打开门槛）" : "关");
+    logPerfMem("initStore.total", perfMs(PerfClock::now() - totalStarted));
     g_storeInitialized.store(true, std::memory_order_release);
 }
 

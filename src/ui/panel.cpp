@@ -158,8 +158,8 @@ static void drawDetailPane(const ItemRecord* it, int side, bool deleteBlocked) {
     ImGui::Separator();
 
     uint32_t iw = 0, ih = 0, ow = 0, oh = 0;
-    ID3D11ShaderResourceView* iconSrv = icons::srvOf(it->id, &iw, &ih);
-    ID3D11ShaderResourceView* ovlSrv = icons::srvOverlayOf(it->id, &ow, &oh);
+    ID3D11ShaderResourceView* iconSrv = icons::srvOf(*it, &iw, &ih);
+    ID3D11ShaderResourceView* ovlSrv = icons::srvOverlayOf(*it, &ow, &oh);
     const ImVec2 imgPos = ImGui::GetCursorScreenPos();
     float drawW = 56.0f, drawH = 56.0f;
     if (iconSrv) {
@@ -413,6 +413,7 @@ void drawPanel(bool* visible) {
             g_view.clear();
             logf("UI 快照 v=%llu（%zu 件） 用时=%.3fms", (unsigned long long)got, g_snap ? g_snap->size() : 0,
                  perfMs(PerfClock::now() - started));
+            logPerfMem("ui.snapshot", perfMs(PerfClock::now() - started));
         }
     }
     const std::vector<ItemRecord>& items = *g_snap;
@@ -436,6 +437,7 @@ void drawPanel(bool* visible) {
         }
         logf("PERF UI 类型和计数 v=%llu 库存=%zu 当前模式=%zu 用时=%.3fms",
              (unsigned long long)g_snapVersion, items.size(), g_modeCount, perfMs(PerfClock::now() - started));
+        logPerfMem("ui.typesAndCount", perfMs(PerfClock::now() - started));
     }
 
     // 固定全屏：不要标题栏（不能拖动）、不可移动/缩放/折叠
