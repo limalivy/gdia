@@ -17,23 +17,42 @@ GDIB（Grim Dawn Item Box，恐怖黎明装备盒子，原名 GDIA）是《恐�
 
 ## 安装
 
-适用于 **Windows 10/11 上的 Steam 版 Grim Dawn v1.3.1.2（64 位，构建 26655545）**。在发布页面找到与你游戏版本一致的最新发布，展开 **Assets（资产）** 下载 `GDIB-v*.zip`。如果你已经收到 GDIB 压缩包或两个 DLL，可以直接按下面的步骤安装。[GDIB 发布下载](https://github.com/limalivy/gdia/releases)
+适用于 **Windows 10/11 上的 Steam 版 Grim Dawn v1.3.1.2（64 位，构建 26655545）**。推荐使用安装助手 **[GDIB Helper](https://github.com/limalivy/gdibHelper)** 完成首次安装和后续更新，工具会自动识别游戏目录、核对游戏版本与 DLL 指纹，并避免误覆盖第三方文件。
 
-1. **退出 Grim Dawn**。如果拿到的是 ZIP 压缩包，右键点「全部解压缩」，打开解压后的文件夹。
-2. **复制 `GDIB.dll`**。按 **Win + R**，输入 `%LOCALAPPDATA%`，按回车。在打开的窗口中新建名为 **`GDIB`** 的文件夹。若已经有该文件夹，直接打开它。把 `GDIB.dll` 复制到这个文件夹。
-3. **复制 `winmm.dll`**。在 Steam 库中右键 **Grim Dawn**，点击「管理 → 浏览本地文件」。打开弹出目录里的 **`x64`** 文件夹，把 `winmm.dll` 复制进去。如果这里已有同名文件，请确认它是此前安装的 GDIA/GDIB 文件再替换。
+![GDIB Helper 安装助手界面，展示游戏目录识别、ZIP 拖放区和安装更新按钮](docs/images/gdib-helper.png)
+
+### 使用安装助手安装和更新（推荐）
+
+1. **下载安装助手**。前往 [GDIB Helper Releases](https://github.com/limalivy/gdibHelper/releases)，展开最新版本的 **Assets（资产）** 下载 `GDIBHelper-v*-windows-x64.zip`，解压后得到 `GDIBHelper.exe`。
+2. **下载盒子压缩包**。前往 [GDIB Releases](https://github.com/limalivy/gdia/releases)，下载与你游戏版本一致的 `GDIB-v*.zip`（**无需解压**；也支持直接导入 GitHub Actions 下载的产物 ZIP）。
+3. **退出游戏并打开安装助手**。先退出 Grim Dawn，运行 `GDIBHelper.exe`。窗口会自动查找 Steam 中的 Grim Dawn 安装目录并显示当前游戏版本；如果未能自动识别，点「选择目录...」手动指定包含 `x64` 子目录的游戏安装目录。
+4. **拖入 ZIP 并安装 / 更新**。把下载好的 `GDIB-v*.zip` 拖入窗口（或点击「选择 ZIP...」选中，也可以直接拖到 `GDIBHelper.exe` 图标上）。确认窗口显示的适配版本与当前游戏一致，点击「安装 / 更新」。
+5. **完成 Steam 启动设置**。安装或更新成功后，窗口会弹出 Steam 设置图解。按图将启动选项设为「玩 Grim Dawn」（Windows x64），点击「我已完成设置」后即可关闭安装助手。
+
+> [!NOTE]
+> 安装助手会自动更新游戏目录下的 `x64\winmm.dll` 与 `%LOCALAPPDATA%\GDIB\GDIB.dll`，完整保留已有装备数据。若检测到游戏版本或模块指纹不匹配，或游戏目录中存在第三方 `winmm.dll`，工具会提示差异并停止安装。
+
+<details>
+<summary>不使用安装助手：手动安装 / 更新步骤</summary>
+
+1. **退出 Grim Dawn**。右键下载好的 `GDIB-v*.zip`，点击「全部解压缩」，打开解压后的文件夹。
+2. **复制 `GDIB.dll`**。按 **Win + R**，输入 `%LOCALAPPDATA%`，按回车。在打开的窗口中新建或打开 **`GDIB`** 文件夹，把 `GDIB.dll` 复制进去（更新时直接替换）。
+3. **复制 `winmm.dll`**。在 Steam 库中右键 **Grim Dawn**，点击「管理 → 浏览本地文件」，打开其中的 **`x64`** 文件夹，把 `winmm.dll` 复制进去。如果这里已有同名文件，请确认它是此前安装的 GDIA/GDIB 文件再替换。
 
 Windows 隐藏文件扩展名时，这两个文件会显示为 `winmm` 和 `GDIB`。
+
+</details>
 
 ### 从旧版 GDIA 升级到 GDIB
 
 > [!IMPORTANT]
 > 多台电脑共用 Steam 云存档的玩家，请先**退出所有电脑上的游戏与旧版 GDIA**，等待 Steam 云同步完成，并确认不存在未核对的在途取回，再先在其中一台电脑上升级为 GDIB。
 
+- 推荐使用 **[GDIB Helper](https://github.com/limalivy/gdibHelper)** 直接拖入新版 `GDIB-v*.zip` 完成升级安装；工具会保留旧版安装目录与装备数据，并在检测到 GDIB 后阻止意外降级回 GDIA。
 - GDIB 使用独立目录（`%LOCALAPPDATA%\GDIB\`）与独立 Steam 云文件（`gdib/items.gsv`、`gdib/items.wal`），**旧版 `GDIA.dll` 无法直接覆写 GDIB 正式存档**。
 - 首次启动 GDIB 时，DLL 会自动只读迁移旧版 GDIA 的本地或 Steam 装备库到 GDIB（并在新目录留存原始 `.v1.bak` 备份，绝不改动 `%LOCALAPPDATA%\GDIA\` 原文件），同时为旧 Steam 云键 `gdia/items.gsv` 写入 128 字节保护墓碑，阻止其他尚未升级的电脑冷启动旧版 GDIA 继续写入旧库。
-- **请勿手动把旧版 `%LOCALAPPDATA%\GDIA\` 中的存档、缓存或 `steam\` 目录复制到 `%LOCALAPPDATA%\GDIB\`**。只需把 `GDIB.dll` 放入 `%LOCALAPPDATA%\GDIB\`、替换 `x64\winmm.dll`，再启动游戏让 GDIB 自动完成迁移即可；手动复制旧档会导致 GDIB 误判云端主存档丢失并触发只读保护。
-- 升级后可手动删除旧的 `%LOCALAPPDATA%\GDIA\GDIA.dll`（保留 `%LOCALAPPDATA%\GDIA\` 数据目录直到确认迁移完成）；**请勿在安装 GDIB 后再运行旧版 GDIA 的卸载脚本**，以免误删共用的 `x64\winmm.dll`。若不慎误删，重新复制新版 `winmm.dll` 即可恢复。
+- **请勿手动把旧版 `%LOCALAPPDATA%\GDIA\` 中的存档、缓存或 `steam\` 目录复制到 `%LOCALAPPDATA%\GDIB\`**。只需通过安装助手安装新版 `GDIB-v*.zip`（或手动放入 `GDIB.dll` 与 `x64\winmm.dll`），再启动游戏让 GDIB 自动完成迁移即可；手动复制旧档会导致 GDIB 误判云端主存档丢失并触发只读保护。
+- 升级后可手动删除旧的 `%LOCALAPPDATA%\GDIA\GDIA.dll`（保留 `%LOCALAPPDATA%\GDIA\` 数据目录直到确认迁移完成）；**请勿在安装 GDIB 后再运行旧版 GDIA 的卸载脚本**，以免误删共用的 `x64\winmm.dll`。若不慎误删，用安装助手重新安装一次 `GDIB-v*.zip` 即可恢复。
 
 ### 第一次打开面板
 
@@ -41,9 +60,9 @@ Windows 隐藏文件扩展名时，这两个文件会显示为 `winmm` 和 `GDIB
 
 ### 更新与卸载
 
-先退出游戏。**更新**时，先将新版 `GDIB.dll` 复制到 `%LOCALAPPDATA%\GDIB\`，再将新版 `winmm.dll` 复制到 `x64\` 替换已有文件。
+**更新**时，先退出游戏，从 [GDIB Releases](https://github.com/limalivy/gdia/releases) 下载新版 `GDIB-v*.zip`，打开 `GDIBHelper.exe` 拖入压缩包并点击「安装 / 更新」即可（装备数据会完整保留）。若安装助手本身有新版，可在 [GDIB Helper Releases](https://github.com/limalivy/gdibHelper/releases) 获取。
 
-**卸载**时，删除下表中的两个 DLL，保留 `GDIB` 文件夹及里面的装备数据。
+**卸载**时，先退出游戏，删除下表中的两个 DLL，保留 `GDIB` 文件夹及里面的装备数据。
 
 | 文件 | 从哪里找到 |
 | --- | --- |

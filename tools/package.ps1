@@ -9,6 +9,7 @@ $gdiaFiles = [ordered]@{
     'README.md'                  = 'README.md'
     'game-version.json'          = 'game-version.json'
     'docs/images/gdia-panel.png' = 'docs/images/gdia-panel.png'
+    'docs/images/gdib-helper.png' = 'docs/images/gdib-helper.png'
     'LICENSE'                    = 'LICENSE'
     'licenses/ImGui.txt'         = 'third_party/imgui/LICENSE.txt'
     'licenses/MinHook.txt'       = '.build/minhook-1.3.3/LICENSE.txt'

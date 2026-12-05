@@ -9,6 +9,7 @@
 /shots/
 *.png
 !/docs/images/gdia-panel.png
+!/docs/images/gdib-helper.png
 
 # ---- 会话恢复快照 ----
 /_restore/
