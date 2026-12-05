@@ -23,6 +23,7 @@
 #include "gdia.h"
 #include "platform/arz.h"
 #include "platform/icons.h"
+#include "ui/ime.h"
 
 namespace gdia {
 namespace overlay {
@@ -936,8 +937,10 @@ void drawPanel(bool* visible) {
     if (pinned && g_pinnedSide < 0) g_pinnedSide = 0;
 
     // 左：结果列表（ImGuiListClipper 虚拟滚动 + 256 行页缓存，50 万件每帧也只画 ~25 行）
+    const float imeBarH = ime::barHeight();
+    const float childH = -(imeBarH + ImGui::GetStyle().ItemSpacing.y);
     const float listWidth = std::clamp(ImGui::GetContentRegionAvail().x * 0.30f, 420.0f, 630.0f);
-    ImGui::BeginChild("list", ImVec2(listWidth, -34), true);
+    ImGui::BeginChild("list", ImVec2(listWidth, childH), true);
     if (g_matchedIds.empty()) {
         ImGui::TextDisabled(g_modeCount == 0 ? "（本模式还没有装备）把装备拖进共享仓库最后一页试试"
                                              : "（没有匹配的装备）");
@@ -985,20 +988,21 @@ void drawPanel(bool* visible) {
             (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
         const ItemRecord* leftIt = (g_pinnedSide == 0) ? pinned : sel;
         const ItemRecord* rightIt = (g_pinnedSide == 0) ? sel : pinned;
-        ImGui::BeginChild("detailL", ImVec2(half, -34), true);
+        ImGui::BeginChild("detailL", ImVec2(half, childH), true);
         drawDetailPane(leftIt, 0, deleteBlocked);
         ImGui::EndChild();
         ImGui::SameLine();
-        ImGui::BeginChild("detailR", ImVec2(0, -34), true);
+        ImGui::BeginChild("detailR", ImVec2(0, childH), true);
         drawDetailPane(rightIt, 1, deleteBlocked);
         ImGui::EndChild();
     } else {
-        ImGui::BeginChild("detail", ImVec2(0, -34), true);
+        ImGui::BeginChild("detail", ImVec2(0, childH), true);
         // 单栏时把 side 传固定件所在侧，勾选框状态才正确
         drawDetailPane(single, (pinned && g_pinnedSide >= 0) ? g_pinnedSide : 0, deleteBlocked);
         ImGui::EndChild();
     }
     if (busy) ImGui::EndDisabled();
+    ime::drawBar(imeBarH);
     ImGui::End();
 }
 

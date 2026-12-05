@@ -2,6 +2,9 @@
 
 #include <imm.h>
 
+#include <algorithm>
+#include <cstddef>
+#include <cwchar>
 #include <string>
 #include <vector>
 
@@ -19,6 +22,15 @@ std::wstring g_comp;
 std::vector<std::wstring> g_cands;
 int g_candSel = 0;
 
+std::string w2u(const std::wstring& w) {
+    if (w.empty()) return std::string();
+    const int n = ::WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return std::string();
+    std::string out((size_t)n, '\0');
+    ::WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &out[0], n, nullptr, nullptr);
+    return out;
+}
+
 std::wstring imeStr(HIMC ctx, DWORD what) {
     const LONG n = ::ImmGetCompositionStringW(ctx, what, nullptr, 0);
     if (n <= 0) return std::wstring();
@@ -27,7 +39,7 @@ std::wstring imeStr(HIMC ctx, DWORD what) {
     return s;
 }
 
-// 输入法状态：0=未知 1=关闭 2=英文 3=中文（纯 IMM32 查询；暂未在面板里显示）
+// 输入法状态：0=未知 1=关闭 2=英文 3=中文（纯 IMM32 查询）
 int imeStateLocal() {
     if (!g_hwnd) return 0;
     HIMC ctx = ::ImmGetContext(g_hwnd);
@@ -43,17 +55,28 @@ int imeStateLocal() {
 
 void imeReadCandidates(HWND hwnd) {
     g_cands.clear();
+    g_candSel = -1;
     HIMC ctx = ::ImmGetContext(hwnd);
     if (!ctx) return;
     const DWORD bytes = ::ImmGetCandidateListW(ctx, 0, nullptr, 0);
-    if (bytes > 0) {
+    if (bytes >= sizeof(CANDIDATELIST)) {
         std::vector<char> buf(bytes, 0);
         LPCANDIDATELIST list = (LPCANDIDATELIST)buf.data();
-        if (::ImmGetCandidateListW(ctx, 0, list, bytes) > 0) {
-            g_candSel = (int)list->dwSelection;
-            for (DWORD i = 0; i < list->dwCount && i < 9; ++i) {
-                if (list->dwOffset[i] >= bytes) break;
-                g_cands.push_back(std::wstring((const wchar_t*)(buf.data() + list->dwOffset[i])));
+        if (::ImmGetCandidateListW(ctx, 0, list, bytes) > 0 && list->dwCount > 0) {
+            const DWORD pageStart = (list->dwPageStart < list->dwCount) ? list->dwPageStart : 0;
+            const DWORD pageSize = (list->dwPageSize > 0 && list->dwPageSize <= 9) ? list->dwPageSize : 9;
+            const DWORD pageEnd = std::min(list->dwCount, pageStart + pageSize);
+            if (list->dwSelection >= pageStart && list->dwSelection < pageEnd)
+                g_candSel = (int)(list->dwSelection - pageStart);
+            for (DWORD i = pageStart; i < pageEnd; ++i) {
+                const size_t offPos = offsetof(CANDIDATELIST, dwOffset) + (size_t)i * sizeof(DWORD);
+                if (offPos + sizeof(DWORD) > bytes) break;
+                const DWORD off = list->dwOffset[i];
+                if (off >= bytes) break;
+                const wchar_t* s = (const wchar_t*)(buf.data() + off);
+                const size_t maxChars = (size_t)(bytes - off) / sizeof(wchar_t);
+                const size_t len = wcsnlen(s, maxChars);
+                g_cands.emplace_back(s, len);
             }
         }
     }
@@ -66,7 +89,7 @@ void reset(HWND hwnd) {
     const bool wasComposing = !g_comp.empty() || !g_cands.empty();
     g_comp.clear();
     g_cands.clear();
-    g_candSel = 0;
+    g_candSel = -1;
     if (wasComposing && hwnd) {
         HIMC ctx = ::ImmGetContext(hwnd);
         if (ctx) {
@@ -86,6 +109,7 @@ bool handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, WNDPROC orig, LRES
     if (msg == WM_IME_STARTCOMPOSITION) {
         g_comp.clear();
         g_cands.clear();
+        g_candSel = -1;
         out = 1;   // 拦住：Windows 清标志后仍可能弹组合对话框
         return true;
     }
@@ -100,25 +124,82 @@ bool handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, WNDPROC orig, LRES
                 }
                 g_comp.clear();
                 g_cands.clear();
+                g_candSel = -1;
             }
-            if (lp & GCS_COMPSTR) g_comp = imeStr(ctx, GCS_COMPSTR);
+            if (lp & GCS_COMPSTR) {
+                g_comp = imeStr(ctx, GCS_COMPSTR);
+                if (g_comp.empty()) {
+                    g_cands.clear();
+                    g_candSel = -1;
+                }
+            }
             ::ImmReleaseContext(hwnd, ctx);
         }
+        if ((lp & GCS_COMPSTR) && !g_comp.empty()) imeReadCandidates(hwnd);
         out = 1;
         return true;
     }
     if (msg == WM_IME_ENDCOMPOSITION) {
         g_comp.clear();
         g_cands.clear();
+        g_candSel = -1;
         out = 1;
         return true;
     }
     if (msg == WM_IME_NOTIFY) {
-        imeReadCandidates(hwnd);
+        if (wp == IMN_CLOSECANDIDATE) {
+            g_cands.clear();
+            g_candSel = -1;
+        } else {
+            imeReadCandidates(hwnd);
+        }
         out = 1;
         return true;
     }
     return false;
+}
+
+float barHeight() {
+    const ImGuiStyle& style = ImGui::GetStyle();
+    return ImGui::GetTextLineHeight() + style.WindowPadding.y * 2.0f + 4.0f;
+}
+
+void drawBar(float height) {
+    // 组合串/候选词自绘条：在独占全屏和窗口化下都由面板统一绘制（文案中性，适配拼音/五笔/仓颉等）
+    if (!g_comp.empty() || !g_cands.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.08f, 0.08f, 0.12f, 0.95f));
+        ImGui::BeginChild("ime", ImVec2(0.0f, height), true,
+                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        if (!g_comp.empty()) {
+            ImGui::TextColored(ImVec4(1.0f, 0.95f, 0.6f, 1.0f), "输入中：%s", w2u(g_comp).c_str());
+            if (!g_cands.empty()) ImGui::SameLine(0.0f, 16.0f);
+        }
+        for (size_t i = 0; i < g_cands.size(); ++i) {
+            if (i) ImGui::SameLine(0.0f, 16.0f);
+            if (static_cast<int>(i) == g_candSel) {
+                ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.5f, 1.0f), "%d.%s", static_cast<int>(i) + 1,
+                                   w2u(g_cands[i]).c_str());
+            } else {
+                ImGui::Text("%d.%s", static_cast<int>(i) + 1, w2u(g_cands[i]).c_str());
+            }
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+        return;
+    }
+
+    ImGui::BeginChild("ime_idle", ImVec2(0.0f, height), false,
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    const float padY = std::max(0.0f, (height - ImGui::GetTextLineHeight()) * 0.5f);
+    ImGui::SetCursorPosY(padY);
+    const int st = imeStateLocal();
+    if (st > 0) {
+        ImGui::TextColored(st == 3 ? ImVec4(0.4f, 1.0f, 0.5f, 1.0f) : ImVec4(1.0f, 0.8f, 0.3f, 1.0f),
+                           "输入法：%s", st == 3 ? "中文" : st == 2 ? "英文（按 Shift 切中文）" : "关闭");
+        ImGui::SameLine(0.0f, 24.0f);
+    }
+    ImGui::TextDisabled("点列表选择 · 搜索支持名称/词缀/属性/路径 · F8 / ESC 关闭面板");
+    ImGui::EndChild();
 }
 
 }  // namespace ime

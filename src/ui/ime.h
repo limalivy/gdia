@@ -13,6 +13,12 @@ void reset(HWND hwnd);
 // orig 是游戏原窗口过程：WM_IME_SETCONTEXT 需要转发并清掉“显示系统候选项”标志。
 bool handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, WNDPROC orig, LRESULT& out);
 
+// 底部输入法状态/候选栏高度（随当前字体与样式自适应）
+float barHeight();
+
+// 在面板底部绘制输入法组合串与候选词（非组合态显示输入法状态）
+void drawBar(float height);
+
 }  // namespace ime
 }  // namespace overlay
 }  // namespace gdia
