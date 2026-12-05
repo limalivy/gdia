@@ -87,6 +87,8 @@ static void disableOverlay(const char* why, HRESULT hr) {
 // 只在面板可见且 ImGui 想要输入时吞消息，其余全部原样转发给游戏
 // 判断某个点是否在面板矩形内（矩形是客户区坐标）
 static void loadFont(ImGuiIO& io) {
+    constexpr float kFontScale = 1.5f;
+    constexpr float kFontSize = 20.0f * kFontScale;
     const char* msyh = "C:\\Windows\\Fonts\\msyh.ttc";
     const char* symbols = "C:\\Windows\\Fonts\\seguisym.ttf";
     // 游戏本地化直接使用 ☆ 等字符。中文范围之外补齐数学、箭头和图形符号。
@@ -96,14 +98,24 @@ static void loadFont(ImGuiIO& io) {
     builder.AddRanges(io.Fonts->GetGlyphRangesChineseFull());
     builder.AddRanges(symbolRanges);
     builder.BuildRanges(&glyphRanges);
+    // 30px 全中文图集若沿用默认 OversampleH=2 会膨胀到 4096x16384（256MiB），
+    // 关闭水平过采样并对齐像素边界：大字号更锐利，同时图集尺寸保持安全范围。
+    ImFontConfig fontCfg;
+    fontCfg.OversampleH = 1;
+    fontCfg.OversampleV = 1;
+    fontCfg.PixelSnapH = true;
     if (GetFileAttributesA(msyh) != INVALID_FILE_ATTRIBUTES) {
-        g_cjk = io.Fonts->AddFontFromFileTTF(msyh, 20.0f, nullptr, glyphRanges.Data) != nullptr;
+        g_cjk = io.Fonts->AddFontFromFileTTF(msyh, kFontSize, &fontCfg, glyphRanges.Data) != nullptr;
     }
-    if (!g_cjk) io.Fonts->AddFontDefault();
+    if (!g_cjk) {
+        ImFontConfig defaultCfg;
+        defaultCfg.SizePixels = 13.0f * kFontScale;
+        io.Fonts->AddFontDefault(&defaultCfg);
+    }
     if (GetFileAttributesA(symbols) != INVALID_FILE_ATTRIBUTES) {
-        ImFontConfig config;
+        ImFontConfig config = fontCfg;
         config.MergeMode = true;
-        io.Fonts->AddFontFromFileTTF(symbols, g_cjk ? 20.0f : 13.0f, &config, symbolRanges);
+        io.Fonts->AddFontFromFileTTF(symbols, g_cjk ? kFontSize : 13.0f * kFontScale, &config, symbolRanges);
     }
 }
 
@@ -136,6 +148,7 @@ static void initGraphics(IDXGISwapChain* sc) {
     io.IniFilename = nullptr;
     io.LogFilename = nullptr;
     loadFont(io);
+    ImGui::GetStyle().ScaleAllSizes(1.5f);
     ImGui_ImplDX11_Init(g_device, g_context);
 
     DXGI_SWAP_CHAIN_DESC desc = {};
@@ -335,7 +348,11 @@ static void drawFrame(IDXGISwapChain* sc) {
     }
 
     ImGui::NewFrame();
-    if (g_frame == 0) logf("FRAME 首帧已渲染（exclusive=%ld）", (long)g_exclusiveFs);
+    if (g_frame == 0) {
+        const ImFontAtlas* atlas = ImGui::GetIO().Fonts;
+        logf("FRAME 首帧已渲染（exclusive=%ld 字体图集=%dx%d）", (long)g_exclusiveFs,
+             atlas ? atlas->TexWidth : 0, atlas ? atlas->TexHeight : 0);
+    }
     if (g_visible) {
         toast::cancel();  // 面板打开过就不再提示
         drawPanel(&g_visible);

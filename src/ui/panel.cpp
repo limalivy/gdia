@@ -134,7 +134,7 @@ static void drawDetailPane(const ItemRecord* it, int side, bool deleteBlocked) {
     const bool pickupLocked = groundPickupRecordLocked(it->id);
     const char* returnLabel = pickupLocked ? "待核对" : requested ? "已取回" : "取回";
     ImGui::BeginDisabled(requested || pickupLocked);
-    if (ImGui::Button(returnLabel, ImVec2(96, 0)))
+    if (ImGui::Button(returnLabel, ImVec2(144, 0)))
         requestInsert(it->id);
     ImGui::EndDisabled();
     const float returnRight = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
@@ -701,23 +701,23 @@ void drawPanel(bool* visible) {
 
     // 第 1 行：关键词 + 等级区间 + 排序 + 清除（重建期间整行禁用）
     if (busy) ImGui::BeginDisabled();
-    ImGui::SetNextItemWidth(380.0f);
+    ImGui::SetNextItemWidth(480.0f);
     ImGui::InputTextWithHint("##search", "关键词（空格分词，需全部命中：名称/词缀/属性/路径）", g_search,
                              sizeof(g_search));
     ImGui::SameLine();
     ImGui::TextUnformatted("等级");
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(80.0f);
+    ImGui::SetNextItemWidth(100.0f);
     ImGui::InputInt("##lmin", &g_levelMin, 0, 0);
     ImGui::SameLine();
     ImGui::TextUnformatted("~");
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(80.0f);
+    ImGui::SetNextItemWidth(100.0f);
     ImGui::InputInt("##lmax", &g_levelMax, 0, 0);
     ImGui::SameLine(0.0f, 20.0f);
     ImGui::TextUnformatted("排序");
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(110.0f);
+    ImGui::SetNextItemWidth(170.0f);
     const char* kSorts[] = {"等级降序", "等级升序", "名称", "最近入库"};
     ImGui::Combo("##sort", &g_sort, kSorts, 4);
     ImGui::SameLine(0.0f, 20.0f);
@@ -741,8 +741,10 @@ void drawPanel(bool* visible) {
     // ARZ 或 Text_*.arc 更新后必须按当前游戏数据重建，否则显示和搜索都还是旧值。
     {
         const float rightEdge = ImGui::GetWindowContentRegionMax().x;
+        const float prevRight = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
+        const float gap = ImGui::GetStyle().ItemSpacing.x;
         if (busy) {
-            const float w = 260.0f;
+            const float w = 360.0f;
             const long total = refreshTotal();
             const long done = refreshDone();
             char label[64];
@@ -751,18 +753,28 @@ void drawPanel(bool* visible) {
             } else {
                 snprintf(label, sizeof(label), "重建中 %ld/%ld", done, total);
             }
-            ImGui::SameLine(rightEdge - w);
+            const float barX = rightEdge - w;
+            if (barX >= prevRight + gap)
+                ImGui::SameLine(barX);
+            else
+                ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), barX));
             const float progress = refreshWriting() ? 1.0f : (total > 0 ? (float)done / (float)total : 0.0f);
             ImGui::ProgressBar(progress, ImVec2(w, 0.0f), label);
         } else {
             const char* kBtn = "刷新缓存";
             const float btnW = ImGui::CalcTextSize(kBtn).x + ImGui::GetStyle().FramePadding.x * 2.0f;
-            if (dataChanged()) {
-                const char* kHint = "游戏数据已更新";
-                ImGui::SameLine(rightEdge - btnW - ImGui::CalcTextSize(kHint).x - 16.0f);
+            const char* kHint = "游戏数据已更新";
+            const bool showHint = dataChanged();
+            const float hintW = showHint ? (ImGui::CalcTextSize(kHint).x + 16.0f) : 0.0f;
+            const float blockX = rightEdge - btnW - hintW;
+            if (blockX >= prevRight + gap)
+                ImGui::SameLine(blockX);
+            else
+                ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), blockX));
+            if (showHint) {
                 ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f), "%s", kHint);
+                ImGui::SameLine(rightEdge - btnW);
             }
-            ImGui::SameLine(rightEdge - btnW);
             if (ImGui::Button(kBtn)) {
                 requestRefresh();
                 logf("面板：请求重建全部装备文本");
@@ -788,7 +800,7 @@ void drawPanel(bool* visible) {
     typeLabels.reserve(g_types.size() + 1);
     typeLabels.push_back("全部");
     for (const auto& s : g_types) typeLabels.push_back(s.c_str());
-    ImGui::SetNextItemWidth(140.0f);
+    ImGui::SetNextItemWidth(210.0f);
     if (g_typeFilter >= (int)typeLabels.size()) g_typeFilter = 0;
     ImGui::Combo("##type", &g_typeFilter, typeLabels.data(), (int)typeLabels.size());
     ImGui::SameLine(0.0f, 24.0f);
@@ -799,19 +811,19 @@ void drawPanel(bool* visible) {
     // 第 3 行：属性数值门槛
     ImGui::TextUnformatted("属性含");
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(150.0f);
+    ImGui::SetNextItemWidth(225.0f);
     ImGui::InputTextWithHint("##stat", "如 物理伤害", g_statName, sizeof(g_statName));
     ImGui::SameLine();
     ImGui::TextUnformatted("数值");
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(100.0f);
+    ImGui::SetNextItemWidth(150.0f);
     if (ImGui::InputTextWithHint("##statmin", "下限", g_statMinText, sizeof(g_statMinText),
                                  ImGuiInputTextFlags_CharsDecimal))
         g_statMin = g_statMinText[0] ? atoi(g_statMinText) : kStatMinDefault;
     ImGui::SameLine();
     ImGui::TextUnformatted("~");
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(100.0f);
+    ImGui::SetNextItemWidth(150.0f);
     if (ImGui::InputTextWithHint("##statmax", "上限", g_statMaxText, sizeof(g_statMaxText),
                                  ImGuiInputTextFlags_CharsDecimal))
         g_statMax = g_statMaxText[0] ? atoi(g_statMaxText) : kStatMaxDefault;
@@ -924,7 +936,8 @@ void drawPanel(bool* visible) {
     if (pinned && g_pinnedSide < 0) g_pinnedSide = 0;
 
     // 左：结果列表（ImGuiListClipper 虚拟滚动 + 256 行页缓存，50 万件每帧也只画 ~25 行）
-    ImGui::BeginChild("list", ImVec2(420, -34), true);
+    const float listWidth = std::clamp(ImGui::GetContentRegionAvail().x * 0.30f, 420.0f, 630.0f);
+    ImGui::BeginChild("list", ImVec2(listWidth, -34), true);
     if (g_matchedIds.empty()) {
         ImGui::TextDisabled(g_modeCount == 0 ? "（本模式还没有装备）把装备拖进共享仓库最后一页试试"
                                              : "（没有匹配的装备）");
