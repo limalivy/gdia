@@ -672,6 +672,17 @@ void drawPanel(bool* visible) {
     ImGui::SameLine(0.0f, 20.0f);
     ImGui::TextDisabled("引擎%s · 收货页 = 最后一页 · 取回后打开共享仓库，装备放入倒数第二页（只有一页就是这一页）",
                         g_engine ? "就绪" : "等待中");
+    {
+        const char* kQqGroup = "官方QQ群 992769284";
+        const float prevRight = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
+        const float qqWidth = ImGui::CalcTextSize(kQqGroup).x;
+        const float qqX = ImGui::GetWindowContentRegionMax().x - qqWidth;
+        if (qqX >= prevRight + ImGui::GetStyle().ItemSpacing.x)
+            ImGui::SameLine(qqX);
+        else
+            ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), qqX));
+        ImGui::TextUnformatted(kQqGroup);
+    }
     if (libraryFull) {
         ImGui::TextColored(ImVec4(1.0f, 0.30f, 0.30f, 1.0f),
                            "装备数量已达到上限（%zu 件），已停止仓库末页与地面拾取自动存入，请先取回或删除部分装备后再继续存入。",
