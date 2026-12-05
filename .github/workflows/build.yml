@@ -1,14 +1,17 @@
-name: 构建并发布 GDIA
+name: 构建并发布 GDIB
 
 on:
   push:
+    branches: [main, 'codex/**']
+  pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 concurrency:
-  group: gdia-main-release
+  group: gdib-release-${{ github.ref }}
   queue: max
 
 jobs:
@@ -18,9 +21,10 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - name: 检出 GDIA
+      - name: 检出 GDIB
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: 校验游戏版本
@@ -51,13 +55,21 @@ jobs:
           $gdiaGcc = Join-Path $gdiaBin 'gcc.exe'
           .\build.ps1 -Test -Compiler $gdiaCompiler -Gcc $gdiaGcc
 
-      - name: 打包 GDIA
+      - name: 打包 GDIB
         id: package
         run: |
           $gdiaZip = .\tools\package.ps1
           "path=$gdiaZip" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
+      - name: 上传构建产物
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gdib-package
+          path: ${{ steps.package.outputs.path }}
+          if-no-files-found: error
+
       - name: 发布到 GitHub Releases
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
           GDIA_PACKAGE: ${{ steps.package.outputs.path }}

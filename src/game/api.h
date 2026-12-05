@@ -20,7 +20,8 @@ typedef uint32_t (*GetItemLevelFn)(void* item);
 typedef void (*UpdateFn)(void* engine, int unk);
 typedef bool (*IsTransferOpenFn)(const void* engine);
 typedef bool (*GetCloudStorageFn)(const void* engine);
-typedef bool (*FindNextPositionFn)(void* sack, const void* item, void* rect, bool findPosition);
+typedef bool (*FindNextPositionFn)(void* sack, const void* item, void* rect, bool checkReserved);
+typedef const void* (*GetSackInventoryFn)(const void* sack);
 typedef void (*SetTransferOpenFn)(void* engine, bool open);
 typedef void* (*GetMainPlayerFn)(void* engine);
 typedef bool (*IsHardcoreFn)(const void* player);   // Player::IsHardcore()
@@ -46,6 +47,7 @@ struct Api {
     IsTransferOpenFn isTransferOpen = nullptr;
     GetCloudStorageFn getCloudStorage = nullptr;
     FindNextPositionFn findNextPosition = nullptr;
+    GetSackInventoryFn getSackInventory = nullptr;
     GetMainPlayerFn getMainPlayer = nullptr;
     IsHardcoreFn isHardcore = nullptr;
     GetItemLevelFn getItemLevel = nullptr;
@@ -76,6 +78,12 @@ struct Api {
     GetBitmapNameFn getBitmapName = nullptr;
     GtGetTextureFn gtGetTexture = nullptr;
     GtReadyFn gtReady = nullptr;
+
+    // ---- Engine.dll：ObjectManager 托管生命周期（谁托管、谁回收；缺了则自动降级）
+    void* (*getObjectManager)() = nullptr;
+    void (*destroyObjectEx)(void* objectManager, void* object, const char* file, int line) = nullptr;
+    void (*destroyPendingObjects)(void* objectManager, uint32_t maxCount) = nullptr;
+    uint32_t (*getNumDeletedObjects)(const void* objectManager) = nullptr;
 
     // ---- Engine.dll：暂停 + 音频
     PauseGameTimeFn pauseGameTime = nullptr;

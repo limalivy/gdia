@@ -17,26 +17,42 @@ struct InitResult {
     std::string descStamp;     // 描述缓存对应的数据指纹（空 = 缓存缺失）
 };
 
+// 全库最大装备数上限（普通 + 专家共用主存档 items.gsv）
+constexpr size_t kMaxItems = 500000;
+
 // 打开两个 store、载入全部装备、填描述缓存
 InitResult init(const std::string& dir);
 
 // ---- 读
 uint64_t version();
 // 只包含仍在本地的记录；成功回填并移除的装备不再出现在快照中。
-std::shared_ptr<const std::vector<ItemRecord>> snapshot(uint64_t* version);
+// 快照元素为不可变共享指针，变更时仅替换受影响的条目并浅拷贝指针数组。
+std::shared_ptr<const ItemList> snapshot(uint64_t* version);
 size_t count();
-bool read(uint32_t id, ItemRecord& out);
+size_t maxItems();
+bool isFull();
+// 仅离线单测使用：设置测试上限（传 0 恢复默认 kMaxItems）
+void setMaxItemsForTest(size_t limit);
+void countByMode(size_t& normal, size_t& hardcore);
+bool contains(uint32_t id);
+bool read(uint32_t id, ItemRecord& out, bool withLines = true);
 std::vector<uint32_t> ids();
+std::vector<uint32_t> nonAvailableIds();   // 返回当前 Queued / Returned 的装备 id（通常极少）
 std::vector<ItemRecord> all();
 
-// ---- 写（都会 bump 版本，除 replaceInMemory）
+// ---- 写（都会 bump 版本，除 replaceInMemory / updateDisplay / clearAllLines）
 // add：写 items.gsv + items.desc.db 各一条；磁盘写失败返回 false（调用方让物品留在游戏里）
 bool add(ItemRecord& r, const std::string& stamp);
+// 将存储层已落盘的抢救装备并入内存库存并补写描述缓存（不再写 items.gsv/wal）
+void addRescued(const std::vector<ItemRecord>& items, const std::string& stamp);
 bool remove(uint32_t id);
 // 游戏 AddItem 成功后确认已交付，禁止重复排队；随后 remove 成功则移除列表条目。
 bool markReturned(uint32_t id);
 // 刷新缓存时逐件换文本：只改内存，收尾时由调用方统一 bumpVersion()
 bool replaceInMemory(uint32_t id, const ItemRecord& nr);
+bool updateDisplay(uint32_t id, uint32_t level, std::string name, std::vector<TextLine> lines);
+// 后台落盘完成后释放常驻内存里的属性行，详情改为按需从 SQLite 读取
+void clearAllLines();
 void bumpVersion();
 
 // ---- 取回队列（去重，先进先出）

@@ -1,4 +1,4 @@
-$f = 'src\overlay.cpp'
+$f = (Join-Path (Split-Path -Parent $PSScriptRoot) 'src\overlay.cpp')
 $t = Get-Content $f -Raw
 $t = $t.Replace("`r`n", "`n")
 $n = 0

@@ -1,18 +1,18 @@
-# GDIA 逆向资料
+# GDIB（原 GDIA）逆向资料
 
-本目录收存 Grim Dawn 逆向工具与历史资料。项目与 Git 根目录为上一级 `<repo-root>`；产品入口见 [README.md](../README.md)，Agent 约定见 [AGENTS.md](../AGENTS.md)。分析脚本之间的相对布局保持不变，可在本目录中运行。
+本目录收存 Grim Dawn 逆向工具与历史资料。项目与 Git 根目录为上一级仓库根目录（目录名保留 `gdia`）；产品入口见 [README.md](../README.md)，Agent 约定见 [AGENTS.md](../AGENTS.md)。分析脚本之间的相对布局保持不变，可在本目录中运行。
 
 ## 分析报告
 
 - `GD存档逆向报告.md` —— 存档写入机制、统一 hook 点、保存时机、仓库/背包容量与扩容方案（共 11 节）
-- `早期逆向调研纪要.md` —— 前一会话 12 轮对话的重建纪要（逐轮结论、三次悬空提议、可接着做的事）
+- `早期逆向调研纪要.md` —— 早期 Grim Dawn 逆向与 iagd 调研的 12 轮结论归档（逐轮结论与后续方向）
 
 ## 可直接跑的脚本
 
 - `hook_save.js` —— Frida：hook `SaveManager::DirectWrite` / `AddJob` / 原子写，感知存档写入
 - `hook_stash.js` —— Frida：仓库加页（`GetMaximumSacks` + `AddTransferSack`）、`SetDims` 尺寸观测/放大
 - `overlay/` —— D3D11 + ImGui 游戏内绘制 demo（x64 DLL + 注入脚本），`overlay\run.ps1` 可把文字画进游戏画面
-- 上一级目录是 GDIA 产品源码和维护文档。游戏物品对象的创建与释放约束见[游戏对象生命周期](../DESIGN.md#游戏对象生命周期)。
+- 上一级目录是 GDIB 产品源码和维护文档。游戏物品对象的创建与释放约束见[游戏对象生命周期](../DESIGN.md#游戏对象生命周期)。
 - `legacy-placeholders/gdia/` —— 原嵌套目录中的两个历史空文件，仅作归档，不参与构建
 
 ## 分析工具（Python，需 objdump）

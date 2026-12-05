@@ -1,4 +1,4 @@
-// winmm.dll 代理（x64）：游戏启动时由加载器带入，再把 GDIA.dll 载进本进程。
+// winmm.dll 代理（x64）：游戏启动时由加载器带入，再把 GDIB.dll 载进本进程。
 //
 // 为什么要导出全部 180 个函数：Steam 注入进游戏进程的 steamclient64.dll /
 // gameoverlayrenderer64.dll 也会按「应用目录优先」解析它们自己的 winmm 导入。
@@ -15,6 +15,9 @@
 #include <cstring>
 #include <string>
 
+// 安装/卸载脚本用于校验 x64\winmm.dll 归属的品牌标识（不额外导出，保持 180 个 winmm 转发导出不变）
+static const char kGdibProxySignature[] = "GDIB_WINMM_PROXY_V1";
+
 namespace {
 
 using GenericFn = UINT_PTR(WINAPI*)(UINT_PTR, UINT_PTR, UINT_PTR, UINT_PTR, UINT_PTR, UINT_PTR,
@@ -29,7 +32,7 @@ void logLine(const char* text) {
     const DWORD n = GetTempPathW(MAX_PATH, dir);
     if (n == 0 || n >= MAX_PATH) return;
     std::wstring path(dir);
-    path += L"gdia_proxy.log";
+    path += L"gdib_proxy.log";
 
     HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -74,18 +77,18 @@ bool fileExists(const std::wstring& path) {
     return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
-std::wstring gdiaDllPath(HMODULE self) {
+std::wstring gdibDllPath(HMODULE self) {
     wchar_t buf[MAX_PATH * 2] = {};
 
     // 1) 开发用：环境变量直接指定
-    DWORD n = GetEnvironmentVariableW(L"GDIA_DLL", buf, MAX_PATH * 2);
+    DWORD n = GetEnvironmentVariableW(L"GDIB_DLL", buf, MAX_PATH * 2);
     if (n > 0 && n < MAX_PATH * 2 && fileExists(buf)) return buf;
 
-    // 2) 安装位置：%LOCALAPPDATA%\GDIA\GDIA.dll
+    // 2) 安装位置：%LOCALAPPDATA%\GDIB\GDIB.dll
     n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH * 2);
     if (n > 0 && n < MAX_PATH * 2) {
         std::wstring p(buf, n);
-        p += L"\\GDIA\\GDIA.dll";
+        p += L"\\GDIB\\GDIB.dll";
         if (fileExists(p)) return p;
     }
 
@@ -96,7 +99,7 @@ std::wstring gdiaDllPath(HMODULE self) {
         const size_t slash = p.find_last_of(L"\\/");
         if (slash != std::wstring::npos) {
             p.resize(slash + 1);
-            p += L"GDIA.dll";
+            p += L"GDIB.dll";
             if (fileExists(p)) return p;
         }
     }
@@ -115,24 +118,33 @@ std::string toUtf8(const std::wstring& w) {
 DWORD WINAPI loaderThread(LPVOID param) {
     const HMODULE self = (HMODULE)param;
     char buf[1024];
-    std::snprintf(buf, sizeof(buf), "[proxy] attached pid=%lu", GetCurrentProcessId());
+    std::snprintf(buf, sizeof(buf), "[proxy:%s] attached pid=%lu", kGdibProxySignature, GetCurrentProcessId());
     logLine(buf);
 
-    // 崩溃上报程序也在这个目录里，别往它进程里塞 GDIA（否则崩溃日志会被它清空）
+    // 崩溃上报程序也在这个目录里，别往它进程里塞 GDIB（否则崩溃日志会被它清空）
     wchar_t exe[MAX_PATH] = {};
     if (GetModuleFileNameW(nullptr, exe, MAX_PATH) > 0) {
         const std::wstring path = exe;
         const size_t slash = path.find_last_of(L"\\/");
         const std::wstring base = slash == std::wstring::npos ? path : path.substr(slash + 1);
         if (lstrcmpiW(base.c_str(), L"crashreporter.exe") == 0) {
-            logLine("[proxy] host is crashreporter, skip GDIA");
+            logLine("[proxy] host is crashreporter, skip GDIB");
             return 0;
         }
     }
 
-    const std::wstring dll = gdiaDllPath(self);
+    const std::wstring dll = gdibDllPath(self);
     if (dll.empty()) {
-        logLine("[proxy] GDIA.dll not found (checked GDIA_DLL, %LOCALAPPDATA%\\GDIA, proxy dir)");
+        logLine("[proxy] GDIB.dll not found (checked GDIB_DLL, %LOCALAPPDATA%\\GDIB\\GDIB.dll, proxy dir)");
+        wchar_t local[MAX_PATH * 2] = {};
+        const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH * 2);
+        if (n > 0 && n < MAX_PATH * 2) {
+            std::wstring oldDll(local, n);
+            oldDll += L"\\GDIA\\GDIA.dll";
+            if (fileExists(oldDll)) {
+                logLine("[proxy] detected legacy %LOCALAPPDATA%\\GDIA\\GDIA.dll; will NOT fall back to old DLL, please install GDIB.dll to %LOCALAPPDATA%\\GDIB\\GDIB.dll");
+            }
+        }
         return 0;
     }
     std::snprintf(buf, sizeof(buf), "[proxy] loading %s", toUtf8(dll).c_str());

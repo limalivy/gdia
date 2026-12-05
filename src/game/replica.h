@@ -123,6 +123,57 @@ inline std::string readMsvcString(const MsvcString& s) {
     return std::string(p, s.size);
 }
 
+// 与 MSVC 2019/2022 STL _Allocate<16> / _Deallocate<16> 字节级等价。
+// Game.dll、Engine.dll、GDIA.dll 共享动态 UCRT 堆（api-ms-win-crt-heap-l1-1-0.dll）：
+// < 4096 B 直接走 malloc/free；>= 4096 B 按 32 字节对齐并在 [ptr - 8] 存放原始指针。
+inline void* msvcAllocate(size_t bytes) {
+    if (bytes == 0) return nullptr;
+    if (bytes >= 0x1000) {
+        if (bytes > SIZE_MAX - 0x27) return nullptr;
+        void* raw = malloc(bytes + 0x27);
+        if (!raw) return nullptr;
+        const uintptr_t aligned = (reinterpret_cast<uintptr_t>(raw) + 0x27u) & ~uintptr_t(0x1Fu);
+        *reinterpret_cast<void**>(aligned - sizeof(void*)) = raw;
+        return reinterpret_cast<void*>(aligned);
+    }
+    return malloc(bytes);
+}
+
+inline void msvcDeallocate(void* ptr, size_t bytes) {
+    if (!ptr) return;
+    if (bytes >= 0x1000) {
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+        if ((addr & 0x1Fu) != 0) return;   // 非法对齐，宁可跳过也不破坏堆
+        void* raw = *reinterpret_cast<void* const*>(addr - sizeof(void*));
+        const uintptr_t rawAddr = reinterpret_cast<uintptr_t>(raw);
+        if (!raw || rawAddr >= addr) return;
+        const uintptr_t delta = addr - rawAddr;
+        if (delta < sizeof(void*) || delta > 0x27u) return;
+        free(raw);
+        return;
+    }
+    free(ptr);
+}
+
+inline void initMsvcString(MsvcString& dst) {
+    memset(&dst, 0, sizeof(dst));
+    dst.cap = 15;
+}
+
+inline void initReplica(Replica& rep) {
+    memset(&rep, 0, sizeof(rep));
+    initMsvcString(rep.baseRecord);
+    initMsvcString(rep.prefixRecord);
+    initMsvcString(rep.suffixRecord);
+    initMsvcString(rep.modifierRecord);
+    initMsvcString(rep.materiaRecord);
+    initMsvcString(rep.relicBonus);
+    initMsvcString(rep.enchantmentRecord);
+    initMsvcString(rep.transmuteRecord);
+    initMsvcString(rep.ascendant1);
+    initMsvcString(rep.ascendant2);
+}
+
 inline void writeMsvcString(MsvcString& dst, const std::string& v) {
     memset(&dst, 0, sizeof(dst));
     if (v.size() <= 15) {
@@ -130,14 +181,78 @@ inline void writeMsvcString(MsvcString& dst, const std::string& v) {
         dst.size = v.size();
         dst.cap = 15;
     } else {
-        char* p = (char*)malloc(v.size() + 1);
-        if (!p) return;
+        char* p = static_cast<char*>(msvcAllocate(v.size() + 1));
+        if (!p) {
+            dst.cap = 15;
+            return;
+        }
         memcpy(p, v.data(), v.size());
         p[v.size()] = 0;
         dst.ptr = p;
         dst.size = v.size();
         dst.cap = v.size();
     }
+}
+
+inline void freeMsvcString(MsvcString& s) {
+    if (s.cap >= 16 && s.cap < (1u << 20) && s.ptr) {
+        msvcDeallocate(s.ptr, s.cap + 1);
+    }
+    initMsvcString(s);
+}
+
+inline void freeMsvcWString(MsvcWString& s) {
+    if (s.cap >= 8 && s.cap < (1u << 20) && s.ptr) {
+        msvcDeallocate(s.ptr, (s.cap + 1) * sizeof(wchar_t));
+    }
+    memset(&s, 0, sizeof(s));
+    s.cap = 7;
+}
+
+inline void freeReplica(Replica& rep) {
+    freeMsvcString(rep.baseRecord);
+    freeMsvcString(rep.prefixRecord);
+    freeMsvcString(rep.suffixRecord);
+    freeMsvcString(rep.modifierRecord);
+    freeMsvcString(rep.materiaRecord);
+    freeMsvcString(rep.relicBonus);
+    freeMsvcString(rep.enchantmentRecord);
+    freeMsvcString(rep.transmuteRecord);
+    freeMsvcString(rep.ascendant1);
+    freeMsvcString(rep.ascendant2);
+}
+
+// mem::vector<GAME::GameTextLine>（3 指针布局，与 MSVC std::vector 一致）
+struct MsvcGameTextVector {
+    GameTextLineW* begin = nullptr;
+    GameTextLineW* end = nullptr;
+    GameTextLineW* capEnd = nullptr;
+};
+static_assert(sizeof(MsvcGameTextVector) == 24, "MsvcGameTextVector 应为 3 指针");
+
+// 释放所有元素的文本缓冲并重置长度，保留外层数组供批量刷新复用。
+inline void clearGameTextVector(MsvcGameTextVector& vec) {
+    if (!vec.begin || !vec.end || vec.end < vec.begin) {
+        vec.end = vec.begin;
+        return;
+    }
+    const size_t n = static_cast<size_t>(vec.end - vec.begin);
+    if (n <= 4096) {
+        for (size_t i = 0; i < n; ++i) freeMsvcWString(vec.begin[i].text);
+    }
+    vec.end = vec.begin;
+}
+
+inline void freeGameTextVector(MsvcGameTextVector& vec) {
+    clearGameTextVector(vec);
+    if (vec.begin && vec.capEnd > vec.begin) {
+        const size_t bytes = static_cast<size_t>(
+            reinterpret_cast<const uint8_t*>(vec.capEnd) - reinterpret_cast<const uint8_t*>(vec.begin));
+        if ((bytes % sizeof(GameTextLineW)) == 0 && bytes < (64u << 20)) {
+            msvcDeallocate(vec.begin, bytes);
+        }
+    }
+    vec = {};
 }
 
 

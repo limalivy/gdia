@@ -1,4 +1,4 @@
-$f = 'src\tsf.cpp'
+$f = (Join-Path (Split-Path -Parent $PSScriptRoot) 'src\tsf.cpp')
 $t = Get-Content $f -Raw
 $n = 0
 
@@ -129,7 +129,7 @@ Set-Content $f -Value $t -Encoding utf8 -NoNewline
 "tsf.cpp: 应用 $n 处"
 
 # 7) 头文件补 compositionText
-$h = 'src\tsf.h'
+$h = (Join-Path (Split-Path -Parent $PSScriptRoot) 'src\tsf.h')
 $th = Get-Content $h -Raw
 $th = $th.Replace(@'
 // 已提交的文本（UTF-16）。取走并清空。

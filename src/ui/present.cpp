@@ -87,6 +87,8 @@ static void disableOverlay(const char* why, HRESULT hr) {
 // 只在面板可见且 ImGui 想要输入时吞消息，其余全部原样转发给游戏
 // 判断某个点是否在面板矩形内（矩形是客户区坐标）
 static void loadFont(ImGuiIO& io) {
+    constexpr float kFontScale = 1.5f;
+    constexpr float kFontSize = 20.0f * kFontScale;
     const char* msyh = "C:\\Windows\\Fonts\\msyh.ttc";
     const char* symbols = "C:\\Windows\\Fonts\\seguisym.ttf";
     // 游戏本地化直接使用 ☆ 等字符。中文范围之外补齐数学、箭头和图形符号。
@@ -96,14 +98,24 @@ static void loadFont(ImGuiIO& io) {
     builder.AddRanges(io.Fonts->GetGlyphRangesChineseFull());
     builder.AddRanges(symbolRanges);
     builder.BuildRanges(&glyphRanges);
+    // 30px 全中文图集若沿用默认 OversampleH=2 会膨胀到 4096x16384（256MiB），
+    // 关闭水平过采样并对齐像素边界：大字号更锐利，同时图集尺寸保持安全范围。
+    ImFontConfig fontCfg;
+    fontCfg.OversampleH = 1;
+    fontCfg.OversampleV = 1;
+    fontCfg.PixelSnapH = true;
     if (GetFileAttributesA(msyh) != INVALID_FILE_ATTRIBUTES) {
-        g_cjk = io.Fonts->AddFontFromFileTTF(msyh, 20.0f, nullptr, glyphRanges.Data) != nullptr;
+        g_cjk = io.Fonts->AddFontFromFileTTF(msyh, kFontSize, &fontCfg, glyphRanges.Data) != nullptr;
     }
-    if (!g_cjk) io.Fonts->AddFontDefault();
+    if (!g_cjk) {
+        ImFontConfig defaultCfg;
+        defaultCfg.SizePixels = 13.0f * kFontScale;
+        io.Fonts->AddFontDefault(&defaultCfg);
+    }
     if (GetFileAttributesA(symbols) != INVALID_FILE_ATTRIBUTES) {
-        ImFontConfig config;
+        ImFontConfig config = fontCfg;
         config.MergeMode = true;
-        io.Fonts->AddFontFromFileTTF(symbols, g_cjk ? 20.0f : 13.0f, &config, symbolRanges);
+        io.Fonts->AddFontFromFileTTF(symbols, g_cjk ? kFontSize : 13.0f * kFontScale, &config, symbolRanges);
     }
 }
 
@@ -121,6 +133,8 @@ static bool createRTV(IDXGISwapChain* sc) {
 }
 
 static void initGraphics(IDXGISwapChain* sc) {
+    const auto started = PerfClock::now();
+    logPerfMem("overlay.initGraphics.begin", 0.0);
     g_initTried = true;
     if (FAILED(sc->GetDevice(IID_ID3D11Device, (void**)&g_device)) || !g_device) {
         logf("OVERLAY GetDevice 失败");
@@ -134,6 +148,7 @@ static void initGraphics(IDXGISwapChain* sc) {
     io.IniFilename = nullptr;
     io.LogFilename = nullptr;
     loadFont(io);
+    ImGui::GetStyle().ScaleAllSizes(1.5f);
     ImGui_ImplDX11_Init(g_device, g_context);
 
     DXGI_SWAP_CHAIN_DESC desc = {};
@@ -164,6 +179,7 @@ static void initGraphics(IDXGISwapChain* sc) {
     const DWORD winThread = g_hwnd ? GetWindowThreadProcessId(g_hwnd, &pid) : 0;
     logf("OVERLAY ready（%s 字体）· 窗口线程=%lu 当前线程=%lu", g_cjk ? "中文" : "ASCII",
          (unsigned long)winThread, (unsigned long)GetCurrentThreadId());
+    logPerfMem("overlay.initGraphics.done", perfMs(PerfClock::now() - started));
 }
 
 // ---------------------------------------------------------------- 图标
@@ -187,19 +203,39 @@ static std::string findGameDir() {
 static void loadIconsOnce() {
     if (g_iconsLoaded || !g_device) return;
     g_iconsLoaded = true;
+    const auto totalStarted = PerfClock::now();
+    logPerfMem("overlay.loadIconsOnce.begin", 0.0);
     const std::string gameDir = findGameDir();
+
+    const auto tArc = PerfClock::now();
     if (gdia::arc::openAll(gameDir))
         logf("ARC 已打开（%zu 个条目，含资料片包）", gdia::arc::entryCount());
     else
         logf("ARC 打开失败: %s", gameDir.c_str());
+    {
+        char extra[96] = {};
+        snprintf(extra, sizeof(extra), "entries=%zu", gdia::arc::entryCount());
+        logPerfMem("overlay.arcOpenAll", perfMs(PerfClock::now() - tArc), extra);
+    }
 
-    if (gdia::arz::openAll(gameDir))
-        logf("ARZ 已打开（%zu 条记录，含资料片库）", gdia::arz::recordCount());
-    else
-        logf("ARZ 打开失败: %s", gameDir.c_str());
+    const auto tArz = PerfClock::now();
+    if (!gdia::arz::isOpen()) {
+        if (gdia::arz::openAll(gameDir))
+            logf("ARZ 已打开（%zu 条记录，含资料片库）", gdia::arz::recordCount());
+        else
+            logf("ARZ 打开失败: %s", gameDir.c_str());
+    }
+    {
+        char extra[96] = {};
+        snprintf(extra, sizeof(extra), "records=%zu", gdia::arz::recordCount());
+        logPerfMem("overlay.arzOpenAll", perfMs(PerfClock::now() - tArz), extra);
+    }
 
-    // 图标由 icons 模块读取缓存，缺图的按 ARZ 的 bitmap 字段从游戏资源包补。
-    gdia::icons::loadAll(g_device, g_context, snapshot());
+    // 图标改为按贴图路径去重 + 详情页按需懒加载 + LRU 缓存，启动阶段零全库拷贝、零纹理预加载。
+    const auto tPrepare = PerfClock::now();
+    gdia::icons::prepare(g_device, g_context);
+    logPerfMem("overlay.iconsPrepare", perfMs(PerfClock::now() - tPrepare));
+    logPerfMem("overlay.loadIconsOnce.done", perfMs(PerfClock::now() - totalStarted));
 
     // hidden.txt：面板启动即隐藏，供自动化测试"点穿"到游戏 UI
     if (GetFileAttributesA((storeDir() + "\\hidden.txt").c_str()) != INVALID_FILE_ATTRIBUTES) {
@@ -216,6 +252,7 @@ static int g_pinnedSide = -1; // 固定件所在栏：0=左 1=右
 
 // ---------------------------------------------------------------- 每帧
 static void drawFrame(IDXGISwapChain* sc) {
+    const auto frameStarted = PerfClock::now();
     if (sc) {
         BOOL fs = FALSE;
         if (SUCCEEDED(sc->GetFullscreenState(&fs, nullptr))) g_exclusiveFs = fs ? 1 : 0;
@@ -311,7 +348,11 @@ static void drawFrame(IDXGISwapChain* sc) {
     }
 
     ImGui::NewFrame();
-    if (g_frame == 0) logf("FRAME 首帧已渲染（exclusive=%ld）", (long)g_exclusiveFs);
+    if (g_frame == 0) {
+        const ImFontAtlas* atlas = ImGui::GetIO().Fonts;
+        logf("FRAME 首帧已渲染（exclusive=%ld 字体图集=%dx%d）", (long)g_exclusiveFs,
+             atlas ? atlas->TexWidth : 0, atlas ? atlas->TexHeight : 0);
+    }
     if (g_visible) {
         toast::cancel();  // 面板打开过就不再提示
         drawPanel(&g_visible);
@@ -349,7 +390,22 @@ static void drawFrame(IDXGISwapChain* sc) {
         disableOverlay("Present 绘制后设备丢失", dr);
         return;
     }
-    if (++g_frame % 600 == 0) logf("OVERLAY 已绘制 %u 帧", g_frame);
+    ++g_frame;
+    if (g_frame <= 3 || g_frame == 60 || g_frame == 300) {
+        char extra[96] = {};
+        snprintf(extra, sizeof(extra), "frame=%u storeInit=%d iconsLoaded=%d",
+                 g_frame, storeInitialized() ? 1 : 0, g_iconsLoaded ? 1 : 0);
+        logPerfMem("overlay.drawFrame", perfMs(PerfClock::now() - frameStarted), extra);
+    }
+    if (g_frame % 600 == 0) {
+        ProcessMemSample mem{};
+        if (sampleProcessMemory(mem)) {
+            logf("OVERLAY 已绘制 %u 帧（私有=%.1fMiB 工作集=%.1fMiB 峰值=%.1fMiB）",
+                 g_frame, mem.privateMiB, mem.workingSetMiB, mem.peakWorkingSetMiB);
+        } else {
+            logf("OVERLAY 已绘制 %u 帧", g_frame);
+        }
+    }
 }
 
 // ---------------------------------------------------------------- 钩子
@@ -431,9 +487,9 @@ void install() {
     WNDCLASSA wc = {};
     wc.lpfnWndProc = DefWindowProcA;
     wc.hInstance = GetModuleHandleA(nullptr);
-    wc.lpszClassName = "GDIA_Dummy";
+    wc.lpszClassName = "GDIB_Dummy";
     RegisterClassA(&wc);
-    HWND hwnd = CreateWindowExA(0, "GDIA_Dummy", "", WS_POPUP, 0, 0, 2, 2, nullptr, nullptr, wc.hInstance,
+    HWND hwnd = CreateWindowExA(0, "GDIB_Dummy", "", WS_POPUP, 0, 0, 2, 2, nullptr, nullptr, wc.hInstance,
                                 nullptr);
     if (!hwnd) {
         logf("OVERLAY 假窗口创建失败");

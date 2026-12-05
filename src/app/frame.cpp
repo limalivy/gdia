@@ -20,14 +20,17 @@ bool g_updateLogged = false;
 void onGameFrame(void* engine) {
     if (!g_engine) {
         if (!engine) return;
+        InterlockedExchange(&g_updateTid, static_cast<LONG>(GetCurrentThreadId()));
         g_engine = engine;
         logf("GameEngine = %p", engine);
         const auto getCloudStorage = game::api().getCloudStorage;
-        initStore(getCloudStorage && getCloudStorage(engine));
+        const GameCloudState cloudState =
+            !getCloudStorage ? GameCloudState::Unknown
+                             : (getCloudStorage(engine) ? GameCloudState::Enabled : GameCloudState::Disabled);
+        initStore(cloudState);
     }
     if (!g_updateLogged) {
         g_updateLogged = true;
-        InterlockedExchange(&g_updateTid, (long)GetCurrentThreadId());
         logf("Update 钩子生效（engine=%p 仓库页数=%zu 线程=%ld）", engine, sackCount(), (long)g_updateTid);
     }
 
@@ -81,9 +84,11 @@ void onGameFrame(void* engine) {
     startRefresh();
     stepRefresh();
     runIconProbe();
+    processStoreConflictResolution();
     processGroundPickupRecovery();
     processDelete();
     processInserts();
+    processStoreCheckpoint();
 }
 
 }  // namespace app

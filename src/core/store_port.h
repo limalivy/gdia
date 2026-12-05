@@ -3,11 +3,46 @@
 // 这里只出现纯类型，不 include 任何平台头。
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "core/item.h"
 
 namespace gdia {
+
+// 装备类型标签解析回调（运行期由 bridge 注入 ARZ Class 解析，离线默认按路径目录）
+using DescTypeResolver = std::string_view (*)(const ItemRecord&);
+
+struct DescQueryParams {
+    std::string search;
+    std::string statName;
+    int statMin = -999999;
+    int statMax = 999999;
+    std::string typeLabel;   // 空 = 全部
+    bool rar[5] = {true, true, true, true, true};
+    bool socketedOnly = false;
+    bool ascendedOnly = false;
+    uint32_t pinnedId = 0;
+    int levelMin = 1;
+    int levelMax = 100;
+    bool hardcore = false;
+    int sort = 0;            // 0=等级降序 1=等级升序 2=名称 3=最近入库
+};
+
+struct DescQueryRow {
+    uint32_t id = 0;
+    uint32_t level = 0;
+    uint32_t rarityClass = 3;
+    uint32_t labelLines = 1;
+    std::string name;
+};
+
+struct DescQueryIdsResult {
+    bool ok = false;
+    bool interrupted = false;
+    size_t modeCount = 0;
+    std::vector<uint32_t> ids;
+};
 
 // ---- items.gsv（本体）
 bool storeInit(const std::string& dir);            // 打开/创建；失败时内存模式仍可跑
@@ -16,11 +51,20 @@ uint32_t storeAppend(ItemRecord& r);               // 分配 id + 写一块；�
 bool storeRemove(uint32_t id);                     // 释放槽位（取回或删除时调用）
 const std::string& storePath();
 
-// ---- items.desc.db（描述缓存，可重建）
-bool descFill(std::vector<ItemRecord>& items, std::string& stamp);   // 填 name/lines/level/bitmap
-bool descRebuild(const std::vector<ItemRecord>& items, const std::string& stamp);
+// ---- items.desc.db（描述缓存与 SQLite 查询引擎，可重建）
+void descSetTypeResolver(DescTypeResolver resolver);
+bool descFill(std::vector<ItemRecord>& items, std::string& stamp);   // 同步/升级 schema=2，填轻量元数据（不再常驻 lines）
+bool descRebuild(const ItemList& items, const std::string& stamp);
+bool descRebuildStartAsync(std::shared_ptr<const ItemList> items, const std::string& stamp);
+bool descRebuildPoll(bool& running, bool& ok, double* elapsedMs = nullptr);
 bool descUpsert(const ItemRecord& r, const std::string& stamp);      // 增量写一条（捕获时）
 bool descDelete(uint32_t id);                                        // 删一条（取回或删除时）
+bool descListTypes(bool hardcore, std::vector<std::string>& outTypes, size_t* modeCount = nullptr);
+bool descQueryIds(const DescQueryParams& params, DescQueryIdsResult& out);
+bool descFetchRows(const std::vector<uint32_t>& ids, std::vector<DescQueryRow>& outRows);
+bool descLoadLines(uint32_t id, std::vector<TextLine>& outLines);
+void descInterruptQuery();
+void descCloseQueryConn();
 const std::string& descPath();
 
 }  // namespace gdia

@@ -1,4 +1,4 @@
-$f = 'src\overlay.cpp'
+$f = (Join-Path (Split-Path -Parent $PSScriptRoot) 'src\overlay.cpp')
 $t = Get-Content $f -Raw
 
 # 1) 等级输入加宽 + 把「清除条件」和匹配计数移到第 1 行

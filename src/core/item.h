@@ -3,6 +3,7 @@
 // core 层只放纯数据/纯函数：这里**禁止** include windows.h / d3d11.h / imgui.h，
 // 也不允许出现任何游戏 ABI 类型（build.ps1 会做 include 检查）。
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -33,6 +34,9 @@ struct ItemRecord {
     std::string cloudId;  // 预留：云同步 id
 
     uint32_t materiaCombines = 0, prefixRarity = 0;   // iagd 字段，本版本恒 0
+    uint32_t rawFlags = 0;                            // 持久化 32 位标志（bit0=hardcore，其余位透传保真）
+    uint32_t reserved0 = 0, reserved1 = 0;            // 持久化保留字段（透传保真）
+    std::vector<uint8_t> unknownExt;                  // 未知扩展 TLV 原始字节（透传保真）
     bool hardcore = false;                            // 专家模式（HC），捕获时按当前角色写
 
     uint32_t seed = 0, relicSeed = 0, enchantmentLevel = 0, enchantmentSeed = 0, var1 = 0;
@@ -40,5 +44,9 @@ struct ItemRecord {
     uint32_t owner = 0, unknownDropData = 0, stackSize = 0, seedRerolls = 0, affixRerolls = 0;
     uint32_t unknownFoa1 = 0, unknownFoa2 = 0;
 };
+
+// 不可变装备句柄与快照列表：UI 快照只拷贝指针数组，避免 50 万件整库深拷贝。
+using ItemPtr = std::shared_ptr<const ItemRecord>;
+using ItemList = std::vector<ItemPtr>;
 
 }  // namespace gdia

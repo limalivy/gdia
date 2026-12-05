@@ -1,4 +1,4 @@
-$f = 'src\overlay.cpp'
+$f = (Join-Path (Split-Path -Parent $PSScriptRoot) 'src\overlay.cpp')
 $t = Get-Content $f -Raw
 
 # 1) 面板固定全屏：去掉标题栏（不能拖动）、不可缩放/移动/折叠

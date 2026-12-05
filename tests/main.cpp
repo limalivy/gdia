@@ -362,9 +362,10 @@ void testLibraryNotifications() {
     CHECK(gdia::lib::enqueueInsert(item.id));
     CHECK(gdia::lib::version() > before);   // 点击后，UI 快照必须立即失效
     const auto queuedSnapshot = gdia::lib::snapshot(nullptr);
-    CHECK(queuedSnapshot->size() == 1 && queuedSnapshot->front().returnState == gdia::ReturnState::Queued);
-    CHECK(gdia::panel::itemLabel(queuedSnapshot->front()).find("[已取回] ") == 0);
-    CHECK(availableSnapshot->front().returnState == gdia::ReturnState::Available);   // 旧快照仍不可变
+    CHECK(queuedSnapshot->size() == 1 && queuedSnapshot->front()->returnState == gdia::ReturnState::Queued);
+    CHECK(gdia::panel::itemLabel(*queuedSnapshot->front()).find("[已取回] ") == 0);
+    CHECK(availableSnapshot->front()->returnState == gdia::ReturnState::Available);   // 旧快照仍不可变
+    CHECK(availableSnapshot->front().get() != queuedSnapshot->front().get());         // 变更条目写时复制，互不污染
     CHECK(!gdia::lib::enqueueInsert(item.id) && gdia::lib::pendingCount() == 1);
     CHECK(!gdia::lib::enqueueInsert(99999));
     gdia::ItemRecord current;
@@ -412,6 +413,94 @@ void testLibraryNotifications() {
     CHECK(gdia::lib::remove(item.id));
     CHECK(gdia::lib::snapshot(nullptr)->empty());
     CHECK(!gdia::lib::remove(item.id));
+
+    // 二分查找、只读元信息、原地更新文本与模式统计
+    gdia::ItemRecord n1 = item;
+    n1.hardcore = false;
+    n1.lines = {{7, "普通剑"}, {19, "+10 伤害"}};
+    gdia::ItemRecord h1 = item;
+    h1.hardcore = true;
+    h1.lines = {{7, "专家盾"}};
+    CHECK(gdia::lib::add(n1, "offline") && gdia::lib::add(h1, "offline"));
+    const auto sharedBefore = gdia::lib::snapshot(nullptr);
+    CHECK(gdia::lib::enqueueInsert(n1.id));
+    const auto sharedAfter = gdia::lib::snapshot(nullptr);
+    // 不可变共享快照：修改 n1 时只替换 n1 的指针，未修改的 h1 与旧快照共享同一对象地址（零深拷贝）
+    CHECK(sharedBefore->size() == 2 && sharedAfter->size() == 2);
+    CHECK((*sharedBefore)[0].get() != (*sharedAfter)[0].get());
+    CHECK((*sharedBefore)[1].get() == (*sharedAfter)[1].get());
+    size_t nNormal = 0, nHard = 0;
+    gdia::lib::countByMode(nNormal, nHard);
+    CHECK(nNormal == 1 && nHard == 1);
+    CHECK(gdia::lib::contains(n1.id) && gdia::lib::contains(h1.id) && !gdia::lib::contains(999999));
+
+    gdia::ItemRecord noLines;
+    CHECK(gdia::lib::read(n1.id, noLines, false));
+    CHECK(noLines.id == n1.id && noLines.baseRecord == n1.baseRecord && noLines.lines.empty());
+    CHECK(gdia::lib::updateDisplay(n1.id, 100, "刷新后名称", {{7, "刷新后名称"}}));
+    CHECK(gdia::lib::read(n1.id, current));
+    CHECK(current.level == 100 && current.name == "刷新后名称" && current.lines.size() == 1 &&
+          current.returnState == gdia::ReturnState::Queued);
+
+    gdia::ItemRecord rescuedItem = item;
+    rescuedItem.id = 99;
+    rescuedItem.name = "抢救装备";
+    gdia::lib::addRescued({rescuedItem}, "offline");
+    CHECK(gdia::lib::contains(99) && gdia::lib::read(99, current) && current.name == "抢救装备");
+    gdia::lib::init("offline");
+}
+
+void testLibraryCapacityLimit() {
+    CHECK(gdia::lib::kMaxItems == 500000);
+    CHECK(gdia::lib::maxItems() == 500000);
+
+    g_fakeStored.clear();
+    g_fakeRemoveFails = false;
+    gdia::lib::setMaxItemsForTest(3);
+    gdia::lib::init("offline");
+    CHECK(gdia::lib::count() == 0 && !gdia::lib::isFull());
+
+    gdia::ItemRecord item;
+    item.name = "上限测试装备";
+    item.level = 94;
+    item.baseRecord = "records/items/gearaccessories/rings/d211_ring.dbr";
+
+    // 普通 + 专家共享总上限：第 1、2、3 件正常存入，第 3 件后立即满上限
+    gdia::ItemRecord a = item;
+    gdia::ItemRecord b = item;
+    b.hardcore = true;
+    gdia::ItemRecord c = item;
+    CHECK(gdia::lib::add(a, "offline") && !gdia::lib::isFull());
+    CHECK(gdia::lib::add(b, "offline") && !gdia::lib::isFull());
+    CHECK(gdia::lib::add(c, "offline") && gdia::lib::count() == 3 && gdia::lib::isFull());
+
+    // 达到上限后继续存入被拒，不写盘、不增加版本
+    const uint64_t verAtFull = gdia::lib::version();
+    gdia::ItemRecord overflow = item;
+    CHECK(!gdia::lib::add(overflow, "offline"));
+    CHECK(gdia::lib::count() == 3 && g_fakeStored.size() == 3 && gdia::lib::version() == verAtFull);
+
+    // 取回/移除 1 件使总数小于上限后，立即恢复可存入
+    CHECK(gdia::lib::remove(b.id));
+    CHECK(gdia::lib::count() == 2 && !gdia::lib::isFull());
+    gdia::ItemRecord d = item;
+    CHECK(gdia::lib::add(d, "offline") && gdia::lib::count() == 3 && gdia::lib::isFull());
+
+    // 已有超限存档初始化时不截断数据，只禁止新增；降回上限以下后自动恢复
+    gdia::ItemRecord extra = item;
+    extra.id = 1000;
+    g_fakeStored.push_back(extra);
+    gdia::lib::init("offline");
+    CHECK(gdia::lib::count() == 4 && gdia::lib::isFull());
+    CHECK(!gdia::lib::add(overflow, "offline"));
+    CHECK(gdia::lib::remove(extra.id) && gdia::lib::count() == 3 && gdia::lib::isFull());
+    CHECK(gdia::lib::remove(a.id) && gdia::lib::count() == 2 && !gdia::lib::isFull());
+    gdia::ItemRecord e = item;
+    CHECK(gdia::lib::add(e, "offline") && gdia::lib::count() == 3 && gdia::lib::isFull());
+
+    gdia::lib::setMaxItemsForTest(0);
+    CHECK(gdia::lib::maxItems() == 500000);
+    g_fakeStored.clear();
     gdia::lib::init("offline");
 }
 
@@ -458,14 +547,60 @@ void testReplica() {
     gdia::writeMsvcString(s, longName);
     CHECK(s.size == 40 && s.cap == 40);
     CHECK(gdia::readMsvcString(s) == longName);
-    std::free(s.ptr);   // 测试自己释放；生产代码故意不释放（见 README）
+    gdia::freeMsvcString(s);
+    CHECK(s.size == 0 && s.cap == 15);
+    gdia::freeMsvcString(s);   // 重复释放应安全无副作用
+
+    // >= 4096 B 大块（MSVC _Allocate<16> 32 字节对齐头）分配与释放
+    const std::string hugeStr(5000, 'h');
+    gdia::writeMsvcString(s, hugeStr);
+    CHECK(s.size == 5000 && s.cap == 5000 && (reinterpret_cast<uintptr_t>(s.ptr) & 0x1Fu) == 0);
+    gdia::freeMsvcString(s);
+    CHECK(s.size == 0 && s.cap == 15);
+
+    gdia::Replica rep{};
+    gdia::initReplica(rep);
+    CHECK(rep.baseRecord.cap == 15 && rep.ascendant2.cap == 15);
+    gdia::writeMsvcString(rep.baseRecord, longName);
+    gdia::writeMsvcString(rep.prefixRecord, "short");
+    gdia::freeReplica(rep);
+    CHECK(rep.baseRecord.size == 0 && rep.baseRecord.cap == 15 &&
+          rep.prefixRecord.size == 0 && rep.prefixRecord.cap == 15);
 
     gdia::MsvcWString w{};
     w.size = 3;
+    w.cap = 7;
     w.buf[0] = L'a';
     w.buf[1] = L'b';
     w.buf[2] = L'c';
     CHECK(gdia::toUtf8(w) == "abc");
+
+    // mem::vector<GameTextLine>（>= 64 槽即 >= 4096 B，命中 MSVC 大块对齐路径）复用与彻底释放
+    constexpr size_t kCap = 80;
+    auto* buf = static_cast<gdia::GameTextLineW*>(gdia::msvcAllocate(kCap * sizeof(gdia::GameTextLineW)));
+    CHECK(buf != nullptr && (reinterpret_cast<uintptr_t>(buf) & 0x1Fu) == 0);
+    std::memset(buf, 0, kCap * sizeof(gdia::GameTextLineW));
+    gdia::MsvcGameTextVector vec{buf, buf + 2, buf + kCap};
+    buf[0].textClass = 1;
+    buf[0].text.cap = 7;
+    buf[0].text.size = 2;
+    buf[0].text.buf[0] = L'O';
+    buf[0].text.buf[1] = L'K';
+    buf[1].textClass = 2;
+    buf[1].text.cap = 64;
+    buf[1].text.size = 16;
+    buf[1].text.ptr = static_cast<wchar_t*>(gdia::msvcAllocate((buf[1].text.cap + 1) * sizeof(wchar_t)));
+    CHECK(buf[1].text.ptr != nullptr);
+    for (size_t i = 0; i < 16; ++i) buf[1].text.ptr[i] = L'Z';
+    buf[1].text.ptr[16] = 0;
+    CHECK(gdia::toUtf8(buf[1].text) == std::string(16, 'Z'));
+
+    gdia::clearGameTextVector(vec);
+    CHECK(vec.begin == buf && vec.end == buf && vec.capEnd == buf + kCap);
+    CHECK(buf[1].text.size == 0 && buf[1].text.cap == 7);
+    gdia::freeGameTextVector(vec);
+    CHECK(vec.begin == nullptr && vec.end == nullptr && vec.capEnd == nullptr);
+    gdia::freeGameTextVector(vec);   // 重复释放安全
 }
 
 void testSession() {
@@ -520,6 +655,7 @@ int main() {
     testEquipmentPropertyFilters();
     testModeSplit();
     testLibraryNotifications();
+    testLibraryCapacityLimit();
     testStatusLabels();
     testReplica();
     testSession();

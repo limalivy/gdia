@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory)]
     [string]$PackagePath
 )
@@ -13,8 +13,8 @@ if ($env:GITHUB_EVENT_NAME -ne 'push' -or $env:GITHUB_REF -cne 'refs/heads/main'
 $gdiaVersion = & (Join-Path $PSScriptRoot 'check-game-version.ps1')
 $gdiaBaseTag = "v$gdiaVersion"
 $gdiaPackage = Get-Item -LiteralPath $PackagePath
-if ($gdiaPackage.PSIsContainer -or $gdiaPackage.Name -cne "GDIA-$gdiaBaseTag.zip") {
-    throw "发布输入必须为 GDIA-$gdiaBaseTag.zip"
+if ($gdiaPackage.PSIsContainer -or $gdiaPackage.Name -cne "GDIB-$gdiaBaseTag.zip") {
+    throw "发布输入必须为 GDIB-$gdiaBaseTag.zip"
 }
 
 $gdiaRepo = $env:GITHUB_REPOSITORY
@@ -57,7 +57,7 @@ if (-not $gdiaTag) {
     if ($LASTEXITCODE -ne 0) { throw "无法创建发布标签 $gdiaTag" }
 }
 
-$gdiaAssetName = "GDIA-$gdiaTag.zip"
+$gdiaAssetName = "GDIB-$gdiaTag.zip"
 $gdiaRelease = $gdiaReleases[$gdiaTag]
 if ($gdiaRelease -and -not $gdiaRelease.draft) {
     $gdiaAsset = $gdiaRelease.assets | Where-Object { $_.name -ceq $gdiaAssetName -and $_.state -eq 'uploaded' }
@@ -77,6 +77,6 @@ if ($gdiaRelease) {
     gh release edit $gdiaTag --draft=false --repo $gdiaRepo
 } else {
     $gdiaNotes = "适配 Grim Dawn v$gdiaVersion（Steam x64）。`n`n构建提交 $gdiaCommit"
-    gh release create $gdiaTag $gdiaAssetPath --verify-tag --repo $gdiaRepo --title "GDIA $gdiaTag" --notes $gdiaNotes
+    gh release create $gdiaTag $gdiaAssetPath --verify-tag --repo $gdiaRepo --title "GDIB $gdiaTag" --notes $gdiaNotes
 }
 if ($LASTEXITCODE -ne 0) { throw "无法发布 $gdiaTag" }

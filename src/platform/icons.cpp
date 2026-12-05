@@ -1,20 +1,24 @@
-// 图标：单一 owner（线程分工见 icons.h）。
-// 从 overlay.cpp 搬过来，并补上原来缺的两件事：
-//   1) 取回时释放 GPU 纹理（以前只删文件，SRV 留到进程退出）
-//   2) 待处理队列有上限，设备丢失/overlay 没跑时不会无限增长
+// 图标：按贴图路径去重 + 按需懒加载 + 有界 LRU GPU 纹理缓存（单一 owner）。
+// - 面板同一帧最多显示 2 件装备的图标（选中件 + 固定件），启动时不做全库预加载。
+// - 以规范化贴图路径为键共享 ID3D11ShaderResourceView，LRU 上限 512 张（约 4~8 MiB），
+//   淘汰的旧 SRV 延迟到下一帧 pump() 释放，避免同帧 ImGui::Image 悬空引用。
+// - baseRecord/materiaRecord -> 贴图路径解析结果做内存映射缓存（含空串负缓存），
+//   绝不重复解压 ARZ；仅有极少数 ARC 中不存在的 Mod 贴图才在 icons\custom\ 按哈希缓存。
 #include "platform/icons.h"
 
 #include <d3d11.h>
 #include <windows.h>
 
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
-#include <map>
+#include <list>
 #include <mutex>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
-#include "core/library.h"
 #include "platform/arc.h"
 #include "platform/arz.h"
 #include "platform/store_control.h"
@@ -30,7 +34,7 @@ struct IconTex {
 };
 
 #pragma pack(push, 1)
-struct IconHeader {   // .icon = 头 + 原始像素/压缩块（不解码，读回来直接上传）
+struct IconHeader {   // 自定义兜底 .icon = 头 + 原始像素/压缩块
     char magic[4];    // "GDII"
     uint32_t version;
     uint32_t format;   // DXGI_FORMAT
@@ -41,35 +45,61 @@ struct IconHeader {   // .icon = 头 + 原始像素/压缩块（不解码，读�
 };
 #pragma pack(pop)
 
-// 游戏线程登记、渲染线程消费的一件事
 struct Job {
     uint32_t id = 0;
-    void* srv = nullptr;   // 游戏贴图的 SRV（我们持有 +1 引用，由 adopt 释放）
+    void* srv = nullptr;   // 游戏贴图的 SRV（持有 +1 引用，必须释放）
     char texName[256] = {};
-    char materiaRecord[256] = {};   // 镶嵌物 dbr（空 = 没有镶嵌物）
 };
 
-std::map<uint32_t, IconTex> g_icons;
-std::map<uint32_t, IconTex> g_overlays;   // 镶嵌物小图，按物品 id 索引
+constexpr size_t kMaxCachedTextures = 512;
+constexpr size_t kMaxJobs = 512;
+
+struct LruEntry {
+    std::string key;
+    IconTex tex;
+};
+
+// 渲染线程独占的按需缓存（prepare / pump / srvOf / srvOverlayOf 均在渲染线程调用）
+std::list<LruEntry> g_lruList;
+std::unordered_map<std::string, std::list<LruEntry>::iterator> g_lruMap;
+std::unordered_set<std::string> g_failedTexKeys;           // ARC/自定义缓存均解码失败的贴图负缓存
+std::unordered_map<std::string, std::string> g_baseKeyCache;     // baseRecord -> resolved texKey（空串=无）
+std::unordered_map<std::string, std::string> g_materiaKeyCache;  // materiaRecord -> resolved texKey（空串=无）
+std::unordered_map<std::string, std::string> g_rawKeyCache;      // bitmapName -> resolved texKey（空串=无）
+
+// 跨线程共享队列（游戏线程写 onCaptured/onRemoved，渲染线程消费 pump）
 std::vector<Job> g_jobs;
-std::vector<ID3D11ShaderResourceView*> g_release;   // 等渲染线程释放
+std::vector<ID3D11ShaderResourceView*> g_release;   // 等下一帧安全释放的 SRV
 std::mutex g_mtx;
-std::string g_dir;        // ...\GDIA\icons
-std::string g_storeDir;   // ...\GDIA
+
+std::string g_storeDir;    // ...\GDIB\...
+std::string g_customDir;   // ...\GDIB\...\icons\custom
 ID3D11Device* g_dev = nullptr;
 ID3D11DeviceContext* g_ctx = nullptr;
 bool g_selfTestDone = false;
 
-const size_t kMaxJobs = 512;
-
-std::string pathOfExt(uint32_t id, const char* ext) {
-    char buf[64];
-    snprintf(buf, sizeof(buf), "\\%05u%s", id, ext);
-    return g_dir + buf;
+std::string toLowerSlash(std::string s) {
+    for (char& c : s) {
+        if (c == '\\') c = '/';
+        else c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
 }
 
-std::string pathOf(uint32_t id) { return pathOfExt(id, ".icon"); }
-std::string overlayPathOf(uint32_t id) { return pathOfExt(id, ".ovl"); }
+uint64_t fnv1a64(const std::string& s) {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    for (unsigned char c : s) {
+        h ^= c;
+        h *= 0x100000001B3ULL;
+    }
+    return h;
+}
+
+std::string customPathForKey(const std::string& key) {
+    char buf[64] = {};
+    snprintf(buf, sizeof(buf), "\\%016llx.icon", static_cast<unsigned long long>(fnv1a64(key)));
+    return g_customDir + buf;
+}
 
 bool isBCFormat(DXGI_FORMAT f) {
     return f >= DXGI_FORMAT_BC1_TYPELESS && f <= DXGI_FORMAT_BC7_UNORM_SRGB;
@@ -79,84 +109,49 @@ UINT blockRows(DXGI_FORMAT f, UINT height) {
     return isBCFormat(f) ? (height + 3) / 4 : height;
 }
 
-// 把一张纹理读回内存并存成 .icon
-void saveTextureFile(uint32_t id, ID3D11Texture2D* tex) {
-    if (!iconCacheWritable()) return;
-    D3D11_TEXTURE2D_DESC d = {};
-    tex->GetDesc(&d);
-    D3D11_TEXTURE2D_DESC s = d;
-    s.Usage = D3D11_USAGE_STAGING;
-    s.BindFlags = 0;
-    s.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    s.MiscFlags = 0;
-    ID3D11Texture2D* stage = nullptr;
-    if (FAILED(g_dev->CreateTexture2D(&s, nullptr, &stage))) return;
-    g_ctx->CopyResource(stage, tex);
-    D3D11_MAPPED_SUBRESOURCE m = {};
-    if (SUCCEEDED(g_ctx->Map(stage, 0, D3D11_MAP_READ, 0, &m))) {
-        IconHeader hdr = {};
-        memcpy(hdr.magic, "GDII", 4);
-        hdr.version = 1;
-        hdr.format = (uint32_t)d.Format;
-        hdr.width = d.Width;
-        hdr.height = d.Height;
-        hdr.rowPitch = m.RowPitch;
-        hdr.dataSize = m.RowPitch * blockRows(d.Format, d.Height);
-        FILE* f = fopen(pathOf(id).c_str(), "wb");
-        if (f) {
-            fwrite(&hdr, sizeof(hdr), 1, f);
-            fwrite(m.pData, 1, hdr.dataSize, f);
-            fclose(f);
-            logf("ICON 存盘 id=%u %ux%u fmt=%u pitch=%u", id, d.Width, d.Height, (unsigned)d.Format,
-                 m.RowPitch);
-        }
-        g_ctx->Unmap(stage, 0);
+void queueReleaseSrv(ID3D11ShaderResourceView* srv) {
+    if (!srv) return;
+    std::lock_guard<std::mutex> lk(g_mtx);
+    g_release.push_back(srv);
+}
+
+void resetGpuCacheOnDeviceChange(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
+    if (g_dev == dev) {
+        g_ctx = ctx;
+        return;
     }
-    stage->Release();
-}
-
-void saveImageFile(const std::string& path, const arc::TexImage& img) {
-    if (!iconCacheWritable()) return;
-    FILE* f = fopen(path.c_str(), "wb");
-    if (!f) return;
-    IconHeader hdr = {};
-    memcpy(hdr.magic, "GDII", 4);
-    hdr.version = 1;
-    hdr.format = img.dxgiFormat;
-    hdr.width = img.width;
-    hdr.height = img.height;
-    hdr.rowPitch = img.rowPitch;
-    hdr.dataSize = (uint32_t)img.pixels.size();
-    fwrite(&hdr, sizeof(hdr), 1, f);
-    fwrite(img.pixels.data(), 1, img.pixels.size(), f);
-    fclose(f);
-}
-
-// 把 .icon 头 + 像素上传成纹理（启动读缓存走这里）
-void upload(std::map<uint32_t, IconTex>& table, uint32_t id, const IconHeader& hdr,
-            const std::vector<uint8_t>& data) {
-    D3D11_TEXTURE2D_DESC d = {};
-    d.Width = hdr.width;
-    d.Height = hdr.height;
-    d.MipLevels = 1;
-    d.ArraySize = 1;
-    d.Format = (DXGI_FORMAT)hdr.format;
-    d.SampleDesc.Count = 1;
-    d.Usage = D3D11_USAGE_IMMUTABLE;
-    d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    D3D11_SUBRESOURCE_DATA sd = {};
-    sd.pSysMem = data.data();
-    sd.SysMemPitch = hdr.rowPitch;
-    ID3D11Texture2D* tex = nullptr;
-    if (FAILED(g_dev->CreateTexture2D(&d, &sd, &tex)) || !tex) return;
-    ID3D11ShaderResourceView* view = nullptr;
-    if (SUCCEEDED(g_dev->CreateShaderResourceView(tex, nullptr, &view))) {
+    if (!g_lruList.empty()) {
         std::lock_guard<std::mutex> lk(g_mtx);
-        auto it = table.find(id);
-        if (it != table.end() && it->second.srv) g_release.push_back(it->second.srv);
-        table[id] = IconTex{view, hdr.width, hdr.height};
+        for (const auto& e : g_lruList) {
+            if (e.tex.srv) g_release.push_back(e.tex.srv);
+        }
     }
-    tex->Release();
+    g_lruList.clear();
+    g_lruMap.clear();
+    g_failedTexKeys.clear();
+    g_dev = dev;
+    g_ctx = ctx;
+    g_selfTestDone = false;
+}
+
+void putLru(const std::string& key, const IconTex& tex) {
+    if (key.empty() || !tex.srv) return;
+    auto it = g_lruMap.find(key);
+    if (it != g_lruMap.end()) {
+        if (it->second->tex.srv && it->second->tex.srv != tex.srv)
+            queueReleaseSrv(it->second->tex.srv);
+        it->second->tex = tex;
+        g_lruList.splice(g_lruList.begin(), g_lruList, it->second);
+        return;
+    }
+    g_lruList.push_front(LruEntry{key, tex});
+    g_lruMap[key] = g_lruList.begin();
+    while (g_lruList.size() > kMaxCachedTextures) {
+        auto last = std::prev(g_lruList.end());
+        if (last->tex.srv) queueReleaseSrv(last->tex.srv);
+        g_lruMap.erase(last->key);
+        g_lruList.erase(last);
+    }
 }
 
 ID3D11ShaderResourceView* textureFromImage(const arc::TexImage& img) {
@@ -181,54 +176,93 @@ ID3D11ShaderResourceView* textureFromImage(const arc::TexImage& img) {
     return srv;
 }
 
-// 物品不在游戏里时，按贴图名从游戏资源包取图（图标和镶嵌物小图共用）。
-bool loadArcImage(uint32_t id, const std::string& texName, std::map<uint32_t, IconTex>& table,
-                  const std::string& path, const char* tag) {
-    const std::string real = arc::resolve(texName);
-    if (real.empty()) {
-        logf("ARC 找不到%s: \"%s\"", tag, texName.c_str());
-        return false;
+bool loadCustomDiskIcon(const std::string& key, IconTex& out) {
+    if (!g_dev || g_customDir.empty()) return false;
+    FILE* f = fopen(customPathForKey(key).c_str(), "rb");
+    if (!f) return false;
+    IconHeader hdr = {};
+    std::vector<uint8_t> data;
+    bool readOk = fread(&hdr, sizeof(hdr), 1, f) == 1 && memcmp(hdr.magic, "GDII", 4) == 0 &&
+                  hdr.width && hdr.height && hdr.dataSize <= 64u * 1024u * 1024u;
+    if (readOk) {
+        data.resize(hdr.dataSize);
+        readOk = fread(data.data(), 1, hdr.dataSize, f) == hdr.dataSize;
     }
-    if (real != texName) logf("ARC 名字解析: \"%s\" -> \"%s\"", texName.c_str(), real.c_str());
-    arc::TexImage img;
-    if (!arc::loadTex(real, img)) {
-        logf("ARC 解包失败(%s): %s", tag, real.c_str());
-        return false;
-    }
-    ID3D11ShaderResourceView* srv = textureFromImage(img);
-    logf("ARC 取%s %s -> %ux%u fmt=%u srv=%p", tag, real.c_str(), img.width, img.height,
-         img.dxgiFormat, (void*)srv);
-    if (!srv) return false;
-    {
-        std::lock_guard<std::mutex> lk(g_mtx);
-        auto it = table.find(id);
-        if (it != table.end() && it->second.srv) g_release.push_back(it->second.srv);
-        table[id] = IconTex{srv, img.width, img.height};
-    }
-    saveImageFile(path, img);   // 下次启动直接读文件
+    fclose(f);
+    if (!readOk) return false;
+
+    D3D11_TEXTURE2D_DESC d = {};
+    d.Width = hdr.width;
+    d.Height = hdr.height;
+    d.MipLevels = 1;
+    d.ArraySize = 1;
+    d.Format = (DXGI_FORMAT)hdr.format;
+    d.SampleDesc.Count = 1;
+    d.Usage = D3D11_USAGE_IMMUTABLE;
+    d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA sd = {};
+    sd.pSysMem = data.data();
+    sd.SysMemPitch = hdr.rowPitch;
+    ID3D11Texture2D* tex = nullptr;
+    if (FAILED(g_dev->CreateTexture2D(&d, &sd, &tex)) || !tex) return false;
+    ID3D11ShaderResourceView* view = nullptr;
+    const bool ok = SUCCEEDED(g_dev->CreateShaderResourceView(tex, nullptr, &view)) && view;
+    tex->Release();
+    if (!ok) return false;
+    out = IconTex{view, hdr.width, hdr.height};
     return true;
 }
 
-bool loadFromArc(uint32_t id, const std::string& texName) {
-    return loadArcImage(id, texName, g_icons, pathOf(id), "图标");
+void saveCustomTextureFile(const std::string& key, ID3D11Texture2D* tex) {
+    if (!iconCacheWritable() || g_customDir.empty() || !g_dev || !g_ctx || !tex) return;
+    CreateDirectoryA(g_customDir.c_str(), nullptr);
+    D3D11_TEXTURE2D_DESC d = {};
+    tex->GetDesc(&d);
+    D3D11_TEXTURE2D_DESC s = d;
+    s.Usage = D3D11_USAGE_STAGING;
+    s.BindFlags = 0;
+    s.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    s.MiscFlags = 0;
+    ID3D11Texture2D* stage = nullptr;
+    if (FAILED(g_dev->CreateTexture2D(&s, nullptr, &stage))) return;
+    g_ctx->CopyResource(stage, tex);
+    D3D11_MAPPED_SUBRESOURCE m = {};
+    if (SUCCEEDED(g_ctx->Map(stage, 0, D3D11_MAP_READ, 0, &m))) {
+        IconHeader hdr = {};
+        memcpy(hdr.magic, "GDII", 4);
+        hdr.version = 1;
+        hdr.format = (uint32_t)d.Format;
+        hdr.width = d.Width;
+        hdr.height = d.Height;
+        hdr.rowPitch = m.RowPitch;
+        hdr.dataSize = m.RowPitch * blockRows(d.Format, d.Height);
+        FILE* f = fopen(customPathForKey(key).c_str(), "wb");
+        if (f) {
+            fwrite(&hdr, sizeof(hdr), 1, f);
+            fwrite(m.pData, 1, hdr.dataSize, f);
+            fclose(f);
+        }
+        g_ctx->Unmap(stage, 0);
+    }
+    stage->Release();
 }
 
-// materiaRecord -> ARZ 的 relicBitmap（完整）/ shardBitmap（碎片）-> 游戏资源包
-void loadOverlayFromRecord(uint32_t id, const char* record) {
-    if (!record || !record[0] || !arz::isOpen()) return;
-    const std::string bmp = arz::relicBitmapOf(record);
-    if (bmp.empty()) {
-        logf("ICON 镶嵌物记录没有 relicBitmap: %s", record);
+// 仅当 ARC 中找不到该贴图（例如第三方 Mod 自定义贴图）时，才从游戏现抓 SRV 复制并按 key 哈希存盘。
+void adoptCustomSrv(const Job& j) {
+    ID3D11ShaderResourceView* srv = static_cast<ID3D11ShaderResourceView*>(j.srv);
+    if (!srv) return;
+    const std::string rawKey = j.texName[0] ? toLowerSlash(j.texName) : std::string();
+    if (!rawKey.empty() && arc::isOpen() && !arc::resolve(rawKey).empty()) {
+        // 原版 ARC 已有高清资源，按需懒加载即可，直接释放游戏 SRV 引用
+        srv->Release();
         return;
     }
-    loadArcImage(id, bmp, g_overlays, overlayPathOf(id), "镶嵌物");
-}
-
-// 复制游戏贴图；失败就放弃这一张（图标仍可由 texName 走 ARC）
-void adoptSrv(const Job& j) {
-    ID3D11ShaderResourceView* srv = (ID3D11ShaderResourceView*)j.srv;
+    if (rawKey.empty() || !g_dev || !g_ctx) {
+        srv->Release();
+        return;
+    }
     ID3D11Resource* res = nullptr;
-    srv->GetResource(&res);   // ID3D11View::GetResource 返回 void
+    srv->GetResource(&res);
     if (!res) {
         srv->Release();
         return;
@@ -254,14 +288,10 @@ void adoptSrv(const Job& j) {
     if (SUCCEEDED(g_dev->CreateTexture2D(&dstDesc, nullptr, &dst))) {
         g_ctx->CopySubresourceRegion(dst, 0, 0, 0, 0, src, 0, nullptr);
         ID3D11ShaderResourceView* view = nullptr;
-        if (SUCCEEDED(g_dev->CreateShaderResourceView(dst, nullptr, &view))) {
-            {
-                std::lock_guard<std::mutex> lk(g_mtx);
-                auto it = g_icons.find(j.id);
-                if (it != g_icons.end() && it->second.srv) g_release.push_back(it->second.srv);
-                g_icons[j.id] = IconTex{view, d.Width, d.Height};
-            }
-            saveTextureFile(j.id, dst);
+        if (SUCCEEDED(g_dev->CreateShaderResourceView(dst, nullptr, &view)) && view) {
+            g_failedTexKeys.erase(rawKey);
+            putLru(rawKey, IconTex{view, d.Width, d.Height});
+            saveCustomTextureFile(rawKey, dst);
         }
         dst->Release();
     }
@@ -270,18 +300,81 @@ void adoptSrv(const Job& j) {
     srv->Release();
 }
 
-// 处理一条登记：优先复制游戏贴图，没有 SRV 就走 arc；镶嵌物小图总是走 ARZ
-void adopt(const Job& j) {
-    if (j.srv) {
-        adoptSrv(j);
-    } else if (j.texName[0]) {
-        loadFromArc(j.id, j.texName);
-    }
-    loadOverlayFromRecord(j.id, j.materiaRecord);
+std::string resolveRawTexKey(const std::string& raw) {
+    if (raw.empty()) return {};
+    const auto it = g_rawKeyCache.find(raw);
+    if (it != g_rawKeyCache.end()) return it->second;
+    std::string resolved;
+    if (arc::isOpen()) resolved = arc::resolve(raw);
+    if (resolved.empty()) resolved = toLowerSlash(raw);  // 保留规范化键以支持 custom 兜底缓存
+    g_rawKeyCache.emplace(raw, resolved);
+    return resolved;
 }
 
-// 自检：icon_selftest.txt 存在时，用自己造的棋盘纹理走一遍"上传 + 存盘"，
-// 不需要游戏里的物品，用来确认这条管线本身是通的
+std::string resolvePrimaryKey(const ItemRecord& item) {
+    if (!item.bitmapName.empty()) return resolveRawTexKey(item.bitmapName);
+    if (item.baseRecord.empty()) return {};
+    const auto it = g_baseKeyCache.find(item.baseRecord);
+    if (it != g_baseKeyCache.end()) return it->second;
+    std::string resolved;
+    if (arz::isOpen()) {
+        const std::string bmp = arz::bitmapOf(item.baseRecord);
+        if (!bmp.empty()) resolved = resolveRawTexKey(bmp);
+    }
+    g_baseKeyCache.emplace(item.baseRecord, resolved);
+    return resolved;
+}
+
+std::string resolveOverlayKey(const ItemRecord& item) {
+    if (item.materiaRecord.empty()) return {};
+    const auto it = g_materiaKeyCache.find(item.materiaRecord);
+    if (it != g_materiaKeyCache.end()) return it->second;
+    std::string resolved;
+    if (arz::isOpen()) {
+        const std::string bmp = arz::relicBitmapOf(item.materiaRecord);
+        if (!bmp.empty()) resolved = resolveRawTexKey(bmp);
+    }
+    g_materiaKeyCache.emplace(item.materiaRecord, resolved);
+    return resolved;
+}
+
+ID3D11ShaderResourceView* getOrLoadTex(const std::string& key, uint32_t* w, uint32_t* h) {
+    if (key.empty() || !g_dev) return nullptr;
+
+    auto it = g_lruMap.find(key);
+    if (it != g_lruMap.end()) {
+        g_lruList.splice(g_lruList.begin(), g_lruList, it->second);
+        if (w) *w = it->second->tex.w;
+        if (h) *h = it->second->tex.h;
+        return it->second->tex.srv;
+    }
+    if (g_failedTexKeys.count(key)) return nullptr;
+
+    IconTex loaded{};
+    bool ok = false;
+    if (arc::isOpen()) {
+        arc::TexImage img;
+        if (arc::loadTex(key, img)) {
+            ID3D11ShaderResourceView* srv = textureFromImage(img);
+            if (srv) {
+                loaded = IconTex{srv, img.width, img.height};
+                ok = true;
+            }
+        }
+    }
+    if (!ok) ok = loadCustomDiskIcon(key, loaded);
+
+    if (!ok) {
+        g_failedTexKeys.insert(key);
+        return nullptr;
+    }
+    putLru(key, loaded);
+    if (w) *w = loaded.w;
+    if (h) *h = loaded.h;
+    return loaded.srv;
+}
+
+// 自检：icon_selftest.txt 存在时，用自己造的棋盘纹理走一遍上传流程确认管线通畅
 void selfTest() {
     if (g_selfTestDone || !g_dev) return;
     g_selfTestDone = true;
@@ -307,13 +400,9 @@ void selfTest() {
     ID3D11Texture2D* tex = nullptr;
     if (SUCCEEDED(g_dev->CreateTexture2D(&d, &sd, &tex))) {
         ID3D11ShaderResourceView* srv = nullptr;
-        if (SUCCEEDED(g_dev->CreateShaderResourceView(tex, nullptr, &srv))) {
-            {
-                std::lock_guard<std::mutex> lk(g_mtx);
-                g_icons[1] = IconTex{srv, 32, 32};   // 挂第 1 件上，方便肉眼确认
-            }
-            saveTextureFile(1, tex);
-            logf("ICON 自检：棋盘纹理已上传并存盘");
+        if (SUCCEEDED(g_dev->CreateShaderResourceView(tex, nullptr, &srv)) && srv) {
+            putLru("__selftest__", IconTex{srv, 32, 32});
+            logf("ICON 自检：棋盘纹理已上传（LRU 缓存 %zu 张）", g_lruList.size());
         }
         tex->Release();
     }
@@ -323,19 +412,20 @@ void selfTest() {
 
 void init(const std::string& storeDir) {
     g_storeDir = storeDir;
-    g_dir = storeDir + "\\icons";
+    g_customDir = storeDir + "\\icons\\custom";
 }
 
-void onCaptured(uint32_t id, void* srv, const char* texName, const char* materiaRecord) {
+void onCaptured(uint32_t id, void* srv, const char* texName, const char* /*materiaRecord*/) {
+    // 无游戏现抓 SRV 时完全走按需 ARC 懒加载，无需排队或写盘
+    if (!srv) return;
     Job j;
     j.id = id;
     j.srv = srv;
     snprintf(j.texName, sizeof(j.texName), "%s", texName ? texName : "");
-    snprintf(j.materiaRecord, sizeof(j.materiaRecord), "%s", materiaRecord ? materiaRecord : "");
 
     std::lock_guard<std::mutex> lk(g_mtx);
-    if (g_jobs.size() >= kMaxJobs) {   // 设备没准备好时别让它无限长
-        if (g_jobs.front().srv) g_release.push_back((ID3D11ShaderResourceView*)g_jobs.front().srv);
+    if (g_jobs.size() >= kMaxJobs) {
+        if (g_jobs.front().srv) g_release.push_back(static_cast<ID3D11ShaderResourceView*>(g_jobs.front().srv));
         g_jobs.erase(g_jobs.begin());
         logf("ICON 待处理队列超过 %zu，丢弃最老的一条（overlay 没在跑？）", kMaxJobs);
     }
@@ -343,40 +433,27 @@ void onCaptured(uint32_t id, void* srv, const char* texName, const char* materia
 }
 
 void onRemoved(uint32_t id) {
-    {
-        std::lock_guard<std::mutex> lk(g_mtx);
-        auto it = g_icons.find(id);
-        if (it != g_icons.end()) {
-            if (it->second.srv) g_release.push_back(it->second.srv);   // 渲染线程下一帧释放
-            g_icons.erase(it);
-        }
-        auto oit = g_overlays.find(id);
-        if (oit != g_overlays.end()) {
-            if (oit->second.srv) g_release.push_back(oit->second.srv);
-            g_overlays.erase(oit);
-        }
-        for (auto jt = g_jobs.begin(); jt != g_jobs.end();) {
-            if (jt->id == id) {
-                if (jt->srv) g_release.push_back((ID3D11ShaderResourceView*)jt->srv);
-                jt = g_jobs.erase(jt);
-            } else {
-                ++jt;
-            }
+    std::lock_guard<std::mutex> lk(g_mtx);
+    for (auto jt = g_jobs.begin(); jt != g_jobs.end();) {
+        if (jt->id == id) {
+            if (jt->srv) g_release.push_back(static_cast<ID3D11ShaderResourceView*>(jt->srv));
+            jt = g_jobs.erase(jt);
+        } else {
+            ++jt;
         }
     }
-    for (const auto& path : {pathOf(id), overlayPathOf(id)}) {
-        if (DeleteFileA(path.c_str())) continue;
-        const DWORD error = GetLastError();
-        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) requestIconCachePrune();
-    }
+}
+
+void prepare(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
+    if (!dev || !ctx) return;
+    resetGpuCacheOnDeviceChange(dev, ctx);
+    logf("ICON 按需懒加载就绪（按贴图去重，LRU 上限 %zu 张）", kMaxCachedTextures);
 }
 
 void pump(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
     if (!dev || !ctx) return;
-    g_dev = dev;
-    g_ctx = ctx;
+    resetGpuCacheOnDeviceChange(dev, ctx);
 
-    // 先做释放：上一帧已经 Present 过，这里 Release 我们自己持有的 SRV 是安全的
     std::vector<ID3D11ShaderResourceView*> rel;
     std::vector<Job> jobs;
     {
@@ -388,104 +465,23 @@ void pump(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
         if (p) p->Release();
 
     selfTest();
-    for (const auto& j : jobs) adopt(j);
     if (!jobs.empty()) {
-        // 取回可能发生在渲染线程取走任务之后，补查可防旧任务把刚删掉的图标写回来。
-        const auto ids = lib::ids();
-        const std::unordered_set<uint32_t> live(ids.begin(), ids.end());
-        for (const auto& j : jobs)
-            if (!live.count(j.id)) onRemoved(j.id);
+        const auto started = PerfClock::now();
+        for (const auto& j : jobs) adoptCustomSrv(j);
+        logf("PERF ICON 处理现抓任务 件数=%zu LRU=%zu 用时=%.3fms",
+             jobs.size(), g_lruList.size(), perfMs(PerfClock::now() - started));
     }
 }
 
-void loadAll(ID3D11Device* dev, ID3D11DeviceContext* ctx, const std::vector<ItemRecord>& items) {
-    if (!dev || !ctx) return;
-    g_dev = dev;
-    g_ctx = ctx;
-
-    // 1) 缺 .icon 的装备按 ARZ 里的 bitmap 字段从游戏资源包补图；
-    //    有镶嵌物的再按 materiaRecord 的 relicBitmap 补一张 .ovl
-    if (arc::isOpen() && arz::isOpen()) {
-        int filled = 0, missing = 0, failed = 0;
-        for (const auto& it : items) {
-            if (GetFileAttributesA(pathOf(it.id).c_str()) != INVALID_FILE_ATTRIBUTES) continue;
-            const std::string bmp = arz::bitmapOf(it.baseRecord);
-            if (bmp.empty()) {
-                ++missing;
-                logf("ICON 无 bitmap 字段: id=%u %s", it.id, it.baseRecord.c_str());
-                continue;
-            }
-            if (loadFromArc(it.id, bmp))
-                ++filled;
-            else
-                ++failed;
-        }
-        logf("ICON 离线补图完成：补齐 %d 件，缺名字 %d 件，加载失败 %d 件",
-             filled, missing, failed);
-
-        int ovTried = 0;
-        for (const auto& it : items) {
-            if (it.materiaRecord.empty()) continue;
-            if (GetFileAttributesA(overlayPathOf(it.id).c_str()) != INVALID_FILE_ATTRIBUTES) continue;
-            loadOverlayFromRecord(it.id, it.materiaRecord.c_str());
-            ++ovTried;
-        }
-        logf("ICON 离线补镶嵌物：处理 %d 件", ovTried);
-    }
-
-    // 2) 只读取当前装备对应的磁盘缓存。
-    for (const auto& it : items) {
-        const uint32_t id = it.id;
-        for (const bool overlay : {false, true}) {
-            const auto path = overlay ? overlayPathOf(id) : pathOf(id);
-            FILE* f = fopen(path.c_str(), "rb");
-            if (!f) continue;
-            IconHeader hdr = {};
-            std::vector<uint8_t> data;
-            if (fread(&hdr, sizeof(hdr), 1, f) == 1 && memcmp(hdr.magic, "GDII", 4) == 0 &&
-                hdr.width && hdr.height && hdr.dataSize <= 64u * 1024u * 1024u) {
-                data.resize(hdr.dataSize);
-                if (fread(data.data(), 1, hdr.dataSize, f) == hdr.dataSize)
-                    upload(overlay ? g_overlays : g_icons, id, hdr, data);
-            }
-            fclose(f);
-        }
-    }
-    const auto ids = lib::ids();
-    const std::unordered_set<uint32_t> live(ids.begin(), ids.end());
-    for (const auto& it : items)
-        if (!live.count(it.id)) onRemoved(it.id);
-    logf("ICON 已加载 %zu 个", count());
-    size_t ovCount = 0;
-    {
-        std::lock_guard<std::mutex> lk(g_mtx);
-        ovCount = g_overlays.size();
-    }
-    logf("ICON 镶嵌物已加载 %zu 个", ovCount);
+ID3D11ShaderResourceView* srvOf(const ItemRecord& item, uint32_t* w, uint32_t* h) {
+    return getOrLoadTex(resolvePrimaryKey(item), w, h);
 }
 
-ID3D11ShaderResourceView* srvOf(uint32_t id, uint32_t* w, uint32_t* h) {
-    std::lock_guard<std::mutex> lk(g_mtx);
-    auto it = g_icons.find(id);
-    if (it == g_icons.end()) return nullptr;
-    if (w) *w = it->second.w;
-    if (h) *h = it->second.h;
-    return it->second.srv;
+ID3D11ShaderResourceView* srvOverlayOf(const ItemRecord& item, uint32_t* w, uint32_t* h) {
+    return getOrLoadTex(resolveOverlayKey(item), w, h);
 }
 
-ID3D11ShaderResourceView* srvOverlayOf(uint32_t id, uint32_t* w, uint32_t* h) {
-    std::lock_guard<std::mutex> lk(g_mtx);
-    auto it = g_overlays.find(id);
-    if (it == g_overlays.end()) return nullptr;
-    if (w) *w = it->second.w;
-    if (h) *h = it->second.h;
-    return it->second.srv;
-}
-
-size_t count() {
-    std::lock_guard<std::mutex> lk(g_mtx);
-    return g_icons.size();
-}
+size_t count() { return g_lruList.size(); }
 
 }  // namespace icons
 }  // namespace gdia

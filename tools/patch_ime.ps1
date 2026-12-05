@@ -1,4 +1,4 @@
-$ov = 'src\overlay.cpp'
+$ov = (Join-Path (Split-Path -Parent $PSScriptRoot) 'src\overlay.cpp')
 $t = Get-Content $ov -Raw
 
 $old1 = @'
@@ -90,7 +90,7 @@ Set-Content $ov -Value $t -Encoding utf8 -NoNewline
 "overlay.cpp 已更新"
 
 # gdia.cpp：输入法打开时不补 TranslateMessage
-$gd = 'src\gdia.cpp'
+$gd = (Join-Path (Split-Path -Parent $PSScriptRoot) 'src\gdia.cpp')
 $t2 = Get-Content $gd -Raw
 $old2 = @'
             if (msg->message == WM_KEYDOWN || msg->message == WM_SYSKEYDOWN) TranslateMessage(msg);
@@ -107,7 +107,7 @@ Set-Content $gd -Value $t2 -Encoding utf8 -NoNewline
 "gdia.cpp 已更新"
 
 # gdia.h：声明
-$h = 'src\gdia.h'
+$h = (Join-Path (Split-Path -Parent $PSScriptRoot) 'src\gdia.h')
 $t3 = Get-Content $h -Raw
 $old3 = @'
 void feedMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);

@@ -1,7 +1,7 @@
 $n = 0
 
 # ---------- 1) tsf.cpp：持久开关 + 崩溃保险 + ITfSource 修正 ----------
-$f = 'src\tsf.cpp'
+$f = (Join-Path (Split-Path -Parent $PSScriptRoot) 'src\tsf.cpp')
 $t = Get-Content $f -Raw
 $t = $t.Replace("`r`n", "`n")
 
@@ -106,7 +106,7 @@ Set-Content $f -Value $t -Encoding utf8 -NoNewline
 "tsf.cpp: $n 处"
 
 # ---------- 2) tsf.h 声明 clearArmedMarker ----------
-$h = 'src\tsf.h'
+$h = (Join-Path (Split-Path -Parent $PSScriptRoot) 'src\tsf.h')
 $th = Get-Content $h -Raw
 $th = $th.Replace("`r`n", "`n")
 $th = $th.Replace(@'
@@ -124,7 +124,7 @@ Set-Content $h -Value $th -Encoding utf8 -NoNewline
 "tsf.h 已更新"
 
 # ---------- 3) dllmain：卸载时清标记 ----------
-$d = 'src\dllmain.cpp'
+$d = (Join-Path (Split-Path -Parent $PSScriptRoot) 'src\dllmain.cpp')
 $td = Get-Content $d -Raw
 $td = $td.Replace("`r`n", "`n")
 $td = $td.Replace('#include "gdia.h"', "#include " + [char]34 + "gdia.h" + [char]34 + "`n#include " + [char]34 + "tsf.h" + [char]34)

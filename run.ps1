@@ -1,10 +1,10 @@
-# 把 GDIA.dll 注入到 Grim Dawn（无需管理员权限）
+﻿# 把 GDIB.dll 注入到 Grim Dawn（无需管理员权限）
 #
 #   .\run.ps1               # 注入到正在运行的游戏
 #   .\run.ps1 -Snapshot     # 注入后顺便截一张游戏窗口
 param(
     [string]$Process = 'Grim Dawn',
-    [string]$Dll = (Join-Path $PSScriptRoot 'build\GDIA.dll'),
+    [string]$Dll = (Join-Path $PSScriptRoot 'build\GDIB.dll'),
     [switch]$Snapshot,
     [int]$WaitSeconds = 3
 )
@@ -74,14 +74,21 @@ if (-not $target) {
 }
 
 Write-Host "目标进程: $($target.ProcessName) (pid $($target.Id))"
+try {
+    $loadedOld = $target.Modules | Where-Object { $_.ModuleName -ieq 'GDIA.dll' }
+    if ($loadedOld) {
+        Write-Host "拒绝注入：目标进程已加载旧版 GDIA.dll，请退出游戏并卸载旧版后再试。" -ForegroundColor Red
+        exit 1
+    }
+} catch {}
 $result = [RemoteInjector]::Inject($target.Id, $Dll)
 Write-Host "注入结果: $result"
 if ($result -notlike 'OK*') { exit 1 }
 
 Start-Sleep -Seconds $WaitSeconds
-$logPath = Join-Path $env:TEMP 'gdia.log'
+$logPath = Join-Path $env:TEMP 'gdib.log'
 if (Test-Path $logPath) {
-    Write-Host "`n---- gdia.log ----" -ForegroundColor Cyan
+    Write-Host "`n---- gdib.log ----" -ForegroundColor Cyan
     Get-Content $logPath | Select-Object -Last 15
 }
 

@@ -1,4 +1,4 @@
-$ov = 'src\overlay.cpp'
+$ov = (Join-Path (Split-Path -Parent $PSScriptRoot) 'src\overlay.cpp')
 $t = Get-Content $ov -Raw
 
 # 1) 撤掉强制无边框

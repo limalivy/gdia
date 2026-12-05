@@ -1,6 +1,6 @@
-#include "platform/log.h"
+#include "gdia.h"
 
-#include <windows.h>
+#include <psapi.h>
 
 #include <cstdarg>
 #include <cstdio>
@@ -18,7 +18,7 @@ void logInit() {
     char tmp[MAX_PATH] = {};
     if (!GetTempPathA(MAX_PATH, tmp)) return;
     char path[MAX_PATH] = {};
-    snprintf(path, sizeof(path), "%sgdia.log", tmp);
+    snprintf(path, sizeof(path), "%sgdib.log", tmp);
     g_log = fopen(path, "w");
 }
 
@@ -27,7 +27,9 @@ void logf(const char* fmt, ...) {
     EnterCriticalSection(&g_logLock);
     SYSTEMTIME st;
     GetLocalTime(&st);
-    fprintf(g_log, "[%02d:%02d:%02d.%03d] ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    const auto mainTid = static_cast<unsigned long>(InterlockedCompareExchange(&g_updateTid, 0, 0));
+    fprintf(g_log, "[%02d:%02d:%02d.%03d] [main_tid=%lu tid=%lu] ",
+            st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, mainTid, GetCurrentThreadId());
     va_list ap;
     va_start(ap, fmt);
     vfprintf(g_log, fmt, ap);
@@ -35,6 +37,36 @@ void logf(const char* fmt, ...) {
     fputc('\n', g_log);
     fflush(g_log);
     LeaveCriticalSection(&g_logLock);
+}
+
+bool sampleProcessMemory(ProcessMemSample& out) {
+    PROCESS_MEMORY_COUNTERS_EX mem{};
+    if (!K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&mem),
+                                 sizeof(mem))) {
+        return false;
+    }
+    constexpr double kMiB = 1024.0 * 1024.0;
+    out.privateMiB = static_cast<double>(mem.PrivateUsage) / kMiB;
+    out.workingSetMiB = static_cast<double>(mem.WorkingSetSize) / kMiB;
+    out.peakWorkingSetMiB = static_cast<double>(mem.PeakWorkingSetSize) / kMiB;
+    return true;
+}
+
+void logPerfMem(const char* phase, double elapsedMs, const char* extra) {
+    ProcessMemSample mem{};
+    const bool ok = sampleProcessMemory(mem);
+    if (ok) {
+        if (extra && extra[0]) {
+            logf("PERF STARTUP [%s] 用时=%.3fms 私有=%.1fMiB 工作集=%.1fMiB 峰值=%.1fMiB %s",
+                 phase, elapsedMs, mem.privateMiB, mem.workingSetMiB, mem.peakWorkingSetMiB, extra);
+        } else {
+            logf("PERF STARTUP [%s] 用时=%.3fms 私有=%.1fMiB 工作集=%.1fMiB 峰值=%.1fMiB",
+                 phase, elapsedMs, mem.privateMiB, mem.workingSetMiB, mem.peakWorkingSetMiB);
+        }
+    } else {
+        logf("PERF STARTUP [%s] 用时=%.3fms 内存采样失败%s%s",
+             phase, elapsedMs, (extra && extra[0]) ? " " : "", (extra && extra[0]) ? extra : "");
+    }
 }
 
 }  // namespace gdia

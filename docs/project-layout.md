@@ -1,12 +1,14 @@
 # 项目根目录与迁移说明
 
-项目根目录、Git 根目录和 Codex 应打开的目录均为：
+> 本文记录仓库目录结构迁移时的实测快照（仓库根目录名保留 `gdia/`）。产品现已由 GDIA 升级为 **GDIB**，现行部署与存档路径以 [README](../README.md) 和 [AGENTS](../AGENTS.md) 为准。
+
+项目根目录与 Git 根目录统一为仓库根目录：
 
 ```text
-<repo-root>
+<repo-root>/   （即 gdia/）
 ```
 
-`<workspace>` 现在只作为外层容器，其中仅保留 `gdia` 目录。
+外层工作目录中仅保留该仓库目录。
 
 ## 目录用途
 
@@ -59,7 +61,7 @@ python tools\dump_exports.py "C:\Program Files (x86)\Steam\steamapps\common\Grim
 
 ## 迁移与校验记录
 
-迁移前保留了完整 Git bundle、原索引、配置副本和逐文件 SHA-256 清单，位于 `.build/layout-migration-20261126-232842/`。移动后、修正引用前已核验全部 1930 个项目文件，内容完全一致；原分支 `refactor/arch-layers` 与 HEAD `9d5745358bd2d64d7d7ea643796b947383e7b2c3` 保留，Git 对象完整性检查通过。
+迁移前在本地 `.build/layout-migration-<timestamp>/` 保留了完整 Git bundle、原索引、配置副本和逐文件 SHA-256 清单。移动后、修正引用前已核验全部 1930 个项目文件，内容完全一致；原分支 `refactor/arch-layers` 保留，Git 对象完整性检查通过。
 
 `tracked-map.json` 记录原受控路径到新路径的映射，`moves.jsonl` 记录实际移动，`files-before.csv` 记录文件哈希。两个历史空文件也保留在归档中。迁移后仅更新目录说明、脚本导入路径与文档中的路径引用。
 

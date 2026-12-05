@@ -14,6 +14,7 @@
 
 #include "core/item.h"
 #include "platform/log.h"
+#include "platform/store_control.h"
 
 namespace gdia {
 
@@ -21,14 +22,14 @@ namespace gdia {
 bool preflight();       // 版本指纹 + 符号/地址自检：不通过就完全不注入
 bool resolveSymbols();
 bool installHooks();
-void initStore(bool gameCloudEnabled);
+void initStore(GameCloudState gameCloudState);
 bool storeInitialized();
 
 // ---- 游戏主线程（由 GameEngine::Update 钩子调用）
 void onGameTick();
 
 // ---- 图标：见 icons.h（单一 owner：文件、GPU 纹理、队列都在那里）
-std::string storeDir();   // %LOCALAPPDATA%\GDIA
+std::string storeDir();   // %LOCALAPPDATA%\GDIB
 
 // ---- 面板侧
 // 渲染线程每帧不该深拷贝整个库（1200 件 ≈ 3.2ms，且拷贝时还持着 g_mutex）：
@@ -36,11 +37,45 @@ std::string storeDir();   // %LOCALAPPDATA%\GDIA
 //   数据变了 → 再调 snapshotShared 拿新的一份（拷贝只在变化后的那一帧发生）
 // snapshot() 是"拷一份走"的老接口，只给一次性场景用（启动补图），不要放进每帧路径。
 uint64_t dataVersion();
-std::shared_ptr<const std::vector<ItemRecord>> snapshotShared(uint64_t* version);
+std::shared_ptr<const ItemList> snapshotShared(uint64_t* version);
 std::vector<ItemRecord> snapshot();
+size_t libraryMaxItems();
 void requestInsert(uint32_t id);
 size_t pendingInsertCount();
 const char* storeIssue();
+
+struct StoreConflictView {
+    bool active = false;
+    bool pending = false;
+    bool failed = false;
+    size_t addCount = 0;
+    size_t removeCount = 0;
+};
+StoreConflictView storeConflictView();
+void requestStoreConflictResolution(bool rescueAdds);
+
+struct StoreRescueView {
+    bool active = false;
+    bool pending = false;
+    bool failed = false;
+    size_t rescuedCount = 0;
+    int damagedFrames = 0;
+    bool anchorUnverified = false;
+};
+StoreRescueView storeRescueView();
+void requestStoreRescueConfirm();
+
+struct StoreLegacyGuardView {
+    bool active = false;
+    bool pending = false;
+    bool failed = false;
+    LegacyGuardKind kind = LegacyGuardKind::None;
+    size_t addedCount = 0;
+    size_t missingCount = 0;
+    std::string backupPath;
+};
+StoreLegacyGuardView storeLegacyGuardView();
+void requestStoreLegacyRelock();
 
 enum class DeleteStatus { Ready, Pending, Failed };
 DeleteStatus deleteStatus();
@@ -58,6 +93,7 @@ void requestGroundPickupResolution(bool restore);
 // 库里的名称和属性行是捕获那一刻游戏生成的快照；ARZ 或 Text_*.arc 变了就得重建。
 bool dataChanged();     // 磁盘数据与本库文本对应的版本不一致
 bool refreshBusy();     // 正在重建（期间面板锁定输入）
+bool refreshWriting();  // 文本已生成完毕，正在后台写入缓存数据库
 long refreshDone();     // 本次已重建件数
 long refreshTotal();    // 本次总件数
 long refreshFailed();   // 上一次重建失败的件数
@@ -86,6 +122,9 @@ void install();
 
 // 队列层拦截下来的鼠标消息由这里喂给 ImGui（此时窗口过程收不到）
 void feedMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+
+// 游戏内醒目红色警告悬浮提示（面板关闭时画在 swapchain 上，不抢焦点）
+void showAlertToast(const char* title, const char* detail, unsigned long long ms = 4500);
 }  // namespace overlay
 
 }  // namespace gdia

@@ -164,6 +164,8 @@ static const SymDef kSymbols[] = {
      (void**)&api().isTransferOpen},
     {"Game.dll", "?FindNextPosition@InventorySack@GAME@@IEBA_NPEBVItem@2@AEAVRect@2@_N@Z",
      0x321D60, true, (void**)&api().findNextPosition},
+    {"Game.dll", "?GetInventory@InventorySack@GAME@@QEBAAEBV?$map@IVRect@GAME@@@mem@@XZ",
+     0, false, (void**)&api().getSackInventory},
     {"Game.dll", "?GetMainPlayer@GameEngine@GAME@@QEBAPEAVPlayer@2@XZ", 0x2EBB70, true,
      (void**)&api().getMainPlayer},
     // 普通 / 专家（HC）库存必须分开，拿不到模式就不入库
@@ -209,6 +211,16 @@ static const SymDef kSymbols[] = {
      (void**)&api().gtGetTexture},
     {"Engine.dll", "?GetIsReadyToUse@GraphicsTexture@GAME@@QEBA_NXZ", 0, false,
      (void**)&api().gtReady},
+
+    // ---- Engine.dll：ObjectManager 托管生命周期（谁托管、谁回收；可选，缺了自动降级）
+    {"Engine.dll", "?Get@?$Singleton@VObjectManager@GAME@@@GAME@@SAPEAVObjectManager@2@XZ", 0, false,
+     (void**)&api().getObjectManager},
+    {"Engine.dll", "?DestroyObjectEx@ObjectManager@GAME@@QEAAXPEAVObject@2@PEBDH@Z", 0, false,
+     (void**)&api().destroyObjectEx},
+    {"Engine.dll", "?DestroyPendingObjects@ObjectManager@GAME@@QEAAXI@Z", 0, false,
+     (void**)&api().destroyPendingObjects},
+    {"Engine.dll", "?GetNumDeletedObjects@ObjectManager@GAME@@QEBAIXZ", 0, false,
+     (void**)&api().getNumDeletedObjects},
 
     // ---- Engine.dll：暂停 + 音频（暂停是面板能安全停留的前提）
     {"Engine.dll", "?PauseGameTime@GAME@@YAXXZ", 0x1E9630, true, (void**)&api().pauseGameTime},
@@ -326,6 +338,10 @@ bool resolveSymbols() {
     resolveBitmapNameAddrs(game);
     logf("symbols ok: replica=%p create=%p addAtPoint=%p transfer=%p", (void*)api().getReplica,
          (void*)api().createItem, (void*)api().addItemAtPoint, (void*)api().getPlayerTransfer);
+    logf("object-manager: get=%p destroy=%p drain=%p pending=%p（%s）",
+         (void*)api().getObjectManager, (void*)api().destroyObjectEx,
+         (void*)api().destroyPendingObjects, (void*)api().getNumDeletedObjects,
+         (api().getObjectManager && api().destroyObjectEx) ? "托管回收就绪" : "符号缺失，降级保留临时对象");
     return api().getReplica && api().createItem && api().addItemAtPoint && api().getPlayerTransfer;
 }
 

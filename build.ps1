@@ -1,4 +1,4 @@
-# 编译 GDIA.dll（x64，MinGW-w64）
+﻿# 编译 GDIA.dll（x64，MinGW-w64）
 #   .\build.ps1
 param(
     [string]$Compiler = 'C:\ProgramData\mingw64\mingw64\bin\g++.exe',
@@ -32,10 +32,10 @@ $imgui = Join-Path $root 'third_party\imgui'
 $imguiBackends = Join-Path $imgui 'backends'
 $sqliteDir = Join-Path $root 'third_party\sqlite'
 
-# SQLite（C 源码，单独用 gcc 编）：只用来存可重建的装备描述缓存
-$sqliteObj = Join-Path $objDir 'sqlite3.o'
+# SQLite（C 源码，单独用 gcc 编）：只用来存可重建的装备描述与查询索引（开启 THREADSAFE=1 支持后台异步落盘与只读查询）
+$sqliteObj = Join-Path $objDir 'sqlite3_ts1.o'
 if (-not (Test-Path $sqliteObj) -or (Get-Item (Join-Path $sqliteDir 'sqlite3.c')).LastWriteTime -gt (Get-Item $sqliteObj).LastWriteTime) {
-    & $Gcc -c -O2 -DNDEBUG -DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_OMIT_DEPRECATED `
+    & $Gcc -c -O2 -DNDEBUG -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_OMIT_DEPRECATED `
         -DSQLITE_DQS=0 -DSQLITE_DEFAULT_MEMSTATUS=0 -I$sqliteDir `
         (Join-Path $sqliteDir 'sqlite3.c') -o $sqliteObj
     if ($LASTEXITCODE -ne 0) { throw "SQLite 编译失败" }
@@ -86,16 +86,16 @@ if ($leak) {
     throw 'core 层禁止依赖平台/UI/游戏头'
 }
 
-Write-Host "== 编译 GDIA.dll =="
+Write-Host "== 编译 GDIB.dll =="
 & $Compiler @flags -shared -static -static-libgcc -static-libstdc++ `
-    -o (Join-Path $build 'GDIA.dll') @sources @mhObjs $sqliteObj `
+    -o (Join-Path $build 'GDIB.dll') @sources @mhObjs $sqliteObj `
     -ld3d11 -ldxgi -ld3dcompiler -lole32 -loleaut32 -luuid -lgdi32 -luser32 -ldwmapi -limm32
-if ($LASTEXITCODE -ne 0) { throw "GDIA.dll 编译失败" }
+if ($LASTEXITCODE -ne 0) { throw "GDIB.dll 编译失败" }
 
-$dll = Get-Item (Join-Path $build 'GDIA.dll')
-Write-Host ("GDIA.dll  {0:N0} bytes  {1}" -f $dll.Length, $dll.LastWriteTime)
+$dll = Get-Item (Join-Path $build 'GDIB.dll')
+Write-Host ("GDIB.dll  {0:N0} bytes  {1}" -f $dll.Length, $dll.LastWriteTime)
 
-# ---------- 3) winmm 代理（Steam 启动游戏时由加载器带入，负责加载 GDIA.dll）
+# ---------- 3) winmm 代理（Steam 启动游戏时由加载器带入，负责加载 GDIB.dll）
 # -Wno-attributes：Windows 头里 timeGetTime 等被声明成 dllimport，我们这里要重新定义并导出，
 # 编译器会提示「previous dllimport ignored」，是预期行为（导出表已用 objdump 核对过）。
 Write-Host "== 编译 winmm 代理 =="
@@ -109,7 +109,7 @@ Write-Host ("winmm.dll {0:N0} bytes  {1}" -f $proxy.Length, $proxy.LastWriteTime
 # ---------- 4) core 层离线单测（不需要游戏）
 if ($Test) {
     Write-Host "== 运行 core 单测 =="
-    $testExe = Join-Path $build 'gdia_tests.exe'
+    $testExe = Join-Path $build 'gdib_tests.exe'
     & $Compiler @flags -static -static-libgcc -static-libstdc++ `
         -o $testExe (Join-Path $root 'tests\main.cpp') `
         (Join-Path $root 'src\core\text.cpp') (Join-Path $root 'src\core\query.cpp') `
@@ -119,15 +119,60 @@ if ($Test) {
     & $testExe
     if ($LASTEXITCODE -ne 0) { throw "单测未通过" }
 
-    Write-Host "== 运行 Steam 装备库离线测试 =="
-    $steamTestExe = Join-Path $build 'gdia_steam_store_tests.exe'
+    Write-Host "== 运行 Steam 装备库离线测试（基础 + 边界 + GDIA→GDIB 迁移） =="
+    $steamTestExe = Join-Path $build 'gdib_steam_store_tests.exe'
     $steamTestSources = @(
         (Join-Path $root 'tests\steam_store.cpp'),
         (Join-Path $root 'src\platform\store.cpp'),
-        (Join-Path $root 'src\core\text.cpp')
+        (Join-Path $root 'src\core\text.cpp'),
+        (Join-Path $root 'src\core\query.cpp')
     )
     & $Compiler @flags -static -static-libgcc -static-libstdc++ -o $steamTestExe @steamTestSources $sqliteObj
     if ($LASTEXITCODE -ne 0) { throw "Steam 装备库测试编译失败" }
-    & $steamTestExe $objDir
-    if ($LASTEXITCODE -ne 0) { throw "Steam 装备库测试未通过" }
+    $testWork = Join-Path $env:TEMP ("gdib-build-test-" + $PID)
+    New-Item -ItemType Directory -Force -Path $testWork | Out-Null
+    try {
+        & $steamTestExe $testWork
+        if ($LASTEXITCODE -ne 0) { throw "Steam 装备库基础测试未通过" }
+        & $steamTestExe $testWork --edge
+        if ($LASTEXITCODE -ne 0) { throw "Steam 装备库边界测试未通过" }
+    } finally {
+        Remove-Item -LiteralPath $testWork -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    Write-Host "== 运行 SQLite 查询等价性与异步落盘离线测试 =="
+    $sqlTestExe = Join-Path $build 'gdib_sqlite_query_tests.exe'
+    $sqlTestSources = @(
+        (Join-Path $root 'tests\sqlite_query_test.cpp'),
+        (Join-Path $root 'src\platform\store.cpp'),
+        (Join-Path $root 'src\core\text.cpp'),
+        (Join-Path $root 'src\core\query.cpp'),
+        (Join-Path $root 'src\core\panel_model.cpp')
+    )
+    & $Compiler @flags -static -static-libgcc -static-libstdc++ -o $sqlTestExe @sqlTestSources $sqliteObj -lpsapi
+    if ($LASTEXITCODE -ne 0) { throw "SQLite 查询测试编译失败" }
+    $sqlWork = Join-Path $env:TEMP ("gdib-sql-test-" + $PID)
+    New-Item -ItemType Directory -Force -Path $sqlWork | Out-Null
+    try {
+        & $sqlTestExe $sqlWork
+        if ($LASTEXITCODE -ne 0) { throw "SQLite 查询等价性测试未通过" }
+    } finally {
+        Remove-Item -LiteralPath $sqlWork -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    $v1Baseline = $null
+    foreach ($cand in @('v1.3.1.2-bugfix.3', 'v1.3.1.2-bugfix.2', 'origin/main', 'v1.3.1.2')) {
+        $sha = (& git -C $root rev-parse --verify "$cand^{commit}" 2>$null)
+        if ($LASTEXITCODE -ne 0 -or -not $sha) { continue }
+        $scHdr = (& git -C $root show "${sha}:src/platform/steam_cloud.h" 2>$null | Out-String)
+        if ($LASTEXITCODE -eq 0 -and $scHdr -match 'bool\s+read\s*\(\s*std::vector<uint8_t>&') {
+            $v1Baseline = $cand
+            break
+        }
+    }
+    if ($v1Baseline) {
+        $objdump = Join-Path (Split-Path -Parent $Compiler) 'objdump.exe'
+        & (Join-Path $root 'tools\test_v1_interop.ps1') -Compiler $Compiler -Objdump $objdump -BaselineRef $v1Baseline
+        if ($LASTEXITCODE -ne 0) { throw "真实线上 v1 交叉迁移测试未通过" }
+    }
 }

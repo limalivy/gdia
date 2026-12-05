@@ -64,30 +64,27 @@ static bool hkGiveItemToPlayer(void* controller, uint32_t itemId, bool flag) {
     return given;
 }
 
-static void installGroundPickupHooks() {
+static bool prepareGroundPickupHooks(void* outTargets[3]) {
     if (!game::groundPickupSymbolsReady()) {
         logf("地面拾取转存不可用：原版接口不完整");
-        return;
+        return false;
     }
     const auto& a = game::api();
-    const struct { void* target; void* detour; void** original; } hooks[] = {
+    const struct { void* target; void* detour; void** original; } hooks[3] = {
         {(void*)a.executePickup, (void*)hkExecutePickup, (void**)&o_executePickup},
         {(void*)a.removeWorldEntity, (void*)hkRemoveWorldEntity, (void**)&o_removeWorldEntity},
         {(void*)a.giveItemToPlayer, (void*)hkGiveItemToPlayer, (void**)&o_giveItemToPlayer},
     };
-    size_t installed = 0;
-    for (const auto& hook : hooks) {
-        if (MH_CreateHook(hook.target, hook.detour, hook.original) != MH_OK) break;
-        ++installed;
-        if (MH_EnableHook(hook.target) != MH_OK) break;
-        if (installed == sizeof(hooks) / sizeof(hooks[0])) {
-            g_groundPickupAvailable.store(true);
-            logf("地面拾取转存钩子已就绪（默认关闭）");
-            return;
-        }
+    size_t created = 0;
+    for (size_t i = 0; i < 3; ++i) {
+        if (MH_CreateHook(hooks[i].target, hooks[i].detour, hooks[i].original) != MH_OK) break;
+        outTargets[i] = hooks[i].target;
+        ++created;
     }
-    for (size_t i = 0; i < installed; ++i) MH_RemoveHook(hooks[i].target);
+    if (created == 3) return true;
+    for (size_t i = 0; i < created; ++i) MH_RemoveHook(hooks[i].target);
     logf("地面拾取转存不可用：挂钩失败");
+    return false;
 }
 
 void updatePauseState();   // 实现在本文件末尾
@@ -334,51 +331,85 @@ bool installHooks() {
                                        (LPVOID*)&o_addItemDrop)
                        : MH_ERROR_NOT_EXECUTABLE;
     // 面板打开期间禁止任何"恢复世界时间"的调用（切出切回等路径）
-    if (game::api().unpauseGameTime) {
-        if (MH_CreateHook((void*)game::api().unpauseGameTime, (LPVOID)hkUnpauseGameTime,
-                          (LPVOID*)&o_unpauseGameTime) == MH_OK) {
-            MH_EnableHook((void*)game::api().unpauseGameTime);
-            logf("已挂钩 UnpauseGameTime（面板打开期间禁止恢复世界时间）");
-        } else {
-            logf("WARN UnpauseGameTime 挂钩失败");
-        }
-    }
-    if (game::api().soundUpdate && MH_CreateHook(game::api().soundUpdate, (LPVOID)hkSoundUpdate, (LPVOID*)&o_soundUpdate) == MH_OK) {
-        MH_EnableHook(game::api().soundUpdate);
-        logf("已挂钩 SoundManager::Update（用于取音频实例）");
-    }
-    if (game::api().soundUnPause &&
-        MH_CreateHook((void*)game::api().soundUnPause, (LPVOID)hkSoundUnPause, (LPVOID*)&o_soundUnPause) == MH_OK) {
-        MH_EnableHook((void*)game::api().soundUnPause);
-        logf("已挂钩 SoundManager::UnPause（面板打开期间禁止恢复音频）");
-    }
+    const bool hasUnpause =
+        game::api().unpauseGameTime &&
+        MH_CreateHook((void*)game::api().unpauseGameTime, (LPVOID)hkUnpauseGameTime,
+                      (LPVOID*)&o_unpauseGameTime) == MH_OK;
+    if (game::api().unpauseGameTime && !hasUnpause) logf("WARN UnpauseGameTime 挂钩失败");
+
+    const bool hasSoundUpdate =
+        game::api().soundUpdate &&
+        MH_CreateHook(game::api().soundUpdate, (LPVOID)hkSoundUpdate, (LPVOID*)&o_soundUpdate) == MH_OK;
+    const bool hasSoundUnPause =
+        game::api().soundUnPause &&
+        MH_CreateHook((void*)game::api().soundUnPause, (LPVOID)hkSoundUnPause,
+                      (LPVOID*)&o_soundUnPause) == MH_OK;
 
     MH_STATUS s3 = (game::api().setTransferOpen)
                        ? MH_CreateHook((void*)game::api().setTransferOpen, (LPVOID)hkSetTransferOpen,
                                        (LPVOID*)&o_setTransferOpen)
                        : MH_ERROR_NOT_EXECUTABLE;
-    if (game::api().peekMessageA &&
-        MH_CreateHook((void*)game::api().peekMessageA, (LPVOID)hkPeekMessageA, (LPVOID*)&o_peekMessageA) == MH_OK) {
-        MH_EnableHook((void*)game::api().peekMessageA);
-        logf("已挂钩 PeekMessageA（队列层拦截面板鼠标消息）");
-    } else {
-        logf("WARN PeekMessageA 挂钩失败");
-    }
-    if (game::api().getAsyncKeyState &&
+    const bool hasPeek =
+        game::api().peekMessageA &&
+        MH_CreateHook((void*)game::api().peekMessageA, (LPVOID)hkPeekMessageA,
+                      (LPVOID*)&o_peekMessageA) == MH_OK;
+    if (!hasPeek) logf("WARN PeekMessageA 挂钩失败");
+
+    const bool hasAsyncKey =
+        game::api().getAsyncKeyState &&
         MH_CreateHook((void*)game::api().getAsyncKeyState, (LPVOID)hkGetAsyncKeyState,
-                      (LPVOID*)&o_getAsyncKeyState) == MH_OK) {
-        MH_EnableHook((void*)game::api().getAsyncKeyState);
-        logf("已挂钩 GetAsyncKeyState（面板挡住时屏蔽鼠标按键）");
+                      (LPVOID*)&o_getAsyncKeyState) == MH_OK;
+    if (!hasAsyncKey) logf("WARN GetAsyncKeyState 挂钩失败");
+
+    void* pickupTargets[3] = {};
+    const bool hasPickup = prepareGroundPickupHooks(pickupTargets);
+
+    // 批量一次性启用全部已创建的钩子（避免逐个 MH_EnableHook 反复冻结全进程线程）
+    MH_STATUS eAll = MH_EnableHook(MH_ALL_HOOKS);
+    MH_STATUS e1 = eAll, e2 = eAll;
+    MH_STATUS e3 = (s3 == MH_OK) ? eAll : s3;
+    MH_STATUS e4 = (s4 == MH_OK) ? eAll : s4;
+    if (eAll == MH_OK) {
+        if (hasUnpause) logf("已挂钩 UnpauseGameTime（面板打开期间禁止恢复世界时间）");
+        if (hasSoundUpdate) logf("已挂钩 SoundManager::Update（用于取音频实例）");
+        if (hasSoundUnPause) logf("已挂钩 SoundManager::UnPause（面板打开期间禁止恢复音频）");
+        if (hasPeek) logf("已挂钩 PeekMessageA（队列层拦截面板鼠标消息）");
+        if (hasAsyncKey) logf("已挂钩 GetAsyncKeyState（面板挡住时屏蔽鼠标按键）");
+        if (hasPickup) {
+            g_groundPickupAvailable.store(true);
+            logf("地面拾取转存钩子已就绪（默认关闭）");
+        }
     } else {
-        logf("WARN GetAsyncKeyState 挂钩失败");
+        // 极端回退：逐个启用，保证必需钩子不受可选钩子影响
+        logf("WARN MH_EnableHook(MH_ALL_HOOKS)=%d，回退逐个启用", (int)eAll);
+        if (hasUnpause && MH_EnableHook((void*)game::api().unpauseGameTime) == MH_OK)
+            logf("已挂钩 UnpauseGameTime（面板打开期间禁止恢复世界时间）");
+        if (hasSoundUpdate && MH_EnableHook(game::api().soundUpdate) == MH_OK)
+            logf("已挂钩 SoundManager::Update（用于取音频实例）");
+        if (hasSoundUnPause && MH_EnableHook((void*)game::api().soundUnPause) == MH_OK)
+            logf("已挂钩 SoundManager::UnPause（面板打开期间禁止恢复音频）");
+        if (hasPeek && MH_EnableHook((void*)game::api().peekMessageA) == MH_OK)
+            logf("已挂钩 PeekMessageA（队列层拦截面板鼠标消息）");
+        if (hasAsyncKey && MH_EnableHook((void*)game::api().getAsyncKeyState) == MH_OK)
+            logf("已挂钩 GetAsyncKeyState（面板挡住时屏蔽鼠标按键）");
+        e1 = MH_EnableHook((void*)game::api().addItem);
+        e2 = MH_EnableHook((void*)game::api().update);
+        e3 = (s3 == MH_OK) ? MH_EnableHook((void*)game::api().setTransferOpen) : s3;
+        e4 = (s4 == MH_OK) ? MH_EnableHook((void*)game::api().addItemDrop) : s4;
+        if (hasPickup) {
+            bool pickupOk = (e1 == MH_OK && e2 == MH_OK);
+            for (int i = 0; pickupOk && i < 3; ++i) pickupOk = (MH_EnableHook(pickupTargets[i]) == MH_OK);
+            if (pickupOk) {
+                g_groundPickupAvailable.store(true);
+                logf("地面拾取转存钩子已就绪（默认关闭）");
+            } else {
+                for (int i = 0; i < 3; ++i) MH_RemoveHook(pickupTargets[i]);
+                logf("地面拾取转存不可用：挂钩失败");
+            }
+        }
     }
-    MH_STATUS e1 = MH_EnableHook((void*)game::api().addItem);
-    MH_STATUS e2 = MH_EnableHook((void*)game::api().update);
-    MH_STATUS e3 = (s3 == MH_OK) ? MH_EnableHook((void*)game::api().setTransferOpen) : s3;
-    MH_STATUS e4 = (s4 == MH_OK) ? MH_EnableHook((void*)game::api().addItemDrop) : s4;
     logf("MH_EnableHook AddItem=%d AddItemDrop=%d Update=%d SetTransferOpen=%d", (int)e1, (int)e4,
          (int)e2, (int)e3);
-    if (e1 == MH_OK && e2 == MH_OK) installGroundPickupHooks();
     return e1 == MH_OK && e2 == MH_OK;
 }
 
