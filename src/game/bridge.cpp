@@ -326,7 +326,7 @@ void initStore(GameCloudState gameCloudState) {
 
     if (const uint32_t unsupported = storeUnsupportedVersion()) {
         snprintf(g_unsupportedMsg, sizeof(g_unsupportedMsg),
-                 "检测到更新版本的装备存档（v%u），当前 GDIB 仅支持到 v2，请升级 GDIB 工具后再使用（已保护现有存档）",
+                 "检测到更新版本的装备存档（v%u），当前盒子仅支持到 v2，请升级盒子后再使用（已保护现有存档）",
                  unsupported);
         g_storeIssue.store(g_unsupportedMsg);
     } else if (conflict.active) {
@@ -1235,10 +1235,10 @@ void processInserts() {
                 char detail[192] = {};
                 if (pages <= 1) {
                     snprintf(detail, sizeof(detail),
-                             "共享仓库空间不足，剩余 %zu 件待取回装备仍在 GDIB 中，请清理空间后自动继续", remain);
+                             "共享仓库空间不足，剩余 %zu 件待取回装备仍在盒子中，请清理空间后自动继续", remain);
                 } else {
                     snprintf(detail, sizeof(detail),
-                             "倒数第二页（第 %zu 页）空间不足，剩余 %zu 件待取回装备仍在 GDIB 中，请清理该页后自动继续",
+                             "倒数第二页（第 %zu 页）空间不足，剩余 %zu 件待取回装备仍在盒子中，请清理该页后自动继续",
                              pages - 1, remain);
                 }
                 overlay::showAlertToast("共享仓库取货页已满", detail, 4000);

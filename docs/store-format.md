@@ -87,42 +87,56 @@
   - 首次启动检测到 v1（`GDIASV01`, `version=1`）时，若无未解决 v1 WAL 冲突与未确认 `return.pending`，自动留存本机 `.v1.bak` 备份并通过三步原子协议一次性升级写出 GSV2 主档 + 空 WAL v2。
   - 代码中不存在写回 v1 主档的路径，升级后永久保持 v2。
 - **未来更高版本（v3+）前向拦截**：
-  - 启动优先检查主档头/尾及 WAL 头的版本号（含 `GDSV` 家族 `formatVer > 2`、`GDIASV03+`、`GDIAWH03+`）。一旦检测到更新版本，立即暂停装备操作并在面板提示用户升级 GDIA，**绝不判定为无效存档覆写或建空库**。
+  - 启动优先检查主档头/尾及 WAL 头的版本号（含 `GDSV` 家族 `formatVer > 2`、`GDIASV03+`、`GDIAWH03+`、`GDIBWH03+`）。一旦检测到更新版本，立即暂停装备操作并在面板提示用户升级 GDIB，**绝不判定为无效存档覆写或建空库**。
 
 ---
 
-## 2. `items.desc.db`（SQLite）
+## 2. `items.desc.db`（SQLite schema v2）
 
-纯缓存，删了不影响装备本体。
+纯缓存与查询索引，删了不影响装备本体。使用 `SQLITE_THREADSAFE=1` 编译，支持渲染线程只读查询与后台线程异步落盘并行。
 
 ```sql
-CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);          -- schema / data_stamp / built_at
+CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);          -- schema="2" / data_stamp / built_at
 CREATE TABLE item_desc(
-  id        INTEGER PRIMARY KEY,   -- 对应 items.gsv 的 id
-  name      TEXT,                  -- 显示名（含 ^X 颜色码）
-  rarity    INTEGER,
-  level_req INTEGER,
-  bitmap    TEXT                   -- GetBitmapName，取图标用
+  id          INTEGER PRIMARY KEY,  -- 对应 items.gsv 的 id
+  hardcore    INTEGER NOT NULL,     -- 0=普通, 1=专家
+  level_req   INTEGER NOT NULL,
+  rarity_idx  INTEGER NOT NULL,     -- 稀有度筛选索引
+  rarity_cls  INTEGER NOT NULL,     -- 名称行类别
+  type_label  TEXT NOT NULL,        -- 中文化装备类型标签
+  flags       INTEGER NOT NULL,     -- 位标志（镶嵌、飞升等）
+  name        TEXT NOT NULL,        -- 显示名（含 ^X 颜色码）
+  name_lines  INTEGER NOT NULL,
+  bitmap      TEXT NOT NULL,        -- GetBitmapName，按需查图标用
+  search_text TEXT NOT NULL         -- 预归一化小写全文检索字段
 );
-CREATE TABLE item_line(
-  item_id INTEGER, ord INTEGER, cls INTEGER, text TEXT,
-  PRIMARY KEY(item_id, ord)
+CREATE TABLE item_stats(
+  id         INTEGER PRIMARY KEY,
+  stats_blob BLOB NOT NULL          -- 预解析属性行紧凑二进制，供自定义标量函数 gdib_stat_match 查询
+);
+CREATE TABLE item_detail(
+  id         INTEGER PRIMARY KEY,
+  lines_blob BLOB NOT NULL          -- 完整显示文本行，选中/对比时按需读取
 );
 ```
 
-- **增量写**：捕获一件时，本体与描述在同一次捕获里一起落盘（同时更新 `meta.data_stamp`）。
-- **删除**：取回时按 ID 删除描述行。主库完整载入时清理孤儿行；空闲页至少 16 页且占一半时自动 `VACUUM`。
-- **重建**：写 `items.desc.db.tmp` → 关闭 → `MoveFileEx(..., MOVEFILE_REPLACE_EXISTING)` 原子替换。
-- **加载**：只读打开，两条 SELECT 一次性读进内存；任何 SQL 错误按空描述处理，刷新即重建。
+复合索引：`idx_desc_hc_lv_id(hardcore, level_req DESC, id DESC)`、`idx_desc_hc_type(hardcore, type_label, level_req DESC, id DESC)`、`idx_desc_hc_rar(hardcore, rarity_idx, level_req DESC, id DESC)`、`idx_desc_hc_name(hardcore, name, id)`。
 
-图标缓存按装备 ID 清理。主库完整载入时清理孤儿图标。
+- **schema v1 → v2 无缝升级**：打开旧版 `schema = 1` 描述库时自动触发迁移重建，不触碰 `items.gsv`。
+- **增量写**：捕获一件时，本体与描述在同一次捕获里一起落盘（同时更新 `meta.data_stamp`）。
+- **删除与清理**：取回/删除时按 ID 删除三张表的对应行。主库完整载入时先在 C++ 侧按有效装备集合 O(1) 筛出孤儿 ID（无孤儿时零写事务）；空闲页至少 16 页且占一半时自动 `VACUUM`。
+- **分帧重建与后台异步落盘**：点「刷新缓存」时游戏线程按帧预算分帧生成显示文本，完成后由后台线程写入 `items.desc.db.tmp` → 关闭 → `MoveFileEx(..., MOVEFILE_REPLACE_EXISTING)` 原子替换，随后释放常驻内存中的属性行以降低内存占用。
+- **查询与容错**：渲染线程维护独立只读连接并注册 `gdib_stat_match` 标量函数执行筛选、排序和按需详情读取；任何 SQL 错误按空描述处理，刷新即重建。
+
+图标改为渲染线程按规范化贴图路径去重的按需懒加载 LRU 纹理池（上限 512 张），不再按装备 ID 铺开海量 `.icon`/`.ovl`；仅 ARC 中不存在的少数 Mod 自定义贴图落盘在 `icons\custom\` 兜底。
 
 ---
 
 ## 3. 迁移
 
 - **旧 `.gdi` → 主存档**：一次性离线脚本 `python tools\migrate_gdi.py`。
-- **v1 `items.gsv` → v2 GSV2**：首次启动 GDIA 自动单向完成，无需手工工具。
+- **v1 `items.gsv` → v2 GSV2**：首次启动 GDIB 自动单向完成，无需手工工具。
+- **旧版 GDIA → GDIB 品牌升级迁移**：首次启动 GDIB 自动只读迁移 `%LOCALAPPDATA%\GDIA\` 或旧云键 `gdia/items.gsv` 到独立新目录与 `gdib/` 云键，留存原始 `.v1.bak` 备份与 `migration.receipt`/`gdib/migration.meta` 凭据，并向 `gdia/items.gsv` 写入 128 B `GDIBTOMB` 保护墓碑；切勿手工将旧版 GDIA 目录下的 `steam\` 或 `items.gsv` 复制到 GDIB 目录。
 
 ---
 
@@ -140,8 +154,8 @@ CREATE TABLE item_line(
 
 ## 5. Steam Cloud
 
-- 游戏内关闭 Cloud Saving 时，GDIA 使用本地库。游戏内和 Steam 客户端都开启云存档时，GDIA 读写 `gdia/items.gsv` 与 `gdia/items.wal`。
-- 云模式的备份与派生缓存按 Steam 账号放在 `%LOCALAPPDATA%\GDIA\steam\<账号ID>`。
+- 游戏内关闭 Cloud Saving 时，GDIB 使用本地库（`%LOCALAPPDATA%\GDIB\items.gsv` 与 `items.wal`）。游戏内和 Steam 客户端都开启云存档时，GDIB 读写独立云键 `gdib/items.gsv`、`gdib/items.wal`（及迁移凭据 `gdib/migration.meta`）；旧键 `gdia/items.gsv` 仅用于首次升级只读迁移与写入 128 B `GDIBTOMB` 保护墓碑。
+- 云模式的本机备份与派生缓存按 Steam 账号放在 `%LOCALAPPDATA%\GDIB\steam\<账号ID>`。
 - 备份更新与派生缓存清理严格晚于高版本检查、损坏抢救判定与 WAL 分叉检测。
 - 合并提交主库与清空 WAL 时使用 `BeginFileWriteBatch` / `EndFileWriteBatch`（缺失时自动降级）。
 - 取回已交付游戏但 Steam 提交失败时当前会话只重试清除；重启后若命中未确认 `return.pending`，暂停写入等待核对原共享仓库。

@@ -1,12 +1,12 @@
-# GDIA 开发环境搭建
+# GDIB 开发环境搭建
 
-目标是在 Windows x64 上构建 `build/GDIA.dll` 和 `build/winmm.dll`，并通过核心层和装备存储离线测试。用当前仓库的 [AGENTS.md](../AGENTS.md) 确认本机约定，从包含 `build.ps1`、`src/` 和 `third_party/` 的目录运行命令。
+目标是在 Windows x64 上构建 `build/GDIB.dll` 和 `build/winmm.dll`，并通过核心层、装备存储、SQLite 查询与 v1 交叉迁移离线测试。用当前仓库的 [AGENTS.md](../AGENTS.md) 确认本机约定，从包含 `build.ps1`、`src/` 和 `third_party/` 的仓库根目录运行命令。
 
 ## 交给大模型执行
 
-在工具可访问 GDIA 源码和 Windows 主机的会话中，可以直接发送下面这段话。
+在工具可访问 GDIB 源码（仓库目录 `gdia`）和 Windows 主机的会话中，可以直接发送下面这段话。
 
-> 请阅读 GDIA 的 AGENTS.md 和 docs/development-setup.md，在当前主机搭建开发环境。先实际检查已有的 PowerShell 7、x64 MinGW-w64 和 MinHook 1.3.3，优先复用通过检查的工具和缓存。缺什么就按文档补什么，优先使用仓库 .build 下的便携方案。达到离线构建和测试通过后，报告所用工具路径及版本、复用和补齐的项目、产物位置和测试结果。如果遇到阻塞，说明失败的命令及原因。
+> 请阅读 GDIB 仓库的 AGENTS.md 和 docs/development-setup.md，在当前主机搭建开发环境。先实际检查已有的 PowerShell 7、x64 MinGW-w64 和 MinHook 1.3.3，优先复用通过检查的工具和缓存。缺什么就按文档补什么，优先使用仓库 .build 下的便携方案。达到离线构建和测试通过后，报告所用工具路径及版本、复用和补齐的项目、产物位置和测试结果。如果遇到阻塞，说明失败的命令及原因。
 
 按「探测 → 选择已验证的工具 → 补缺 → 构建与测试」执行。已经具备完整环境时，直接进入构建。开发环境验收只需要源码和编译工具。游戏安装、运行时 DLL 部署以及实机操作使用 [AGENTS 的实机流程](../AGENTS.md#验证)。
 
@@ -67,7 +67,7 @@ if ($gdiaVersions[0] -ne $gdiaVersions[1]) { throw '请使用同一套 GCC 的 C
 .\build.ps1 -Test -Compiler $gdiaCompiler -Gcc $gdiaGcc
 ```
 
-验收以命令实际成功为准。确认本次生成了两个 DLL，并且核心层、模拟 Steam 的存储测试都通过。构建脚本在 `.build/obj/` 保存中间产物和测试数据。
+验收以命令实际成功为准。确认本次生成了 `build/GDIB.dll` 与 `build/winmm.dll`，并且核心层单测、GSV2/WAL v2 及 GDIA→GDIB 迁移（含 `--edge` 边界套件）、SQLite schema v2 查询等价性与异步落盘测试、真实线上 v1 交叉迁移测试全部通过。构建脚本在 `.build/obj/` 保存中间产物（含 `sqlite3_ts1.o`）。
 
 | 遇到的情况 | 处理方法 |
 | --- | --- |
@@ -78,9 +78,9 @@ if ($gdiaVersions[0] -ne $gdiaVersions[1]) { throw '请使用同一套 GCC 的 C
 
 ## 自动构建与发布
 
-推送到 `main` 时，[GitHub Actions](../.github/workflows/build.yml) 在 Windows 上核对 `game-version.json` 与 C++ 预检数据，随后编译、运行离线测试并发布 ZIP 到 GitHub Releases。打包使用固定清单，包含 GDIA 的两个 DLL、安装说明、版本文件和许可证。
+[GitHub Actions](../.github/workflows/build.yml) 在推送到 `main` / `codex/**`、提交指向 `main` 的 PR 或手动 `workflow_dispatch` 时，在 Windows Runner 上完整拉取历史标签（`fetch-depth: 0`），核对 `game-version.json` 与 C++ 预检数据，随后编译、运行完整离线测试（含基于冻结旧版标签的真实 v1 交叉测试）、打包并上传 `gdib-package` 构建产物；其中**仅推送到 `main` 时**自动发布 ZIP 到 GitHub Releases。打包使用固定清单，包含 `GDIB.dll`、`winmm.dll`、`README.md`、`game-version.json`、面板截图及许可证文件（`LICENSE` 与 `licenses/{ImGui,MinHook,iagd}.txt`）。
 
-每个游戏版本的首次发布使用 `v1.3.1.2` 这样的标签，ZIP 名为 `GDIA-v1.3.1.2.zip`。同一游戏版本下一次发布依次追加 `-bugfix.1`、`-bugfix.2`，由 Actions 根据该游戏版本已有的标签和 Release 分配。发布任务排队执行。同一次提交重跑时沿用它的标签，并可继续完成中断的发布。
+每个游戏版本的首次发布使用 `v1.3.1.2` 这样的标签，ZIP 名为 `GDIB-v1.3.1.2.zip`。同一游戏版本下一次发布依次追加 `-bugfix.1`、`-bugfix.2`，由 Actions 根据该游戏版本已有的标签和 Release 分配。发布任务按分支排队执行。同一次提交重跑时沿用它的标签，并可继续完成中断的发布。
 
 本地验证版本和 ZIP 时，从已通过构建测试的工作区运行以下命令。
 

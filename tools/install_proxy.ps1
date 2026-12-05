@@ -128,7 +128,7 @@ try {
 
 Show-Status
 ''
-'安装完成：下次从 Steam 点「开始游戏」就会自动注入（启动后应出现「GDIB 注入成功」提示）。'
+'安装完成：下次从 Steam 点「开始游戏」就会自动注入（启动后应出现「盒子注入成功」提示）。'
 if (Test-Path $legacyDll) {
     '提示：检测到旧版 %LOCALAPPDATA%\GDIA\GDIA.dll。请勿再运行旧版卸载脚本（以免误删共用的 x64\winmm.dll）；首次运行 GDIB 迁移完成后可自行删除该旧 DLL。'
 }

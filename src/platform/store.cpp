@@ -3498,7 +3498,7 @@ int executeLegacyMigration(std::vector<ItemRecord>& out) {
         out = parsed.items;
         g_mainPayloads = tableFromMap(parsed.payloads);
         g_nextId = parsed.nextId;
-        g_blockReason = "检测到旧版 GDIA 未确认的取回记录，请先核对共享仓库后再迁移";
+        g_blockReason = "检测到旧版盒子未确认的取回记录，请先核对共享仓库后再迁移";
         return static_cast<int>(out.size());
     }
 
@@ -3598,7 +3598,7 @@ int executeLegacyMigration(std::vector<ItemRecord>& out) {
             !steam_cloud::readFile(steam_cloud::kMainFile, rbMain) || rbMain != newMain ||
             !steam_cloud::readFile(steam_cloud::kWalFile, rbWal) || rbWal != emptyWal) {
             out = parsed.items;
-            g_blockReason = "提交新 GDIB 云存档失败或回读校验不一致，已保留旧存档并暂停写入";
+            g_blockReason = "提交新版盒子云存档失败或回读校验不一致，已保留旧存档并暂停写入";
             logf("STEAM GDIA → GDIB 提交失败（ok=%d batchEnd=%d），旧云键未改动", ok ? 1 : 0, batchEndOk ? 1 : 0);
             g_steamReadOnly = true;
             return static_cast<int>(out.size());
@@ -3649,7 +3649,7 @@ int executeLegacyMigration(std::vector<ItemRecord>& out) {
         if (!writeDiskBytes(g_storeFile, newMain.data(), static_cast<DWORD>(newMain.size())) ||
             !writeDiskBytes(g_walFilePath, emptyWal.data(), static_cast<DWORD>(emptyWal.size()))) {
             out = parsed.items;
-            g_blockReason = "写入本地 GDIB 新存档失败，旧 GDIA 存档保持完好";
+            g_blockReason = "写入本地新版盒子存档失败，旧版盒子存档保持完好";
             return static_cast<int>(out.size());
         }
         std::vector<uint8_t> rbMain, rbWal;
@@ -3657,7 +3657,7 @@ int executeLegacyMigration(std::vector<ItemRecord>& out) {
         if (!readDiskBytesAllowEmpty(g_storeFile, rbMain, mMiss) || mMiss || rbMain != newMain ||
             !readDiskBytesAllowEmpty(g_walFilePath, rbWal, wMiss) || wMiss || rbWal != emptyWal) {
             out = parsed.items;
-            g_blockReason = "本地 GDIB 新存档回读校验失败，旧 GDIA 存档保持完好";
+            g_blockReason = "本地新版盒子存档回读校验失败，旧版盒子存档保持完好";
             return static_cast<int>(out.size());
         }
         g_file = openLocalMainFile(OPEN_EXISTING);
@@ -3810,7 +3810,7 @@ bool openSteamStore(const std::string& dir) {
             return false;
         }
         if (!g_steamDiskBackupReadable || !g_steamDiskBackup.empty()) {
-            g_blockReason = "Steam 云端主存档缺失，已保留本机 GDIB 备份并暂停操作";
+            g_blockReason = "Steam 云端主存档缺失，已保留本机盒子备份并暂停操作";
             logf("STEAM 装备库缺失，已保留本机备份，本次暂停装备操作");
             return false;
         }
@@ -3844,7 +3844,7 @@ bool openSteamStore(const std::string& dir) {
         if (!g_legacyStoreDir.empty()) {
             const DWORD oldMirrorAttrs = GetFileAttributesA((g_legacyStoreDir + "\\items.gsv").c_str());
             if (oldMirrorAttrs != INVALID_FILE_ATTRIBUTES || !missingFile(GetLastError())) {
-                g_blockReason = "云端无存档但检测到旧版 GDIA 账号镜像，已暂停操作以防误导入共享本地库";
+                g_blockReason = "云端无存档但检测到旧版盒子账号镜像，已暂停操作以防误导入共享本地库";
                 logf("STEAM %s（%s\\items.gsv）", g_blockReason.c_str(), g_legacyStoreDir.c_str());
                 return false;
             }
@@ -3854,18 +3854,18 @@ bool openSteamStore(const std::string& dir) {
         std::vector<uint8_t> localGdib, localGdia;
         bool gdibMissing = true, gdiaMissing = true;
         if (!readDiskBytesAllowEmpty(g_root + "\\items.gsv", localGdib, gdibMissing)) {
-            g_blockReason = "本地 GDIB 装备库无法读取，暂停自动上云";
+            g_blockReason = "本地盒子装备库无法读取，暂停自动上云";
             logf("STEAM 本地 GDIB 装备库无法读取，本次暂停装备操作");
             return false;
         }
         const bool hasLegacyRoot = !g_legacyRoot.empty() && g_legacyRoot != g_root;
         if (hasLegacyRoot && !readDiskBytesAllowEmpty(g_legacyRoot + "\\items.gsv", localGdia, gdiaMissing)) {
-            g_blockReason = "旧版 GDIA 本地装备库无法读取，暂停自动上云";
+            g_blockReason = "旧版盒子本地装备库无法读取，暂停自动上云";
             logf("STEAM 旧版 GDIA 本地库无法读取，本次暂停装备操作");
             return false;
         }
         if (!localGdib.empty() && !localGdia.empty() && localGdib != localGdia) {
-            g_blockReason = "同时检测到内容不同的 GDIB 与旧版 GDIA 本地库，已暂停自动上云，请人工核对";
+            g_blockReason = "同时检测到内容不同的新版盒子与旧版盒子本地库，已暂停自动上云，请人工核对";
             logf("STEAM %s", g_blockReason.c_str());
             return false;
         }
@@ -3880,7 +3880,7 @@ bool openSteamStore(const std::string& dir) {
                 return false;
             }
             if (useGdiaLocal && isLegacyLibraryLocked(g_legacyRoot)) {
-                g_blockReason = "旧版 GDIA 正在运行并占用旧本地库，请先退出旧版后再启动 GDIB";
+                g_blockReason = "旧版盒子正在运行并占用旧本地库，请先退出旧版后再启动盒子";
                 logf("STEAM %s", g_blockReason.c_str());
                 return false;
             }
@@ -5028,13 +5028,13 @@ bool storeInit(const std::string& dir) {
         const bool lmReadOk = readDiskBytesAllowEmpty(g_legacyRoot + "\\items.gsv", legacyMain, lmMissing);
         const bool lwReadOk = readDiskBytesAllowEmpty(g_legacyRoot + "\\items.wal", legacyWal, lwMissing);
         if (!lmReadOk) {
-            g_blockReason = "无法读取旧版 GDIA 本地存档，已暂停迁移";
+            g_blockReason = "无法读取旧版盒子本地存档，已暂停迁移";
             logf("STORE %s", g_blockReason.c_str());
             return false;
         }
         if (!lmMissing || !lwMissing) {
             if (isLegacyLibraryLocked(g_legacyRoot)) {
-                g_blockReason = "检测到旧版 GDIA 正在运行并占用旧库，请先退出旧版后再启动 GDIB";
+                g_blockReason = "检测到旧版盒子正在运行并占用旧库，请先退出旧版后再启动盒子";
                 logf("STORE %s", g_blockReason.c_str());
                 return false;
             }

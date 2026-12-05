@@ -1,6 +1,6 @@
-# GDIA 逆向资料
+# GDIB（原 GDIA）逆向资料
 
-本目录收存 Grim Dawn 逆向工具与历史资料。项目与 Git 根目录为上一级仓库根目录；产品入口见 [README.md](../README.md)，Agent 约定见 [AGENTS.md](../AGENTS.md)。分析脚本之间的相对布局保持不变，可在本目录中运行。
+本目录收存 Grim Dawn 逆向工具与历史资料。项目与 Git 根目录为上一级仓库根目录（目录名保留 `gdia`）；产品入口见 [README.md](../README.md)，Agent 约定见 [AGENTS.md](../AGENTS.md)。分析脚本之间的相对布局保持不变，可在本目录中运行。
 
 ## 分析报告
 
@@ -12,7 +12,7 @@
 - `hook_save.js` —— Frida：hook `SaveManager::DirectWrite` / `AddJob` / 原子写，感知存档写入
 - `hook_stash.js` —— Frida：仓库加页（`GetMaximumSacks` + `AddTransferSack`）、`SetDims` 尺寸观测/放大
 - `overlay/` —— D3D11 + ImGui 游戏内绘制 demo（x64 DLL + 注入脚本），`overlay\run.ps1` 可把文字画进游戏画面
-- 上一级目录是 GDIA 产品源码和维护文档。游戏物品对象的创建与释放约束见[游戏对象生命周期](../DESIGN.md#游戏对象生命周期)。
+- 上一级目录是 GDIB 产品源码和维护文档。游戏物品对象的创建与释放约束见[游戏对象生命周期](../DESIGN.md#游戏对象生命周期)。
 - `legacy-placeholders/gdia/` —— 原嵌套目录中的两个历史空文件，仅作归档，不参与构建
 
 ## 分析工具（Python，需 objdump）

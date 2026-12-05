@@ -39,7 +39,7 @@ void showFor(unsigned long long ms) {
     g_state.kind = Kind::InjectOk;
     g_state.startMs = GetTickCount64();
     g_state.durationMs = ms;
-    g_state.title = "GDIB 注入成功";
+    g_state.title = "盒子注入成功";
     g_state.detail = "F8 打开恐怖黎明装备盒子（游戏内、共享仓库关闭时可用）";
 }
 
