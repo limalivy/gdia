@@ -9,7 +9,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $gdibTestExe = Join-Path $root 'build\gdib_steam_store_tests.exe'
-$sqliteObj   = Join-Path $root '.build\obj\sqlite3.o'
+$sqliteObj   = Join-Path $root '.build\obj\sqlite3_ts1.o'
 $winmmDll    = Join-Path $root 'build\winmm.dll'
 $gdibDll     = Join-Path $root 'build\GDIB.dll'
 

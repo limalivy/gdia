@@ -160,10 +160,19 @@ if ($Test) {
         Remove-Item -LiteralPath $sqlWork -Recurse -Force -ErrorAction SilentlyContinue
     }
 
-    $hasOriginMain = (& git -C $root rev-parse --verify 'origin/main^{commit}' 2>$null)
-    if ($LASTEXITCODE -eq 0 -and $hasOriginMain) {
+    $v1Baseline = $null
+    foreach ($cand in @('v1.3.1.2-bugfix.3', 'v1.3.1.2-bugfix.2', 'origin/main', 'v1.3.1.2')) {
+        $sha = (& git -C $root rev-parse --verify "$cand^{commit}" 2>$null)
+        if ($LASTEXITCODE -ne 0 -or -not $sha) { continue }
+        $scHdr = (& git -C $root show "${sha}:src/platform/steam_cloud.h" 2>$null | Out-String)
+        if ($LASTEXITCODE -eq 0 -and $scHdr -match 'bool\s+read\s*\(\s*std::vector<uint8_t>&') {
+            $v1Baseline = $cand
+            break
+        }
+    }
+    if ($v1Baseline) {
         $objdump = Join-Path (Split-Path -Parent $Compiler) 'objdump.exe'
-        & (Join-Path $root 'tools\test_v1_interop.ps1') -Compiler $Compiler -Objdump $objdump
+        & (Join-Path $root 'tools\test_v1_interop.ps1') -Compiler $Compiler -Objdump $objdump -BaselineRef $v1Baseline
         if ($LASTEXITCODE -ne 0) { throw "真实线上 v1 交叉迁移测试未通过" }
     }
 }
