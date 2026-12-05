@@ -206,10 +206,12 @@ static void loadIconsOnce() {
     }
 
     const auto tArz = PerfClock::now();
-    if (gdia::arz::openAll(gameDir))
-        logf("ARZ 已打开（%zu 条记录，含资料片库）", gdia::arz::recordCount());
-    else
-        logf("ARZ 打开失败: %s", gameDir.c_str());
+    if (!gdia::arz::isOpen()) {
+        if (gdia::arz::openAll(gameDir))
+            logf("ARZ 已打开（%zu 条记录，含资料片库）", gdia::arz::recordCount());
+        else
+            logf("ARZ 打开失败: %s", gameDir.c_str());
+    }
     {
         char extra[96] = {};
         snprintf(extra, sizeof(extra), "records=%zu", gdia::arz::recordCount());

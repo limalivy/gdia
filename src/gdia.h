@@ -93,6 +93,7 @@ void requestGroundPickupResolution(bool restore);
 // 库里的名称和属性行是捕获那一刻游戏生成的快照；ARZ 或 Text_*.arc 变了就得重建。
 bool dataChanged();     // 磁盘数据与本库文本对应的版本不一致
 bool refreshBusy();     // 正在重建（期间面板锁定输入）
+bool refreshWriting();  // 文本已生成完毕，正在后台写入缓存数据库
 long refreshDone();     // 本次已重建件数
 long refreshTotal();    // 本次总件数
 long refreshFailed();   // 上一次重建失败的件数

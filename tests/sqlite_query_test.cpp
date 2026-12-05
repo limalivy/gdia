@@ -1,0 +1,658 @@
+// SQLite schema=2 全量查询等价性、并发异步落盘与 50 万件压力离线测试。
+// 核心目标：逐条比对 SQLite 查询结果与纯内存 panel::compute 参考实现，验证 0 漏查、0 误查、排序一致。
+#include "core/panel_model.h"
+#include "core/query.h"
+#include "core/store_port.h"
+#include "core/text.h"
+#include "platform/log.h"
+#include "platform/steam_cloud.h"
+#include "platform/store_control.h"
+
+#include <windows.h>
+#include <psapi.h>
+#include <sqlite3.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <set>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace gdia {
+void logf(const char*, ...) {}
+bool sampleProcessMemory(ProcessMemSample&) { return false; }
+void logPerfMem(const char*, double, const char*) {}
+namespace steam_cloud {
+Status connect(uint64_t&) { return Status::Unavailable; }
+bool enabled() { return false; }
+bool readFile(const char*, std::vector<uint8_t>&) { return false; }
+bool writeFile(const char*, const std::vector<uint8_t>&) { return false; }
+bool beginBatch() { return true; }
+bool endBatch() { return true; }
+}  // namespace steam_cloud
+}  // namespace gdia
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+double msSince(Clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+}
+
+void require(bool cond, const char* msg) {
+    if (!cond) {
+        fprintf(stderr, "FAIL: %s\n", msg);
+        exit(1);
+    }
+}
+
+double privMemMiB() {
+    PROCESS_MEMORY_COUNTERS_EX m{};
+    if (!K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&m), sizeof(m)))
+        return 0.0;
+    return m.PrivateUsage / (1024.0 * 1024.0);
+}
+
+uint64_t fileSizeOf(const std::string& p) {
+    WIN32_FILE_ATTRIBUTE_DATA d{};
+    if (!GetFileAttributesExA(p.c_str(), GetFileExInfoStandard, &d)) return 0;
+    return (uint64_t(d.nFileSizeHigh) << 32) | d.nFileSizeLow;
+}
+
+void makeDir(const std::string& p) { CreateDirectoryA(p.c_str(), nullptr); }
+
+gdia::ItemRecord makeItem(uint32_t id, bool hc, uint32_t lv, const std::string& base,
+                          const std::string& prefix, const std::string& suffix,
+                          const std::string& materia, const std::string& asc1, const std::string& asc2,
+                          std::vector<gdia::TextLine> lines) {
+    gdia::ItemRecord r;
+    r.id = id;
+    r.hardcore = hc;
+    r.level = lv;
+    r.baseRecord = base;
+    r.prefixRecord = prefix;
+    r.suffixRecord = suffix;
+    r.materiaRecord = materia;
+    r.ascendant1 = asc1;
+    r.ascendant2 = asc2;
+    r.lines = std::move(lines);
+    r.name = gdia::text::displayName(r);
+    return r;
+}
+
+// 构造高覆盖、含各种边界与陷阱词的等价测试集
+std::vector<gdia::ItemRecord> buildAdversarialDataset() {
+    std::vector<gdia::ItemRecord> items;
+    uint32_t id = 1;
+
+    // 1. 普通/魔法/稀有/史诗/传奇 + 圣物(cls=10) + 神器(cls=14) + 无文本骨架件
+    items.push_back(makeItem(id++, false, 94, "records/items/gearweapons/swords1h/a12_SWORD001.dbr",
+                             "records/items/lootaffixes/prefix/b001_fire.dbr", "",
+                             "records/items/materia/comp_fire.dbr", "asc/a1.dbr", "",
+                             {{7, "^b神话 ^r烈焰之剑"},
+                              {19, "69-113 物理伤害"},
+                              {19, "+145% ^b火焰^r伤害"},   // 颜色码拆分属性名！
+                              {19, "+3.5% 攻击速度"}}));
+
+    items.push_back(makeItem(id++, false, 84, "records/items/gearhead/a01_helm_01.dbr", "", "", "", "", "",
+                             {{4, "魔法头盔"},
+                              {19, "-20% 火焰抗性"},
+                              {19, "转换为火焰伤害"}}));   // 无数字的属性行！
+
+    items.push_back(makeItem(id++, false, 94, "records/items/gearhead/a02_helm_02.dbr", "", "",
+                             "records/items/materia/m1.dbr", "", "asc/a2.dbr",
+                             {{5, "^l稀有 寒冰头盔{^n}☆"},   // 多行名
+                              {19, "134% 流血伤害 [131-151]"},  // 括号内浮动范围不得参与比较
+                              {19, "+100% 穿透伤害"}}));
+
+    items.push_back(makeItem(id++, false, 50, "records/items/geartorso/chest_100%_test.dbr", "", "", "", "", "",
+                             {{6, "史诗胸甲"},
+                              {19, "40 护甲值"},
+                              {19, "+25% 火焰伤害"},
+                              {19, "+12% 火焰抗性"}}));
+
+    items.push_back(makeItem(id++, false, 1, "records/items/gearweapons/shields/b01_shield.dbr", "", "", "", "", "",
+                             {{3, "普通盾牌"},
+                              {19, "10-20 格挡伤害"}}));
+
+    items.push_back(makeItem(id++, false, 75, "records/items/relics/relic_01.dbr", "", "", "", "", "",
+                             {{10, "圣物·复仇"},
+                              {19, "+80 火焰伤害"}}));
+
+    items.push_back(makeItem(id++, false, 90, "records/items/artifacts/art_01.dbr", "", "", "", "", "",
+                             {{14, "神器·余烬"},
+                              {19, "+120 物理伤害"}}));
+
+    // 无描述骨架件（level=0, lines 为空）
+    items.push_back(makeItem(id++, false, 0, "records/items/rings/skeleton_ring_01.dbr",
+                             "records/items/prefix/p_alpha.dbr", "records/items/suffix/s_beta.dbr",
+                             "", "", "", {}));
+
+    // 重名测试（同名称不同 id/等级，核对确定性排序）
+    items.push_back(makeItem(id++, false, 94, "records/items/rings/ring_dup_a.dbr", "", "", "", "", "",
+                             {{7, "重名戒指"}, {19, "+50% 火焰伤害"}}));
+    items.push_back(makeItem(id++, false, 94, "records/items/rings/ring_dup_b.dbr", "", "", "", "", "",
+                             {{7, "重名戒指"}, {19, "+500% 火焰伤害"}}));
+
+    // 专家模式（HC）装备（验证模式完全隔离）
+    items.push_back(makeItem(id++, true, 94, "records/items/gearweapons/swords1h/hc_sword.dbr", "", "",
+                             "records/items/materia/hc_m.dbr", "asc/hc1.dbr", "",
+                             {{7, "专家神剑"},
+                              {19, "+200% 火焰伤害"},
+                              {19, "90-150 物理伤害"}}));
+    items.push_back(makeItem(id++, true, 65, "records/items/gearhead/hc_helm.dbr", "", "", "", "", "",
+                             {{5, "专家头盔"},
+                              {19, "+30% 火焰抗性"}}));
+
+    // 批量生成 180 件混合组合，拉开各维度分布
+    static const char* kFolders[] = {"gearhead", "geartorso", "gearhands", "gearfeet",
+                                     "rings", "swords1h", "shields", "unknown_cat"};
+    static const uint32_t kCls[] = {3, 4, 5, 6, 7};
+    static const char* kStats[] = {"火焰伤害", "物理伤害", "流血伤害", "火焰抗性", "穿刺伤害", "攻击速度"};
+    for (int i = 0; i < 180; ++i) {
+        const bool hc = (i % 5) == 0;
+        const uint32_t lv = (i % 10 == 0) ? 0 : (1 + (i * 7) % 100);
+        const std::string base = std::string("records/items/") + kFolders[i % 8] + "/gen_" + std::to_string(i) + ".dbr";
+        const std::string mat = (i % 3 == 0) ? "records/items/materia/m.dbr" : "";
+        const std::string asc1 = (i % 4 == 0) ? "asc/1.dbr" : "";
+        const std::string asc2 = (i % 7 == 0) ? "asc/2.dbr" : "";
+        std::vector<gdia::TextLine> lines;
+        lines.push_back({kCls[i % 5], std::string("测试装备_") + std::to_string(i)});
+        lines.push_back({19, "+" + std::to_string(10 + (i * 13) % 400) + "% " + kStats[i % 6]});
+        if (i % 2 == 0) {
+            int lo = 20 + (i % 60);
+            int hi = lo + 30;
+            lines.push_back({19, std::to_string(lo) + "-" + std::to_string(hi) + " " + kStats[(i + 1) % 6]});
+        }
+        if (i % 9 == 0) {
+            lines.push_back({19, "-" + std::to_string(5 + i % 35) + "% " + kStats[(i + 2) % 6]});
+        }
+        items.push_back(makeItem(id++, hc, lv, base, "", "", mat, asc1, asc2, std::move(lines)));
+    }
+    return items;
+}
+
+void assertQueryEquivalent(const std::vector<gdia::ItemRecord>& refItems,
+                           const std::vector<std::string>& types,
+                           const gdia::DescQueryParams& sqlParams,
+                           const char* label) {
+    gdia::panel::Query mq;
+    mq.search = sqlParams.search;
+    mq.statName = sqlParams.statName;
+    mq.statMin = sqlParams.statMin;
+    mq.statMax = sqlParams.statMax;
+    mq.type = 0;
+    if (!sqlParams.typeLabel.empty()) {
+        for (size_t i = 0; i < types.size(); ++i) {
+            if (types[i] == sqlParams.typeLabel) {
+                mq.type = static_cast<int>(i + 1);
+                break;
+            }
+        }
+    }
+    for (int i = 0; i < 5; ++i) mq.rar[i] = sqlParams.rar[i];
+    mq.socketedOnly = sqlParams.socketedOnly;
+    mq.ascendedOnly = sqlParams.ascendedOnly;
+    mq.pinnedId = sqlParams.pinnedId;
+    mq.levelMin = sqlParams.levelMin;
+    mq.levelMax = sqlParams.levelMax;
+    mq.hardcore = sqlParams.hardcore;
+    mq.sort = sqlParams.sort;
+
+    const auto memRows = gdia::panel::compute(refItems, types, mq);
+    gdia::DescQueryIdsResult sqlRes;
+    require(gdia::descQueryIds(sqlParams, sqlRes) && sqlRes.ok, label);
+
+    if (sqlRes.ids.size() != memRows.size()) {
+        fprintf(stderr, "MISMATCH COUNT [%s]: sql=%zu mem=%zu\n", label, sqlRes.ids.size(), memRows.size());
+        std::set<uint32_t> sSet(sqlRes.ids.begin(), sqlRes.ids.end());
+        std::set<uint32_t> mSet;
+        for (const auto& r : memRows) mSet.insert(r.it->id);
+        for (uint32_t id : mSet)
+            if (!sSet.count(id)) fprintf(stderr, "  SQL MISSED id=%u\n", id);
+        for (uint32_t id : sSet)
+            if (!mSet.count(id)) fprintf(stderr, "  SQL EXTRA id=%u\n", id);
+        exit(1);
+    }
+
+    if (sqlParams.sort == 2) {
+        // 名称排序允许同名称项在 std::sort 下相对顺序不同，校验集合一致 + 名称非降序
+        std::unordered_map<uint32_t, const gdia::ItemRecord*> byId;
+        for (const auto& r : refItems) byId[r.id] = &r;
+        std::set<uint32_t> sSet(sqlRes.ids.begin(), sqlRes.ids.end());
+        std::set<uint32_t> mSet;
+        for (const auto& r : memRows) mSet.insert(r.it->id);
+        require(sSet == mSet, label);
+        for (size_t i = 1; i < sqlRes.ids.size(); ++i) {
+            require(byId[sqlRes.ids[i - 1]]->name <= byId[sqlRes.ids[i]]->name, "名称排序必须非降序");
+        }
+    } else {
+        for (size_t i = 0; i < sqlRes.ids.size(); ++i) {
+            if (sqlRes.ids[i] != memRows[i].it->id) {
+                fprintf(stderr, "MISMATCH ORDER [%s] at %zu: sql=%u mem=%u\n",
+                        label, i, sqlRes.ids[i], memRows[i].it->id);
+                exit(1);
+            }
+        }
+    }
+}
+
+void testEquivalenceSuite(const std::string& workDir) {
+    printf("[1] 等价性测试（SQLite vs 内存 panel::compute，验证 0 漏查/0 误查）...\n");
+    const std::string dir = workDir + "\\eq";
+    makeDir(dir);
+    require(gdia::storeInit(dir), "storeInit(eq)");
+    gdia::descSetTypeResolver(nullptr);
+
+    auto items = buildAdversarialDataset();
+    gdia::ItemList list;
+    list.reserve(items.size());
+    for (const auto& r : items) list.push_back(std::make_shared<const gdia::ItemRecord>(r));
+    require(gdia::descRebuild(list, "stamp-eq"), "descRebuild(eq)");
+
+    // 校验类型表完全一致（普通 & 专家）
+    for (bool hc : {false, true}) {
+        std::vector<std::string> memTypes, sqlTypes;
+        gdia::panel::buildTypes(items, hc, memTypes);
+        size_t sqlModeCount = 0;
+        require(gdia::descListTypes(hc, sqlTypes, &sqlModeCount), "descListTypes");
+        require(memTypes == sqlTypes, "类型列表与内存版完全一致");
+        size_t memModeCount = 0;
+        for (const auto& r : items)
+            if (r.hardcore == hc) ++memModeCount;
+        require(sqlModeCount == memModeCount, "模式总数与内存版完全一致");
+    }
+
+    std::vector<std::string> normTypes, hcTypes;
+    gdia::panel::buildTypes(items, false, normTypes);
+    gdia::panel::buildTypes(items, true, hcTypes);
+
+    int casesRun = 0;
+    auto runCase = [&](const gdia::DescQueryParams& p, const char* label) {
+        assertQueryEquivalent(items, p.hardcore ? hcTypes : normTypes, p, label);
+        ++casesRun;
+    };
+
+    // 1) 普通 & 专家 × 4 种排序
+    for (bool hc : {false, true}) {
+        for (int sort = 0; sort < 4; ++sort) {
+            gdia::DescQueryParams p;
+            p.hardcore = hc;
+            p.sort = sort;
+            runCase(p, "全量排序");
+        }
+    }
+
+    // 2) 等级区间（含 0 级骨架件、反转区间、单等级）
+    for (auto [lmin, lmax] : std::vector<std::pair<int, int>>{{0, 100}, {1, 100}, {84, 94}, {94, 94}, {95, 50}}) {
+        gdia::DescQueryParams p;
+        p.levelMin = lmin;
+        p.levelMax = lmax;
+        runCase(p, "等级区间");
+    }
+
+    // 3) 全部 32 种稀有度组合掩码（含全选、全不选、单选）
+    for (int mask = 0; mask < 32; ++mask) {
+        gdia::DescQueryParams p;
+        p.levelMin = 0;
+        for (int b = 0; b < 5; ++b) p.rar[b] = ((mask >> b) & 1) != 0;
+        runCase(p, "稀有度组合");
+    }
+
+    // 4) 每一种类型
+    for (const auto& t : normTypes) {
+        gdia::DescQueryParams p;
+        p.levelMin = 0;
+        p.typeLabel = t;
+        runCase(p, "按类型筛选");
+    }
+
+    // 5) 镶嵌 / 飞升 + 固定件豁免
+    for (bool sock : {false, true}) {
+        for (bool asc : {false, true}) {
+            for (uint32_t pin : {0u, 2u, 4u}) {
+                gdia::DescQueryParams p;
+                p.levelMin = 0;
+                p.socketedOnly = sock;
+                p.ascendedOnly = asc;
+                p.pinnedId = pin;
+                runCase(p, "镶嵌/飞升与固定豁免");
+            }
+        }
+    }
+
+    // 6) 关键词多词、大小写、%、_、多空格、无命中、路径匹配
+    for (const char* kw : {"火焰", "  火焰   伤害 ", "sword", "SWORD001", "a12_sword", "100%",
+                           "chest_100%_test", "p_alpha s_beta", "不存在的关键词xyz", "☆", "重名戒指"}) {
+        for (int sort : {0, 2, 3}) {
+            gdia::DescQueryParams p;
+            p.levelMin = 0;
+            p.search = kw;
+            p.sort = sort;
+            runCase(p, kw);
+        }
+    }
+
+    // 7) 属性名 + 数值区间相交（颜色码拆分、无数字行、负值、小数、区间相交、排除括号浮动范围）
+    {
+        gdia::DescQueryParams p;
+        p.levelMin = 0;
+        p.statName = "火焰伤害";   // 无数值范围：应同时命中颜色码拆分的 id=1 与无数字行 id=2！
+        runCase(p, "属性名无范围(含色标拆分与无数字行)");
+
+        p.statMin = 100;
+        p.statMax = 200;
+        runCase(p, "属性名+范围[100,200]");
+
+        p.statName = "火焰抗性";
+        p.statMin = -30;
+        p.statMax = -10;
+        runCase(p, "负值属性[-30,-10]");
+
+        p.statName = "物理伤害";
+        p.statMin = 70;
+        p.statMax = 75;   // 69-113 区间相交
+        runCase(p, "区间相交[70,75]");
+
+        p.statName = "流血伤害";
+        p.statMin = 140;
+        p.statMax = 155;  // 134% [131-151] 括号内不参与比较，id=3 不应误命中
+        runCase(p, "忽略括号浮动范围[140,155]");
+
+        p.statName = "攻击速度";
+        p.statMin = 3;
+        p.statMax = 4;    // +3.5% 小数
+        runCase(p, "小数属性[3,4]");
+    }
+
+    // 8) 全条件叠加混合查询
+    {
+        gdia::DescQueryParams p;
+        p.hardcore = false;
+        p.levelMin = 50;
+        p.levelMax = 100;
+        p.rar[0] = false;
+        p.rar[1] = false;
+        p.rar[2] = true;
+        p.rar[3] = true;
+        p.rar[4] = true;
+        p.typeLabel = normTypes.empty() ? "" : normTypes[0];
+        p.socketedOnly = true;
+        p.pinnedId = 4;
+        p.search = "伤害";
+        p.statName = "伤害";
+        p.statMin = 50;
+        p.statMax = 300;
+        p.sort = 1;
+        runCase(p, "全条件组合");
+    }
+
+    // 9) 校验 descFetchRows 与 descLoadLines 字段逐一一致
+    {
+        std::vector<uint32_t> checkIds = {1, 2, 3, 8, 11};
+        std::vector<gdia::DescQueryRow> rows;
+        require(gdia::descFetchRows(checkIds, rows) && rows.size() == checkIds.size(), "descFetchRows");
+        for (size_t i = 0; i < checkIds.size(); ++i) {
+            const auto& ref = items[checkIds[i] - 1];
+            require(rows[i].id == ref.id && rows[i].level == ref.level &&
+                        rows[i].name == ref.name && rows[i].rarityClass == gdia::text::rarityOf(ref),
+                    "descFetchRows 元数据一致");
+            std::vector<gdia::TextLine> backLines;
+            require(gdia::descLoadLines(ref.id, backLines) && backLines.size() == ref.lines.size(),
+                    "descLoadLines 行数一致");
+            for (size_t k = 0; k < ref.lines.size(); ++k) {
+                require(backLines[k].cls == ref.lines[k].cls && backLines[k].text == ref.lines[k].text,
+                        "descLoadLines 内容逐字节一致");
+            }
+        }
+        require(rows[2].labelLines == 2, "多行名称行数=2");
+    }
+
+    gdia::descCloseQueryConn();
+    printf("  PASS: %d 组等价查询全部 0 漏查、0 误查、排序与详情 100%% 一致\n", casesRun);
+}
+
+void testLegacyMigrationAndAsyncConcurrency(const std::string& workDir) {
+    printf("[2] 测试 schema=1 自动升级、缺缓存骨架恢复与后台异步写盘并发替换...\n");
+    const std::string dir = workDir + "\\mig";
+    makeDir(dir);
+    require(gdia::storeInit(dir), "storeInit(mig)");
+
+    // 手造一个旧版 schema=1 数据库
+    const std::string dbPath = gdia::descPath();
+    DeleteFileA(dbPath.c_str());
+    {
+        sqlite3* db = nullptr;
+        require(sqlite3_open_v2(dbPath.c_str(), &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK,
+                "建旧版 schema=1 库");
+        sqlite3_exec(db, "CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT)", nullptr, nullptr, nullptr);
+        sqlite3_exec(db, "CREATE TABLE item_desc(id INTEGER PRIMARY KEY, name TEXT, rarity INTEGER, level_req INTEGER, bitmap TEXT)",
+                     nullptr, nullptr, nullptr);
+        sqlite3_exec(db, "CREATE TABLE item_line(item_id INTEGER, ord INTEGER, cls INTEGER, text TEXT, PRIMARY KEY(item_id, ord))",
+                     nullptr, nullptr, nullptr);
+        sqlite3_exec(db, "INSERT INTO meta VALUES('schema','1'),('data_stamp','legacy-stamp')", nullptr, nullptr, nullptr);
+        sqlite3_exec(db, "INSERT INTO item_desc VALUES(1,'旧版神剑',0,94,'bmp1.tex')", nullptr, nullptr, nullptr);
+        sqlite3_exec(db, "INSERT INTO item_line VALUES(1,0,7,'旧版神剑'),(1,1,19,'+88% 火焰伤害')", nullptr, nullptr, nullptr);
+        sqlite3_close(db);
+    }
+
+    std::vector<gdia::ItemRecord> items;
+    items.push_back(makeItem(1, false, 0, "records/items/swords1h/s1.dbr", "", "", "", "", "", {}));
+    std::string stamp;
+    require(gdia::descFill(items, stamp) && stamp == "legacy-stamp", "旧版 schema=1 自动升级成功");
+    require(items[0].name == "旧版神剑" && items[0].level == 94 && items[0].bitmapName == "bmp1.tex",
+            "升级后轻量元数据已填充");
+    require(items[0].lines.empty(), "升级后内存不常驻 lines");
+
+    std::vector<gdia::TextLine> loadedLines;
+    require(gdia::descLoadLines(1, loadedLines) && loadedLines.size() == 2 &&
+                loadedLines[1].text == "+88% 火焰伤害",
+            "按需点查旧版升级后的详情文本");
+
+    // 删掉缓存文件，验证缺失缓存时自动建骨架索引（不丢件）
+    gdia::descCloseQueryConn();
+    require(DeleteFileA(dbPath.c_str()) != 0, "删除缓存模拟换机");
+    items[0].name.clear();
+    items[0].level = 0;
+    require(!gdia::descFill(items, stamp) && stamp.empty(), "缺缓存返回 stamp 为空");
+    gdia::DescQueryParams qp;
+    qp.levelMin = 0;
+    gdia::DescQueryIdsResult qr;
+    require(gdia::descQueryIds(qp, qr) && qr.ok && qr.ids.size() == 1 && qr.ids[0] == 1,
+            "缺缓存骨架仍可查询出全部装备");
+
+    // 并发测试：只读线程不断查 + 打断，同时后台异步 descRebuildStartAsync 写新库并原子替换
+    gdia::ItemList newItems;
+    for (uint32_t i = 1; i <= 5000; ++i) {
+        newItems.push_back(std::make_shared<const gdia::ItemRecord>(
+            makeItem(i, false, 1 + (i % 100), "records/items/swords1h/async.dbr", "", "", "", "", "",
+                     {{7, "异步重建装备_" + std::to_string(i)}, {19, "+100% 火焰伤害"}})));
+    }
+    std::atomic<bool> stopReader{false};
+    std::atomic<int> readerRuns{0};
+    std::thread reader([&]() {
+        gdia::DescQueryParams p;
+        p.levelMin = 0;
+        p.search = "火焰";
+        while (!stopReader.load(std::memory_order_acquire)) {
+            gdia::DescQueryIdsResult r;
+            gdia::descQueryIds(p, r);
+            ++readerRuns;
+            if ((readerRuns.load() % 3) == 0) gdia::descInterruptQuery();
+        }
+    });
+
+    require(gdia::descRebuildStartAsync(std::make_shared<const gdia::ItemList>(newItems), "stamp-async"),
+            "启动后台异步重建");
+    bool running = true, ok = false;
+    double elapsedMs = 0.0;
+    while (gdia::descRebuildPoll(running, ok, &elapsedMs) && running) {
+        Sleep(5);
+    }
+    stopReader.store(true, std::memory_order_release);
+    reader.join();
+    require(ok, "并发读下后台异步重建并替换成功（无文件锁冲突）");
+
+    // 替换后立即验证 5000 件全部可查，0 遗漏
+    gdia::DescQueryParams pAll;
+    pAll.levelMin = 0;
+    pAll.search = "异步重建装备";
+    gdia::DescQueryIdsResult resAll;
+    require(gdia::descQueryIds(pAll, resAll) && resAll.ok && resAll.ids.size() == 5000,
+            "异步替换后 5000 件全量命中，0 漏查");
+    gdia::descCloseQueryConn();
+    printf("  PASS: schema=1 自动升级、缺缓存骨架恢复、并发异步替换（%.1f ms，并发读 %d 次）全部通过\n",
+           elapsedMs, readerRuns.load());
+}
+
+void testStressScale(const std::string& workDir, size_t count) {
+    printf("[3] %zu 件压力与零漏查测试...\n", count);
+    const std::string dir = workDir + "\\stress";
+    makeDir(dir);
+    require(gdia::storeInit(dir), "storeInit(stress)");
+
+    // 32 种多样模板，精确可预测各类查询的数学命中数
+    static const char* kFolders[] = {"gearhead", "geartorso", "gearhands", "gearfeet",
+                                     "rings", "swords1h", "shields", "waist"};
+    std::vector<gdia::ItemRecord> tpls;
+    for (int t = 0; t < 32; ++t) {
+        const bool hc = (t % 8) == 7;       // 1/8 专家，7/8 普通
+        const uint32_t lv = 50 + (t * 3) % 51;
+        const uint32_t cls = 3 + (t % 5);   // 5 档稀有度均布
+        std::vector<gdia::TextLine> lines;
+        lines.push_back({cls, std::string("压测装备T") + std::to_string(t)});
+        lines.push_back({19, "+" + std::to_string(20 + t * 10) + "% 火焰伤害"});
+        lines.push_back({19, "60-120 物理伤害"});
+        if (t % 4 == 0) lines.push_back({19, "+35% 闪电抗性"});
+        if (t == 13) lines.push_back({19, "+999% 极罕见测试词条"});
+        for (int pad = 0; pad < 24; ++pad) {
+            lines.push_back({19, "+15 护甲与全属性补充行_" + std::to_string(pad)});
+        }
+        tpls.push_back(makeItem(0, hc, lv,
+                                std::string("records/items/") + kFolders[t % 8] + "/s_" + std::to_string(t) + ".dbr",
+                                "", "", (t % 4 == 0) ? "m.dbr" : "", (t % 6 == 0) ? "a.dbr" : "", "",
+                                std::move(lines)));
+    }
+
+    auto items = std::make_shared<gdia::ItemList>();
+    items->reserve(count);
+    size_t expectNormal = 0, expectRareTerm = 0, expectFireHigh = 0, expectHeadLightning = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const size_t t = i % 32;
+        auto rec = std::make_shared<gdia::ItemRecord>(tpls[t]);
+        rec->id = static_cast<uint32_t>(i + 1);
+        items->push_back(rec);
+        if (!rec->hardcore) {
+            ++expectNormal;
+            if (t == 13) ++expectRareTerm;
+            if (20 + t * 10 >= 200 && 20 + t * 10 <= 300) ++expectFireHigh;
+            if ((t % 8) == 0 && (t % 4) == 0) ++expectHeadLightning;
+        }
+    }
+
+    const double memBefore = privMemMiB();
+    require(gdia::descRebuildStartAsync(items, "stress-stamp"), "启动大规模异步重建");
+    bool running = true, ok = false;
+    double buildMs = 0.0;
+    while (gdia::descRebuildPoll(running, ok, &buildMs) && running) {
+        Sleep(10);
+    }
+    require(ok, "大规模异步重建成功");
+    const uint64_t dbBytes = fileSizeOf(gdia::descPath());
+    // 释放构造快照，模拟真实运行态（内存不常驻 1500 万行）
+    items.reset();
+    const double memAfterFree = privMemMiB();
+
+    auto timedQuery = [&](const char* name, const gdia::DescQueryParams& p, size_t expectCount) {
+        const auto t0 = Clock::now();
+        gdia::DescQueryIdsResult res;
+        require(gdia::descQueryIds(p, res) && res.ok, name);
+        const double ms = msSince(t0);
+        if (res.ids.size() != expectCount) {
+            fprintf(stderr, "STRESS COUNT MISMATCH [%s]: got=%zu expect=%zu\n", name, res.ids.size(), expectCount);
+            exit(1);
+        }
+        printf("    %-34s hits=%-7zu  time=%7.1f ms\n", name, res.ids.size(), ms);
+    };
+
+    printf("  [建库] %zu 件 后台异步重建=%.1f ms  DB体积=%.1f MiB  内存(前/释放后)=%.1f/%.1f MiB\n",
+           count, buildMs, dbBytes / (1024.0 * 1024.0), memBefore, memAfterFree);
+
+    {
+        gdia::DescQueryParams p;
+        p.hardcore = false;
+        timedQuery("1. 全量默认(覆盖索引)", p, expectNormal);
+    }
+    {
+        gdia::DescQueryParams p;
+        p.hardcore = false;
+        p.typeLabel = "头盔";
+        p.search = "闪电抗性";
+        timedQuery("2. 类型=头盔 + 关键词'闪电抗性'", p, expectHeadLightning);
+    }
+    {
+        gdia::DescQueryParams p;
+        p.hardcore = false;
+        p.search = "极罕见测试词条";
+        timedQuery("3. 全库裸搜冷门词(零漏查)", p, expectRareTerm);
+    }
+    {
+        gdia::DescQueryParams p;
+        p.hardcore = false;
+        p.search = "绝对不存在的零命中词xyz";
+        timedQuery("4. 全库裸搜 0 命中词", p, 0);
+    }
+    {
+        gdia::DescQueryParams p;
+        p.hardcore = false;
+        p.statName = "火焰伤害";
+        p.statMin = 200;
+        p.statMax = 300;
+        timedQuery("5. 全库属性数值 '火焰伤害'[200,300]", p, expectFireHigh);
+    }
+    {
+        std::vector<uint32_t> slice(256);
+        for (uint32_t i = 0; i < 256; ++i) slice[i] = i + 1;
+        std::vector<gdia::DescQueryRow> rows;
+        const auto t0 = Clock::now();
+        require(gdia::descFetchRows(slice, rows) && rows.size() == 256, "descFetchRows(256)");
+        printf("    %-34s rows=%-7zu  time=%7.2f ms\n", "6. 列表窗口分页 descFetchRows(256)", rows.size(), msSince(t0));
+    }
+    {
+        std::vector<gdia::TextLine> lines;
+        const auto t0 = Clock::now();
+        require(gdia::descLoadLines(static_cast<uint32_t>(count / 2), lines) && lines.size() >= 27, "descLoadLines");
+        printf("    %-34s lines=%-6zu  time=%7.2f ms\n", "7. 详情点查 descLoadLines(1件)", lines.size(), msSince(t0));
+    }
+
+    gdia::descCloseQueryConn();
+    printf("  PASS: %zu 件压测与零漏查验证全部通过\n", count);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    require(sqlite3_threadsafe() != 0, "SQLite 必须开启 THREADSAFE=1");
+    printf("SQLite version=%s threadsafe=%d\n", sqlite3_libversion(), sqlite3_threadsafe());
+
+    const std::string root = (argc >= 2) ? std::string(argv[1]) : ".";
+    const bool fullStress = (argc >= 3 && strcmp(argv[2], "--stress") == 0);
+    const std::string work = root + "\\sqlite-query-" + std::to_string(GetCurrentProcessId());
+    makeDir(work);
+
+    testEquivalenceSuite(work);
+    testLegacyMigrationAndAsyncConcurrency(work);
+    testStressScale(work, fullStress ? 500000 : 10000);
+
+    printf("SQLite 全量查询等价性、异步落盘与压测全部通过\n");
+    return 0;
+}

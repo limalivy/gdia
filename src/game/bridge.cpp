@@ -18,6 +18,7 @@
 #include <objbase.h>
 
 #include "core/library.h"
+#include "core/query.h"
 #include "core/store_port.h"
 #include "core/text.h"
 #include "game/api.h"
@@ -25,12 +26,17 @@
 #include "game/replica.h"
 #include "game/symbols.h"
 #include "gdia.h"
+#include "platform/arz.h"
 #include "platform/icons.h"
 #include "platform/paths.h"
 #include "platform/store_control.h"
 
 namespace gdia {
 namespace {
+
+static std::string_view bridgeItemTypeLabel(const ItemRecord& item) {
+    return query::typeLabelOf(item, arz::classOf(item.baseRecord));
+}
 
 static bool g_inserting = false;   // 取回时抑制捕获（见 processInserts）
 static std::atomic<bool> g_storeInitialized{false};
@@ -206,7 +212,19 @@ void initStore(GameCloudState gameCloudState) {
     ensureDir(cacheDir + "\\icons");
     icons::init(cacheDir);
 
-    // 装备本体（GSV2 + WAL v2）+ 描述缓存（SQLite，可重建）：都由 core::lib 打开
+    // 提前打开 ARZ 并注入类型解析器，使 schema=2 描述索引与面板类型下拉 100% 一致
+    if (!arz::isOpen()) {
+        const std::string& root = platform::gameRoot();
+        if (!root.empty()) {
+            const auto tArz = PerfClock::now();
+            if (arz::openAll(root))
+                logf("ARZ 已打开（%zu 条记录，含资料片库）", arz::recordCount());
+            logPerfMem("initStore.arzOpenAll", perfMs(PerfClock::now() - tArz));
+        }
+    }
+    descSetTypeResolver(bridgeItemTypeLabel);
+
+    // 装备本体（GSV2 + WAL v2）+ 描述缓存（SQLite schema=2，可重建）：都由 core::lib 打开
     const auto tLibInit = PerfClock::now();
     const lib::InitResult loaded = lib::init(cacheDir);
     {
@@ -1148,9 +1166,11 @@ void processInserts() {
 // 遵循「谁托管、谁回收」：临时 Item* 读完文本和等级后立刻经 TempItem 交还 Engine.dll 的
 // ObjectManager::DestroyObjectEx，并在每帧预算内按需排空待销毁队列；同时复用并释放
 // GetUIDisplayText 的 mem::vector<GameTextLine> 缓冲。详见 DESIGN.md「游戏对象生命周期」。
-// 全流程在游戏线程分帧跑，每帧最多约 2ms：上万件也不会卡住画面或导致内存暴涨。
+// 全流程在游戏线程分帧跑：刷新期间面板全屏锁定且游戏已暂停，每帧给约 42ms 预算（贴近
+// 3 个 60Hz VSync 周期），既保持进度条与窗口流畅响应，又大幅减少空等垂直同步的时间浪费。
 static volatile long g_refreshReq = 0;
 static volatile long g_refreshBusy = 0;
+static volatile long g_refreshWriting = 0;
 static volatile long g_refreshDone = 0;
 static volatile long g_refreshTotal = 0;
 static volatile long g_refreshFailed = 0;   // 本次失败件数
@@ -1158,6 +1178,8 @@ static long g_refreshFailedLast = 0;        // 上一次（给面板显示）
 static unsigned long long g_refreshStartMs = 0;
 static std::vector<uint32_t> g_refreshIds;
 static size_t g_refreshIdx = 0;
+static std::string g_refreshPendingStamp;
+static size_t g_refreshPendingCount = 0;
 static MsvcGameTextVector g_refreshTextVec = {};
 
 struct RefreshPerf {
@@ -1274,8 +1296,42 @@ void startRefresh() {
 
 void stepRefresh() {
     if (!g_refreshBusy) return;
+
+    // 阶段 2：文本已全部生成完毕，后台线程正在异步写入 items.desc.db.tmp 并原子替换
+    if (g_refreshWriting) {
+        bool running = false;
+        bool ok = false;
+        double writeMs = 0.0;
+        if (!descRebuildPoll(running, ok, &writeMs) || !running) {
+            bool stampUpdated = false;
+            if (ok) {
+                g_dataStampSaved = g_refreshPendingStamp;
+                g_dataChanged = 0;
+                stampUpdated = true;
+                logf("REFRESH 后台描述库重建完成（%zu 件，%.3f ms）", g_refreshPendingCount, writeMs);
+            } else {
+                logf("REFRESH 后台描述库重建失败，保持旧缓存");
+            }
+            // 落盘完成后释放常驻内存里的全部属性行，详情走 SQLite 按需点查
+            lib::clearAllLines();
+            g_refreshPendingStamp.clear();
+            g_refreshPendingCount = 0;
+            g_refreshWriting = 0;
+            g_refreshBusy = 0;
+            bumpDataVersion();
+            logf("REFRESH 结束：%ld 件，失败 %ld，用时 %llu ms（%s）", g_refreshTotal, g_refreshFailed,
+                 GetTickCount64() - g_refreshStartMs,
+                 stampUpdated ? "指纹已更新" : "指纹未更新");
+            g_refreshIds.clear();
+            g_refreshIdx = 0;
+            logRefreshMemory("结束");
+        }
+        return;
+    }
+
     const auto started = PerfClock::now();
-    constexpr auto kFrameBudget = std::chrono::milliseconds(2);
+    // 面板锁定且世界已暂停时拉高单帧预算，避免单件 ~2ms 在 2ms 预算下每帧只做 1~2 件并空等 VSync。
+    constexpr auto kFrameBudget = std::chrono::milliseconds(42);
     PerfClock::duration duration{};
     while (g_refreshIdx < g_refreshIds.size()) {
         if (!refreshOne(g_refreshIds[g_refreshIdx])) g_refreshFailed++;
@@ -1284,11 +1340,16 @@ void stepRefresh() {
         // 单件装备析构会再级联产生 3~7 个子对象；待销毁队列偏高时在帧预算内随手排空，控住峰值内存。
         if (pendingDeletedObjects() >= 128 && (PerfClock::now() - started) < kFrameBudget) {
             const auto drainStarted = PerfClock::now();
-            drainDeletedObjects(64);
+            drainDeletedObjects(128);
             g_refreshPerf.drain += PerfClock::now() - drainStarted;
         }
         duration = PerfClock::now() - started;
-        if (duration >= kFrameBudget) break;   // 每帧预算约 2ms
+        if (duration >= kFrameBudget) break;   // 每帧预算约 42ms（约 20 FPS 刷新进度条）
+    }
+    if (pendingDeletedObjects() >= 256) {
+        const auto drainStarted = PerfClock::now();
+        drainDeletedObjects(128);
+        g_refreshPerf.drain += PerfClock::now() - drainStarted;
     }
     ++g_refreshPerf.frames;
     g_refreshPerf.longestFrame = (std::max)(g_refreshPerf.longestFrame, duration);
@@ -1311,14 +1372,10 @@ void stepRefresh() {
     g_refreshPerf.drain += PerfClock::now() - finalDrainStarted;
     logRefreshProgress("文本生成结束");
 
-    g_refreshBusy = 0;
     g_refreshFailedLast = g_refreshFailed;
-    // 标题/等级/属性行都换过了：只在这里 +1，避免逐件刷新时面板每帧重算
-    bumpDataVersion();
-    bool stampUpdated = false;
     if (g_refreshFailed == 0) {
-        // 整库重建描述缓存（临时文件 + 原子替换），装备本体一个字节都不动；
-        // 直接复用只读快照，避免这里拷贝一次、下一帧 UI 快照再拷贝一次。
+        // 整库重建描述缓存交由后台线程异步执行（临时文件 + 原子替换），主线程不卡顿；
+        // 直接复用不可变只读快照。
         const auto stampStarted = PerfClock::now();
         const std::string cur = platform::buildDataStamp();
         g_dataStampCurrent = cur;
@@ -1327,19 +1384,39 @@ void stepRefresh() {
         logf("PERF REFRESH 描述重建准备 件数=%zu 指纹=%.3fms 复制库存=%.3fms",
              all->size(), perfMs(copying - stampStarted), perfMs(PerfClock::now() - copying));
         logRefreshMemory("复制库存后");
+        g_refreshPendingStamp = cur;
+        g_refreshPendingCount = all->size();
+        if (descRebuildStartAsync(all, cur)) {
+            g_refreshWriting = 1;
+            return;
+        }
+        // 极端兜底：异步启动失败时退回同步写盘
         const auto rebuilding = PerfClock::now();
-        stampUpdated = descRebuild(*all, cur);
+        const bool stampUpdated = descRebuild(*all, cur);
         if (stampUpdated) {
             g_dataStampSaved = cur;
             g_dataChanged = 0;
-            logf("REFRESH 描述库重建完成（%zu 件，%.3f ms）", all->size(), perfMs(PerfClock::now() - rebuilding));
+            logf("REFRESH 描述库同步重建完成（%zu 件，%.3f ms）", all->size(), perfMs(PerfClock::now() - rebuilding));
         } else {
             logf("REFRESH 描述库重建失败，保持旧缓存");
         }
+        lib::clearAllLines();
+        g_refreshBusy = 0;
+        bumpDataVersion();
+        logf("REFRESH 结束：%ld 件，失败 %ld，用时 %llu ms（%s）", g_refreshTotal, g_refreshFailed,
+             GetTickCount64() - g_refreshStartMs,
+             stampUpdated ? "指纹已更新" : "指纹未更新");
+        g_refreshIds.clear();
+        g_refreshIdx = 0;
+        logRefreshMemory("结束");
+        return;
     }
-    logf("REFRESH 结束：%ld 件，失败 %ld，用时 %llu ms（%s）", g_refreshTotal, g_refreshFailed,
-         GetTickCount64() - g_refreshStartMs,
-         stampUpdated ? "指纹已更新" : "指纹未更新");
+
+    lib::clearAllLines();
+    g_refreshBusy = 0;
+    bumpDataVersion();
+    logf("REFRESH 结束：%ld 件，失败 %ld，用时 %llu ms（指纹未更新）", g_refreshTotal, g_refreshFailed,
+         GetTickCount64() - g_refreshStartMs);
     g_refreshIds.clear();
     g_refreshIdx = 0;
     logRefreshMemory("结束");
@@ -1419,6 +1496,7 @@ void requestDelete(uint32_t id) {
 
 bool dataChanged() { return g_dataChanged != 0; }
 bool refreshBusy() { return g_refreshBusy != 0; }
+bool refreshWriting() { return g_refreshWriting != 0; }
 long refreshDone() { return g_refreshDone; }
 long refreshTotal() { return g_refreshTotal; }
 long refreshFailed() { return g_refreshFailedLast; }

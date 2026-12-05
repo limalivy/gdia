@@ -164,6 +164,14 @@ std::vector<uint32_t> ids() {
     return v;
 }
 
+std::vector<uint32_t> nonAvailableIds() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    std::vector<uint32_t> v;
+    for (const auto& r : g_records)
+        if (r->returnState != ReturnState::Available) v.push_back(r->id);
+    return v;
+}
+
 std::vector<ItemRecord> all() {
     std::lock_guard<std::mutex> lock(g_mutex);
     std::vector<ItemRecord> out;
@@ -265,6 +273,17 @@ bool updateDisplay(uint32_t id, uint32_t level, std::string name, std::vector<Te
     updated->lines = std::move(lines);
     *it = std::move(updated);
     return true;
+}
+
+void clearAllLines() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    bool changed = false;
+    for (auto& ptr : g_records) {
+        if (!ptr || ptr->lines.empty()) continue;
+        ptr = std::make_shared<const ItemRecord>(copyWithoutLines(*ptr));
+        changed = true;
+    }
+    if (changed) g_published.reset();
 }
 
 void bumpVersion() { g_version.fetch_add(1, std::memory_order_release); }

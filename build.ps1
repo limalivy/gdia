@@ -32,10 +32,10 @@ $imgui = Join-Path $root 'third_party\imgui'
 $imguiBackends = Join-Path $imgui 'backends'
 $sqliteDir = Join-Path $root 'third_party\sqlite'
 
-# SQLite（C 源码，单独用 gcc 编）：只用来存可重建的装备描述缓存
-$sqliteObj = Join-Path $objDir 'sqlite3.o'
+# SQLite（C 源码，单独用 gcc 编）：只用来存可重建的装备描述与查询索引（开启 THREADSAFE=1 支持后台异步落盘与只读查询）
+$sqliteObj = Join-Path $objDir 'sqlite3_ts1.o'
 if (-not (Test-Path $sqliteObj) -or (Get-Item (Join-Path $sqliteDir 'sqlite3.c')).LastWriteTime -gt (Get-Item $sqliteObj).LastWriteTime) {
-    & $Gcc -c -O2 -DNDEBUG -DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_OMIT_DEPRECATED `
+    & $Gcc -c -O2 -DNDEBUG -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_OMIT_DEPRECATED `
         -DSQLITE_DQS=0 -DSQLITE_DEFAULT_MEMSTATUS=0 -I$sqliteDir `
         (Join-Path $sqliteDir 'sqlite3.c') -o $sqliteObj
     if ($LASTEXITCODE -ne 0) { throw "SQLite 编译失败" }
@@ -124,7 +124,8 @@ if ($Test) {
     $steamTestSources = @(
         (Join-Path $root 'tests\steam_store.cpp'),
         (Join-Path $root 'src\platform\store.cpp'),
-        (Join-Path $root 'src\core\text.cpp')
+        (Join-Path $root 'src\core\text.cpp'),
+        (Join-Path $root 'src\core\query.cpp')
     )
     & $Compiler @flags -static -static-libgcc -static-libstdc++ -o $steamTestExe @steamTestSources $sqliteObj
     if ($LASTEXITCODE -ne 0) { throw "Steam 装备库测试编译失败" }
@@ -137,6 +138,26 @@ if ($Test) {
         if ($LASTEXITCODE -ne 0) { throw "Steam 装备库边界测试未通过" }
     } finally {
         Remove-Item -LiteralPath $testWork -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    Write-Host "== 运行 SQLite 查询等价性与异步落盘离线测试 =="
+    $sqlTestExe = Join-Path $build 'gdib_sqlite_query_tests.exe'
+    $sqlTestSources = @(
+        (Join-Path $root 'tests\sqlite_query_test.cpp'),
+        (Join-Path $root 'src\platform\store.cpp'),
+        (Join-Path $root 'src\core\text.cpp'),
+        (Join-Path $root 'src\core\query.cpp'),
+        (Join-Path $root 'src\core\panel_model.cpp')
+    )
+    & $Compiler @flags -static -static-libgcc -static-libstdc++ -o $sqlTestExe @sqlTestSources $sqliteObj -lpsapi
+    if ($LASTEXITCODE -ne 0) { throw "SQLite 查询测试编译失败" }
+    $sqlWork = Join-Path $env:TEMP ("gdib-sql-test-" + $PID)
+    New-Item -ItemType Directory -Force -Path $sqlWork | Out-Null
+    try {
+        & $sqlTestExe $sqlWork
+        if ($LASTEXITCODE -ne 0) { throw "SQLite 查询等价性测试未通过" }
+    } finally {
+        Remove-Item -LiteralPath $sqlWork -Recurse -Force -ErrorAction SilentlyContinue
     }
 
     $hasOriginMain = (& git -C $root rev-parse --verify 'origin/main^{commit}' 2>$null)

@@ -3,16 +3,22 @@
 #include "ui/panel.h"
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "imgui.h"
 
+#include "core/library.h"
 #include "core/panel_model.h"
 #include "core/query.h"
+#include "core/store_port.h"
 #include "core/text.h"
 #include "gdia.h"
 #include "platform/arz.h"
@@ -206,22 +212,18 @@ static void drawDetailPane(const ItemRecord* it, int side, bool deleteBlocked) {
     }
     ImGui::EndGroup();
 }
-// ---------------------------------------------------------------- 面板数据快照
-// 每帧深拷贝 1200 件（4.3 万个 string、约 3.2ms）纯属浪费，而且拷贝时还持着 g_mutex，
-// 会拖住游戏线程的 AddItem 钩子。所以分成两级缓存：
-//   数据版本没变 → 复用上一份只读快照（一次原子读，不拷贝、不加锁）
-//   筛选条件没变 → 复用上一帧的视图（标签、颜色都已算好，本帧零分配）
-static std::shared_ptr<const ItemList> g_snap;
-static uint64_t g_snapVersion = 0;
+// ---------------------------------------------------------------- 面板 SQLite 异步查询与分页缓存
+// 装备列表筛选/排序全部由后台只读 SQLite 线程执行（不常驻 1500 万行文本、渲染线程 0 阻塞）：
+//   条件/版本变化 → 通知后台线程（必要时 sqlite3_interrupt 打断旧查）→ 返回有序匹配 id 列表
+//   可视区列表 → ImGuiListClipper + 256 行滑动窗口页缓存（每帧只画可见 ~25 行）
+//   右侧详情栏 → 选中 + 固定最多 2 槽按 id 点查 item_detail（< 0.1ms）
 
-static std::vector<std::string> g_types;   // 当前模式下的中文装备类型
-static uint64_t g_typesVersion = 0;
-static int g_typesMode = -1;               // 类型表对应的模式（0=普通 1=专家）
-static size_t g_modeCount = 0;             // 当前模式的件数
-
-static std::string_view itemTypeLabel(const ItemRecord& item) {
-    return query::typeLabelOf(item, arz::classOf(item.baseRecord));
-}
+static std::vector<std::string> g_types;        // 当前模式下的中文装备类型
+static int g_typesMode = -1;                    // 类型表对应的模式（0=普通 1=专家）
+static size_t g_modeCount = 0;                  // 当前模式的件数
+static uint64_t g_lastDataVersion = 0;
+static bool g_nonAvailLoaded = false;
+static std::unordered_set<uint32_t> g_nonAvailIds;   // 本次会话 Queued / Returned 的装备 id
 
 struct FilterKey {
     char search[160];
@@ -238,11 +240,186 @@ struct FilterKey {
                memcmp(search, o.search, sizeof(search)) == 0 &&
                memcmp(stat, o.stat, sizeof(stat)) == 0 && memcmp(rar, o.rar, sizeof(rar)) == 0;
     }
+    bool textOnlyChanged(const FilterKey& o) const {
+        return lmin == o.lmin && lmax == o.lmax && type == o.type && sort == o.sort && hc == o.hc &&
+               socketedOnly == o.socketedOnly && ascendedOnly == o.ascendedOnly && pinnedId == o.pinnedId &&
+               memcmp(rar, o.rar, sizeof(rar)) == 0 &&
+               (smin != o.smin || smax != o.smax || memcmp(search, o.search, sizeof(search)) != 0 ||
+                memcmp(stat, o.stat, sizeof(stat)) != 0);
+    }
 };
-static std::vector<panel::Row> g_view;
-static FilterKey g_viewKey;
-static uint64_t g_viewVersion = 0;
-static bool g_viewValid = false;
+
+struct QueryWorkerState {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool started = false;
+    uint64_t reqSeq = 0;
+    uint64_t reqVer = 0;
+    bool reqNeedTypes = false;
+    DescQueryParams reqParams;
+
+    uint64_t doneSeq = 0;
+    uint64_t doneVer = 0;
+    bool hasDone = false;
+    bool doneHasTypes = false;
+    int doneMode = -1;
+    size_t doneModeCount = 0;
+    double doneMs = 0.0;
+    std::vector<std::string> doneTypes;
+    std::vector<uint32_t> doneIds;
+};
+static QueryWorkerState g_qWorker;
+
+static void ensureQueryWorkerStarted() {
+    std::lock_guard<std::mutex> lk(g_qWorker.mu);
+    if (g_qWorker.started) return;
+    g_qWorker.started = true;
+    std::thread([]() {
+        uint64_t lastRunSeq = 0;
+        for (;;) {
+            uint64_t seq = 0;
+            uint64_t ver = 0;
+            bool needTypes = false;
+            DescQueryParams params;
+            {
+                std::unique_lock<std::mutex> ul(g_qWorker.mu);
+                g_qWorker.cv.wait(ul, [&]() { return g_qWorker.reqSeq != lastRunSeq; });
+                seq = g_qWorker.reqSeq;
+                ver = g_qWorker.reqVer;
+                needTypes = g_qWorker.reqNeedTypes;
+                params = g_qWorker.reqParams;
+            }
+            lastRunSeq = seq;
+            const auto started = PerfClock::now();
+            std::vector<std::string> types;
+            size_t typesModeCount = 0;
+            bool gotTypes = false;
+            if (needTypes) gotTypes = descListTypes(params.hardcore, types, &typesModeCount);
+
+            DescQueryIdsResult res;
+            const bool ok = descQueryIds(params, res);
+            if (!ok && res.interrupted) continue;   // 已被更新请求打断，立刻切下一轮
+
+            const double ms = perfMs(PerfClock::now() - started);
+            std::lock_guard<std::mutex> lk(g_qWorker.mu);
+            if (seq != g_qWorker.reqSeq) continue;  // 已有更新请求排队，丢弃过时结果
+            g_qWorker.doneSeq = seq;
+            g_qWorker.doneVer = ver;
+            g_qWorker.hasDone = true;
+            g_qWorker.doneHasTypes = gotTypes;
+            g_qWorker.doneMode = params.hardcore ? 1 : 0;
+            g_qWorker.doneModeCount = ok ? res.modeCount : typesModeCount;
+            g_qWorker.doneMs = ms;
+            if (gotTypes) g_qWorker.doneTypes = std::move(types);
+            if (ok) g_qWorker.doneIds = std::move(res.ids);
+            else g_qWorker.doneIds.clear();
+        }
+    }).detach();
+}
+
+static void submitSqlQuery(const DescQueryParams& params, uint64_t ver, bool needTypes, uint64_t& outSeq) {
+    ensureQueryWorkerStarted();
+    {
+        std::lock_guard<std::mutex> lk(g_qWorker.mu);
+        outSeq = ++g_qWorker.reqSeq;
+        g_qWorker.reqVer = ver;
+        g_qWorker.reqNeedTypes = needTypes;
+        g_qWorker.reqParams = params;
+    }
+    descInterruptQuery();   // 若后台正跑慢查询，立刻中断切到新条件
+    g_qWorker.cv.notify_one();
+}
+
+// 面板侧查询与渲染缓存
+static FilterKey g_lastFilter = {};
+static bool g_hasLastFilter = false;
+static bool g_debouncePending = false;
+static uint64_t g_debounceDueMs = 0;
+static uint64_t g_submittedSeq = 0;
+static uint64_t g_appliedSeq = 0;
+static uint64_t g_appliedVer = 0;
+static std::vector<uint32_t> g_matchedIds;
+static bool g_selectedInMatches = false;
+
+// 列表滑动窗口页缓存（256 行）
+struct ListPageCache {
+    uint64_t seq = 0;
+    uint64_t ver = 0;
+    size_t startIdx = 0;
+    std::vector<DescQueryRow> rows;
+};
+static ListPageCache g_pageCache;
+
+static void invalidatePageCache() {
+    g_pageCache.seq = 0;
+    g_pageCache.ver = 0;
+    g_pageCache.startIdx = 0;
+    g_pageCache.rows.clear();
+}
+
+static const DescQueryRow* getListRow(size_t index, uint64_t seq, uint64_t ver, bool allowDbFetch) {
+    if (index >= g_matchedIds.size()) return nullptr;
+    if (g_pageCache.seq != seq || g_pageCache.ver != ver ||
+        index < g_pageCache.startIdx || index >= g_pageCache.startIdx + g_pageCache.rows.size()) {
+        if (!allowDbFetch) return nullptr;
+        constexpr size_t kWindowSize = 256;
+        const size_t start = (index > 64) ? (index - 64) : 0;
+        const size_t end = std::min(g_matchedIds.size(), start + kWindowSize);
+        std::vector<uint32_t> slice(g_matchedIds.begin() + start, g_matchedIds.begin() + end);
+        g_pageCache.rows.clear();
+        descFetchRows(slice, g_pageCache.rows);
+        g_pageCache.seq = seq;
+        g_pageCache.ver = ver;
+        g_pageCache.startIdx = start;
+    }
+    const size_t offset = index - g_pageCache.startIdx;
+    return (offset < g_pageCache.rows.size()) ? &g_pageCache.rows[offset] : nullptr;
+}
+
+// 详情栏 2 槽缓存（0=选中，1=固定）
+struct DetailSlot {
+    uint32_t id = 0;
+    uint64_t ver = 0;
+    bool valid = false;
+    ItemRecord record;
+};
+static DetailSlot g_detailSlots[2];
+
+static void invalidateDetailSlots() {
+    g_detailSlots[0].valid = false;
+    g_detailSlots[1].valid = false;
+}
+
+static const ItemRecord* loadDetailSlot(int slotIdx, uint32_t id, uint64_t ver, bool hardcore) {
+    if (id == 0) return nullptr;
+    DetailSlot& slot = g_detailSlots[slotIdx];
+    if (slot.valid && slot.id == id && slot.ver == ver) {
+        return (slot.record.hardcore == hardcore) ? &slot.record : nullptr;
+    }
+    ItemRecord rec;
+    if (!lib::read(id, rec, false) || rec.hardcore != hardcore) {
+        slot.valid = false;
+        return nullptr;
+    }
+    descLoadLines(id, rec.lines);
+    slot.id = id;
+    slot.ver = ver;
+    slot.record = std::move(rec);
+    slot.valid = true;
+    return &slot.record;
+}
+
+static std::string buildRowLabel(const DescQueryRow& row, bool pinned, bool nonAvailable) {
+    std::string label;
+    label.reserve(row.name.size() + 36);
+    if (pinned) label += "[已固定] ";
+    if (nonAvailable) label += "[已取回] ";
+    char levelBuf[24];
+    snprintf(levelBuf, sizeof(levelBuf), "Lv%-3u ", row.level);
+    label += levelBuf;
+    label += row.name;
+    return label;
+}
 
 static void drawStoreConflict(bool busy) {
     const StoreConflictView conflict = storeConflictView();
@@ -401,43 +578,63 @@ static void drawGroundPickup(bool busy, bool libraryFull) {
 }
 
 void drawPanel(bool* visible) {
-    // 快照：数据变了才重新取（全量拷贝只发生在变化后的这一帧）
-    {
-        const uint64_t v = dataVersion();
-        if (!g_snap || v != g_snapVersion) {
-            const auto started = PerfClock::now();
-            uint64_t got = 0;
-            g_snap = snapshotShared(&got);
-            g_snapVersion = got;
-            g_viewValid = false;   // 旧视图里的指针属于旧快照，立刻作废
-            g_view.clear();
-            logf("UI 快照 v=%llu（%zu 件） 用时=%.3fms", (unsigned long long)got, g_snap ? g_snap->size() : 0,
-                 perfMs(PerfClock::now() - started));
-            logPerfMem("ui.snapshot", perfMs(PerfClock::now() - started));
-        }
-    }
-    const ItemList& items = *g_snap;
+    const uint64_t curVer = dataVersion();
     const bool hc = g_hardcore != 0;   // 普通 / 专家（HC）库存互不可见
+    const int modeKey = hc ? 1 : 0;
     const bool busy = refreshBusy();   // 重建中：功能区整体禁用，只留进度条
     const char* issue = storeIssue();
     const DeleteStatus deletion = deleteStatus();
     const bool deleteBlocked = issue || deletion == DeleteStatus::Pending;
 
-    // 类型表和模式计数跟着库存快照及模式重算。
-    const int modeKey = hc ? 1 : 0;
-    if (g_typesVersion != g_snapVersion || g_typesMode != modeKey) {
-        const auto started = PerfClock::now();
-        panel::buildTypes(items, hc, g_types, itemTypeLabel);
-        g_typesVersion = g_snapVersion;
-        g_typesMode = modeKey;
-        g_modeCount = 0;
-        for (const auto& ptr : items) {
-            if (!ptr || ptr->hardcore != hc) continue;
-            ++g_modeCount;
+    const bool versionChanged = !g_nonAvailLoaded || curVer != g_lastDataVersion;
+    if (versionChanged) {
+        g_lastDataVersion = curVer;
+        g_nonAvailLoaded = true;
+        g_nonAvailIds.clear();
+        for (uint32_t id : lib::nonAvailableIds()) g_nonAvailIds.insert(id);
+        invalidatePageCache();
+        invalidateDetailSlots();
+        // 首次打开或版本变更时，立刻先用 O(N) 轻量计数更新模式件数，避免首帧闪 0
+        size_t nNorm = 0, nHard = 0;
+        lib::countByMode(nNorm, nHard);
+        g_modeCount = hc ? nHard : nNorm;
+    }
+
+    // 拉取后台 SQLite 查询线程的最新完成结果（仅交换指针，耗时 < 0.05ms）
+    {
+        std::lock_guard<std::mutex> lk(g_qWorker.mu);
+        if (g_qWorker.hasDone && g_qWorker.doneSeq != g_appliedSeq) {
+            g_appliedSeq = g_qWorker.doneSeq;
+            g_appliedVer = g_qWorker.doneVer;
+            if (g_qWorker.doneHasTypes) {
+                g_types = std::move(g_qWorker.doneTypes);
+                g_typesMode = g_qWorker.doneMode;
+            }
+            g_modeCount = g_qWorker.doneModeCount;
+            g_matchedIds = std::move(g_qWorker.doneIds);
+            g_qWorker.hasDone = false;
+            invalidatePageCache();
+
+            g_selectedInMatches = false;
+            if (g_selected > 0) {
+                const uint32_t target = static_cast<uint32_t>(g_selected);
+                for (uint32_t id : g_matchedIds) {
+                    if (id == target) {
+                        g_selectedInMatches = true;
+                        break;
+                    }
+                }
+            }
+            if (!g_selectedInMatches && !g_matchedIds.empty()) {
+                g_selected = static_cast<int>(g_matchedIds.front());
+                g_selectedInMatches = true;
+            }
+            if (g_qWorker.doneMs >= 8.0 || versionChanged) {
+                logf("PERF UI SQLite查询 v=%llu seq=%llu 匹配=%zu/%zu 用时=%.3fms",
+                     (unsigned long long)g_appliedVer, (unsigned long long)g_appliedSeq,
+                     g_matchedIds.size(), g_modeCount, g_qWorker.doneMs);
+            }
         }
-        logf("PERF UI 类型和计数 v=%llu 库存=%zu 当前模式=%zu 用时=%.3fms",
-             (unsigned long long)g_snapVersion, items.size(), g_modeCount, perfMs(PerfClock::now() - started));
-        logPerfMem("ui.typesAndCount", perfMs(PerfClock::now() - started));
     }
 
     // 固定全屏：不要标题栏（不能拖动）、不可移动/缩放/折叠
@@ -455,7 +652,7 @@ void drawPanel(bool* visible) {
         g_panelRect.bottom = (LONG)(wp.y + ws.y);
     }
 
-    const size_t totalCount = items.size();
+    const size_t totalCount = lib::count();
     const size_t maxCount = libraryMaxItems();
     const bool libraryFull = totalCount >= maxCount;
     const ImVec4 statusColor = libraryFull ? ImVec4(1.0f, 0.30f, 0.30f, 1.0f)
@@ -538,9 +735,14 @@ void drawPanel(bool* visible) {
             const long total = refreshTotal();
             const long done = refreshDone();
             char label[64];
-            snprintf(label, sizeof(label), "重建中 %ld/%ld", done, total);
+            if (refreshWriting()) {
+                snprintf(label, sizeof(label), "正在写入缓存数据库...");
+            } else {
+                snprintf(label, sizeof(label), "重建中 %ld/%ld", done, total);
+            }
             ImGui::SameLine(rightEdge - w);
-            ImGui::ProgressBar(total > 0 ? (float)done / (float)total : 0.0f, ImVec2(w, 0.0f), label);
+            const float progress = refreshWriting() ? 1.0f : (total > 0 ? (float)done / (float)total : 0.0f);
+            ImGui::ProgressBar(progress, ImVec2(w, 0.0f), label);
         } else {
             const char* kBtn = "刷新缓存";
             const float btnW = ImGui::CalcTextSize(kBtn).x + ImGui::GetStyle().FramePadding.x * 2.0f;
@@ -614,7 +816,8 @@ void drawPanel(bool* visible) {
     }
     if (busy) ImGui::EndDisabled();
 
-    // 筛选条件：任何一项变了才重算视图（命中时本帧零分配，标签上次已算好）
+    // 筛选条件：任何一项或数据版本变化时交由后台 SQLite 只读线程执行
+    if (g_typesMode != modeKey) g_typeFilter = 0;
     FilterKey cur = {};
     memcpy(cur.search, g_search, sizeof(cur.search));
     memcpy(cur.stat, g_statName, sizeof(cur.stat));
@@ -631,90 +834,119 @@ void drawPanel(bool* visible) {
         cur.pinnedId = (uint32_t)g_pinned;
     for (int i = 0; i < 5; ++i) cur.rar[i] = g_rar[i];
 
-    if (!g_viewValid || g_viewVersion != g_snapVersion || !(cur == g_viewKey)) {
-        const bool newSnapshot = !g_viewValid || g_viewVersion != g_snapVersion;
-        const auto started = PerfClock::now();
-        panel::Query q;
-        q.search = std::string_view(g_search);
-        q.statName = std::string_view(g_statName);
-        q.statMin = g_statMin;
-        q.statMax = g_statMax;
-        q.type = g_typeFilter;
-        q.socketedOnly = cur.socketedOnly;
-        q.ascendedOnly = cur.ascendedOnly;
-        q.pinnedId = cur.pinnedId;
-        for (int i = 0; i < 5; ++i) q.rar[i] = g_rar[i];
-        q.levelMin = g_levelMin;
-        q.levelMax = g_levelMax;
-        q.sort = g_sort;
-        q.hardcore = hc;
-        g_view = panel::compute(items, g_types, q, itemTypeLabel);
-        const auto elapsed = perfMs(PerfClock::now() - started);
-        if (newSnapshot || elapsed >= 8.0)
-            logf("PERF UI 列表 v=%llu 库存=%zu 匹配=%zu 用时=%.3fms",
-                 (unsigned long long)g_snapVersion, items.size(), g_view.size(), elapsed);
-
-        g_viewKey = cur;
-        g_viewVersion = g_snapVersion;
-        g_viewValid = true;
+    const uint64_t nowMs = GetTickCount64();
+    const bool filterChanged = !g_hasLastFilter || !(cur == g_lastFilter);
+    if (!busy && (versionChanged || filterChanged)) {
+        const bool textOnly = !versionChanged && g_hasLastFilter && cur.textOnlyChanged(g_lastFilter);
+        g_lastFilter = cur;
+        g_hasLastFilter = true;
+        if (textOnly) {
+            g_debouncePending = true;
+            g_debounceDueMs = nowMs + 120;   // 连续打字 120ms 防抖，并立刻中断旧慢查询
+            descInterruptQuery();
+        } else {
+            g_debouncePending = false;
+            DescQueryParams params;
+            params.search = g_search;
+            params.statName = g_statName;
+            params.statMin = g_statMin;
+            params.statMax = g_statMax;
+            if (g_typeFilter > 0 && static_cast<size_t>(g_typeFilter) <= g_types.size())
+                params.typeLabel = g_types[static_cast<size_t>(g_typeFilter) - 1];
+            for (int i = 0; i < 5; ++i) params.rar[i] = g_rar[i];
+            params.socketedOnly = cur.socketedOnly;
+            params.ascendedOnly = cur.ascendedOnly;
+            params.pinnedId = cur.pinnedId;
+            params.levelMin = g_levelMin;
+            params.levelMax = g_levelMax;
+            params.hardcore = hc;
+            params.sort = g_sort;
+            const bool needTypes = versionChanged || (g_typesMode != modeKey);
+            submitSqlQuery(params, curVer, needTypes, g_submittedSeq);
+        }
+    } else if (!busy && g_debouncePending && nowMs >= g_debounceDueMs) {
+        g_debouncePending = false;
+        DescQueryParams params;
+        params.search = g_search;
+        params.statName = g_statName;
+        params.statMin = g_statMin;
+        params.statMax = g_statMax;
+        if (g_typeFilter > 0 && static_cast<size_t>(g_typeFilter) <= g_types.size())
+            params.typeLabel = g_types[static_cast<size_t>(g_typeFilter) - 1];
+        for (int i = 0; i < 5; ++i) params.rar[i] = g_rar[i];
+        params.socketedOnly = cur.socketedOnly;
+        params.ascendedOnly = cur.ascendedOnly;
+        params.pinnedId = cur.pinnedId;
+        params.levelMin = g_levelMin;
+        params.levelMax = g_levelMax;
+        params.hardcore = hc;
+        params.sort = g_sort;
+        submitSqlQuery(params, curVer, g_typesMode != modeKey, g_submittedSeq);
     }
 
+    const bool querying = !busy && (g_debouncePending || g_submittedSeq != g_appliedSeq);
     ImGui::SameLine(0.0f, 24.0f);
-    ImGui::TextDisabled("匹配 %zu / %zu", g_view.size(), g_modeCount);
+    if (querying)
+        ImGui::TextDisabled("匹配 %zu / %zu（查询中...）", g_matchedIds.size(), g_modeCount);
+    else
+        ImGui::TextDisabled("匹配 %zu / %zu", g_matchedIds.size(), g_modeCount);
     ImGui::Separator();
 
     // 结果列表 + 详情：重建期间同样锁定
     if (busy) ImGui::BeginDisabled();
 
-    const ItemRecord* sel = nullptr;
-    for (const auto& row : g_view)
-        if ((int)row.it->id == g_selected) sel = row.it;
-    if (!sel && !g_view.empty()) {
-        sel = g_view.front().it;
-        g_selected = (int)sel->id;
-    }
+    // 选中件与固定件：各自只按 id 点查一次 item_detail（< 0.1ms），内存无需常驻全部属性行
+    const uint32_t selId = (g_selected > 0 && g_selectedInMatches) ? static_cast<uint32_t>(g_selected) : 0;
+    const ItemRecord* sel = (!busy && selId) ? loadDetailSlot(0, selId, curVer, hc) : nullptr;
+    if (busy && g_detailSlots[0].valid && g_detailSlots[0].id == selId) sel = &g_detailSlots[0].record;
 
-    // ---- 固定件：从**全部库存**里二分找（即使被当前搜索过滤掉，对比参照也要保留在栏里）
     const ItemRecord* pinned = nullptr;
     if (g_pinned > 0) {
         const uint32_t targetId = static_cast<uint32_t>(g_pinned);
-        auto it = std::lower_bound(items.begin(), items.end(), targetId,
-                                   [](const ItemPtr& p, uint32_t key) { return p->id < key; });
-        if (it != items.end() && (*it)->id == targetId && (*it)->hardcore == hc) pinned = it->get();
-        if (!pinned) {   // 条目已删除或不在当前模式 → 清掉固定状态
+        pinned = busy ? ((g_detailSlots[1].valid && g_detailSlots[1].id == targetId) ? &g_detailSlots[1].record : nullptr)
+                      : loadDetailSlot(1, targetId, curVer, hc);
+        if (!busy && !pinned) {   // 条目已删除或不在当前模式 → 清掉固定状态
             g_pinned = -1;
             g_pinnedSide = -1;
         }
     }
     if (pinned && g_pinnedSide < 0) g_pinnedSide = 0;
 
-    // 左：结果列表
+    // 左：结果列表（ImGuiListClipper 虚拟滚动 + 256 行页缓存，50 万件每帧也只画 ~25 行）
     ImGui::BeginChild("list", ImVec2(420, -34), true);
-    if (g_view.empty()) {
+    if (g_matchedIds.empty()) {
         ImGui::TextDisabled(g_modeCount == 0 ? "（本模式还没有装备）把装备拖进共享仓库最后一页试试"
                                              : "（没有匹配的装备）");
     } else {
-        for (const auto& row : g_view) {
-            const ItemRecord* it = row.it;
-            ImGui::PushID((int)it->id);
-            const bool isPinned = g_pinned == (int)it->id;
-            const ImVec2 labelPos = ImGui::GetCursorScreenPos();
-            const float labelHeight = ImGui::GetTextLineHeight() * row.labelLines;
-            if (ImGui::Selectable("##equipment", g_selected == (int)it->id, 0, ImVec2(0.0f, labelHeight))) {
-                // 点中的是固定件 → 忽略（不会取消固定、也不切换另一栏）
-                if (!isPinned) g_selected = (int)it->id;
-            }
-            if (ImGui::IsItemVisible()) {
-                const std::string pinnedLabel = isPinned ? panel::itemLabel(*it, true) : std::string();
-                const std::string& label = isPinned ? pinnedLabel : row.label;
-                const ImVec4 base = colorForClass(row.rarityClass);
-                drawListText(label, base, labelPos);
-                if (ImGui::IsItemHovered() && ImGui::BeginTooltip()) {
-                    drawGameText(label, base);
-                    ImGui::EndTooltip();
+        ImGuiListClipper clipper;
+        clipper.Begin(static_cast<int>(g_matchedIds.size()));
+        while (clipper.Step()) {
+            for (int rowIdx = clipper.DisplayStart; rowIdx < clipper.DisplayEnd; ++rowIdx) {
+                const uint32_t id = g_matchedIds[static_cast<size_t>(rowIdx)];
+                const DescQueryRow* row = getListRow(static_cast<size_t>(rowIdx), g_appliedSeq, g_appliedVer, !busy);
+                ImGui::PushID(static_cast<int>(id));
+                const bool isPinned = g_pinned == static_cast<int>(id);
+                const ImVec2 labelPos = ImGui::GetCursorScreenPos();
+                const float labelHeight = ImGui::GetTextLineHeight();
+                if (ImGui::Selectable("##equipment", g_selected == static_cast<int>(id), 0, ImVec2(0.0f, labelHeight))) {
+                    // 点中的是固定件 → 忽略（不会取消固定、也不切换另一栏）
+                    if (!isPinned) {
+                        g_selected = static_cast<int>(id);
+                        g_selectedInMatches = true;
+                    }
                 }
+                if (row && ImGui::IsItemVisible()) {
+                    const bool nonAvail = g_nonAvailIds.find(id) != g_nonAvailIds.end();
+                    const std::string label = buildRowLabel(*row, isPinned, nonAvail);
+                    const ImVec4 base = colorForClass(row->rarityClass);
+                    drawListText(label, base, labelPos);
+                    if (ImGui::IsItemHovered() && ImGui::BeginTooltip()) {
+                        drawGameText(label, base);
+                        ImGui::EndTooltip();
+                    }
+                }
+                ImGui::PopID();
             }
-            ImGui::PopID();
         }
     }
     ImGui::EndChild();

@@ -37,9 +37,10 @@ void countByMode(size_t& normal, size_t& hardcore);
 bool contains(uint32_t id);
 bool read(uint32_t id, ItemRecord& out, bool withLines = true);
 std::vector<uint32_t> ids();
+std::vector<uint32_t> nonAvailableIds();   // 返回当前 Queued / Returned 的装备 id（通常极少）
 std::vector<ItemRecord> all();
 
-// ---- 写（都会 bump 版本，除 replaceInMemory / updateDisplay）
+// ---- 写（都会 bump 版本，除 replaceInMemory / updateDisplay / clearAllLines）
 // add：写 items.gsv + items.desc.db 各一条；磁盘写失败返回 false（调用方让物品留在游戏里）
 bool add(ItemRecord& r, const std::string& stamp);
 // 将存储层已落盘的抢救装备并入内存库存并补写描述缓存（不再写 items.gsv/wal）
@@ -50,6 +51,8 @@ bool markReturned(uint32_t id);
 // 刷新缓存时逐件换文本：只改内存，收尾时由调用方统一 bumpVersion()
 bool replaceInMemory(uint32_t id, const ItemRecord& nr);
 bool updateDisplay(uint32_t id, uint32_t level, std::string name, std::vector<TextLine> lines);
+// 后台落盘完成后释放常驻内存里的属性行，详情改为按需从 SQLite 读取
+void clearAllLines();
 void bumpVersion();
 
 // ---- 取回队列（去重，先进先出）
