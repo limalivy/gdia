@@ -347,7 +347,7 @@ static void drawStoreLegacyGuard(bool busy) {
     }
 }
 
-static void drawGroundPickup(bool busy) {
+static void drawGroundPickup(bool busy, bool libraryFull) {
     const PickupState state = groundPickupState();
     const bool available = groundPickupAvailable();
     const bool writable = !storeIssue();
@@ -358,6 +358,10 @@ static void drawGroundPickup(bool busy) {
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
         ImGui::SetTooltip(available ? "单人游戏中，从地面成功拾取的未绑定装备自动入库。每次启动默认关闭。"
                                     : "当前游戏的地面拾取接口不可用。");
+    }
+    if (enabled && libraryFull) {
+        ImGui::SameLine(0.0f, 16.0f);
+        ImGui::TextColored(ImVec4(1.0f, 0.30f, 0.30f, 1.0f), "（装备数量已达到上限，暂停自动存入）");
     }
 
     switch (state) {
@@ -449,8 +453,18 @@ void drawPanel(bool* visible) {
         g_panelRect.bottom = (LONG)(wp.y + ws.y);
     }
 
-    ImGui::TextColored(ImVec4(0.5f, 1.0f, 0.5f, 1.0f), "%s · 库存 %zu 件 · 本次取回 %ld 件",
-                       hc ? "专家模式（HC）" : "普通模式", g_modeCount, g_returned);
+    const size_t totalCount = items.size();
+    const size_t maxCount = libraryMaxItems();
+    const bool libraryFull = totalCount >= maxCount;
+    const ImVec4 statusColor = libraryFull ? ImVec4(1.0f, 0.30f, 0.30f, 1.0f)
+                                           : ImVec4(0.5f, 1.0f, 0.5f, 1.0f);
+    if (totalCount == g_modeCount) {
+        ImGui::TextColored(statusColor, "%s · 库存 %zu/%zu 件 · 本次取回 %ld 件",
+                           hc ? "专家模式（HC）" : "普通模式", g_modeCount, maxCount, g_returned);
+    } else {
+        ImGui::TextColored(statusColor, "%s · 库存 %zu 件（总 %zu/%zu） · 本次取回 %ld 件",
+                           hc ? "专家模式（HC）" : "普通模式", g_modeCount, totalCount, maxCount, g_returned);
+    }
     if (refreshFailed() > 0) {
         ImGui::SameLine(0.0f, 16.0f);
         ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.40f, 1.0f), "上次重建 %ld 件失败（见 gdib.log）",
@@ -459,6 +473,11 @@ void drawPanel(bool* visible) {
     ImGui::SameLine(0.0f, 20.0f);
     ImGui::TextDisabled("引擎%s · 收货页 = 最后一页 · 取回后打开共享仓库，装备放入倒数第二页（只有一页就是这一页）",
                         g_engine ? "就绪" : "等待中");
+    if (libraryFull) {
+        ImGui::TextColored(ImVec4(1.0f, 0.30f, 0.30f, 1.0f),
+                           "装备数量已达到上限（%zu 件），已停止仓库末页与地面拾取自动存入，请先取回或删除部分装备后再继续存入。",
+                           maxCount);
+    }
     if (issue) {
         ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.40f, 1.0f), "%s", issue);
         drawStoreConflict(busy);
@@ -467,7 +486,7 @@ void drawPanel(bool* visible) {
     drawStoreLegacyGuard(busy);
     if (deletion == DeleteStatus::Failed)
         ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.40f, 1.0f), "删除装备失败，详情见 gdib.log。");
-    drawGroundPickup(busy);
+    drawGroundPickup(busy, libraryFull);
     ImGui::Separator();
 
     // 第 1 行：关键词 + 等级区间 + 排序 + 清除（重建期间整行禁用）

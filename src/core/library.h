@@ -17,6 +17,9 @@ struct InitResult {
     std::string descStamp;     // 描述缓存对应的数据指纹（空 = 缓存缺失）
 };
 
+// 全库最大装备数上限（普通 + 专家共用主存档 items.gsv）
+constexpr size_t kMaxItems = 500000;
+
 // 打开两个 store、载入全部装备、填描述缓存
 InitResult init(const std::string& dir);
 
@@ -25,6 +28,10 @@ uint64_t version();
 // 只包含仍在本地的记录；成功回填并移除的装备不再出现在快照中。
 std::shared_ptr<const std::vector<ItemRecord>> snapshot(uint64_t* version);
 size_t count();
+size_t maxItems();
+bool isFull();
+// 仅离线单测使用：设置测试上限（传 0 恢复默认 kMaxItems）
+void setMaxItemsForTest(size_t limit);
 void countByMode(size_t& normal, size_t& hardcore);
 bool contains(uint32_t id);
 bool read(uint32_t id, ItemRecord& out, bool withLines = true);

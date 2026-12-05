@@ -593,6 +593,21 @@ static bool canArchiveItem(void* item) {
            !a.isSoulbound(item) && !a.isSoulboundInDbr(item);
 }
 
+static void notifyLibraryFull(const char* source) {
+    static uint64_t lastLogMs = 0;
+    const uint64_t now = GetTickCount64();
+    const size_t cur = lib::count();
+    const size_t limit = lib::maxItems();
+    if (now - lastLogMs >= 3000) {
+        lastLogMs = now;
+        logf("CAPTURE 跳过（%s）：装备数量已达到上限（%zu/%zu），物品留在游戏中", source, cur, limit);
+    }
+    char detail[192] = {};
+    snprintf(detail, sizeof(detail),
+             "当前库存已达 %zu 件上限，本次装备已留在游戏中，请先取回或删除部分装备", limit);
+    overlay::showAlertToast("装备数量已达到上限", detail, 4500);
+}
+
 static bool readCaptureRecord(void* item, ItemRecord& r) {
     const auto started = PerfClock::now();
     ScopedReplica scopedRep;
@@ -705,6 +720,7 @@ bool canObserveGroundPickup() {
 static void finishPickupCommit() {
     if (groundPickupState() == PickupState::Saving) {
         if (!saveCapturedRecord(g_pickupRecord, "地面拾取")) {
+            if (lib::isFull()) notifyLibraryFull("地面拾取恢复");
             logf("地面拾取：正式入库失败，保留恢复副本并等待补交");
             return;
         }
@@ -730,6 +746,10 @@ void tryCaptureGroundPickup(void* player, void* item, uint32_t itemId) {
     const auto& a = game::api();
     if (!player || !item || !itemId || player != a.getMainPlayer(g_engine) || !a.characterHasItem(player, itemId) ||
         a.isInWorld(item) || a.getObjectId(item) != itemId || !canArchiveItem(item)) return;
+    if (lib::isFull()) {
+        notifyLibraryFull("地面拾取");
+        return;
+    }
 
     ItemRecord record;
     if (!readCaptureRecord(item, record)) return;
@@ -1363,6 +1383,8 @@ std::shared_ptr<const std::vector<ItemRecord>> snapshotShared(uint64_t* version)
     return lib::snapshot(version);
 }
 
+size_t libraryMaxItems() { return lib::maxItems(); }
+
 void requestInsert(uint32_t id) {
     if (storeIssue() || groundPickupRecordLocked(id) || g_deleteRequest.load() == id) return;
     if (!lib::enqueueInsert(id)) return;
@@ -1400,6 +1422,10 @@ bool tryCapture(void* sack, void* item) {
     if (!storeModeUnchanged() || !storeWritable()) return false;
     if (sack != intakeSack()) return false;
     if (groundPickupState() == PickupState::Saving || !canArchiveItem(item)) return false;
+    if (lib::isFull()) {
+        notifyLibraryFull("共享仓库");
+        return false;
+    }
     return captureItem(item);
 }
 

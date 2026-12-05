@@ -18,6 +18,8 @@ std::deque<uint32_t> g_pending;
 // 只读快照：数据突变时只把版本 +1（O(1)，不拷贝），
 // 渲染侧发现版本变了才真的拷一份，之后每帧只做一次原子读。
 std::atomic<uint64_t> g_version{0};
+std::atomic<size_t> g_count{0};
+std::atomic<size_t> g_maxItems{kMaxItems};
 std::shared_ptr<const std::vector<ItemRecord>> g_published;
 uint64_t g_publishedVersion = 0;   // g_published 对应的版本（持 g_mutex 写）
 
@@ -96,6 +98,7 @@ InitResult init(const std::string& dir) {
     descFill(g_records, r.descStamp);
     for (auto& item : g_records) item.returnState = ReturnState::Available;
     r.loaded = g_records.size();
+    g_count.store(g_records.size(), std::memory_order_release);
     bumpLocked();
     return r;
 }
@@ -114,9 +117,14 @@ std::shared_ptr<const std::vector<ItemRecord>> snapshot(uint64_t* versionOut) {
     return g_published;
 }
 
-size_t count() {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    return g_records.size();
+size_t count() { return g_count.load(std::memory_order_acquire); }
+
+size_t maxItems() { return g_maxItems.load(std::memory_order_acquire); }
+
+bool isFull() { return count() >= maxItems(); }
+
+void setMaxItemsForTest(size_t limit) {
+    g_maxItems.store(limit ? limit : kMaxItems, std::memory_order_release);
 }
 
 void countByMode(size_t& normal, size_t& hardcore) {
@@ -156,6 +164,8 @@ std::vector<ItemRecord> all() {
 }
 
 bool add(ItemRecord& r, const std::string& stamp) {
+    // 达到库存上限时拒绝继续落盘入库（调用方让物品留在游戏中）
+    if (isFull()) return false;
     r.returnState = ReturnState::Available;
     const uint32_t id = storeAppend(r);   // 写块 + 分配 id（r.id 被回填）
     if (id == 0) return false;
@@ -170,6 +180,7 @@ bool add(ItemRecord& r, const std::string& stamp) {
                                        [](const ItemRecord& x, uint32_t key) { return x.id < key; });
             g_records.insert(it, r);
         }
+        g_count.store(g_records.size(), std::memory_order_release);
         bumpLocked();
     }
     return true;
@@ -192,6 +203,7 @@ void addRescued(const std::vector<ItemRecord>& items, const std::string& stamp) 
                 g_records.insert(it, std::move(r));
         }
     }
+    g_count.store(g_records.size(), std::memory_order_release);
     bumpLocked();
 }
 
@@ -203,6 +215,7 @@ bool remove(uint32_t id) {
         const auto it = findRecordLocked(id);
         if (it != g_records.end()) g_records.erase(it);
         if (!g_pending.empty() && g_pending.front() == id) g_pending.pop_front();
+        g_count.store(g_records.size(), std::memory_order_release);
         bumpLocked();
     }
     return true;

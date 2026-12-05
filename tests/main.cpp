@@ -443,6 +443,60 @@ void testLibraryNotifications() {
     gdia::lib::init("offline");
 }
 
+void testLibraryCapacityLimit() {
+    CHECK(gdia::lib::kMaxItems == 500000);
+    CHECK(gdia::lib::maxItems() == 500000);
+
+    g_fakeStored.clear();
+    g_fakeRemoveFails = false;
+    gdia::lib::setMaxItemsForTest(3);
+    gdia::lib::init("offline");
+    CHECK(gdia::lib::count() == 0 && !gdia::lib::isFull());
+
+    gdia::ItemRecord item;
+    item.name = "上限测试装备";
+    item.level = 94;
+    item.baseRecord = "records/items/gearaccessories/rings/d211_ring.dbr";
+
+    // 普通 + 专家共享总上限：第 1、2、3 件正常存入，第 3 件后立即满上限
+    gdia::ItemRecord a = item;
+    gdia::ItemRecord b = item;
+    b.hardcore = true;
+    gdia::ItemRecord c = item;
+    CHECK(gdia::lib::add(a, "offline") && !gdia::lib::isFull());
+    CHECK(gdia::lib::add(b, "offline") && !gdia::lib::isFull());
+    CHECK(gdia::lib::add(c, "offline") && gdia::lib::count() == 3 && gdia::lib::isFull());
+
+    // 达到上限后继续存入被拒，不写盘、不增加版本
+    const uint64_t verAtFull = gdia::lib::version();
+    gdia::ItemRecord overflow = item;
+    CHECK(!gdia::lib::add(overflow, "offline"));
+    CHECK(gdia::lib::count() == 3 && g_fakeStored.size() == 3 && gdia::lib::version() == verAtFull);
+
+    // 取回/移除 1 件使总数小于上限后，立即恢复可存入
+    CHECK(gdia::lib::remove(b.id));
+    CHECK(gdia::lib::count() == 2 && !gdia::lib::isFull());
+    gdia::ItemRecord d = item;
+    CHECK(gdia::lib::add(d, "offline") && gdia::lib::count() == 3 && gdia::lib::isFull());
+
+    // 已有超限存档初始化时不截断数据，只禁止新增；降回上限以下后自动恢复
+    gdia::ItemRecord extra = item;
+    extra.id = 1000;
+    g_fakeStored.push_back(extra);
+    gdia::lib::init("offline");
+    CHECK(gdia::lib::count() == 4 && gdia::lib::isFull());
+    CHECK(!gdia::lib::add(overflow, "offline"));
+    CHECK(gdia::lib::remove(extra.id) && gdia::lib::count() == 3 && gdia::lib::isFull());
+    CHECK(gdia::lib::remove(a.id) && gdia::lib::count() == 2 && !gdia::lib::isFull());
+    gdia::ItemRecord e = item;
+    CHECK(gdia::lib::add(e, "offline") && gdia::lib::count() == 3 && gdia::lib::isFull());
+
+    gdia::lib::setMaxItemsForTest(0);
+    CHECK(gdia::lib::maxItems() == 500000);
+    g_fakeStored.clear();
+    gdia::lib::init("offline");
+}
+
 void testStatusLabels() {
     gdia::ItemRecord item;
     item.level = 94;
@@ -594,6 +648,7 @@ int main() {
     testEquipmentPropertyFilters();
     testModeSplit();
     testLibraryNotifications();
+    testLibraryCapacityLimit();
     testStatusLabels();
     testReplica();
     testSession();
