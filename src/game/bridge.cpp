@@ -99,24 +99,95 @@ static void* intakeSack() {
     return ((void**)v[0])[n - 1];
 }
 
-// 回填页：最后一页是收货页，放回去会在下次打开该页时被游戏重新 AddItem 钩到，
-// 表现为「取回后装备又回到列表」。从倒数第二页往前找第一页放得下的（iagd 同策略）。
-// 只有一页（没买额外页）时没有倒数第二页：直接放这一页。插入时仓库窗口开着，
-// 唯一这页就是当前选中页，游戏不会标记「切页后再补」，不会被重新捕获。
-static void* returnSack(void* item, float pos[4], size_t* pageOut, size_t* pagesOut) {
+// 返回严格用于回填的目标页（多页为倒数第二页，单页为第 1 页）
+static void* returnTargetSack(size_t* pageOut, size_t* pagesOut) {
     void** v = transferVector();
     const size_t n = transferSackCount();
     if (pageOut) *pageOut = 0;
     if (pagesOut) *pagesOut = n;
     if (!v || n == 0) return nullptr;
-    const size_t first = (n == 1) ? 0 : n - 2;   // 1 页：只有 0；多页：倒数第二页起
-    for (size_t i = first + 1; i-- > 0;) {
-        void* sack = ((void**)v[0])[i];
-        if (!sack) continue;
-        if (game::api().findNextPosition && game::api().findNextPosition(sack, item, pos, true)) {
-            if (pageOut) *pageOut = i + 1;   // 1-based，仅用于日志
-            return sack;
+    const size_t idx = (n == 1) ? 0 : (n - 2);
+    if (pageOut) *pageOut = idx + 1;
+    return ((void**)v[0])[idx];
+}
+
+// 计算目标仓库页当前物品集合与摆放坐标的只读摘要，用于精准识别玩家是否拿走/拖放/整理了装备。
+static uint64_t sackLayoutSignature(void* sack) {
+    if (!sack) return 0;
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](const void* data, size_t len) {
+        const auto* p = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < len; ++i) {
+            h ^= p[i];
+            h *= 1099511628211ULL;
         }
+    };
+    const uintptr_t ptrVal = reinterpret_cast<uintptr_t>(sack);
+    mix(&ptrVal, sizeof(ptrVal));
+    if (!game::api().getSackInventory) return h;
+
+    struct MsvcSackMapNode {
+        MsvcSackMapNode* left;
+        MsvcSackMapNode* parent;
+        MsvcSackMapNode* right;
+        uint8_t color;
+        uint8_t isNil;
+        uint8_t pad[2];
+        uint32_t itemId;
+        float rect[4];
+    };
+    struct MsvcSackMap {
+        MsvcSackMapNode* head;
+        size_t size;
+    };
+    static_assert(offsetof(MsvcSackMapNode, isNil) == 0x19, "MsvcSackMapNode::isNil offset mismatch");
+    static_assert(offsetof(MsvcSackMapNode, itemId) == 0x1C, "MsvcSackMapNode::itemId offset mismatch");
+    static_assert(offsetof(MsvcSackMapNode, rect) == 0x20, "MsvcSackMapNode::rect offset mismatch");
+
+    const auto* m = static_cast<const MsvcSackMap*>(game::api().getSackInventory(sack));
+    if (!m || !m->head) return h;
+    mix(&m->size, sizeof(m->size));
+    const MsvcSackMapNode* head = m->head;
+    const MsvcSackMapNode* node = head->left;
+    size_t steps = 0;
+    while (node && node != head && !node->isNil && steps < 1024) {
+        mix(&node->itemId, sizeof(node->itemId));
+        mix(node->rect, sizeof(node->rect));
+        // 标准红黑树中序后继
+        if (node->right && !node->right->isNil) {
+            node = node->right;
+            while (node->left && !node->left->isNil && steps < 1024) {
+                node = node->left;
+                ++steps;
+            }
+        } else {
+            const MsvcSackMapNode* p = node->parent;
+            while (p && !p->isNil && node == p->right && steps < 1024) {
+                node = p;
+                p = p->parent;
+                ++steps;
+            }
+            node = p;
+        }
+        ++steps;
+    }
+    return h;
+}
+
+// 回填页：最后一页是收货页，放回去会在下次打开该页时被游戏重新 AddItem 钩到，
+// 表现为「取回后装备又回到列表」。因此严格只放倒数第二页（不向前顺延污染玩家前几页，
+// 也绝不回填到收货末页）。只有一页（没买额外页）时没有倒数第二页：直接放唯一这一页。
+static void* returnSack(void* item, float pos[4], size_t* pageOut, size_t* pagesOut) {
+    size_t targetPage = 0;
+    void* sack = returnTargetSack(&targetPage, pagesOut);
+    if (pageOut) *pageOut = 0;
+    if (!sack) return nullptr;
+    // 第 4 个参数 checkReserved 必须传 false（与原版 InventorySack::AddItem 一致）：
+    // 传 true 会把 sack+0x30 上次找到的“预约矩形”算作冲突，而 RemoveItem 不会清该矩形，
+    // 导致把最后一件刚放入的装备拿走后，原位空了也再放不进新装备。
+    if (game::api().findNextPosition && game::api().findNextPosition(sack, item, pos, false)) {
+        if (pageOut) *pageOut = targetPage;   // 1-based，仅用于日志
+        return sack;
     }
     return nullptr;
 }
@@ -970,7 +1041,13 @@ void processStoreCheckpoint() {
     if (!storeCheckpointIfNeeded()) nextRetryMs = now + 5000;
 }
 
-static uint64_t g_lastInsertMs = 0;
+static uint64_t g_insertRetryAtMs = 0;        // 仅满仓或失败时退避（正常连续回填不等待 1 秒）
+static uint64_t g_cloudRemovalRetryAtMs = 0;  // Steam 补交清块退避（5 秒）
+static uint64_t g_lastInsertSoundMs = 0;      // 连续回填音效去重：同批只响一声，避免爆音
+static bool g_fullToastShown = false;         // 满页提示是否已弹出（玩家无操作时不再重复弹）
+static uint64_t g_fullToastSackSig = 0;       // 上次满页提示时目标页的布局指纹
+static size_t g_fullToastPendingCount = 0;    // 上次满页提示时的剩余队列件数
+static uint32_t g_fullToastFrontId = 0;       // 上次满页提示时的队首装备 ID
 static uint32_t g_pendingCloudRemoval = 0;  // 已交付游戏，重试时只提交 Steam 清块
 // 取回失败时保留已经 CreateItem 出来的临时对象，下次重试直接复用；
 // 若队列变更或丢弃该请求，通过 ObjectManager::DestroyObjectEx 交还引擎回收（谁托管、谁回收）。
@@ -1015,12 +1092,13 @@ void processInserts() {
     if (!g_engine || !storeModeUnchanged()) return;
     if (g_pendingCloudRemoval) {
         const uint64_t now = GetTickCount64();
-        if (now - g_lastInsertMs < 5000) return;
-        g_lastInsertMs = now;
+        if (now < g_cloudRemovalRetryAtMs) return;
+        g_cloudRemovalRetryAtMs = now + 5000;
         if (lib::remove(g_pendingCloudRemoval)) {
             icons::onRemoved(g_pendingCloudRemoval);
             logf("STEAM 已补交取回 id=%u", g_pendingCloudRemoval);
             g_pendingCloudRemoval = 0;
+            g_cloudRemovalRetryAtMs = 0;
             storeFinishReturn();
             g_storeIssue.store(storeWritable() ? nullptr : "Steam 取回记录暂未清理，请重启游戏");
         }
@@ -1029,6 +1107,9 @@ void processInserts() {
     if (!storeWritable()) return;
     if (refreshBusy()) return;   // 重建期间不取回：库和面板列表都在改写中
     if (!g_stashOpen && !g_forceTest) {
+        // 仓库关闭后清掉满仓退避与一次性提示标记：玩家下次再打开仓库时立刻响应并按需提醒
+        g_insertRetryAtMs = 0;
+        g_fullToastShown = false;
         // 面板里点过「取回」后，要等玩家在游戏里打开共享仓库；10 秒一条，别刷屏
         uint32_t id = 0;
         if (lib::pendingFront(id)) {
@@ -1041,123 +1122,190 @@ void processInserts() {
         return;
     }
     if (game::api().getMainPlayer && !game::api().getMainPlayer(g_engine)) return;
-    uint64_t now = GetTickCount64();
-    if (now - g_lastInsertMs < 1000) return;
-
-    uint32_t id = 0;
-    if (!lib::pendingFront(id)) {
-        discardPendingItem("队列已空");
-        return;
-    }
-    if (groundPickupRecordLocked(id)) return;
-    if (g_pendingItemId != id) {
-        discardPendingItem("队首变更");
-        g_pendingItemId = id;
-    }
-
-    ItemRecord r;
-    if (!lib::read(id, r) || r.returnState == ReturnState::Returned) {
-        lib::pendingDrop(id);
-        discardPendingItem("记录已取回或不存在");
-        return;
-    }
-
-    // 跨模式回填 = 把专家装备塞进普通仓库（反之亦然），绝对不允许。
-    // 队列可能是在另一个角色下排的（排队后换人），这里以当前角色为准再核一次。
-    const int mode = currentMode();
-    if (mode < 0) {
-        if (now - g_lastInsertFailLogMs > 10000) {
-            g_lastInsertFailLogMs = now;
-            logf("INSERT 暂停：拿不到当前模式（角色未加载）");
+    // 若处于满页等待态，实时监测玩家是否动了目标页装备（拿走/拖放/整理）：
+    // 一旦有操作立刻取消 1 秒退避，0 延迟尝试补填或更新一次性提示；无操作则保持静默不刷屏。
+    if (g_fullToastShown) {
+        void* target = returnTargetSack(nullptr, nullptr);
+        if (target && sackLayoutSignature(target) != g_fullToastSackSig) {
+            g_insertRetryAtMs = 0;
         }
-        g_lastInsertMs = now;
-        return;
     }
-    if (r.hardcore != (mode == 1)) {
-        discardPendingItem("模式不匹配");
-        lib::pendingDrop(id);
-        logf("INSERT 丢弃 id=%u：这件属于%s模式，当前是%s模式", id, r.hardcore ? "专家" : "普通",
-             modeName(mode));
-        return;
-    }
+    if (GetTickCount64() < g_insertRetryAtMs) return;
 
-    void* item = g_pendingItem;
-    if (!item) {
-        Replica rep = {};
-        buildReplica(r, rep);
+    // 正常回填按每帧时间预算连续铺入（10ms/帧，最多 8 件/帧），告别 1 秒 1 件逐个蹦出；
+    // 一旦遇到满仓、存储不可写或任何游戏拒绝，立刻停止本帧循环并进入 1000ms 重试退避。
+    constexpr auto kInsertFrameBudget = std::chrono::milliseconds(10);
+    constexpr int kMaxItemsPerFrame = 8;
+    const auto frameStarted = PerfClock::now();
+    int insertedThisFrame = 0;
 
-        logf("INSERT[1/4] 开始：id=%u base=%s stackSize=1", id, r.baseRecord.c_str());
-        item = game::api().createItem(&rep);
-        freeReplica(rep);
-        logf("INSERT[2/4] CreateItem -> %p", item);
-        if (!item) {
-            logf("INSERT 失败：CreateItem 返回空");
+    while (insertedThisFrame < kMaxItemsPerFrame) {
+        if (!storeWritable() || g_pendingCloudRemoval || (!g_stashOpen && !g_forceTest)) break;
+        const uint64_t now = GetTickCount64();
+
+        uint32_t id = 0;
+        if (!lib::pendingFront(id)) {
+            discardPendingItem("队列已空");
+            g_fullToastShown = false;
+            break;
+        }
+        if (groundPickupRecordLocked(id)) {
+            g_insertRetryAtMs = now + 1000;
+            break;
+        }
+        if (g_pendingItemId != id) {
+            discardPendingItem("队首变更");
+            g_pendingItemId = id;
+        }
+
+        ItemRecord r;
+        if (!lib::read(id, r) || r.returnState == ReturnState::Returned) {
             lib::pendingDrop(id);
-            g_pendingItem = nullptr;
-            g_pendingItemId = 0;
-            g_lastInsertMs = now;
-            return;
+            discardPendingItem("记录已取回或不存在");
+            continue;
         }
-        g_pendingItem = item;
-    }
 
-    float pos[4] = {0, 0, 0, 0};
-    size_t page = 0, pages = 0;
-    void* sack = returnSack(item, pos, &page, &pages);
-    logf("INSERT[3/4] FindNextPosition -> %d  page=%zu/%zu pos=(%.2f,%.2f)", sack ? 1 : 0, page, pages,
-         pos[0], pos[1]);
-    if (sack && pages == 1)
-        logf("INSERT 回填：共享仓库只有 1 页（没买额外页），直接放这一页");
-    if (!sack) {
-        if (now - g_lastInsertFailLogMs > 10000) {
-            g_lastInsertFailLogMs = now;
-            if (pages <= 1)
-                logf("INSERT 暂停：共享仓库唯一一页放不下，物品留在库里等下次（复用同一 Item*）");
-            else
-                logf("INSERT 暂停：共享仓库前 %zu 页都放不下，物品留在库里等下次（复用同一 Item*）",
-                     pages - 1);
+        // 跨模式回填 = 把专家装备塞进普通仓库（反之亦然），绝对不允许。
+        // 队列可能是在另一个角色下排的（排队后换人），这里以当前角色为准再核一次。
+        const int mode = currentMode();
+        if (mode < 0) {
+            if (now - g_lastInsertFailLogMs > 10000) {
+                g_lastInsertFailLogMs = now;
+                logf("INSERT 暂停：拿不到当前模式（角色未加载）");
+            }
+            g_insertRetryAtMs = now + 1000;
+            break;
         }
-        g_lastInsertMs = now;
-        return;
-    }
+        if (r.hardcore != (mode == 1)) {
+            discardPendingItem("模式不匹配");
+            lib::pendingDrop(id);
+            logf("INSERT 丢弃 id=%u：这件属于%s模式，当前是%s模式", id, r.hardcore ? "专家" : "普通",
+                 modeName(mode));
+            continue;
+        }
 
-    g_lastInsertMs = now;
-    if (!storeBeginReturn(id)) return;
-    g_inserting = true;
-    bool added = callOriginalAddItem(sack, pos, item, false);
-    g_inserting = false;
-    logf("INSERT[4/4] AddItem -> %d", added ? 1 : 0);
-    if (!added) {
+        void* item = g_pendingItem;
+        if (!item) {
+            Replica rep = {};
+            buildReplica(r, rep);
+
+            logf("INSERT[1/4] 开始：id=%u base=%s stackSize=1", id, r.baseRecord.c_str());
+            item = game::api().createItem(&rep);
+            freeReplica(rep);
+            logf("INSERT[2/4] CreateItem -> %p", item);
+            if (!item) {
+                logf("INSERT 失败：CreateItem 返回空");
+                lib::pendingDrop(id);
+                g_pendingItem = nullptr;
+                g_pendingItemId = 0;
+                g_insertRetryAtMs = now + 1000;
+                break;
+            }
+            g_pendingItem = item;
+        }
+
+        float pos[4] = {0, 0, 0, 0};
+        size_t page = 0, pages = 0;
+        void* sack = returnSack(item, pos, &page, &pages);
+        logf("INSERT[3/4] FindNextPosition -> %d  page=%zu/%zu pos=(%.2f,%.2f)", sack ? 1 : 0, page, pages,
+             pos[0], pos[1]);
+        if (sack && pages == 1)
+            logf("INSERT 回填：共享仓库只有 1 页（没买额外页），直接放这一页");
+        if (!sack) {
+            if (now - g_lastInsertFailLogMs > 10000) {
+                g_lastInsertFailLogMs = now;
+                if (pages <= 1)
+                    logf("INSERT 暂停：共享仓库唯一一页已满，物品留在库里等下次（复用同一 Item*）");
+                else
+                    logf("INSERT 暂停：共享仓库倒数第二页（第 %zu/%zu 页）已满，物品留在库里等腾出空间（复用同一 Item*）",
+                         pages - 1, pages);
+            }
+            // 仅在首次满页、或玩家操作了目标页（布局指纹变化）、或待取回队列变化时弹出 1 次；
+            // 玩家无操作时不重复弹 Toast。
+            void* target = returnTargetSack(nullptr, nullptr);
+            const uint64_t curSig = sackLayoutSignature(target);
+            const size_t remain = lib::pendingCount();
+            const bool shouldToast = !g_fullToastShown || curSig != g_fullToastSackSig ||
+                                     remain != g_fullToastPendingCount || id != g_fullToastFrontId;
+            if (shouldToast) {
+                g_fullToastShown = true;
+                g_fullToastSackSig = curSig;
+                g_fullToastPendingCount = remain;
+                g_fullToastFrontId = id;
+                char detail[192] = {};
+                if (pages <= 1) {
+                    snprintf(detail, sizeof(detail),
+                             "共享仓库空间不足，剩余 %zu 件待取回装备仍在 GDIB 中，请清理空间后自动继续", remain);
+                } else {
+                    snprintf(detail, sizeof(detail),
+                             "倒数第二页（第 %zu 页）空间不足，剩余 %zu 件待取回装备仍在 GDIB 中，请清理该页后自动继续",
+                             pages - 1, remain);
+                }
+                overlay::showAlertToast("共享仓库取货页已满", detail, 4000);
+            }
+            g_insertRetryAtMs = now + 1000;
+            break;
+        }
+
+        if (!storeBeginReturn(id)) {
+            g_insertRetryAtMs = now + 1000;
+            break;
+        }
+        // 连续回填音效去重：300ms 内只播一声，避免同批多件入仓音效叠加
+        const bool skipSound = (now - g_lastInsertSoundMs) < 300;
+        g_inserting = true;
+        bool added = callOriginalAddItem(sack, pos, item, skipSound);
+        g_inserting = false;
+        logf("INSERT[4/4] AddItem -> %d (skipSound=%d)", added ? 1 : 0, skipSound ? 1 : 0);
+        if (!added) {
+            storeFinishReturn();
+            if (!storeWritable()) g_storeIssue.store("Steam 取回记录暂未清理，请重启游戏");
+            if (now - g_lastInsertFailLogMs > 10000) {
+                g_lastInsertFailLogMs = now;
+                logf("INSERT 失败：AddItem 拒绝，物品留在库里（复用同一 Item*）");
+            }
+            g_insertRetryAtMs = now + 1000;
+            break;
+        }
+        if (!skipSound) g_lastInsertSoundMs = now;
+
+        // 已经交给游戏，清掉缓存（对象归游戏所有）
+        g_pendingItem = nullptr;
+        g_pendingItemId = 0;
+
+        lib::markReturned(id);
+        InterlockedIncrement(&g_returned);
+        if (!lib::remove(id)) {   // 本地清块失败仍保留已取回状态，避免再次排队造出第二件
+            logf("INSERT 警告 id=%u：items.gsv 清块失败，记录与图标保留", id);
+            if (storeUsesSteam()) {
+                g_pendingCloudRemoval = id;
+                g_cloudRemovalRetryAtMs = now + 5000;
+                g_storeIssue.store("装备已交给共享仓库，等待 Steam 确认取回");
+                logf("STEAM 取回待提交 id=%u，已交给游戏，只重试清块", id);
+            } else {
+                g_insertRetryAtMs = now + 1000;
+                logf("      这件已经进了仓库，但库里还占着一块；重启后它会再出现一次，需要手动处理");
+            }
+            break;
+        }
         storeFinishReturn();
-        if (!storeWritable()) g_storeIssue.store("Steam 取回记录暂未清理，请重启游戏");
-        if (now - g_lastInsertFailLogMs > 10000) {
-            g_lastInsertFailLogMs = now;
-            logf("INSERT 失败：AddItem 拒绝，物品留在库里（复用同一 Item*）");
+        if (!storeWritable()) {
+            g_storeIssue.store("Steam 取回记录暂未清理，请重启游戏");
+            g_insertRetryAtMs = now + 1000;
+            break;
         }
-        return;
+        icons::onRemoved(id);   // 删 .icon + 排队释放 GPU 纹理（唯一出口）
+        g_fullToastShown = false;   // 成功回填了一件：如果后面还有件放不下，允许再提醒一次
+        logf("INSERT ok id=%u base=%s item=%p sack=%p", id, r.baseRecord.c_str(), item, sack);
+        ++insertedThisFrame;
+
+        if ((PerfClock::now() - frameStarted) >= kInsertFrameBudget) break;
     }
 
-    // 已经交给游戏，清掉缓存（对象归游戏所有）
-    g_pendingItem = nullptr;
-    g_pendingItemId = 0;
-
-    lib::markReturned(id);
-    InterlockedIncrement(&g_returned);
-    if (!lib::remove(id)) {   // 本地清块失败仍保留已取回状态，避免再次排队造出第二件
-        logf("INSERT 警告 id=%u：items.gsv 清块失败，记录与图标保留", id);
-        if (storeUsesSteam()) {
-            g_pendingCloudRemoval = id;
-            g_storeIssue.store("装备已交给共享仓库，等待 Steam 确认取回");
-            logf("STEAM 取回待提交 id=%u，已交给游戏，只重试清块", id);
-        } else {
-            logf("      这件已经进了仓库，但库里还占着一块；重启后它会再出现一次，需要手动处理");
-        }
-        return;
+    if (insertedThisFrame > 1) {
+        logf("PERF INSERT 本帧批量回填 %d 件，剩余队列 %zu 件，用时=%.3fms",
+             insertedThisFrame, lib::pendingCount(), perfMs(PerfClock::now() - frameStarted));
     }
-    storeFinishReturn();
-    if (!storeWritable()) g_storeIssue.store("Steam 取回记录暂未清理，请重启游戏");
-    icons::onRemoved(id);   // 删 .icon + 排队释放 GPU 纹理（唯一出口）
-    logf("INSERT ok id=%u base=%s item=%p sack=%p", id, r.baseRecord.c_str(), item, sack);
 }
 
 // ---------------------------------------------------------------- 缓存重建

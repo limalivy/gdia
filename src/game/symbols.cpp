@@ -164,6 +164,8 @@ static const SymDef kSymbols[] = {
      (void**)&api().isTransferOpen},
     {"Game.dll", "?FindNextPosition@InventorySack@GAME@@IEBA_NPEBVItem@2@AEAVRect@2@_N@Z",
      0x321D60, true, (void**)&api().findNextPosition},
+    {"Game.dll", "?GetInventory@InventorySack@GAME@@QEBAAEBV?$map@IVRect@GAME@@@mem@@XZ",
+     0, false, (void**)&api().getSackInventory},
     {"Game.dll", "?GetMainPlayer@GameEngine@GAME@@QEBAPEAVPlayer@2@XZ", 0x2EBB70, true,
      (void**)&api().getMainPlayer},
     // 普通 / 专家（HC）库存必须分开，拿不到模式就不入库
