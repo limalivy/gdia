@@ -26,7 +26,8 @@ InitResult init(const std::string& dir);
 // ---- 读
 uint64_t version();
 // 只包含仍在本地的记录；成功回填并移除的装备不再出现在快照中。
-std::shared_ptr<const std::vector<ItemRecord>> snapshot(uint64_t* version);
+// 快照元素为不可变共享指针，变更时仅替换受影响的条目并浅拷贝指针数组。
+std::shared_ptr<const ItemList> snapshot(uint64_t* version);
 size_t count();
 size_t maxItems();
 bool isFull();

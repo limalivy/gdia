@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <unordered_set>
 
 #include "core/query.h"
 #include "core/text.h"
@@ -59,30 +60,30 @@ bool statMatches(const ItemRecord& it, const Query& q) {
     return false;
 }
 
-}  // namespace
+const ItemRecord& derefItem(const ItemRecord& r) { return r; }
+const ItemRecord& derefItem(const ItemPtr& p) { return *p; }
 
-void buildTypes(const std::vector<ItemRecord>& items, bool hardcore, std::vector<std::string>& out,
-                TypeLabelResolver typeLabel) {
+template <typename Container>
+void buildTypesImpl(const Container& items, bool hardcore, std::vector<std::string>& out,
+                    TypeLabelResolver typeLabel) {
     out.clear();
-    for (const auto& it : items) {
+    // 同一 baseRecord 一定对应同一装备类型，去重后 50 万件只需解析约 1.4 万次 ARZ classOf
+    std::unordered_set<std::string_view> seenBase;
+    std::unordered_set<std::string_view> seenLabel;
+    seenBase.reserve(16384);
+    for (const auto& elem : items) {
+        const ItemRecord& it = derefItem(elem);
         if (it.hardcore != hardcore) continue;
+        if (!it.baseRecord.empty() && !seenBase.insert(it.baseRecord).second) continue;
         const auto label = typeLabel(it);
-        if (std::find(out.begin(), out.end(), label) == out.end()) out.emplace_back(label);
+        if (seenLabel.insert(label).second) out.emplace_back(label);
     }
     std::sort(out.begin(), out.end());
 }
 
-std::string itemLabel(const ItemRecord& item, bool pinned) {
-    std::string label = pinned ? "[已固定] " : "";
-    if (item.returnState != ReturnState::Available) label += "[已取回] ";
-    char level[24];
-    snprintf(level, sizeof(level), "Lv%-3u ", item.level);
-    return label + level + text::displayName(item);
-}
-
-std::vector<Row> compute(const std::vector<ItemRecord>& items,
-                         const std::vector<std::string>& types, const Query& q,
-                         TypeLabelResolver typeLabel) {
+template <typename Container>
+std::vector<Row> computeImpl(const Container& items, const std::vector<std::string>& types, const Query& q,
+                             TypeLabelResolver typeLabel) {
     std::vector<Row> rows;
     rows.reserve(items.size());
 
@@ -90,7 +91,8 @@ std::vector<Row> compute(const std::vector<ItemRecord>& items,
     for (bool b : q.rar)
         if (!b) allRar = false;
 
-    for (const auto& it : items) {
+    for (const auto& elem : items) {
+        const ItemRecord& it = derefItem(elem);
         if (it.hardcore != q.hardcore) continue;   // 普通/专家库存互不可见
         if ((int)it.level < q.levelMin || (int)it.level > q.levelMax) continue;
         if (!allRar && !q.rar[query::rarityIndex(it)]) continue;
@@ -137,6 +139,38 @@ std::vector<Row> compute(const std::vector<ItemRecord>& items,
             break;
     }
     return rows;
+}
+
+}  // namespace
+
+void buildTypes(const std::vector<ItemRecord>& items, bool hardcore, std::vector<std::string>& out,
+                TypeLabelResolver typeLabel) {
+    buildTypesImpl(items, hardcore, out, typeLabel);
+}
+
+void buildTypes(const ItemList& items, bool hardcore, std::vector<std::string>& out,
+                TypeLabelResolver typeLabel) {
+    buildTypesImpl(items, hardcore, out, typeLabel);
+}
+
+std::string itemLabel(const ItemRecord& item, bool pinned) {
+    std::string label = pinned ? "[已固定] " : "";
+    if (item.returnState != ReturnState::Available) label += "[已取回] ";
+    char level[24];
+    snprintf(level, sizeof(level), "Lv%-3u ", item.level);
+    return label + level + text::displayName(item);
+}
+
+std::vector<Row> compute(const std::vector<ItemRecord>& items,
+                         const std::vector<std::string>& types, const Query& q,
+                         TypeLabelResolver typeLabel) {
+    return computeImpl(items, types, q, typeLabel);
+}
+
+std::vector<Row> compute(const ItemList& items,
+                         const std::vector<std::string>& types, const Query& q,
+                         TypeLabelResolver typeLabel) {
+    return computeImpl(items, types, q, typeLabel);
 }
 
 }  // namespace panel

@@ -43,12 +43,17 @@ struct Row {
 using TypeLabelResolver = std::string_view (*)(const ItemRecord&);
 void buildTypes(const std::vector<ItemRecord>& items, bool hardcore, std::vector<std::string>& out,
                 TypeLabelResolver typeLabel = query::typeLabelOf);
+void buildTypes(const ItemList& items, bool hardcore, std::vector<std::string>& out,
+                TypeLabelResolver typeLabel = query::typeLabelOf);
 
 // 状态与固定标记全部位于长装备名之前；不截断 UTF-8 名称。
 std::string itemLabel(const ItemRecord& item, bool pinned = false);
 
 // 纯函数：按筛选条件与排序生成行列表
 std::vector<Row> compute(const std::vector<ItemRecord>& items,
+                         const std::vector<std::string>& types, const Query& q,
+                         TypeLabelResolver typeLabel = query::typeLabelOf);
+std::vector<Row> compute(const ItemList& items,
                          const std::vector<std::string>& types, const Query& q,
                          TypeLabelResolver typeLabel = query::typeLabelOf);
 

@@ -211,7 +211,7 @@ static void drawDetailPane(const ItemRecord* it, int side, bool deleteBlocked) {
 // 会拖住游戏线程的 AddItem 钩子。所以分成两级缓存：
 //   数据版本没变 → 复用上一份只读快照（一次原子读，不拷贝、不加锁）
 //   筛选条件没变 → 复用上一帧的视图（标签、颜色都已算好，本帧零分配）
-static std::shared_ptr<const std::vector<ItemRecord>> g_snap;
+static std::shared_ptr<const ItemList> g_snap;
 static uint64_t g_snapVersion = 0;
 
 static std::vector<std::string> g_types;   // 当前模式下的中文装备类型
@@ -416,7 +416,7 @@ void drawPanel(bool* visible) {
             logPerfMem("ui.snapshot", perfMs(PerfClock::now() - started));
         }
     }
-    const std::vector<ItemRecord>& items = *g_snap;
+    const ItemList& items = *g_snap;
     const bool hc = g_hardcore != 0;   // 普通 / 专家（HC）库存互不可见
     const bool busy = refreshBusy();   // 重建中：功能区整体禁用，只留进度条
     const char* issue = storeIssue();
@@ -431,8 +431,8 @@ void drawPanel(bool* visible) {
         g_typesVersion = g_snapVersion;
         g_typesMode = modeKey;
         g_modeCount = 0;
-        for (const auto& it : items) {
-            if (it.hardcore != hc) continue;
+        for (const auto& ptr : items) {
+            if (!ptr || ptr->hardcore != hc) continue;
             ++g_modeCount;
         }
         logf("PERF UI 类型和计数 v=%llu 库存=%zu 当前模式=%zu 用时=%.3fms",
@@ -674,11 +674,13 @@ void drawPanel(bool* visible) {
         g_selected = (int)sel->id;
     }
 
-    // ---- 固定件：从**全部库存**里找（即使被当前搜索过滤掉，对比参照也要保留在栏里）
+    // ---- 固定件：从**全部库存**里二分找（即使被当前搜索过滤掉，对比参照也要保留在栏里）
     const ItemRecord* pinned = nullptr;
     if (g_pinned > 0) {
-        for (const auto& it : items)
-            if ((int)it.id == g_pinned && it.hardcore == hc) pinned = &it;
+        const uint32_t targetId = static_cast<uint32_t>(g_pinned);
+        auto it = std::lower_bound(items.begin(), items.end(), targetId,
+                                   [](const ItemPtr& p, uint32_t key) { return p->id < key; });
+        if (it != items.end() && (*it)->id == targetId && (*it)->hardcore == hc) pinned = it->get();
         if (!pinned) {   // 条目已删除或不在当前模式 → 清掉固定状态
             g_pinned = -1;
             g_pinnedSide = -1;

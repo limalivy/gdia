@@ -37,7 +37,7 @@ std::string storeDir();   // %LOCALAPPDATA%\GDIB
 //   数据变了 → 再调 snapshotShared 拿新的一份（拷贝只在变化后的那一帧发生）
 // snapshot() 是"拷一份走"的老接口，只给一次性场景用（启动补图），不要放进每帧路径。
 uint64_t dataVersion();
-std::shared_ptr<const std::vector<ItemRecord>> snapshotShared(uint64_t* version);
+std::shared_ptr<const ItemList> snapshotShared(uint64_t* version);
 std::vector<ItemRecord> snapshot();
 size_t libraryMaxItems();
 void requestInsert(uint32_t id);

@@ -165,9 +165,9 @@ static void loadPickupRecovery() {
         return;
     }
     const auto items = lib::snapshot(nullptr);
-    for (const auto& item : *items) {
-        if (item.cloudId != g_pickupRecord.cloudId) continue;
-        g_pickupStoredId.store(item.id);
+    for (const auto& ptr : *items) {
+        if (!ptr || ptr->cloudId != g_pickupRecord.cloudId) continue;
+        g_pickupStoredId.store(ptr->id);
         break;
     }
     g_pickupState.store(PickupState::Review);
@@ -1392,7 +1392,7 @@ std::vector<ItemRecord> snapshot() { return lib::all(); }
 
 uint64_t dataVersion() { return lib::version(); }
 
-std::shared_ptr<const std::vector<ItemRecord>> snapshotShared(uint64_t* version) {
+std::shared_ptr<const ItemList> snapshotShared(uint64_t* version) {
     return lib::snapshot(version);
 }
 

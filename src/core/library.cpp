@@ -12,15 +12,15 @@ namespace lib {
 namespace {
 
 std::mutex g_mutex;
-std::vector<ItemRecord> g_records;
+ItemList g_records;
 std::deque<uint32_t> g_pending;
 
 // 只读快照：数据突变时只把版本 +1（O(1)，不拷贝），
-// 渲染侧发现版本变了才真的拷一份，之后每帧只做一次原子读。
+// 渲染侧发现版本变了才浅拷贝一次指针数组（50 万件约 5ms / 8MiB），避免整库深拷贝。
 std::atomic<uint64_t> g_version{0};
 std::atomic<size_t> g_count{0};
 std::atomic<size_t> g_maxItems{kMaxItems};
-std::shared_ptr<const std::vector<ItemRecord>> g_published;
+std::shared_ptr<const ItemList> g_published;
 uint64_t g_publishedVersion = 0;   // g_published 对应的版本（持 g_mutex 写）
 
 void bumpLocked() { g_version.fetch_add(1, std::memory_order_release); }
@@ -33,10 +33,10 @@ void dropFrontLocked() {
 }
 
 // g_records 始终按 id 升序维护，查询走 O(log N) 二分，避免刷新/删除等路径退化成 O(N²)。
-std::vector<ItemRecord>::iterator findRecordLocked(uint32_t id) {
+ItemList::iterator findRecordLocked(uint32_t id) {
     auto it = std::lower_bound(g_records.begin(), g_records.end(), id,
-                               [](const ItemRecord& r, uint32_t key) { return r.id < key; });
-    return (it != g_records.end() && it->id == id) ? it : g_records.end();
+                               [](const ItemPtr& r, uint32_t key) { return r->id < key; });
+    return (it != g_records.end() && (*it)->id == id) ? it : g_records.end();
 }
 
 ItemRecord copyWithoutLines(const ItemRecord& src) {
@@ -89,14 +89,20 @@ InitResult init(const std::string& dir) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_pending.clear();
     g_published.reset();
+    g_records.clear();
     InitResult r;
     r.storeOk = storeInit(dir);
-    storeLoadAll(g_records);
-    std::sort(g_records.begin(), g_records.end(),
+    std::vector<ItemRecord> loaded;
+    storeLoadAll(loaded);
+    std::sort(loaded.begin(), loaded.end(),
               [](const ItemRecord& a, const ItemRecord& b) { return a.id < b.id; });
     // 描述缓存（SQLite，可重建）：填 name / 文本行 / level / bitmap，同时取出它对应的数据指纹
-    descFill(g_records, r.descStamp);
-    for (auto& item : g_records) item.returnState = ReturnState::Available;
+    descFill(loaded, r.descStamp);
+    g_records.reserve(loaded.size());
+    for (auto& item : loaded) {
+        item.returnState = ReturnState::Available;
+        g_records.push_back(std::make_shared<const ItemRecord>(std::move(item)));
+    }
     r.loaded = g_records.size();
     g_count.store(g_records.size(), std::memory_order_release);
     bumpLocked();
@@ -105,12 +111,12 @@ InitResult init(const std::string& dir) {
 
 uint64_t version() { return g_version.load(std::memory_order_acquire); }
 
-std::shared_ptr<const std::vector<ItemRecord>> snapshot(uint64_t* versionOut) {
+std::shared_ptr<const ItemList> snapshot(uint64_t* versionOut) {
     std::lock_guard<std::mutex> lock(g_mutex);
     const uint64_t v = g_version.load(std::memory_order_relaxed);
     if (!g_published || g_publishedVersion != v) {
-        // 全量拷贝只在这里发生：数据变化后的第一帧付一次（1200 件约 3ms）
-        g_published = std::make_shared<const std::vector<ItemRecord>>(g_records);
+        // 仅浅拷贝指针数组：50 万件约 5ms / 8MiB，不深拷贝 ItemRecord 与字符串
+        g_published = std::make_shared<const ItemList>(g_records);
         g_publishedVersion = v;
     }
     if (versionOut) *versionOut = v;
@@ -132,7 +138,7 @@ void countByMode(size_t& normal, size_t& hardcore) {
     normal = 0;
     hardcore = 0;
     for (const auto& r : g_records) {
-        if (r.hardcore) ++hardcore;
+        if (r->hardcore) ++hardcore;
         else ++normal;
     }
 }
@@ -146,7 +152,7 @@ bool read(uint32_t id, ItemRecord& out, bool withLines) {
     std::lock_guard<std::mutex> lock(g_mutex);
     const auto it = findRecordLocked(id);
     if (it == g_records.end()) return false;
-    out = withLines ? *it : copyWithoutLines(*it);
+    out = withLines ? **it : copyWithoutLines(**it);
     return true;
 }
 
@@ -154,13 +160,16 @@ std::vector<uint32_t> ids() {
     std::lock_guard<std::mutex> lock(g_mutex);
     std::vector<uint32_t> v;
     v.reserve(g_records.size());
-    for (const auto& r : g_records) v.push_back(r.id);
+    for (const auto& r : g_records) v.push_back(r->id);
     return v;
 }
 
 std::vector<ItemRecord> all() {
     std::lock_guard<std::mutex> lock(g_mutex);
-    return g_records;
+    std::vector<ItemRecord> out;
+    out.reserve(g_records.size());
+    for (const auto& r : g_records) out.push_back(*r);
+    return out;
 }
 
 bool add(ItemRecord& r, const std::string& stamp) {
@@ -171,14 +180,15 @@ bool add(ItemRecord& r, const std::string& stamp) {
     if (id == 0) return false;
     // 描述是派生数据：写失败不回滚本体（刷新缓存可重建），但要让启动时能发现缺口
     descUpsert(r, stamp);
+    auto ptr = std::make_shared<const ItemRecord>(r);
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        if (g_records.empty() || r.id > g_records.back().id) {
-            g_records.push_back(r);
+        if (g_records.empty() || ptr->id > g_records.back()->id) {
+            g_records.push_back(std::move(ptr));
         } else {
-            auto it = std::lower_bound(g_records.begin(), g_records.end(), r.id,
-                                       [](const ItemRecord& x, uint32_t key) { return x.id < key; });
-            g_records.insert(it, r);
+            auto it = std::lower_bound(g_records.begin(), g_records.end(), ptr->id,
+                                       [](const ItemPtr& x, uint32_t key) { return x->id < key; });
+            g_records.insert(it, std::move(ptr));
         }
         g_count.store(g_records.size(), std::memory_order_release);
         bumpLocked();
@@ -192,15 +202,16 @@ void addRescued(const std::vector<ItemRecord>& items, const std::string& stamp) 
     std::lock_guard<std::mutex> lock(g_mutex);
     for (ItemRecord r : items) {
         r.returnState = ReturnState::Available;
-        if (g_records.empty() || r.id > g_records.back().id) {
-            g_records.push_back(std::move(r));
+        auto ptr = std::make_shared<const ItemRecord>(std::move(r));
+        if (g_records.empty() || ptr->id > g_records.back()->id) {
+            g_records.push_back(std::move(ptr));
         } else {
-            auto it = std::lower_bound(g_records.begin(), g_records.end(), r.id,
-                                       [](const ItemRecord& x, uint32_t key) { return x.id < key; });
-            if (it != g_records.end() && it->id == r.id)
-                *it = std::move(r);
+            auto it = std::lower_bound(g_records.begin(), g_records.end(), ptr->id,
+                                       [](const ItemPtr& x, uint32_t key) { return x->id < key; });
+            if (it != g_records.end() && (*it)->id == ptr->id)
+                *it = std::move(ptr);
             else
-                g_records.insert(it, std::move(r));
+                g_records.insert(it, std::move(ptr));
         }
     }
     g_count.store(g_records.size(), std::memory_order_release);
@@ -224,8 +235,10 @@ bool remove(uint32_t id) {
 bool markReturned(uint32_t id) {
     std::lock_guard<std::mutex> lock(g_mutex);
     const auto it = findRecordLocked(id);
-    if (it == g_records.end() || it->returnState == ReturnState::Returned) return false;
-    it->returnState = ReturnState::Returned;
+    if (it == g_records.end() || (*it)->returnState == ReturnState::Returned) return false;
+    auto updated = std::make_shared<ItemRecord>(**it);
+    updated->returnState = ReturnState::Returned;
+    *it = std::move(updated);
     g_pending.erase(std::remove(g_pending.begin(), g_pending.end(), id), g_pending.end());
     bumpLocked();
     return true;
@@ -235,9 +248,10 @@ bool replaceInMemory(uint32_t id, const ItemRecord& nr) {
     std::lock_guard<std::mutex> lock(g_mutex);
     const auto it = findRecordLocked(id);
     if (it == g_records.end()) return false;
-    const ReturnState state = it->returnState;
-    *it = nr;
-    it->returnState = state;   // 文本刷新不能覆盖取回状态
+    const ReturnState state = (*it)->returnState;
+    auto updated = std::make_shared<ItemRecord>(nr);
+    updated->returnState = state;   // 文本刷新不能覆盖取回状态
+    *it = std::move(updated);
     return true;
 }
 
@@ -245,9 +259,11 @@ bool updateDisplay(uint32_t id, uint32_t level, std::string name, std::vector<Te
     std::lock_guard<std::mutex> lock(g_mutex);
     const auto it = findRecordLocked(id);
     if (it == g_records.end()) return false;
-    it->level = level;
-    it->name = std::move(name);
-    it->lines = std::move(lines);
+    auto updated = std::make_shared<ItemRecord>(**it);
+    updated->level = level;
+    updated->name = std::move(name);
+    updated->lines = std::move(lines);
+    *it = std::move(updated);
     return true;
 }
 
@@ -258,8 +274,10 @@ bool enqueueInsert(uint32_t id) {
     for (uint32_t v : g_pending)
         if (v == id) return false;
     const auto it = findRecordLocked(id);
-    if (it == g_records.end() || it->returnState != ReturnState::Available) return false;
-    it->returnState = ReturnState::Queued;
+    if (it == g_records.end() || (*it)->returnState != ReturnState::Available) return false;
+    auto updated = std::make_shared<ItemRecord>(**it);
+    updated->returnState = ReturnState::Queued;
+    *it = std::move(updated);
     g_pending.push_back(id);
     bumpLocked();
     return true;

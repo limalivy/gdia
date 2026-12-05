@@ -18,7 +18,7 @@ const std::string& storePath();
 
 // ---- items.desc.db（描述缓存，可重建）
 bool descFill(std::vector<ItemRecord>& items, std::string& stamp);   // 填 name/lines/level/bitmap
-bool descRebuild(const std::vector<ItemRecord>& items, const std::string& stamp);
+bool descRebuild(const ItemList& items, const std::string& stamp);
 bool descUpsert(const ItemRecord& r, const std::string& stamp);      // 增量写一条（捕获时）
 bool descDelete(uint32_t id);                                        // 删一条（取回或删除时）
 const std::string& descPath();

@@ -3,6 +3,7 @@
 // core 层只放纯数据/纯函数：这里**禁止** include windows.h / d3d11.h / imgui.h，
 // 也不允许出现任何游戏 ABI 类型（build.ps1 会做 include 检查）。
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -43,5 +44,9 @@ struct ItemRecord {
     uint32_t owner = 0, unknownDropData = 0, stackSize = 0, seedRerolls = 0, affixRerolls = 0;
     uint32_t unknownFoa1 = 0, unknownFoa2 = 0;
 };
+
+// 不可变装备句柄与快照列表：UI 快照只拷贝指针数组，避免 50 万件整库深拷贝。
+using ItemPtr = std::shared_ptr<const ItemRecord>;
+using ItemList = std::vector<ItemPtr>;
 
 }  // namespace gdia

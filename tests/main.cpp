@@ -362,9 +362,10 @@ void testLibraryNotifications() {
     CHECK(gdia::lib::enqueueInsert(item.id));
     CHECK(gdia::lib::version() > before);   // 点击后，UI 快照必须立即失效
     const auto queuedSnapshot = gdia::lib::snapshot(nullptr);
-    CHECK(queuedSnapshot->size() == 1 && queuedSnapshot->front().returnState == gdia::ReturnState::Queued);
-    CHECK(gdia::panel::itemLabel(queuedSnapshot->front()).find("[已取回] ") == 0);
-    CHECK(availableSnapshot->front().returnState == gdia::ReturnState::Available);   // 旧快照仍不可变
+    CHECK(queuedSnapshot->size() == 1 && queuedSnapshot->front()->returnState == gdia::ReturnState::Queued);
+    CHECK(gdia::panel::itemLabel(*queuedSnapshot->front()).find("[已取回] ") == 0);
+    CHECK(availableSnapshot->front()->returnState == gdia::ReturnState::Available);   // 旧快照仍不可变
+    CHECK(availableSnapshot->front().get() != queuedSnapshot->front().get());         // 变更条目写时复制，互不污染
     CHECK(!gdia::lib::enqueueInsert(item.id) && gdia::lib::pendingCount() == 1);
     CHECK(!gdia::lib::enqueueInsert(99999));
     gdia::ItemRecord current;
@@ -421,6 +422,13 @@ void testLibraryNotifications() {
     h1.hardcore = true;
     h1.lines = {{7, "专家盾"}};
     CHECK(gdia::lib::add(n1, "offline") && gdia::lib::add(h1, "offline"));
+    const auto sharedBefore = gdia::lib::snapshot(nullptr);
+    CHECK(gdia::lib::enqueueInsert(n1.id));
+    const auto sharedAfter = gdia::lib::snapshot(nullptr);
+    // 不可变共享快照：修改 n1 时只替换 n1 的指针，未修改的 h1 与旧快照共享同一对象地址（零深拷贝）
+    CHECK(sharedBefore->size() == 2 && sharedAfter->size() == 2);
+    CHECK((*sharedBefore)[0].get() != (*sharedAfter)[0].get());
+    CHECK((*sharedBefore)[1].get() == (*sharedAfter)[1].get());
     size_t nNormal = 0, nHard = 0;
     gdia::lib::countByMode(nNormal, nHard);
     CHECK(nNormal == 1 && nHard == 1);
@@ -429,7 +437,6 @@ void testLibraryNotifications() {
     gdia::ItemRecord noLines;
     CHECK(gdia::lib::read(n1.id, noLines, false));
     CHECK(noLines.id == n1.id && noLines.baseRecord == n1.baseRecord && noLines.lines.empty());
-    CHECK(gdia::lib::enqueueInsert(n1.id));
     CHECK(gdia::lib::updateDisplay(n1.id, 100, "刷新后名称", {{7, "刷新后名称"}}));
     CHECK(gdia::lib::read(n1.id, current));
     CHECK(current.level == 100 && current.name == "刷新后名称" && current.lines.size() == 1 &&
