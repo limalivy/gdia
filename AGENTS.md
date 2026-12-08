@@ -34,7 +34,7 @@
 .\tools\install_proxy.ps1 -Status
 ```
 
-- `-Test` 运行核心层单测、GSV2/WAL v2 与 GDIA→GDIB 迁移离线测试、`--edge` 边界套件、SQLite schema v2 查询等价性与后台异步落盘测试，以及基于冻结旧版标签的真实线上 v1 交叉测试。
+- `-Test` 运行核心层单测、游戏 ABI/Hook/符号表离线测试（`tests/game_abi_test.cpp` 与 `tools/verify-game-abi.ps1 -Offline`）、GSV2/WAL v2 与 GDIA→GDIB 迁移离线测试、`--edge` 边界套件、SQLite schema v2 查询等价性与后台异步落盘测试，以及基于冻结旧版标签的真实线上 v1 交叉测试。
 - GitHub Actions 在 `main`、`codex/**` 推送、指向 `main` 的 PR 及手动触发时校验版本、编译、运行完整离线测试并打包上传 `gdib-package` 产物；其中仅推送到 `main` 时自动发布到 GitHub Releases。发布命名与本地打包见 [开发环境搭建指南](docs/development-setup.md#自动构建与发布)。
 - 安装脚本写入游戏的 `x64\winmm.dll` 与 `%LOCALAPPDATA%\GDIB\GDIB.dll`。常见的 Steam 游戏目录是 `C:\Program Files (x86)\Steam\steamapps\common\Grim Dawn`。找不到时传入 `-GameDir`。
 - `install_proxy.ps1 -Uninstall` 在核验代理归属后移除这两个 DLL，保留装备数据。
@@ -42,7 +42,7 @@
 
 ## 验证
 
-1. 涉及运行代码时，运行 `.\build.ps1 -Test`。新增原生接口时核对签名、对象布局和当前版本导出。
+1. 涉及运行代码时，运行 `.\build.ps1 -Test`。新增或改动游戏原生接口 / Hook 时，同时运行 `.\tools\verify-game-abi.ps1 -RequireGame` 核对导出、x64 ABI 签名、主虚表槽位和二进制偏移。
 2. 允许实机测试时，用 `Start-Process 'steam://rungameid/219990'` 启动游戏，进程启动满 15 秒后检查日志。预期为 `预检通过` → `符号解析完成` → `钩子安装完成` → `OVERLAY ready` → `TOAST 注入成功提示`。确认进程响应，且前台运行时渲染帧数持续增加。
 3. 进入世界后验证 F8/ESC、面板暂停与恢复、面板底部 IMM32 中文输入候选与翻页、共享仓库末页入库、严格倒数第二页取回回填（含满页暂停/恢复）以及直接删除。涉及拾取时验证默认关闭、单人成功拾取、50 万上限拦截，以及灵魂绑定和非装备的拒收。涉及存储时使用临时库覆盖写入失败、重复操作和重启恢复。
 4. 冒烟脚本为 `.\tools\e2e_smoke.ps1`。可附加 `-NoLaunch` 复用运行中的游戏。游戏需要在前台，面板交互需要进入角色世界。遵照用户指定的手动验证方式。
@@ -55,8 +55,8 @@
 - 使用 C++17，避免对异常和 C++ RTTI 的依赖。注释、日志、提交信息用中文。产品日志统一走 `gdia::logf`。
 - 优先使用已有的小函数和类型，保持改动范围与任务一致。发现无关死代码时在结果中说明，留待单独处理。
 - `core/` 只依赖可移植类型和存储端口，禁止平台及 UI 头文件。游戏 API 集中在 `game::api()`，符号在 `kSymbols` 登记，业务由 `bridge.cpp` 和 `app/frame.cpp` 编排。
-- 优先使用导出修饰名。新增符号禁止硬编码 RVA。无导出名且可选的功能须按 `required=false` 降级。适配新版本前完整阅读 [符号维护手册](docs/symbols.md)。
-- 每次适配游戏版本，Agent 必须用本机安装的 x64 游戏核对显示版本与 Steam 构建号，并从 `Game.dll`、`Engine.dll` 读取字节数和 PE 时间戳。同一次变更更新 `game-version.json`、`src/game/symbols.cpp` 的 `kKnownModules` 和版本注释，以及 README 的安装兼容版本。运行 `./tools/check-game-version.ps1` 核对，再按符号维护手册验证。游戏原始 DLL 只在本机读取，禁止提交或上传到仓库、CI 和发布包。
+- 优先使用导出修饰名，禁止任何非零硬编码回退 RVA（`kSymbols` 的 `rva` 必须为 `0`）。无导出名且可选的功能须按 `required=false` 降级。新增或修改游戏接口/Hook 前须核对 MSVC x64 ABI：按值返回非平凡类/结构时 `RDX` 为隐式 `sret` 输出指针、显式参数从 `R8` 起；MSVC `std::basic_string` SSO 必须按 `cap < 16` / `cap < 8` 判定而非 `size`；多继承 `Item` 主虚表为 `??_7<Cls>@GAME@@6BObject@1@@`；重建副本须对照 `ItemEquipment::InitializeItem` 与 `WriteProperties`。适配新版本前完整阅读 [符号维护手册](docs/symbols.md)。
+- 每次适配游戏版本，先运行 `.\tools\verify-game-abi.ps1 -RequireGame` 一键扫描指纹漂移、失效符号（含候选替代）、新增物品子类覆写与结构体偏移；再核对显示版本、Steam 构建号及 `Game.dll`/`Engine.dll` 字节数和 PE 时间戳。同一次变更更新 `game-version.json`、`src/game/symbols.cpp` 的 `kKnownModules` 和版本注释，以及 README 的安装兼容版本，运行 `.\tools\check-game-version.ps1` 与 `.\tools\verify-game-abi.ps1 -RequireGame` 双重核对。游戏原始 DLL 只在本机读取，禁止提交或上传到仓库、CI 和发布包。
 - 装备类型和灵魂绑定检查只用于入库。既有库存按记录读取。装备数据与描述、图标缓存分开维护。写盘、压缩和恢复须遵循 [存储不变式](docs/store-format.md#4-不变式改格式时必须守住)。
 - 一个功能一个分支，保持 `main` 可用。用户要求提交时在当前功能分支提交，用一句中文概述变更。
 - 禁止在仓库源码、文档、测试、脚本或提交信息中写入本机用户名、个人绝对路径、真实 SteamID、个人邮箱或玩家真实存档样本；测试数据一律使用明显的合成占位值。

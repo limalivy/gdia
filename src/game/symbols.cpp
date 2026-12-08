@@ -44,9 +44,10 @@ const char* kDisplayTextExports[] = {
     "?GetUIDisplayText@OneShot_SkillUnlock@GAME@@UEBAXPEBVCharacter@2@AEAV?$vector@UGameTextLine@GAME@@@mem@@_N@Z",
     "?GetUIDisplayText@QuestItem@GAME@@UEBAXPEBVCharacter@2@AEAV?$vector@UGameTextLine@GAME@@@mem@@_N@Z",
 };
-// GetBitmap / GetBitmapName 同样是虚函数：基类那份返回空，必须走对象自己的实现
+// GetBitmap / GetBitmapName 同样是虚函数：基类实现在 MSVC /OPT:ICF 下分别与
+// 74 个 `return nullptr`（含更靠前的槽 125）和 1574 个空 `ret` 合并，绝不能放进
+// 探测表，否则会误命中无关槽位。这里只列非平凡子类覆写。
 const char* kBitmapExports[] = {
-    "?GetBitmap@Item@GAME@@UEBAPEBVGraphicsTexture@2@XZ",
     "?GetBitmap@ItemArtifact@GAME@@UEBAPEBVGraphicsTexture@2@XZ",
     "?GetBitmap@ItemArtifactFormula@GAME@@MEBAPEBVGraphicsTexture@2@XZ",
     "?GetBitmap@ItemAttributeReset@GAME@@UEBAPEBVGraphicsTexture@2@XZ",
@@ -62,9 +63,8 @@ const char* kBitmapExports[] = {
     "?GetBitmap@OneShot@GAME@@UEBAPEBVGraphicsTexture@2@XZ",
     "?GetBitmap@QuestItem@GAME@@UEBAPEBVGraphicsTexture@2@XZ",
 };
-// GetBitmapName 也是按类覆盖的虚函数：直接调 Item 基类那份对装备只会返回空串。
+// GetBitmapName 同理：只列非平凡子类覆写，避免命中被 ICF 折叠的空 `ret` 槽位。
 const char* kBitmapNameExports[] = {
-    "?GetBitmapName@Item@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z",
     "?GetBitmapName@ItemArtifact@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z",
     "?GetBitmapName@ItemAttributeReset@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z",
     "?GetBitmapName@ItemDevotionReset@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z",
@@ -79,7 +79,7 @@ const char* kBitmapNameExports[] = {
     "?GetBitmapName@OneShot@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z",
 };
 void* g_bitmapAddrs[32];
-const char* g_bitmapNames[32];
+std::string g_bitmapNames[32];
 int g_bitmapCount = 0;
 
 void* g_bitmapNameAddrs[32];
@@ -97,14 +97,28 @@ std::string classNameOf(const char* mangled) {
     return std::string(at + 1, end - at - 1);
 }
 
-// 在活对象的 vtable 里找出哪一个槽位命中给定的实现地址集合
+// 在活对象的 vtable 里找出哪一个槽位命中给定的实现地址集合。
+// 若某个地址在同张 vtable 中出现超过一次（MSVC /OPT:ICF 把空函数折叠到多个无关槽位），直接跳过。
 int findVtableSlot(void* obj, void** addrs, int count) {
     if (!obj || count <= 0) return -1;
     void** vt = *(void***)obj;
     if (!vt) return -1;
-    for (int i = 0; i < 256; ++i)
-        for (int k = 0; k < count; ++k)
-            if (vt[i] == addrs[k]) return i;
+    for (int i = 0; i < 256; ++i) {
+        void* fn = vt[i];
+        if (!fn) continue;
+        bool matched = false;
+        for (int k = 0; k < count; ++k) {
+            if (fn == addrs[k]) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) continue;
+        int occurrences = 0;
+        for (int j = 0; j < 256; ++j)
+            if (vt[j] == fn) ++occurrences;
+        if (occurrences == 1) return i;
+    }
     return -1;
 }
 
@@ -114,9 +128,7 @@ void resolveBitmapAddrs(HMODULE game) {
         if (void* p = (void*)GetProcAddress(game, name)) {
             if (g_bitmapCount < 32) {
                 g_bitmapAddrs[g_bitmapCount] = p;
-                static std::vector<std::string> names;   // 保证字符串生命周期
-                names.push_back(classNameOf(name));
-                g_bitmapNames[g_bitmapCount] = names.back().c_str();
+                g_bitmapNames[g_bitmapCount] = classNameOf(name);
                 ++g_bitmapCount;
             }
         }
@@ -148,29 +160,29 @@ void resolveDisplayTextAddrs(HMODULE game) {
 
 // 符号表。slot 是 void**：GetProcAddress 本身就返回 void*，C++ 不允许 void* 隐式转成
 // 函数指针，所以统一按地址写回（Win64 上函数指针与数据指针同宽）。
-// rva = 导出名万一没了时的回退地址（0 表示不猜）；required = 缺了就不注入。
+// rva 保持 0（严禁硬编码跨版本过期的 RVA 兜底）；required = 缺了就不注入。
 static const SymDef kSymbols[] = {
     // ---- 捕获 / 取回：整条链少一环功能就废，全部必需
     {"Game.dll", "?GetItemReplicaInfo@Item@GAME@@UEBAXAEAUItemReplicaInfo@2@@Z",
-     0x3244D0, true, (void**)&api().getReplica},
+     0, true, (void**)&api().getReplica},
     {"Game.dll", "?CreateItem@Item@GAME@@SAPEAV12@AEBUItemReplicaInfo@2@@Z",
-     0x324120, true, (void**)&api().createItem},
+     0, true, (void**)&api().createItem},
     {"Game.dll", "?AddItemAndReturnPoint@InventorySack@GAME@@QEAA?AVVec2@2@PEAVItem@2@@Z",
-     0x3215B0, true, (void**)&api().addItemAtPoint},
+     0, true, (void**)&api().addItemAtPoint},
     {"Game.dll",
      "?GetPlayerTransfer@GameEngine@GAME@@QEAAAEAV?$vector@PEAVInventorySack@GAME@@@mem@@XZ",
-     0x2DF480, true, (void**)&api().getPlayerTransfer},
-    {"Game.dll", "?IsTransferOpen@GameEngine@GAME@@QEBA_NXZ", 0x2F52B0, true,
+     0, true, (void**)&api().getPlayerTransfer},
+    {"Game.dll", "?IsTransferOpen@GameEngine@GAME@@QEBA_NXZ", 0, true,
      (void**)&api().isTransferOpen},
     {"Game.dll", "?FindNextPosition@InventorySack@GAME@@IEBA_NPEBVItem@2@AEAVRect@2@_N@Z",
-     0x321D60, true, (void**)&api().findNextPosition},
+     0, true, (void**)&api().findNextPosition},
     {"Game.dll", "?GetInventory@InventorySack@GAME@@QEBAAEBV?$map@IVRect@GAME@@@mem@@XZ",
      0, false, (void**)&api().getSackInventory},
-    {"Game.dll", "?GetMainPlayer@GameEngine@GAME@@QEBAPEAVPlayer@2@XZ", 0x2EBB70, true,
+    {"Game.dll", "?GetMainPlayer@GameEngine@GAME@@QEBAPEAVPlayer@2@XZ", 0, true,
      (void**)&api().getMainPlayer},
     // 普通 / 专家（HC）库存必须分开，拿不到模式就不入库
-    {"Game.dll", "?IsHardcore@Player@GAME@@QEBA_NXZ", 0x3CE710, true, (void**)&api().isHardcore},
-    {"Game.dll", "?GetItemLevel@Item@GAME@@QEBAIXZ", 0x2633C0, true, (void**)&api().getItemLevel},
+    {"Game.dll", "?IsHardcore@Player@GAME@@QEBA_NXZ", 0, true, (void**)&api().isHardcore},
+    {"Game.dll", "?GetItemLevel@Item@GAME@@QEBAIXZ", 0, true, (void**)&api().getItemLevel},
     {"Game.dll", "?GetCloudStorage@GameEngine@GAME@@QEBA_NXZ", 0, false, (void**)&api().getCloudStorage},
     {"Game.dll", "?GetStaticClassInfo@ItemEquipment@GAME@@SAAEBVRTTI_ClassInfo@2@XZ",
      0, false, (void**)&g_equipmentClassInfo},
@@ -195,17 +207,17 @@ static const SymDef kSymbols[] = {
 
     // ---- 钩子目标（AddItem 两个重载 + 每帧 Update + 仓库开关）
     {"Game.dll", "?AddItem@InventorySack@GAME@@QEAA_NAEBVVec2@2@PEAVItem@2@_N@Z",
-     0x31FED0, true, (void**)&api().addItem},
+     0, true, (void**)&api().addItem},
     {"Game.dll", "?AddItem@InventorySack@GAME@@QEAA_NPEAVItem@2@_N1@Z",
-     0x3216E0, true, (void**)&api().addItemDrop},
-    {"Game.dll", "?Update@GameEngine@GAME@@QEAAXH@Z", 0x2D54B0, true, (void**)&api().update},
-    {"Game.dll", "?SetTransferOpen@GameEngine@GAME@@QEAAX_N@Z", 0x2F52C0, true,
+     0, true, (void**)&api().addItemDrop},
+    {"Game.dll", "?Update@GameEngine@GAME@@QEAAXH@Z", 0, true, (void**)&api().update},
+    {"Game.dll", "?SetTransferOpen@GameEngine@GAME@@QEAAX_N@Z", 0, true,
      (void**)&api().setTransferOpen},
 
     // ---- 图标：缺了只是没图（还有 ARZ 兜底），不影响存取 —— 所以不设 required
     {"Game.dll",
      "?GetBitmapName@Item@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z",
-     0x15880, false, (void**)&api().getBitmapName},
+     0, false, (void**)&api().getBitmapName},
     // 这两个在 Engine.dll，不在 Game.dll（1.3.1.1 x64 实测；放错模块会一直是空指针）
     {"Engine.dll", "?GetTexture@GraphicsTexture@GAME@@QEBAPEBVRenderTexture@2@XZ", 0, false,
      (void**)&api().gtGetTexture},
@@ -223,9 +235,9 @@ static const SymDef kSymbols[] = {
      (void**)&api().getNumDeletedObjects},
 
     // ---- Engine.dll：暂停 + 音频（暂停是面板能安全停留的前提）
-    {"Engine.dll", "?PauseGameTime@GAME@@YAXXZ", 0x1E9630, true, (void**)&api().pauseGameTime},
-    {"Engine.dll", "?UnpauseGameTime@GAME@@YAXXZ", 0x1E9650, true, (void**)&api().unpauseGameTime},
-    {"Engine.dll", "?IsGameTimePaused@GAME@@YA_NXZ", 0x1E9760, true, (void**)&api().isGameTimePaused},
+    {"Engine.dll", "?PauseGameTime@GAME@@YAXXZ", 0, true, (void**)&api().pauseGameTime},
+    {"Engine.dll", "?UnpauseGameTime@GAME@@YAXXZ", 0, true, (void**)&api().unpauseGameTime},
+    {"Engine.dll", "?IsGameTimePaused@GAME@@YA_NXZ", 0, true, (void**)&api().isGameTimePaused},
     {"Engine.dll", "?Update@SoundManager@GAME@@QEAAXHPEBVWorldFrustum@2@@Z", 0, false,
      (void**)&api().soundUpdate},
     {"Engine.dll", "?Pause@SoundManager@GAME@@QEAAXXZ", 0, false, (void**)&api().soundPause},
@@ -296,7 +308,7 @@ int bitmapSlot(void* item) {
     void** vt = *(void***)item;
     const char* cls = "(?)";
     for (int k = 0; k < g_bitmapCount; ++k)
-        if (vt[slot] == g_bitmapAddrs[k]) cls = g_bitmapNames[k];
+        if (vt[slot] == g_bitmapAddrs[k]) cls = g_bitmapNames[k].c_str();
     logf("icon: GetBitmap vtable 槽位 = %d（实现来自 %s::GetBitmap）", slot, cls);
     return slot;
 }
@@ -476,6 +488,26 @@ bool preflight() {
     }
     logf("预检通过：版本指纹匹配，必需符号齐全，可选缺失 %d", optionalMissing);
     return true;
+}
+
+const SymDef* symbolTable(size_t* countOut) {
+    if (countOut) *countOut = sizeof(kSymbols) / sizeof(kSymbols[0]);
+    return kSymbols;
+}
+
+const char* const* displayTextExports(size_t* countOut) {
+    if (countOut) *countOut = sizeof(kDisplayTextExports) / sizeof(kDisplayTextExports[0]);
+    return kDisplayTextExports;
+}
+
+const char* const* bitmapExports(size_t* countOut) {
+    if (countOut) *countOut = sizeof(kBitmapExports) / sizeof(kBitmapExports[0]);
+    return kBitmapExports;
+}
+
+const char* const* bitmapNameExports(size_t* countOut) {
+    if (countOut) *countOut = sizeof(kBitmapNameExports) / sizeof(kBitmapNameExports[0]);
+    return kBitmapNameExports;
 }
 
 }  // namespace game

@@ -119,6 +119,23 @@ if ($Test) {
     & $testExe
     if ($LASTEXITCODE -ne 0) { throw "单测未通过" }
 
+    Write-Host "== 运行游戏 ABI / Hook / 符号表离线测试 =="
+    $abiTestExe = Join-Path $build 'gdib_game_abi_tests.exe'
+    & $Compiler @flags -static -static-libgcc -static-libstdc++ `
+        -o $abiTestExe (Join-Path $root 'tests\game_abi_test.cpp') `
+        (Join-Path $root 'src\game\symbols.cpp')
+    if ($LASTEXITCODE -ne 0) { throw "游戏 ABI 离线测试编译失败" }
+    & $abiTestExe
+    if ($LASTEXITCODE -ne 0) { throw "游戏 ABI 离线测试未通过" }
+
+    Write-Host "== 运行符号修饰名与 api.h 签名契约校验（离线） =="
+    & (Join-Path $root 'tools\verify-game-abi.ps1') -Offline
+    if ($LASTEXITCODE -ne 0) { throw "符号签名契约校验未通过" }
+
+    Write-Host "== 运行 ABI 检查器反例与回归测试 =="
+    & python (Join-Path $root 'tests\test_verify_game_abi.py')
+    if ($LASTEXITCODE -ne 0) { throw "ABI 检查器反例测试未通过" }
+
     Write-Host "== 运行 Steam 装备库离线测试（基础 + 边界 + GDIA→GDIB 迁移） =="
     $steamTestExe = Join-Path $build 'gdib_steam_store_tests.exe'
     $steamTestSources = @(

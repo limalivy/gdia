@@ -37,5 +37,11 @@ int displayTextSlot(void* item);
 int bitmapSlot(void* item);
 int bitmapNameSlot(void* item);
 
+// 只读元数据视图（供离线 ABI 测试核对符号表、导出列表与模块指纹完整性）
+const SymDef* symbolTable(size_t* countOut);
+const char* const* displayTextExports(size_t* countOut);
+const char* const* bitmapExports(size_t* countOut);
+const char* const* bitmapNameExports(size_t* countOut);
+
 }  // namespace game
 }  // namespace gdia

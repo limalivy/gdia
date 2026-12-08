@@ -12,21 +12,22 @@ namespace gdia {
 // ---- 签名（x64 __fastcall；成员函数 RCX=this）
 typedef bool (*AddItemFn)(void* sack, const void* pos, void* item, bool skipSound);
 typedef bool (*AddItemDropFn)(void* sack, void* item, bool findPosition, bool skipSound);
-typedef void (*GetReplicaFn)(void* item, void* outReplica);
-typedef void* (*CreateItemFn)(void* replica);
-typedef void (*AddItemAndReturnPointFn)(void* sack, void* item);
+typedef void (*GetReplicaFn)(const void* item, void* outReplica);
+typedef void* (*CreateItemFn)(const void* replica);
+// MSVC x64 按值返回非平凡类 GAME::Vec2：RDX 为隐式 sret 输出指针，R8 才是 Item*，RAX 返回 outVec2。
+typedef void* (*AddItemAndReturnPointFn)(void* sack, void* outVec2, void* item);
 typedef void* (*GetPlayerTransferFn)(void* engine);
-typedef uint32_t (*GetItemLevelFn)(void* item);
-typedef void (*UpdateFn)(void* engine, int unk);
+typedef uint32_t (*GetItemLevelFn)(const void* item);
+typedef void (*UpdateFn)(void* engine, int deltaTimeMs);
 typedef bool (*IsTransferOpenFn)(const void* engine);
 typedef bool (*GetCloudStorageFn)(const void* engine);
-typedef bool (*FindNextPositionFn)(void* sack, const void* item, void* rect, bool checkReserved);
+typedef bool (*FindNextPositionFn)(const void* sack, const void* item, void* rect, bool checkReserved);
 typedef const void* (*GetSackInventoryFn)(const void* sack);
 typedef void (*SetTransferOpenFn)(void* engine, bool open);
-typedef void* (*GetMainPlayerFn)(void* engine);
+typedef void* (*GetMainPlayerFn)(const void* engine);
 typedef bool (*IsHardcoreFn)(const void* player);   // Player::IsHardcore()
-typedef void (*GetBitmapNameFn)(void* item, void* outStdString);
-typedef void* (*GtGetTextureFn)(const void* gt, int frame);   // -> RenderTexture const*
+typedef void (*GetBitmapNameFn)(const void* item, void* outStdString);
+typedef const void* (*GtGetTextureFn)(const void* gt);   // -> RenderTexture const*（无参数，帧号由引擎内部计算）
 typedef bool (*GtReadyFn)(const void* gt);
 typedef void (*PauseGameTimeFn)();
 typedef void (*UnpauseGameTimeFn)();

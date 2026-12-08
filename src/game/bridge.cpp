@@ -616,10 +616,10 @@ static bool inD3D11(const void* p) {
     return d3d11 && h == d3d11;
 }
 
-static void* findSRV(void* renderTexture) {
+static void* findSRV(const void* renderTexture) {
     if (!renderTexture) return nullptr;
     for (int off = 0; off < 0x100; off += 8) {
-        void* p = *(void**)((uint8_t*)renderTexture + off);
+        void* p = *(void* const*)((const uint8_t*)renderTexture + off);
         if (!p || (uintptr_t)p < 0x10000) continue;
         void* vt = *(void**)p;
         if (!inD3D11(vt)) continue;
@@ -675,7 +675,7 @@ static void grabIcon(void* item, uint32_t itemId, const char* materiaRecord) {
             void* gt = ((BitmapFn)vt[slot])(item);
             if (gt) {
                 bool ready = game::api().gtReady ? game::api().gtReady(gt) : true;
-                void* rt = game::api().gtGetTexture(gt, 0);
+                const void* rt = game::api().gtGetTexture(gt);
                 srv = ready ? findSRV(rt) : nullptr;
                 logf("icon: gt=%p ready=%d rt=%p srv=%p", gt, ready ? 1 : 0, rt, srv);
             } else {
@@ -1065,28 +1065,7 @@ static void discardPendingItem(const char* reason) {
     g_pendingItemId = 0;
 }
 
-// 从 ItemRecord 重建 ItemReplicaInfo：只填 iagd 的 Deserialize 会填的字段，
-// id 留 0、stackSize 强制 1（游戏自己的构造也置 1），其余清零。
-static void buildReplica(const ItemRecord& r, Replica& rep) {
-    rep = {};
-    rep.id = 0;
-    rep.stackSize = 1;
-    rep.seed = r.seed;
-    rep.seedRerolls = r.seedRerolls;
-    rep.affixRerolls = r.affixRerolls;
-    rep.relicSeed = r.relicSeed;
-    rep.enchantmentSeed = r.enchantmentSeed;
-    writeMsvcString(rep.baseRecord, r.baseRecord);
-    writeMsvcString(rep.prefixRecord, r.prefixRecord);
-    writeMsvcString(rep.suffixRecord, r.suffixRecord);
-    writeMsvcString(rep.modifierRecord, r.modifierRecord);
-    writeMsvcString(rep.materiaRecord, r.materiaRecord);
-    writeMsvcString(rep.relicBonus, r.relicBonus);
-    writeMsvcString(rep.enchantmentRecord, r.enchantmentRecord);
-    writeMsvcString(rep.transmuteRecord, r.transmuteRecord);
-    writeMsvcString(rep.ascendant1, r.ascendant1);
-    writeMsvcString(rep.ascendant2, r.ascendant2);
-}
+static void buildReplica(const ItemRecord& r, Replica& rep) { buildItemReplica(r, rep); }
 
 void processInserts() {
     if (!g_engine || !storeModeUnchanged()) return;

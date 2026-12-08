@@ -11,6 +11,8 @@
 #include <cstring>
 #include <string>
 
+#include "core/item.h"
+
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
@@ -53,7 +55,15 @@ static_assert(offsetof(GameTextLineW, leadingIcon) == 48, "GameTextLine.leadingI
 
 inline std::string toUtf8(const MsvcWString& s) {
     if (s.size == 0 || s.size > 8192) return std::string();
-    const wchar_t* p = (s.size <= 7) ? s.buf : s.ptr;
+    // MSVC std::wstring SSO 按 capacity(_Myres) 判定内联或堆指针（而非 size）：
+    // 若长串被重新赋短串，cap 仍 >= 8，此时 buf[0..3] 存放的是堆指针而非字符。
+    const wchar_t* p = nullptr;
+    if (s.cap < 8) {
+        if (s.size > 7) return std::string();
+        p = s.buf;
+    } else {
+        p = s.ptr;
+    }
     if (!p) return std::string();
     int n = WideCharToMultiByte(CP_UTF8, 0, p, (int)s.size, nullptr, 0, nullptr, nullptr);
     if (n <= 0) return std::string();
@@ -81,8 +91,8 @@ struct Replica {   // sizeof == 0x190
     MsvcString transmuteRecord;
     MsvcString ascendant1;
     MsvcString ascendant2;
-    uint32_t var1;
-    float velocity[3];
+    uint32_t var1;       // 镶嵌物完成度 / 碎片数（materiaCombines，供 AddRelic 使用）
+    float velocity[3];   // 实测 1.3.1.2 为 +0x164 1字节标志(构造置1) + 3B对齐 + 8B值；保留占位与历史 GSV 兼容
     uint32_t owner;
     uint32_t unknownDropData;
     uint32_t stackSize;
@@ -118,7 +128,14 @@ static_assert(offsetof(Replica, unknownFoa2) == 0x188, "offset unknownFoa2");
 inline std::string readMsvcString(const MsvcString& s) {
     if (s.size == 0) return std::string();
     if (s.size > 512) return std::string();   // 防脏数据
-    const char* p = (s.size <= 15) ? s.buf : s.ptr;
+    // MSVC std::string SSO 按 capacity(_Myres) 判定内联或堆指针（< 16 内联，>= 16 堆指针）。
+    const char* p = nullptr;
+    if (s.cap < 16) {
+        if (s.size > 15) return std::string();
+        p = s.buf;
+    } else {
+        p = s.ptr;
+    }
     if (!p) return std::string();
     return std::string(p, s.size);
 }
@@ -220,6 +237,31 @@ inline void freeReplica(Replica& rep) {
     freeMsvcString(rep.transmuteRecord);
     freeMsvcString(rep.ascendant1);
     freeMsvcString(rep.ascendant2);
+}
+
+// 从 ItemRecord 重建 ItemReplicaInfo：按游戏 ItemEquipment::InitializeItem 实际读取的字段回填，
+// id 留 0、stackSize 强制 1（游戏自己的构造也置 1），包含镶嵌物完成度 var1 与附魔等级 enchantmentLevel。
+inline void buildItemReplica(const ItemRecord& r, Replica& rep) {
+    rep = {};
+    rep.id = 0;
+    rep.stackSize = 1;
+    rep.seed = r.seed;
+    rep.seedRerolls = r.seedRerolls;
+    rep.affixRerolls = r.affixRerolls;
+    rep.relicSeed = r.relicSeed;
+    rep.enchantmentLevel = r.enchantmentLevel;
+    rep.enchantmentSeed = r.enchantmentSeed;
+    rep.var1 = r.var1;
+    writeMsvcString(rep.baseRecord, r.baseRecord);
+    writeMsvcString(rep.prefixRecord, r.prefixRecord);
+    writeMsvcString(rep.suffixRecord, r.suffixRecord);
+    writeMsvcString(rep.modifierRecord, r.modifierRecord);
+    writeMsvcString(rep.materiaRecord, r.materiaRecord);
+    writeMsvcString(rep.relicBonus, r.relicBonus);
+    writeMsvcString(rep.enchantmentRecord, r.enchantmentRecord);
+    writeMsvcString(rep.transmuteRecord, r.transmuteRecord);
+    writeMsvcString(rep.ascendant1, r.ascendant1);
+    writeMsvcString(rep.ascendant2, r.ascendant2);
 }
 
 // mem::vector<GAME::GameTextLine>（3 指针布局，与 MSVC std::vector 一致）

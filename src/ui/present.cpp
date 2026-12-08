@@ -13,6 +13,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 #include "platform/arc.h"
@@ -45,7 +46,7 @@ static const UINT kIdxResize = 13;
 static const UINT kIdxPresent1 = 22;
 
 typedef HRESULT(WINAPI* PresentFn)(IDXGISwapChain*, UINT, UINT);
-typedef HRESULT(WINAPI* Present1Fn)(IDXGISwapChain1*, UINT, const DXGI_PRESENT_PARAMETERS*);
+typedef HRESULT(WINAPI* Present1Fn)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
 typedef HRESULT(WINAPI* ResizeFn)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
 
 static PresentFn o_present = nullptr;
@@ -420,10 +421,11 @@ static HRESULT WINAPI hkPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
     return hr;
 }
 
-static HRESULT WINAPI hkPresent1(IDXGISwapChain1* sc, UINT sync, const DXGI_PRESENT_PARAMETERS* params) {
+static HRESULT WINAPI hkPresent1(IDXGISwapChain1* sc, UINT sync, UINT flags,
+                                 const DXGI_PRESENT_PARAMETERS* params) {
     if (!g_initTried) initGraphics(sc);
     if (g_ready && !g_disabled) drawFrame(sc);
-    const HRESULT hr = o_present1(sc, sync, params);
+    const HRESULT hr = o_present1(sc, sync, flags, params);
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
         disableOverlay("Present1 返回设备丢失", hr);
     }
@@ -445,6 +447,23 @@ static HRESULT WINAPI hkResize(IDXGISwapChain* sc, UINT count, UINT w, UINT h, D
     if (g_ready) ImGui_ImplDX11_CreateDeviceObjects();
     return hr;
 }
+
+// 编译期直接把生产 detour / 原函数指针绑定到 SDK COM 成员签名，防止参数个数或类型漂移
+template <typename MemberFn>
+struct ComFreeFn;
+template <typename Cls, typename Ret, typename... Args>
+struct ComFreeFn<Ret (STDMETHODCALLTYPE Cls::*)(Args...)> {
+    using Type = Ret(WINAPI*)(Cls*, Args...);
+};
+static_assert(std::is_same<PresentFn, ComFreeFn<decltype(&IDXGISwapChain::Present)>::Type>::value &&
+                  std::is_same<decltype(&hkPresent), PresentFn>::value,
+              "PresentFn / hkPresent 必须与 IDXGISwapChain::Present 签名完全一致");
+static_assert(std::is_same<Present1Fn, ComFreeFn<decltype(&IDXGISwapChain1::Present1)>::Type>::value &&
+                  std::is_same<decltype(&hkPresent1), Present1Fn>::value,
+              "Present1Fn / hkPresent1 必须与 IDXGISwapChain1::Present1 签名完全一致");
+static_assert(std::is_same<ResizeFn, ComFreeFn<decltype(&IDXGISwapChain::ResizeBuffers)>::Type>::value &&
+                  std::is_same<decltype(&hkResize), ResizeFn>::value,
+              "ResizeFn / hkResize 必须与 IDXGISwapChain::ResizeBuffers 签名完全一致");
 
 // 槽位必须指向 dxgi.dll（IDXGISwapChain 的实现）才动它
 static bool slotInDxgi(void** vtbl, UINT index) {

@@ -56,18 +56,22 @@ static DWORD WINAPI worker(LPVOID) {
     gdia::logPerfMem("worker.preflight", gdia::perfMs(gdia::PerfClock::now() - tPreflight));
 
     const auto tSymbols = gdia::PerfClock::now();
-    if (gdia::resolveSymbols())
-        gdia::logf("符号解析完成");
-    else
-        gdia::logf("符号解析失败：功能不可用");
+    const bool symbolsOk = gdia::resolveSymbols();
     gdia::logPerfMem("worker.resolveSymbols", gdia::perfMs(gdia::PerfClock::now() - tSymbols));
+    if (!symbolsOk) {
+        gdia::logf("符号解析失败：停止初始化，不安装钩子与 overlay");
+        return 0;
+    }
+    gdia::logf("符号解析完成");
 
     const auto tHooks = gdia::PerfClock::now();
-    if (gdia::installHooks())
-        gdia::logf("钩子安装完成");
-    else
-        gdia::logf("钩子安装失败");
+    const bool hooksOk = gdia::installHooks();
     gdia::logPerfMem("worker.installHooks", gdia::perfMs(gdia::PerfClock::now() - tHooks));
+    if (!hooksOk) {
+        gdia::logf("钩子安装失败：已撤销本轮钩子，停止初始化且不挂载 overlay");
+        return 0;
+    }
+    gdia::logf("钩子安装完成");
 
     const auto tOverlay = gdia::PerfClock::now();
     gdia::overlay::install();
