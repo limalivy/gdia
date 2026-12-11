@@ -4,6 +4,7 @@
 #include <windows.h>
 
 #include "core/library.h"
+#include "ext/gdsf_provider.h"
 #include "game/api.h"
 #include "game/bridge.h"
 #include "game/hooks.h"
@@ -28,6 +29,7 @@ void onGameFrame(void* engine) {
             !getCloudStorage ? GameCloudState::Unknown
                              : (getCloudStorage(engine) ? GameCloudState::Enabled : GameCloudState::Disabled);
         initStore(cloudState);
+        ext::tryRegisterWithGdsf();
     }
     if (!g_updateLogged) {
         g_updateLogged = true;

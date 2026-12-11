@@ -1,6 +1,46 @@
 // GDIB.dll 入口：一切初始化都放到独立线程（DllMain 里不能建 D3D 设备）
 #include "gdia.h"
 
+#include <cwchar>
+#include <string>
+
+namespace {
+
+bool isHostGrimDawnProcess() {
+    wchar_t exe[MAX_PATH * 2] = {};
+    const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH * 2);
+    if (n == 0 || n >= MAX_PATH * 2) return false;
+    const std::wstring path(exe, n);
+    const size_t slash = path.find_last_of(L"\\/");
+    const std::wstring base = (slash == std::wstring::npos) ? path : path.substr(slash + 1);
+    return lstrcmpiW(base.c_str(), L"Grim Dawn.exe") == 0;
+}
+
+// 与 GDSuperFilter.dll 共享同一进程内具名互斥锁，串行化 MinHook 全线程冻结与 DXGI 交换链安装，
+// 防止双工具在启动满 15 秒时并发调用 MH_EnableHook 导致线程互挂死锁。
+struct ScopedHookInitMutex {
+    HANDLE handle = nullptr;
+    bool locked = false;
+
+    ScopedHookInitMutex() {
+        wchar_t name[96] = {};
+        std::swprintf(name, sizeof(name) / sizeof(name[0]), L"Local\\GD_Tool_HookInit_%lu", GetCurrentProcessId());
+        handle = CreateMutexW(nullptr, FALSE, name);
+        if (handle) {
+            const DWORD rc = WaitForSingleObject(handle, 15000);
+            locked = (rc == WAIT_OBJECT_0 || rc == WAIT_ABANDONED);
+        }
+    }
+    ~ScopedHookInitMutex() {
+        if (handle) {
+            if (locked) ReleaseMutex(handle);
+            CloseHandle(handle);
+        }
+    }
+};
+
+}  // namespace
+
 static DWORD WINAPI worker(LPVOID) {
     gdia::logInit();
     gdia::logf("=== GDIB 载入 pid=%lu ===", GetCurrentProcessId());
@@ -64,18 +104,21 @@ static DWORD WINAPI worker(LPVOID) {
     }
     gdia::logf("符号解析完成");
 
-    const auto tHooks = gdia::PerfClock::now();
-    const bool hooksOk = gdia::installHooks();
-    gdia::logPerfMem("worker.installHooks", gdia::perfMs(gdia::PerfClock::now() - tHooks));
-    if (!hooksOk) {
-        gdia::logf("钩子安装失败：已撤销本轮钩子，停止初始化且不挂载 overlay");
-        return 0;
-    }
-    gdia::logf("钩子安装完成");
+    {
+        ScopedHookInitMutex hookGuard;
+        const auto tHooks = gdia::PerfClock::now();
+        const bool hooksOk = gdia::installHooks();
+        gdia::logPerfMem("worker.installHooks", gdia::perfMs(gdia::PerfClock::now() - tHooks));
+        if (!hooksOk) {
+            gdia::logf("钩子安装失败：已撤销本轮钩子，停止初始化且不挂载 overlay");
+            return 0;
+        }
+        gdia::logf("钩子安装完成");
 
-    const auto tOverlay = gdia::PerfClock::now();
-    gdia::overlay::install();
-    gdia::logPerfMem("worker.overlayInstall", gdia::perfMs(gdia::PerfClock::now() - tOverlay));
+        const auto tOverlay = gdia::PerfClock::now();
+        gdia::overlay::install();
+        gdia::logPerfMem("worker.overlayInstall", gdia::perfMs(gdia::PerfClock::now() - tOverlay));
+    }
     gdia::logPerfMem("worker.total", gdia::perfMs(gdia::PerfClock::now() - initStarted));
     gdia::logf("等待游戏帧（GameEngine::Update / Present）…");
     return 0;
@@ -85,8 +128,12 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
 
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(instance);
-        HANDLE t = CreateThread(nullptr, 0, worker, nullptr, 0, nullptr);
-        if (t) CloseHandle(t);
+        // 仅当宿主进程为 Grim Dawn.exe 时才启动游戏注入线程；
+        // 外部桌面工具（如 GDSuperFilterApp）离线 LoadLibrary 探测 gdsf_export_provider 时零副作用。
+        if (isHostGrimDawnProcess()) {
+            HANDLE t = CreateThread(nullptr, 0, worker, nullptr, 0, nullptr);
+            if (t) CloseHandle(t);
+        }
     }
     return TRUE;
 }

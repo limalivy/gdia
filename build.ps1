@@ -43,6 +43,7 @@ if (-not (Test-Path $sqliteObj) -or (Get-Item (Join-Path $sqliteDir 'sqlite3.c')
 
 $sources = @(
     (Join-Path $root 'src\app\main.cpp'),
+    (Join-Path $root 'src\ext\gdsf_provider.cpp'),
     (Join-Path $root 'src\game\bridge.cpp'),
     (Join-Path $root 'src\game\hooks.cpp'),
     (Join-Path $root 'src\app\state.cpp'),
@@ -118,6 +119,15 @@ if ($Test) {
     if ($LASTEXITCODE -ne 0) { throw "单测编译失败" }
     & $testExe
     if ($LASTEXITCODE -ne 0) { throw "单测未通过" }
+
+    Write-Host "== 运行 GDSF 联动只读 Provider 离线测试 =="
+    $gdsfTestExe = Join-Path $build 'gdib_gdsf_provider_tests.exe'
+    & $Compiler @flags -static -static-libgcc -static-libstdc++ `
+        -o $gdsfTestExe (Join-Path $root 'tests\gdsf_provider_test.cpp') `
+        (Join-Path $root 'src\ext\gdsf_provider.cpp')
+    if ($LASTEXITCODE -ne 0) { throw "GDSF Provider 离线测试编译失败" }
+    & $gdsfTestExe (Join-Path $build 'GDIB.dll')
+    if ($LASTEXITCODE -ne 0) { throw "GDSF Provider 离线测试未通过" }
 
     Write-Host "== 运行游戏 ABI / Hook / 符号表离线测试 =="
     $abiTestExe = Join-Path $build 'gdib_game_abi_tests.exe'
