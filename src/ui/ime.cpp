@@ -1,4 +1,5 @@
 #include "ui/ime.h"
+#include "ui/panel_style.h"
 
 #include <imm.h>
 
@@ -167,11 +168,11 @@ float barHeight() {
 void drawBar(float height) {
     // 组合串/候选词自绘条：在独占全屏和窗口化下都由面板统一绘制（文案中性，适配拼音/五笔/仓颉等）
     if (!g_comp.empty() || !g_cands.empty()) {
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.08f, 0.08f, 0.12f, 0.95f));
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, panelStyle::color(panelStyle::card));
         ImGui::BeginChild("ime", ImVec2(0.0f, height), true,
                           ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
         if (!g_comp.empty()) {
-            ImGui::TextColored(ImVec4(1.0f, 0.95f, 0.6f, 1.0f), "输入中：%s", w2u(g_comp).c_str());
+            ImGui::TextColored(panelStyle::color(panelStyle::goldHot), "输入中：%s", w2u(g_comp).c_str());
             if (!g_cands.empty()) ImGui::SameLine(0.0f, 16.0f);
         }
         for (size_t i = 0; i < g_cands.size(); ++i) {

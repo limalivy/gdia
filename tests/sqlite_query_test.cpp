@@ -254,6 +254,13 @@ void testEquivalenceSuite(const std::string& workDir) {
     gdia::descSetTypeResolver(nullptr);
 
     auto items = buildAdversarialDataset();
+    auto pinyinItem = items.back();
+    pinyinItem.id = 8000;
+    pinyinItem.hardcore = false;
+    pinyinItem.level = 50;
+    pinyinItem.name = "^K克鲁斯的护符";
+    pinyinItem.lines = {{5, pinyinItem.name}, {8, "+20% 火焰伤害"}};
+    items.push_back(std::move(pinyinItem));
     gdia::ItemList list;
     list.reserve(items.size());
     for (const auto& r : items) list.push_back(std::make_shared<const gdia::ItemRecord>(r));
@@ -340,6 +347,17 @@ void testEquivalenceSuite(const std::string& workDir) {
             p.sort = sort;
             runCase(p, kw);
         }
+    }
+
+    for (const char* term : {"kelusi", "KLSdHF", "kelusi 火焰", "klsdhf 冰冷抗性", "kelusi klsdhf"}) {
+        gdia::DescQueryParams p;
+        p.search = term;
+        runCase(p, term);
+        gdia::DescQueryIdsResult result;
+        require(gdia::descQueryIds(p, result), "拼音查询成功");
+        const bool shouldMatch = p.search != "klsdhf 冰冷抗性";
+        require((std::find(result.ids.begin(), result.ids.end(), 8000) != result.ids.end()) == shouldMatch,
+                "拼音全拼、首字母、多条件与大小写正确");
     }
 
     // 7) 属性名 + 数值区间相交（颜色码拆分、无数字行、负值、小数、区间相交、排除括号浮动范围）
@@ -457,6 +475,10 @@ void testLegacyMigrationAndAsyncConcurrency(const std::string& workDir) {
     require(gdia::descLoadLines(1, loadedLines) && loadedLines.size() == 2 &&
                 loadedLines[1].text == "+88% 火焰伤害",
             "按需点查旧版升级后的详情文本");
+    const gdia::ItemList bareSnapshot{std::make_shared<const gdia::ItemRecord>(items[0])};
+    require(!gdia::descRebuild(bareSnapshot, "current-stamp"), "拒绝用空快照覆盖已有属性");
+    require(gdia::descLoadLines(1, loadedLines) && loadedLines.size() == 2 &&
+                loadedLines[1].text == "+88% 火焰伤害", "拒绝空快照后保留原有属性");
 
     // 删掉缓存文件，验证缺失缓存时自动建骨架索引（不丢件）
     gdia::descCloseQueryConn();
@@ -469,6 +491,18 @@ void testLegacyMigrationAndAsyncConcurrency(const std::string& workDir) {
     gdia::DescQueryIdsResult qr;
     require(gdia::descQueryIds(qp, qr) && qr.ok && qr.ids.size() == 1 && qr.ids[0] == 1,
             "缺缓存骨架仍可查询出全部装备");
+
+    // 模拟旧版错误地把当前数据指纹写进无属性的骨架缓存。
+    {
+        sqlite3* db = nullptr;
+        require(sqlite3_open_v2(dbPath.c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK,
+                "打开骨架缓存");
+        require(sqlite3_exec(db, "UPDATE meta SET v='current-stamp' WHERE k='data_stamp'",
+                            nullptr, nullptr, nullptr) == SQLITE_OK, "模拟空详情缓存带有当前指纹");
+        sqlite3_close(db);
+    }
+    require(!gdia::descFill(items, stamp) && stamp.empty(), "空详情必须提示刷新，即使已有数据指纹");
+    require(gdia::descQueryIds(qp, qr) && qr.ids == std::vector<uint32_t>{1}, "空详情仍保留列表查询");
 
     // 并发测试：只读线程不断查 + 打断，同时后台异步 descRebuildStartAsync 写新库并原子替换
     gdia::ItemList newItems;
@@ -509,6 +543,9 @@ void testLegacyMigrationAndAsyncConcurrency(const std::string& workDir) {
     gdia::DescQueryIdsResult resAll;
     require(gdia::descQueryIds(pAll, resAll) && resAll.ok && resAll.ids.size() == 5000,
             "异步替换后 5000 件全量命中，0 漏查");
+    require(gdia::descFill(items, stamp) && stamp == "stamp-async", "重建后恢复有效指纹");
+    require(gdia::descLoadLines(1, loadedLines) && loadedLines.size() == 2 &&
+                loadedLines[1].text == "+100% 火焰伤害", "重建后恢复属性详情");
     gdia::descCloseQueryConn();
     printf("  PASS: schema=1 自动升级、缺缓存骨架恢复、并发异步替换（%.1f ms，并发读 %d 次）全部通过\n",
            elapsedMs, readerRuns.load());

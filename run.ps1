@@ -66,10 +66,13 @@ public static class RemoteInjector
 }
 
 $target = Get-Process -ErrorAction SilentlyContinue |
-    Where-Object { $_.ProcessName -like "*$Process*" -and $_.MainWindowHandle -ne 0 } |
+    Where-Object {
+        $_.ProcessName -like "*$Process*" -and $_.MainWindowHandle -ne 0 -and
+        $_.Path -match '[\\/]x64[\\/]Grim Dawn\.exe$'
+    } |
     Select-Object -First 1
 if (-not $target) {
-    Write-Host "没找到 '$Process'，先把游戏启动起来。" -ForegroundColor Yellow
+    Write-Host '没找到运行中的 x64\Grim Dawn.exe，请从 Steam 启动 Windows 64 位游戏。' -ForegroundColor Yellow
     exit 1
 }
 

@@ -33,12 +33,12 @@ const KnownModule kKnownModules[] = {
 
 // 一张表：预检（preflight）、解析（resolveSymbols）、装钩子（installHooks）都用它
 const SymDef kSymbols[] = {
-    {"Game.dll", "?Update@GameEngine@GAME@@QEAAXH@Z", 0x2D54B0, true, (void**)&p_update},
+    {"Game.dll", "?Update@GameEngine@GAME@@QEAAXH@Z", 0, true, (void**)&p_update},
     ...
 };
 ```
 
-- `kKnownModules`：文件名、字节数、PE `TimeDateStamp`
+- `kKnownModules`：文件名、字节数、PE `TimeDateStamp`。`x64` 目录中的 `Game.dll` 和 `Engine.dll` 各登记一条指纹。
 - `kSymbols`：`{模块, 修饰名, 回退 RVA, 是否必需, 解析结果写到哪个指针}`；`required=false` 的缺失只降级、不阻止注入。
   加符号只改这一行——预检和解析会自动覆盖，不要再在别处抄名字串。
   **`rva` 一律写 `0`**（离线单测 `tests/game_abi_test.cpp` 与 `tools/verify-game-abi.ps1` 会强制拦截任何非零硬编码 RVA，防止过时地址引发崩溃）。

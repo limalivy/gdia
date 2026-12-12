@@ -3,6 +3,7 @@
 // 纯函数，不碰 ImGui/全局状态；UI 只负责画 rows 和收集动作。
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "core/item.h"
@@ -38,6 +39,15 @@ struct Row {
     uint32_t rarityClass = 3;   // 没有内嵌颜色时使用的文本类
     uint32_t labelLines = 1;
 };
+
+struct GroupedRows {
+    std::vector<uint32_t> ids;  // 每组代表件，顺序沿用查询结果
+    std::unordered_map<uint32_t, std::vector<uint32_t>> members;  // 仅存多件组，含代表件
+};
+
+// items 按编号升序。只合并已经通过筛选的记录，固定件始终独立显示。
+GroupedRows groupMatches(const ItemList& items, const std::vector<uint32_t>& ids,
+                         uint32_t pinnedId, bool sortByCount);
 
 // 类型下拉和筛选使用同一个类型解析函数。离线调用默认按目录判断。
 using TypeLabelResolver = std::string_view (*)(const ItemRecord&);

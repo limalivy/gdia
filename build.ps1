@@ -41,6 +41,8 @@ if (-not (Test-Path $sqliteObj) -or (Get-Item (Join-Path $sqliteDir 'sqlite3.c')
     if ($LASTEXITCODE -ne 0) { throw "SQLite 编译失败" }
 }
 
+$pinyinSources = @((Join-Path $root 'src\core\pinyin.cpp'), (Join-Path $root 'src\core\pinyin_data.cpp'))
+$compareSource = Join-Path $root 'src\core\compare.cpp'
 $sources = @(
     (Join-Path $root 'src\app\main.cpp'),
     (Join-Path $root 'src\game\bridge.cpp'),
@@ -71,7 +73,7 @@ $sources = @(
     (Join-Path $imgui 'imgui_widgets.cpp'),
     (Join-Path $imguiBackends 'imgui_impl_dx11.cpp'),
     (Join-Path $imguiBackends 'imgui_impl_win32.cpp')
-)
+) + $pinyinSources + @($compareSource)
 
 $flags = @(
     '-std=c++17', '-O2', '-DNDEBUG', '-Wall', '-Wno-unused-parameter',
@@ -114,7 +116,7 @@ if ($Test) {
         -o $testExe (Join-Path $root 'tests\main.cpp') `
         (Join-Path $root 'src\core\text.cpp') (Join-Path $root 'src\core\query.cpp') `
         (Join-Path $root 'src\core\panel_model.cpp') (Join-Path $root 'src\core\session.cpp') `
-        (Join-Path $root 'src\core\library.cpp')
+        (Join-Path $root 'src\core\library.cpp') @pinyinSources $compareSource
     if ($LASTEXITCODE -ne 0) { throw "单测编译失败" }
     & $testExe
     if ($LASTEXITCODE -ne 0) { throw "单测未通过" }
@@ -143,7 +145,7 @@ if ($Test) {
         (Join-Path $root 'src\platform\store.cpp'),
         (Join-Path $root 'src\core\text.cpp'),
         (Join-Path $root 'src\core\query.cpp')
-    )
+    ) + $pinyinSources
     & $Compiler @flags -static -static-libgcc -static-libstdc++ -o $steamTestExe @steamTestSources $sqliteObj
     if ($LASTEXITCODE -ne 0) { throw "Steam 装备库测试编译失败" }
     $testWork = Join-Path $env:TEMP ("gdib-build-test-" + $PID)
@@ -165,7 +167,7 @@ if ($Test) {
         (Join-Path $root 'src\core\text.cpp'),
         (Join-Path $root 'src\core\query.cpp'),
         (Join-Path $root 'src\core\panel_model.cpp')
-    )
+    ) + $pinyinSources
     & $Compiler @flags -static -static-libgcc -static-libstdc++ -o $sqlTestExe @sqlTestSources $sqliteObj -lpsapi
     if ($LASTEXITCODE -ne 0) { throw "SQLite 查询测试编译失败" }
     $sqlWork = Join-Path $env:TEMP ("gdib-sql-test-" + $PID)

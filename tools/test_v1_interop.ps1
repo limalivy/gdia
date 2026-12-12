@@ -377,6 +377,7 @@ $d8 = Join-Path $work 'i8'
 $fakeGame = Join-Path $d8 'Game'
 $fakeLocal = Join-Path $d8 'LocalAppData'
 New-Item -ItemType Directory -Force -Path (Join-Path $fakeGame 'x64'), (Join-Path $fakeLocal 'GDIA') | Out-Null
+[IO.File]::WriteAllText((Join-Path $fakeGame 'x64\Grim Dawn.exe'), 'synthetic-launch-target')
 [IO.File]::WriteAllText((Join-Path $fakeLocal 'GDIA\items.gsv'), 'legacy-user-data')
 $savedLocalApp = $env:LOCALAPPDATA
 try {
@@ -392,7 +393,12 @@ try {
     Assert-True ([IO.File]::ReadAllText((Join-Path $fakeGame 'x64\winmm.dll')) -eq 'THIRD_PARTY_PROXY') "I8: 卸载不误删第三方 winmm.dll"
     Assert-True (-not (Test-Path (Join-Path $fakeLocal 'GDIB\GDIB.dll'))) "I8: 卸载移除了 GDIB.dll"
 
-    # 重装 GDIB 后再正常卸载：应干净移除两者并保留数据
+    $thirdPartyRejected = $false
+    try { & (Join-Path $root 'tools\install_proxy.ps1') -GameDir $fakeGame | Out-Null }
+    catch { $thirdPartyRejected = $_.Exception.Message -like '*第三方代理*' }
+    Assert-True $thirdPartyRejected 'I8: 安装前拒绝覆盖第三方代理'
+    Remove-Item -LiteralPath (Join-Path $fakeGame 'x64\winmm.dll')
+
     & (Join-Path $root 'tools\install_proxy.ps1') -GameDir $fakeGame | Out-Null
     & (Join-Path $root 'tools\install_proxy.ps1') -Uninstall -GameDir $fakeGame | Out-Null
     Assert-True (-not (Test-Path (Join-Path $fakeGame 'x64\winmm.dll'))) "I8: 正常卸载移除 GDIB 代理"

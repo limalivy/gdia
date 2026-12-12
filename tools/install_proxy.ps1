@@ -3,6 +3,7 @@
 #   .\tools\install_proxy.ps1            # 安装（先部署 %LOCALAPPDATA%\GDIB\GDIB.dll，再写 x64\winmm.dll）
 #   .\tools\install_proxy.ps1 -Status    # 查看当前状态
 #   .\tools\install_proxy.ps1 -Uninstall # 卸载（核验代理归属后移除 x64\winmm.dll 和 GDIB.dll，物品数据不动）
+[CmdletBinding()]
 param(
     [switch]$Uninstall,
     [switch]$Status,
@@ -84,35 +85,43 @@ if ($Uninstall) {
     $owner = Get-ProxyOwner $proxyDst
     if (Test-Path $proxyDst) {
         if ($owner -eq 'GDIB') {
-            Remove-Item $proxyDst -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $proxyDst -ErrorAction Stop
         } else {
             Write-Warning "跳过删除 $proxyDst（当前归属：$owner，非 GDIB 代理）"
         }
     }
-    Remove-Item $dllDst -Force -ErrorAction SilentlyContinue
-    '已卸载 GDIB：已移除 GDIB 代理和 %LOCALAPPDATA%\GDIB\GDIB.dll（物品数据保留）'
+    if (Test-Path -LiteralPath $dllDst -PathType Leaf) { Remove-Item -LiteralPath $dllDst -ErrorAction Stop }
+    '已卸载 GDIB，装备数据保留。'
     return
 }
 
 if (-not (Test-Path $proxySrc)) { throw "找不到 $proxySrc，先跑 .\build.ps1" }
 if (-not (Test-Path $dllSrc)) { throw "找不到 $dllSrc，先跑 .\build.ps1" }
+if (-not (Test-Path -LiteralPath (Join-Path $GameDir 'x64\Grim Dawn.exe') -PathType Leaf)) {
+    throw '缺少 x64 启动程序，请核对游戏目录'
+}
+if ((Get-ProxyOwner $proxyDst) -eq '未知/第三方') { throw 'x64 已安装第三方代理，安装已停止' }
 
-# 先部署并校验 GDIB.dll，再切换共享的 x64\winmm.dll；任一步失败则回滚上一套组合
+# 先部署并校验 GDIB.dll，再更新 x64 代理；写入失败时恢复上一套组合
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dllDst) | Out-Null
 $dllBackup = if (Test-Path $dllDst) { "$dllDst.prev.tmp" } else { $null }
 $proxyBackup = if (Test-Path $proxyDst) { "$proxyDst.prev.tmp" } else { $null }
 $srcDllHash = (Get-FileHash -LiteralPath $dllSrc -Algorithm SHA256).Hash
 $srcProxyHash = (Get-FileHash -LiteralPath $proxySrc -Algorithm SHA256).Hash
+$dllTouched = $false
+$proxyTouched = $false
 
 try {
     if ($dllBackup) { Copy-Item -LiteralPath $dllDst -Destination $dllBackup -Force }
     if ($proxyBackup) { Copy-Item -LiteralPath $proxyDst -Destination $proxyBackup -Force }
 
+    $dllTouched = $true
     Copy-Item -LiteralPath $dllSrc -Destination $dllDst -Force
     if ((Get-FileHash -LiteralPath $dllDst -Algorithm SHA256).Hash -ne $srcDllHash) {
         throw 'GDIB.dll 写入校验失败'
     }
 
+    $proxyTouched = $true
     Copy-Item -LiteralPath $proxySrc -Destination $proxyDst -Force
     if ((Get-FileHash -LiteralPath $proxyDst -Algorithm SHA256).Hash -ne $srcProxyHash) {
         throw 'winmm.dll 写入校验失败'
@@ -121,8 +130,14 @@ try {
     if ($dllBackup) { Remove-Item -LiteralPath $dllBackup -Force -ErrorAction SilentlyContinue }
     if ($proxyBackup) { Remove-Item -LiteralPath $proxyBackup -Force -ErrorAction SilentlyContinue }
 } catch {
-    if ($dllBackup -and (Test-Path $dllBackup)) { Move-Item -LiteralPath $dllBackup -Destination $dllDst -Force }
-    if ($proxyBackup -and (Test-Path $proxyBackup)) { Move-Item -LiteralPath $proxyBackup -Destination $proxyDst -Force }
+    if ($proxyTouched) {
+        if ($proxyBackup) { Move-Item -LiteralPath $proxyBackup -Destination $proxyDst -Force }
+        elseif (Test-Path -LiteralPath $proxyDst -PathType Leaf) { Remove-Item -LiteralPath $proxyDst }
+    }
+    if ($dllTouched) {
+        if ($dllBackup) { Move-Item -LiteralPath $dllBackup -Destination $dllDst -Force }
+        elseif (Test-Path -LiteralPath $dllDst -PathType Leaf) { Remove-Item -LiteralPath $dllDst }
+    }
     throw
 }
 

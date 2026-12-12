@@ -248,7 +248,7 @@ def parse_symbols_cpp(sym_path: str):
     m_km = re.search(r"const KnownModule kKnownModules\[\]\s*=\s*\{(.*?)\n\};", src, re.S)
     known_mods = {}
     for m in re.finditer(r'\{\s*"([^"]+)"\s*,\s*(\d+)ULL\s*,\s*(0x[0-9A-Fa-f]+)\s*\}', m_km.group(1)):
-        known_mods[m.group(1)] = (int(m.group(2)), int(m.group(3), 16))
+        known_mods.setdefault(m.group(1), set()).add((int(m.group(2)), int(m.group(3), 16)))
 
     m_ks = re.search(r"static const SymDef kSymbols\[\]\s*=\s*\{(.*?)\n\};", src, re.S)
     ksymbols = []
@@ -373,9 +373,12 @@ def verify_offline(repo: str, errors: list, warnings: list):
     # 1. game-version.json <-> kKnownModules
     for mod_name in ("Game.dll", "Engine.dll"):
         j = ver["modules"][mod_name]
-        c_size, c_ts = known_mods[mod_name]
-        if c_size != int(j["size"]) or c_ts != int(j["peTimestamp"], 16):
-            errors.append(f"指纹不一致: {mod_name} json=({j['size']}, {j['peTimestamp']}) vs C++=({c_size}, 0x{c_ts:08X})")
+        if not isinstance(j, dict) or set(j) != {"size", "peTimestamp"}:
+            errors.append(f"{mod_name} 应只登记一组 size 和 peTimestamp")
+            continue
+        expected = {(int(j["size"]), int(j["peTimestamp"], 16))}
+        if known_mods.get(mod_name) != expected:
+            errors.append(f"{mod_name} 的 JSON 指纹与 C++ 预检列表不一致")
     print(f"  [OK] game-version.json ({ver['gameVersion']} build {ver['steamBuildId']}) 与 kKnownModules 一致")
 
     # 2. kSymbols <-> api.h / symbols.cpp 逐参数 ABI 核对 + 零硬编码 RVA + 显式 sret 核对
@@ -520,13 +523,13 @@ def verify_live_dlls(repo: str, game_x64: str, ver: dict, ksymbols: list, arrays
     fp_mismatch = False
     for mod_name in ("Game.dll", "Engine.dll"):
         img = mods[mod_name]
-        exp_sz = int(ver["modules"][mod_name]["size"])
-        exp_ts = int(ver["modules"][mod_name]["peTimestamp"], 16)
-        if img.size != exp_sz or img.timestamp != exp_ts:
+        spec = ver["modules"][mod_name]
+        size, stamp = int(spec["size"]), int(spec["peTimestamp"], 16)
+        if (img.size, img.timestamp) != (size, stamp):
             fp_mismatch = True
             errors.append(
                 f"模块版本指纹变化: {mod_name} 实机=(size={img.size}, stamp=0x{img.timestamp:08X}) "
-                f"vs 记录=(size={exp_sz}, stamp=0x{exp_ts:08X})"
+                f"vs 记录=(size={size}, stamp=0x{stamp:08X})"
             )
     if fp_mismatch:
         print("  [提示] 如正在适配新版本，可将下列指纹同步到 game-version.json 与 symbols.cpp：")
@@ -943,10 +946,11 @@ def main(argv=None):
     if not args.offline:
         game_x64 = None
         if args.game_dir:
-            if os.path.isfile(os.path.join(args.game_dir, "Game.dll")):
-                game_x64 = args.game_dir
-            elif os.path.isfile(os.path.join(args.game_dir, "x64", "Game.dll")):
-                game_x64 = os.path.join(args.game_dir, "x64")
+            candidate = os.path.abspath(args.game_dir)
+            if os.path.basename(candidate).lower() != "x64":
+                candidate = os.path.join(candidate, "x64")
+            if os.path.isfile(os.path.join(candidate, "Game.dll")):
+                game_x64 = candidate
             else:
                 errors.append(f"指定的游戏目录中未找到 x64 Game.dll: {args.game_dir}")
         else:

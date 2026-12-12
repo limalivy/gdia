@@ -2,6 +2,7 @@
 // 首次加载 v1 定长主存档时自动单向升级至 v2；检测到更高版本号（v3+）时只读保护并提示升级工具。
 // 规范见 docs/store-format.md，改格式前先读那一份。
 #include "core/query.h"
+#include "core/pinyin.h"
 #include "core/store_port.h"
 #include "core/text.h"
 
@@ -4229,6 +4230,12 @@ sqlite3* ensureQueryConnLocked() {
     }
     sqlite3_create_function(db, "gdib_stat_match", 5, SQLITE_UTF8 | SQLITE_DETERMINISTIC, nullptr,
                             sqliteStatMatchFn, nullptr, nullptr);
+    sqlite3_create_function(db, "gdib_pinyin_match", 2, SQLITE_UTF8 | SQLITE_DETERMINISTIC, nullptr,
+                            [](sqlite3_context* ctx, int, sqlite3_value** values) {
+                                const auto* name = reinterpret_cast<const char*>(sqlite3_value_text(values[0]));
+                                const auto* token = reinterpret_cast<const char*>(sqlite3_value_text(values[1]));
+                                sqlite3_result_int(ctx, name && token && py::matches(name, token));
+                            }, nullptr, nullptr);
     {
         std::lock_guard<std::mutex> handleLock(g_queryHandleMu);
         g_queryDb = db;
@@ -4413,6 +4420,10 @@ bool writeSchemaV2TempAndReplace(const std::string& targetPath, size_t count, It
     sqlite3_finalize(sDesc);
     sqlite3_finalize(sStat);
     sqlite3_finalize(sDet);
+    if (ok && !stamp.empty() && written > 0 && totalLines == 0) {
+        logf("DESC 拒绝用无属性文本的描述缓存覆盖旧库");
+        ok = false;
+    }
     const auto inserted = PerfClock::now();
     if (ok) ok = exec(db, "COMMIT");
     else exec(db, "ROLLBACK");
@@ -5734,7 +5745,7 @@ bool descFill(std::vector<ItemRecord>& items, std::string& stamp) {
     int schemaVer = db ? readDescSchemaVersion(db) : 0;
 
     // 路径 1：已是 schema=2 —— 仅把轻量元数据（name/level/bitmap）回填给内存骨架，
-    // 不加载 item_detail.lines_blob / item_stats 进内存；同时补齐缺失或元数据漂移的行。
+    // 只检查属性块长度，不把文本或属性解析进内存；同时补齐缺失或元数据漂移的行。
     if (db && schemaVer == 2) {
         bool ok = true;
         {
@@ -5752,13 +5763,16 @@ bool descFill(std::vector<ItemRecord>& items, std::string& stamp) {
         std::vector<uint8_t> seen(items.size(), 0);
         std::vector<size_t> drifted;
         size_t descRows = 0;
+        size_t withoutDetails = 0;
         const auto tDesc = PerfClock::now();
         if (ok) {
             sqlite3_stmt* st = nullptr;
             if (sqlite3_prepare_v2(db,
-                                   "SELECT id,name,level_req,bitmap,hardcore,flags,type_label FROM item_desc",
+                                   "SELECT d.id,d.name,d.level_req,d.bitmap,d.hardcore,d.flags,d.type_label,"
+                                   "length(t.lines_blob) FROM item_desc d LEFT JOIN item_detail t ON t.id=d.id",
                                    -1, &st, nullptr) == SQLITE_OK) {
-                while (sqlite3_step(st) == SQLITE_ROW) {
+                int rc = SQLITE_OK;
+                while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
                     const size_t pos = findIndexById(static_cast<uint32_t>(sqlite3_column_int64(st, 0)));
                     if (pos >= items.size()) continue;
                     ItemRecord& r = items[pos];
@@ -5777,7 +5791,10 @@ bool descFill(std::vector<ItemRecord>& items, std::string& stamp) {
                     }
                     seen[pos] = 1;
                     ++descRows;
+                    // 空描述只编码一个值为 0 的行数。缺行或 NULL 的长度也按 0 处理。
+                    if (sqlite3_column_int(st, 7) <= 1) ++withoutDetails;
                 }
+                ok = (rc == SQLITE_DONE);
                 sqlite3_finalize(st);
             } else {
                 ok = false;
@@ -5893,7 +5910,13 @@ bool descFill(std::vector<ItemRecord>& items, std::string& stamp) {
             snprintf(extra, sizeof(extra), "schema=2 matched=%zu/%zu missing=%zu",
                      descRows, items.size(), missing.size());
             logPerfMem("desc.total", perfMs(PerfClock::now() - fillStarted), extra);
-            logf("DESC v2 已就绪：%zu/%zu 件（内存免常驻属性行）", descRows, items.size());
+            if (withoutDetails || !missing.empty()) {
+                stamp.clear();
+                logf("DESC v2 有 %zu/%zu 件缺少属性文本，保留列表索引并提示刷新缓存",
+                     withoutDetails + missing.size(), items.size());
+            } else {
+                logf("DESC v2 已就绪：%zu/%zu 件（内存免常驻属性行）", descRows, items.size());
+            }
             return !stamp.empty();
         }
         // schema=2 读取异常则落入下方重建骨架
@@ -5975,7 +5998,8 @@ bool descFill(std::vector<ItemRecord>& items, std::string& stamp) {
             logf("DESC 自动升级 schema=1 → schema=2：%zu 件 成功=%d 用时=%.3fms",
                  items.size(), upgraded ? 1 : 0, perfMs(PerfClock::now() - tUpgrade));
             logPerfMem("desc.total", perfMs(PerfClock::now() - fillStarted), "upgraded=1->2");
-            return upgraded && !stamp.empty();
+            if (!upgraded) stamp.clear();
+            return !stamp.empty();
         }
         stamp.clear();
     }
@@ -6396,11 +6420,17 @@ bool descQueryIds(const DescQueryParams& params, DescQueryIdsResult& out) {
     if (params.ascendedOnly) {
         sql += (params.pinnedId != 0) ? " AND ((d.flags & 2) != 0 OR d.id = ?)" : " AND (d.flags & 2) != 0";
     }
-    for (size_t i = 0; i < tokens.size(); ++i) sql += " AND instr(d.search_text, ?) > 0";
+    for (const auto& token : tokens) {
+        if (py::canMatch(token)) {
+            sql += " AND (instr(d.search_text, ?) > 0 OR gdib_pinyin_match(d.name, ?))";
+        } else {
+            sql += " AND instr(d.search_text, ?) > 0";
+        }
+    }
     if (hasStat) sql += " AND gdib_stat_match(s.stats_blob, ?, ?, ?, ?) = 1";
 
     switch (params.sort) {
-        case 0: sql += " ORDER BY d.level_req DESC, d.id DESC"; break;
+        case 0: case 4: sql += " ORDER BY d.level_req DESC, d.id DESC"; break;
         case 1: sql += " ORDER BY d.level_req ASC, d.id DESC"; break;
         case 2: sql += " ORDER BY d.name ASC, d.id ASC"; break;
         default: sql += " ORDER BY d.id DESC"; break;
@@ -6422,8 +6452,11 @@ bool descQueryIds(const DescQueryParams& params, DescQueryIdsResult& out) {
         sqlite3_bind_int64(st, b++, params.pinnedId);
     if (params.ascendedOnly && params.pinnedId != 0)
         sqlite3_bind_int64(st, b++, params.pinnedId);
-    for (const auto& tok : tokens)
+    for (const auto& tok : tokens) {
         sqlite3_bind_text(st, b++, tok.data(), static_cast<int>(tok.size()), SQLITE_STATIC);
+        if (py::canMatch(tok))
+            sqlite3_bind_text(st, b++, tok.data(), static_cast<int>(tok.size()), SQLITE_STATIC);
+    }
     if (hasStat) {
         sqlite3_bind_text(st, b++, statLc.data(), static_cast<int>(statLc.size()), SQLITE_STATIC);
         sqlite3_bind_int(st, b++, rangeActive ? 1 : 0);

@@ -16,12 +16,16 @@ if ($gdiaVersion.modules -isnot [System.Collections.IDictionary] -or
     $gdiaVersion.modules.Count -ne $gdiaModules.Count) {
     throw 'game-version.json 必须包含 Game.dll 和 Engine.dll 的指纹'
 }
+$gdiaExpected = @{}
 foreach ($gdiaName in $gdiaModules) {
     $gdiaModule = $gdiaVersion.modules[$gdiaName]
-    if ([string]$gdiaModule.size -notmatch '^[1-9][0-9]*$' -or
+    if ($gdiaModule -isnot [System.Collections.IDictionary] -or $gdiaModule.Count -ne 2 -or
+        [string]$gdiaModule.size -notmatch '^[1-9][0-9]*$' -or
         $gdiaModule.peTimestamp -notmatch '^0x[0-9A-Fa-f]{8}$') {
         throw "game-version.json 的模块指纹无效 $gdiaName"
     }
+    $gdiaKey = '{0}:{1}:{2}' -f $gdiaName, $gdiaModule.size, $gdiaModule.peTimestamp
+    $gdiaExpected[$gdiaKey] = $true
 }
 
 $gdiaSymbols = Get-Content -Raw -LiteralPath (Join-Path $gdiaRoot 'src/game/symbols.cpp')
@@ -36,19 +40,15 @@ if (-not $gdiaBlock.Success -or
 $gdiaRows = @($gdiaBlock.Groups['rows'].Value -split '\r?\n' | Where-Object { $_.Trim() })
 $gdiaSeen = @{}
 foreach ($gdiaRow in $gdiaRows) {
-    $gdiaFields = [regex]::Match($gdiaRow, '^\s*\{"(?<name>[^"]+)",\s*(?<size>[0-9]+)ULL,\s*(?<stamp>0x[0-9A-Fa-f]{8})\},\s*$')
+    $gdiaFields = [regex]::Match($gdiaRow, '^\s*\{"(?<name>[^"]+)",\s*(?<size>[0-9]+)ULL,\s*(?<stamp>0x[0-9A-Fa-f]{8})\},\s*(?://.*)?$')
     if (-not $gdiaFields.Success) { throw "无法校验 kKnownModules 行 $gdiaRow" }
     $gdiaName = $gdiaFields.Groups['name'].Value
-    if ($gdiaName -cnotin $gdiaModules -or $gdiaSeen.ContainsKey($gdiaName)) {
-        throw "kKnownModules 包含未知或重复的模块 $gdiaName"
-    }
-    $gdiaSeen[$gdiaName] = $true
-    $gdiaModule = $gdiaVersion.modules[$gdiaName]
-    if ($gdiaFields.Groups['size'].Value -ne [string]$gdiaModule.size -or
-        $gdiaFields.Groups['stamp'].Value -ne $gdiaModule.peTimestamp) {
+    $gdiaKey = '{0}:{1}:{2}' -f $gdiaName, $gdiaFields.Groups['size'].Value, $gdiaFields.Groups['stamp'].Value
+    if ($gdiaName -cnotin $gdiaModules -or -not $gdiaExpected.ContainsKey($gdiaKey) -or $gdiaSeen.ContainsKey($gdiaKey)) {
         throw "$gdiaName 的 C++ 预检指纹与 game-version.json 不一致"
     }
+    $gdiaSeen[$gdiaKey] = $true
 }
-if ($gdiaSeen.Count -ne $gdiaModules.Count) { throw 'kKnownModules 缺少模块指纹' }
+if ($gdiaSeen.Count -ne $gdiaExpected.Count) { throw 'kKnownModules 缺少模块指纹' }
 
 $gdiaVersion.gameVersion

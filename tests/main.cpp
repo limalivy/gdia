@@ -7,6 +7,7 @@
 #include <string>
 
 #include "core/item.h"
+#include "core/compare.h"
 #include "core/library.h"
 #include "core/panel_model.h"
 #include "core/query.h"
@@ -441,6 +442,10 @@ void testLibraryNotifications() {
     CHECK(gdia::lib::read(n1.id, current));
     CHECK(current.level == 100 && current.name == "刷新后名称" && current.lines.size() == 1 &&
           current.returnState == gdia::ReturnState::Queued);
+    const auto refreshedSnapshot = gdia::lib::snapshot(nullptr);
+    CHECK((*sharedAfter)[0]->level == n1.level && (*sharedAfter)[0]->lines.size() == 2);
+    CHECK((*refreshedSnapshot)[0]->level == 100 && (*refreshedSnapshot)[0]->lines.size() == 1 &&
+          (*refreshedSnapshot)[0]->lines[0].text == "刷新后名称");
 
     gdia::ItemRecord rescuedItem = item;
     rescuedItem.id = 99;
@@ -647,11 +652,109 @@ void testSession() {
 
 }  // namespace
 
+static void testGroupedView() {
+    gdia::ItemRecord first;
+    first.id = 1;
+    first.level = 75;
+    first.stackSize = 1;
+    first.baseRecord = "records/items/test_sword.dbr";
+    first.lines = {{8, "-3% 火焰抗性 [1-5]"}, {8, "+6% 冰冷抗性"}, {8, "+9% 冰冷抗性"}};
+    gdia::ItemRecord second = first;
+    second.id = 2;
+    second.seed = 10009;
+    second.lines = {{8, "+2% 火焰抗性 [1-5]"}, {8, "+7% 冰冷抗性"}, {8, "+5% 冰冷抗性"}};
+    gdia::ItemRecord third = first;
+    third.id = 3;
+    third.materiaRecord = "records/items/test_materia.dbr";
+    third.returnState = gdia::ReturnState::Queued;
+    gdia::ItemList items;
+    for (const auto* r : {&first, &second, &third}) items.push_back(std::make_shared<const gdia::ItemRecord>(*r));
+    const auto groups = gdia::panel::groupMatches(items, {3, 2, 1}, 0, true);
+    CHECK(groups.ids == std::vector<uint32_t>({2, 3}));
+    CHECK(groups.members.at(2) == std::vector<uint32_t>({2, 1}));
+    CHECK(gdia::panel::groupMatches(items, {3, 2, 1}, 1, false).members.empty());
+    CHECK(gdia::panel::groupMatches(items, {1, 3}, 0, false).members.empty());
+
+    const auto rows = gdia::compare::buildRows({&first, &second});
+    CHECK(rows.size() == 3);
+    if (rows.size() == 3) {
+        CHECK(rows[0].best == std::vector<uint8_t>({0, 1}));
+        CHECK(gdia::compare::sortColumns(rows, 1, true) == std::vector<int>({1, 0}));
+        CHECK(gdia::compare::sortColumns(rows, 2, true) == std::vector<int>({0, 1}));
+    }
+    double value = 0;
+    CHECK(gdia::compare::rankValue(first.lines[0].text, value) && value == -3);
+}
+
+static void testComparison() {
+    gdia::ItemRecord first, second;
+    first.id = 11;
+    second.id = 22;
+    first.lines = {
+        {7, "测试装备甲"},
+        {17, "10 - 30 火焰伤害 [8-45]"},
+        {22, "+4% 施法速度"},
+        {32, "-6% 闪电抗性"},
+        {19, "+6% 冰冷抗性 [5-8]"},
+        {19, "需要玩家等级：70"},
+        {19, "+9% 冰冻抗性"},
+        {19, "获得测试技能"},
+    };
+    second.lines = {
+        {7, "测试装备乙"},
+        {17, "20-25 火焰伤害 [18-50]"},
+        {22, "+7% 施法速度"},
+        {32, "-2% 闪电抗性"},
+        {19, "+6% 冰冷抗性 [4-9]"},
+        {19, "需要玩家等级：71"},
+        {19, "+9% 冰冻抗性"},
+        {19, "+12 体格"},
+    };
+    const auto rows = gdia::compare::buildRows({&first, &second});
+    const auto summary = gdia::compare::summarize(rows);
+    CHECK(rows.size() == 8);
+    CHECK(summary.differences == 7 && summary.exclusive == 2 && summary.ranked == 3);
+    CHECK(summary.candidate == 0);
+    CHECK(gdia::compare::summarize(gdia::compare::buildRows({&second, &first})).candidate == 1);
+
+    const auto rowOf = [&](const char* label) {
+        return std::find_if(rows.begin(), rows.end(), [&](const auto& row) { return row.label == label; });
+    };
+    const auto damage = rowOf("火焰伤害");
+    const auto speed = rowOf("施法速度");
+    const auto resistance = rowOf("闪电抗性");
+    const auto tied = rowOf("冰冷抗性");
+    const auto same = rowOf("冰冻抗性");
+    CHECK(damage != rows.end() && damage->best == std::vector<uint8_t>({1, 0}));
+    CHECK(speed != rows.end() && speed->best == std::vector<uint8_t>({0, 1}));
+    CHECK(resistance != rows.end() && resistance->best == std::vector<uint8_t>({1, 0}));
+    CHECK(tied != rows.end() && !tied->consistent && tied->best == std::vector<uint8_t>({0, 0}));
+    CHECK(same != rows.end() && same->consistent);
+    if (damage != rows.end() && speed != rows.end()) {
+        const auto index = static_cast<size_t>(damage - rows.begin());
+        CHECK(gdia::compare::sortColumns(rows, index, true) == std::vector<int>({0, 1}));
+        CHECK(gdia::compare::sortColumns(rows, index, false) == std::vector<int>({1, 0}));
+        CHECK(gdia::compare::summarize({*damage, *speed}).candidate == -1);
+    }
+
+    double value = 0;
+    CHECK(gdia::compare::alignKey("-8 ~ -3 伤害") == gdia::compare::alignKey("4-8 伤害"));
+    CHECK(gdia::compare::alignKey("5%-8% 伤害") == gdia::compare::alignKey("6 - 9% 伤害"));
+    CHECK(gdia::compare::alignKey("+3 [冰弹] 技能等级") != gdia::compare::alignKey("+3 [火弹] 技能等级"));
+    CHECK(gdia::compare::rankValue("-8 ~ -3 伤害 [-10--1]", value) && value == -3);
+    CHECK(gdia::compare::rankValue("+3.5% 伤害 [1.5-4.5]", value) && value == 3.5);
+    CHECK(gdia::compare::rankValue("+3.5% 伤害 [1.5%-4.5%]", value) && value == 3.5);
+    CHECK(!gdia::compare::rankValue("Required Player Level: 70", value));
+    CHECK(!gdia::compare::rankValue("每 2 秒造成 4 点伤害", value));
+}
+
 int main() {
     testText();
     testQuery();
     testCurrentGameTextClasses();
     testPanelModel();
+    testGroupedView();
+    testComparison();
     testEquipmentPropertyFilters();
     testModeSplit();
     testLibraryNotifications();

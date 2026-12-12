@@ -1,0 +1,461 @@
+#include "core/compare.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <string_view>
+
+#include "core/text.h"
+
+namespace gdia {
+namespace compare {
+namespace {
+
+// ---------------------------------------------------------------- 文本清洗
+// 与卡片显示一致：剥颜色码 → 压掉连续空白 → 去掉首尾空白
+std::string cleanStat(const std::string& raw) {
+    std::string s = text::stripColorCodes(raw);
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            if (!out.empty() && out.back() != ' ') out.push_back(' ');
+            continue;
+        }
+        out.push_back(c);
+    }
+    const size_t e = out.find_last_not_of(' ');
+    if (e == std::string::npos) return std::string();
+    out.resize(e + 1);
+    return out;
+}
+
+bool isDigit(char c) { return c >= '0' && c <= '9'; }
+
+// 从 pos 起读一个数字（含小数），返回字符数；读不到返回 0
+size_t readNumber(const std::string& s, size_t pos) {
+    size_t i = pos;
+    if (i < s.size() && (s[i] == '-' || s[i] == '+')) ++i;
+    size_t digits = 0;
+    while (i < s.size() && isDigit(s[i])) { ++i; ++digits; }
+    if (i < s.size() && s[i] == '.') {
+        ++i;
+        while (i < s.size() && isDigit(s[i])) { ++i; ++digits; }
+    }
+    return digits ? (i - pos) : 0;
+}
+
+size_t skipSpaces(const std::string& s, size_t pos) {
+    while (pos < s.size() && s[pos] == ' ') ++pos;
+    return pos;
+}
+
+size_t skipPercent(const std::string& s, size_t pos) {
+    pos = skipSpaces(s, pos);
+    return pos < s.size() && s[pos] == '%' ? skipSpaces(s, pos + 1) : pos;
+}
+
+size_t rangeSecondStart(const std::string& s, size_t firstEnd) {
+    const size_t sep = skipPercent(s, firstEnd);
+    if (sep == s.size() || (s[sep] != '-' && s[sep] != '~')) return std::string::npos;
+    const size_t second = skipSpaces(s, sep + 1);
+    return readNumber(s, second) ? second : std::string::npos;
+}
+
+void removeRollHint(std::string& s) {
+    const size_t open = s.rfind('[');
+    if (open == std::string::npos || s.back() != ']') return;
+    const size_t first = skipSpaces(s, open + 1);
+    const size_t length = readNumber(s, first);
+    if (!length) return;
+    const size_t second = rangeSecondStart(s, first + length);
+    if (second != std::string::npos && skipPercent(s, second + readNumber(s, second)) == s.size() - 1)
+        s.resize(open);
+}
+
+bool readValue(const std::string& s, size_t pos, size_t length, double& value) {
+    const std::string number = s.substr(pos, length);
+    char* end = nullptr;
+    value = std::strtod(number.c_str(), &end);
+    return !number.empty() && *end == '\0' && std::isfinite(value);
+}
+
+// ---------------------------------------------------------------- 行序列对齐
+// 打分（照 IAGrim）：同 key 配对 +2（文字全等再 +1）；错配 −1.6（比两侧各留空槽 2×0.6 更亏）；
+// 空槽 −0.6。错配"更亏"是关键：否则 DP 宁可把两条不同属性硬凑成一行。
+constexpr double kGap = 0.6;
+constexpr double kMismatch = 1.6;
+constexpr double kEps = 1e-9;
+
+struct Line {
+    std::string text;
+    std::string key;
+};
+
+struct Op {
+    enum Type { Pair, RefOnly, OtherOnly } t;
+    int ri = -1;
+    int oi = -1;
+};
+
+double pairScore(const Line& a, const Line& b) {
+    if (a.key != b.key) return -kMismatch;
+    return a.text == b.text ? 3.0 : 2.0;
+}
+
+// 把 other 单调对齐到 ref，返回按 ref 顺序排列的操作序列
+std::vector<Op> alignPair(const std::vector<Line>& ref, const std::vector<Line>& other) {
+    const int n = (int)ref.size(), m = (int)other.size();
+    std::vector<std::vector<double>> dp(n + 1, std::vector<double>(m + 1, 0.0));
+    for (int i = 1; i <= n; ++i) dp[i][0] = dp[i - 1][0] - kGap;
+    for (int k = 1; k <= m; ++k) dp[0][k] = dp[0][k - 1] - kGap;
+    for (int i = 1; i <= n; ++i) {
+        for (int k = 1; k <= m; ++k) {
+            const double pair = dp[i - 1][k - 1] + pairScore(ref[i - 1], other[k - 1]);
+            const double up = dp[i - 1][k] - kGap;
+            const double left = dp[i][k - 1] - kGap;
+            dp[i][k] = std::max(pair, std::max(up, left));
+        }
+    }
+
+    std::vector<Op> ops;
+    int i = n, k = m;
+    while (i > 0 || k > 0) {
+        if (i > 0 && k > 0 &&
+            std::fabs(dp[i][k] - (dp[i - 1][k - 1] + pairScore(ref[i - 1], other[k - 1]))) < kEps) {
+            ops.push_back({Op::Pair, i - 1, k - 1});
+            --i;
+            --k;
+        } else if (k > 0 && (i == 0 || std::fabs(dp[i][k] - (dp[i][k - 1] - kGap)) < kEps)) {
+            ops.push_back({Op::OtherOnly, -1, k - 1});
+            --k;
+        } else {
+            ops.push_back({Op::RefOnly, i - 1, -1});
+            --i;
+        }
+    }
+    std::reverse(ops.begin(), ops.end());
+    return ops;
+}
+
+// 把 N 件的行序列对齐成槽位表。参考件 = 行数最多者（并列取 key 序列字典序最小），
+// 刻意与列顺序无关 —— 否则列一重排整张表的行都会换一套。
+std::vector<std::vector<const Line*>> alignLines(const std::vector<std::vector<Line>>& perItem) {
+    const int count = (int)perItem.size();
+    if (count == 0) return {};
+
+    int ref = 0;
+    for (int i = 1; i < count; ++i) {
+        const auto& a = perItem[i];
+        const auto& b = perItem[ref];
+        if (a.size() > b.size()) { ref = i; continue; }
+        if (a.size() == b.size()) {
+            std::string ka, kb;
+            for (const auto& l : a) { ka += l.key; ka += '\x01'; }
+            for (const auto& l : b) { kb += l.key; kb += '\x01'; }
+            if (ka < kb) ref = i;
+        }
+    }
+
+    const auto& refLines = perItem[ref];
+    std::vector<std::vector<const Line*>> base(refLines.size(),
+                                              std::vector<const Line*>(count, nullptr));
+    for (size_t i = 0; i < refLines.size(); ++i) base[i][ref] = &refLines[i];
+
+    struct Extra {
+        int refIdx = -1;
+        std::string key;
+        std::vector<const Line*> col;
+    };
+    std::vector<Extra> extras;
+
+    for (int j = 0; j < count; ++j) {
+        if (j == ref) continue;
+        int refIdx = -1;
+        for (const Op& op : alignPair(refLines, perItem[j])) {
+            if (op.t == Op::Pair) {
+                base[(size_t)op.ri][j] = &perItem[j][(size_t)op.oi];
+                refIdx = op.ri;
+            } else if (op.t == Op::RefOnly) {
+                refIdx = op.ri;
+            } else {
+                const Line& line = perItem[j][(size_t)op.oi];
+                auto g = std::find_if(extras.begin(), extras.end(), [&](const Extra& e) {
+                    return e.refIdx == refIdx && e.key == line.key && !e.col[j];
+                });
+                if (g == extras.end()) {
+                    Extra e;
+                    e.refIdx = refIdx;
+                    e.key = line.key;
+                    e.col.assign((size_t)count, nullptr);
+                    extras.push_back(std::move(e));
+                    g = extras.end() - 1;
+                }
+                g->col[(size_t)j] = &line;
+            }
+        }
+    }
+
+    std::vector<std::vector<const Line*>> out;
+    auto pushExtras = [&](int at) {
+        for (const auto& e : extras)
+            if (e.refIdx == at) out.push_back(e.col);
+    };
+    pushExtras(-1);
+    for (size_t i = 0; i < base.size(); ++i) {
+        out.push_back(base[i]);
+        pushExtras((int)i);
+    }
+    return out;
+}
+
+std::vector<Line> visibleLines(const ItemRecord& it) {
+    std::vector<Line> lines;
+    constexpr size_t kMaxComparedLines = 256;  // 序列对齐的时间和空间随行数平方增长。
+    lines.reserve(std::min(it.lines.size(), kMaxComparedLines));
+    for (const auto& l : it.lines) {
+        if (lines.size() == kMaxComparedLines) break;
+        if (text::isNameClass(l.cls)) continue;   // 装备名称显示在列头
+        const std::string t = cleanStat(l.text);
+        if (t.empty()) continue;
+        // ⚠️ 必须先算 key 再移动 t：`{std::move(t), alignKey(t)}` 会先构造 text 成员
+        // （把 t 移走），后求值的 alignKey(t) 拿到空串 → 所有行 key 都是 ""，
+        // 对齐退化成"任意两行都能配"，把不同属性硬凑成一行。
+        const std::string key = alignKey(t);
+        lines.push_back({t, key});
+    }
+    return lines;
+}
+
+// 左侧属性名：首个非空格文本剥数字与标点（仅美观；对齐已按 key 完成）
+std::string labelOf(const std::string& first) {
+    std::string out;
+    out.reserve(first.size());
+    bool lastSpace = true;
+    for (size_t i = 0; i < first.size(); ++i) {
+        const char c = first[i];
+        if (isDigit(c) || c == '.' || c == ',' || c == '-') {
+            if (!out.empty() && !lastSpace) { out.push_back(' '); lastSpace = true; }
+            continue;
+        }
+        if (c == ' ' || c == '+' || c == '%' || c == '~' || c == '(' || c == ')' ||
+            c == '[' || c == ']' || c == ':' || c == ';') {
+            if (!out.empty() && !lastSpace) { out.push_back(' '); lastSpace = true; }
+            continue;
+        }
+        out.push_back(c);
+        lastSpace = (c == ' ');
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out.empty() ? first : out;
+}
+
+}  // namespace
+
+std::string alignKey(const std::string& textIn) {
+    std::string text = cleanStat(textIn);
+    removeRollHint(text);
+    std::string out;
+    out.reserve(text.size());
+    for (size_t i = 0; i < text.size(); ++i) {
+        const char c = text[i];
+        const size_t length = readNumber(text, i);
+        if (length) {
+            size_t end = i + length;
+            const size_t second = rangeSecondStart(text, end);
+            out += '#';
+            if (second != std::string::npos) {
+                const size_t secondEnd = second + readNumber(text, second);
+                if (skipPercent(text, end) != skipSpaces(text, end) &&
+                    skipPercent(text, secondEnd) == skipSpaces(text, secondEnd)) out += '@';
+                end = secondEnd;
+            }
+            i = end - 1;
+            continue;
+        }
+        if (c == '%') {
+            out.push_back('@');
+            continue;
+        }
+        // 标点与空白一律清掉（同 IAGrim）。⚠️ 只清 ASCII：中文全角标点是多字节，
+        // 按 char 比较会把 UTF-8 的字节误当标点吃进中间，破坏文本。
+        if (c == ' ' || c == '\t' || c == '+' || c == '-' || c == '~' || c == ',' ||
+            c == '.' || c == ':' || c == ';' || c == '(' || c == ')' || c == '[' || c == ']' || c == '{' ||
+            c == '}' || c == '<' || c == '>' || c == '\'' || c == '"' || c == '/' ||
+            c == '\\' || c == '|' || c == '!' || c == '?' || c == '*' || c == '#')
+            continue;
+        out.push_back(c);
+    }
+    return out;
+}
+
+bool rankValue(const std::string& raw, double& out) {
+    std::string t = cleanStat(raw);
+    if (t.empty()) return false;
+    // 需求、耗能可以查看，但不计入最优。
+    constexpr std::string_view excluded[] = {"需求", "需要", "消耗", "能量消耗", "Requires ", "Required ",
+                                             "Level Requirement", "Energy Cost", "Mana Cost"};
+    for (const auto prefix : excluded) {
+        if (text::containsCI(t.substr(0, prefix.size()), prefix)) return false;
+    }
+
+    // 先去掉浮动提示，再解析实际单值或区间。例如 "10-15 伤害 [8-20]" 的上界是 15。
+    removeRollHint(t);
+    size_t first = 0;
+    while (first < t.size() && !readNumber(t, first)) ++first;
+    const size_t length = readNumber(t, first);
+    if (!length) return false;
+    const size_t second = rangeSecondStart(t, first + length);
+    if (second != std::string::npos) {
+        double lo = 0.0, hi = 0.0;
+        if (!readValue(t, first, length, lo) || !readValue(t, second, readNumber(t, second), hi)) return false;
+        out = std::max(lo, hi);
+        return true;
+    }
+    for (size_t i = first + length; i < t.size(); ++i)
+        if (readNumber(t, i)) return false;
+    return readValue(t, first, length, out);
+}
+
+std::vector<Row> buildRows(const std::vector<const ItemRecord*>& items) {
+    std::vector<Row> rows;
+    const int total = (int)items.size();
+    if (total < 2) return rows;
+
+    // 对齐在"规范化顺序"（按 id 升序）下算，最后把列映射回调用方顺序，
+    // 保证列顺序不影响槽位集合。
+    std::vector<int> canon((size_t)total);
+    for (int i = 0; i < total; ++i) canon[(size_t)i] = i;
+    std::sort(canon.begin(), canon.end(), [&](int a, int b) {
+        const uint32_t ia = items[(size_t)a]->id, ib = items[(size_t)b]->id;
+        if (ia != ib) return ia < ib;
+        return items[(size_t)a]->cloudId < items[(size_t)b]->cloudId;
+    });
+
+    std::vector<std::vector<Line>> perItem;
+    perItem.reserve((size_t)total);
+    for (int idx : canon) perItem.push_back(visibleLines(*items[(size_t)idx]));
+
+    const auto slots = alignLines(perItem);
+
+    for (const auto& slot : slots) {
+        Row row;
+        row.cells.assign((size_t)total, std::string());
+        for (int c = 0; c < total; ++c)
+            if (slot[(size_t)c]) row.cells[(size_t)canon[(size_t)c]] = slot[(size_t)c]->text;
+
+        int present = 0;
+        std::string first;
+        for (const auto& cell : row.cells) {
+            if (cell.empty()) continue;
+            ++present;
+            if (first.empty()) first = cell;
+        }
+        if (present == 0) continue;
+        row.label = labelOf(first);
+        // 每件都有且全同 → 隐藏
+        row.consistent = (present == total);
+        if (row.consistent)
+            for (const auto& cell : row.cells)
+                if (cell != row.cells[0]) { row.consistent = false; break; }
+        row.onlyIdx = (present == 1) ? (int)(std::find_if(row.cells.begin(), row.cells.end(),
+                                                         [](const std::string& s) { return !s.empty(); }) -
+                                            row.cells.begin())
+                                     : -1;
+
+        row.best.assign((size_t)total, 0);
+        if (!row.consistent && present >= 2) {
+            double lo = 0.0, hi = 0.0;
+            bool allRanked = true;
+            std::vector<double> vals((size_t)total, 0.0);
+            int negatives = 0, ranked = 0;
+            for (int i = 0; i < total; ++i) {
+                if (row.cells[(size_t)i].empty()) continue;   // 缺该属性不参与
+                if (!rankValue(row.cells[(size_t)i], vals[(size_t)i])) {
+                    allRanked = false;
+                    break;
+                }
+                ++ranked;
+                if (vals[(size_t)i] < 0) ++negatives;
+                if (ranked == 1) {
+                    lo = hi = vals[(size_t)i];
+                } else {
+                    lo = std::min(lo, vals[(size_t)i]);
+                    hi = std::max(hi, vals[(size_t)i]);
+                }
+            }
+            if (allRanked && ranked >= 2 && hi - lo >= kEps) {
+                const bool preferMin = negatives > ranked / 2;
+                const double target = preferMin ? lo : hi;
+                for (int i = 0; i < total; ++i)
+                    if (!row.cells[(size_t)i].empty() && std::fabs(vals[(size_t)i] - target) < 1e-9)
+                        row.best[(size_t)i] = 1;
+            }
+        }
+        rows.push_back(std::move(row));
+    }
+    return rows;
+}
+
+Summary summarize(const std::vector<Row>& rows) {
+    Summary summary;
+    std::vector<size_t> wins;
+    for (const auto& row : rows) {
+        if (row.consistent) continue;
+        ++summary.differences;
+        if (row.onlyIdx >= 0) {
+            ++summary.exclusive;
+            continue;
+        }
+        if (std::none_of(row.best.begin(), row.best.end(), [](uint8_t best) { return best != 0; })) continue;
+        ++summary.ranked;
+        if (wins.size() < row.best.size()) wins.resize(row.best.size());
+        for (size_t i = 0; i < row.best.size(); ++i)
+            if (row.best[i]) ++wins[i];
+    }
+    size_t highest = 0;
+    for (size_t i = 0; i < wins.size(); ++i) {
+        if (wins[i] > highest) {
+            highest = wins[i];
+            summary.candidate = static_cast<int>(i);
+        } else if (wins[i] == highest) {
+            summary.candidate = -1;
+        }
+    }
+    return summary;
+}
+
+std::vector<int> sortColumns(const std::vector<Row>& rows, size_t rowIndex, bool desc) {
+    size_t total = 0;
+    for (const auto& r : rows)
+        if (r.cells.size() > total) total = r.cells.size();
+    std::vector<int> order(total);
+    for (size_t i = 0; i < total; ++i) order[i] = (int)i;
+    if (rowIndex >= rows.size() || rows[rowIndex].cells.size() != total) return order;
+    const Row& row = rows[rowIndex];
+
+    // 取不到数值的（纯文字行 / 缺该属性）沉底；同分保持原顺序（stable_sort）
+    struct Key {
+        int base;
+        bool has;
+        double v;
+    };
+    std::vector<Key> keys;
+    keys.reserve(total);
+    for (size_t i = 0; i < total; ++i) {
+        double v = 0.0;
+        const bool has = rankValue(row.cells[i], v);
+        keys.push_back({(int)i, has, v});
+    }
+    std::stable_sort(keys.begin(), keys.end(), [desc](const Key& a, const Key& b) {
+        if (a.has != b.has) return a.has;
+        if (!a.has) return false;
+        return desc ? a.v > b.v : a.v < b.v;
+    });
+    for (size_t i = 0; i < total; ++i) order[i] = keys[i].base;
+    return order;
+}
+
+}  // namespace compare
+}  // namespace gdia

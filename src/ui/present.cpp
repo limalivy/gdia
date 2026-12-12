@@ -27,6 +27,7 @@
 #include "ui/input.h"
 #include "ui/internal.h"
 #include "ui/panel.h"
+#include "ui/panel_style.h"
 #include "ui/toast.h"
 
 #include "imgui.h"
@@ -149,7 +150,7 @@ static void initGraphics(IDXGISwapChain* sc) {
     io.IniFilename = nullptr;
     io.LogFilename = nullptr;
     loadFont(io);
-    ImGui::GetStyle().ScaleAllSizes(1.5f);
+    panelStyle::apply();
     ImGui_ImplDX11_Init(g_device, g_context);
 
     DXGI_SWAP_CHAIN_DESC desc = {};
@@ -315,7 +316,10 @@ static void drawFrame(IDXGISwapChain* sc) {
         // 面板可见性切换：收起时取消残留组合并清状态；打开时也清一次，避免显示旧内容
         if (wasVisible != g_visible) {
             ime::reset(g_hwnd);
-            if (!g_visible) logf("面板收起 → 已清理输入法状态");
+            if (!g_visible) {
+                onPanelHidden();
+                logf("面板收起 → 已清理输入法状态");
+            }
         }
     }
 

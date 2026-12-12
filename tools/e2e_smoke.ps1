@@ -80,6 +80,10 @@ if (-not $proc) {
     }
     if (-not $proc) { Fail '90 秒内进程没起来'; exit 1 }
 }
+if ($proc.Path -notmatch '[\\/]x64[\\/]Grim Dawn\.exe$') {
+    Fail '请从 Steam 启动 Windows 64 位的 Grim Dawn，再运行冒烟测试。'
+    exit 1
+}
 Info "游戏进程 pid=$($proc.Id)"
 
 # ---------- 2) 注入与符号 ----------
@@ -123,7 +127,7 @@ if (WaitLog 'THREAD Present' 1) {
 SendKey 0x1B   # ESC
 if (WaitLogNew '面板关闭 → 恢复游戏时间' 8) { Ok 'ESC 收起面板并恢复游戏' } else { Fail 'ESC 后面板没有收起/恢复' }
 
-$proc = Get-Process 'Grim Dawn' -ErrorAction SilentlyContinue | Select-Object -First 1
+$proc = Get-Process -Id $proc.Id -ErrorAction SilentlyContinue
 if ($proc -and $proc.Responding) { Ok '进程存活且响应' } else { Fail '进程不响应' }
 
 Write-Host "[e2e] 结果：$([int]$fail) 项失败；截图 $Shot"

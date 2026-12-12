@@ -272,6 +272,8 @@ bool updateDisplay(uint32_t id, uint32_t level, std::string name, std::vector<Te
     updated->name = std::move(name);
     updated->lines = std::move(lines);
     *it = std::move(updated);
+    // 重建落盘前就要读取新属性，面板的数据版本仍由整批刷新收尾时更新。
+    g_published.reset();
     return true;
 }
 

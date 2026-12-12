@@ -15,6 +15,8 @@
 #include <cstring>
 #include <string>
 
+#include "../platform/game_executable.h"
+
 // 安装/卸载脚本用于校验 x64\winmm.dll 归属的品牌标识（不额外导出，保持 180 个 winmm 转发导出不变）
 static const char kGdibProxySignature[] = "GDIB_WINMM_PROXY_V1";
 
@@ -116,22 +118,11 @@ std::string toUtf8(const std::wstring& w) {
 }
 
 DWORD WINAPI loaderThread(LPVOID param) {
+    if (!gdia::platform::isX64GameProcess()) return 0;
     const HMODULE self = (HMODULE)param;
     char buf[1024];
     std::snprintf(buf, sizeof(buf), "[proxy:%s] attached pid=%lu", kGdibProxySignature, GetCurrentProcessId());
     logLine(buf);
-
-    // 崩溃上报程序也在这个目录里，别往它进程里塞 GDIB（否则崩溃日志会被它清空）
-    wchar_t exe[MAX_PATH] = {};
-    if (GetModuleFileNameW(nullptr, exe, MAX_PATH) > 0) {
-        const std::wstring path = exe;
-        const size_t slash = path.find_last_of(L"\\/");
-        const std::wstring base = slash == std::wstring::npos ? path : path.substr(slash + 1);
-        if (lstrcmpiW(base.c_str(), L"crashreporter.exe") == 0) {
-            logLine("[proxy] host is crashreporter, skip GDIB");
-            return 0;
-        }
-    }
 
     const std::wstring dll = gdibDllPath(self);
     if (dll.empty()) {

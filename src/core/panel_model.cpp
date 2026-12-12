@@ -2,14 +2,40 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <tuple>
 #include <unordered_set>
 
 #include "core/query.h"
+#include "core/pinyin.h"
 #include "core/text.h"
 
 namespace gdia {
 namespace panel {
 namespace {
+
+auto groupFields(const ItemRecord& r) {
+    return std::tie(r.baseRecord, r.prefixRecord, r.suffixRecord, r.modifierRecord, r.materiaRecord,
+                    r.relicBonus, r.enchantmentRecord, r.transmuteRecord, r.ascendant1, r.ascendant2,
+                    r.mod, r.level, r.enchantmentLevel, r.var1, r.materiaCombines, r.hardcore, r.returnState);
+}
+
+struct GroupHash {
+    size_t operator()(const ItemRecord* item) const {
+        size_t value = item->stackSize > 0;
+        auto mix = [&](const auto& field) {
+            value ^= std::hash<std::decay_t<decltype(field)>>{}(field) + 0x9e3779b9 +
+                     (value << 6) + (value >> 2);
+        };
+        std::apply([&](const auto&... fields) { (mix(fields), ...); }, groupFields(*item));
+        return value;
+    }
+};
+
+struct GroupEqual {
+    bool operator()(const ItemRecord* a, const ItemRecord* b) const {
+        return (a->stackSize > 0) == (b->stackSize > 0) && groupFields(*a) == groupFields(*b);
+    }
+};
 
 // 关键词：空格分词，全部命中才算。范围 = 显示名 + 各条记录路径 + 每一行属性文本
 bool textMatches(const ItemRecord& it, const Query& q) {
@@ -34,7 +60,7 @@ bool textMatches(const ItemRecord& it, const Query& q) {
         const char* e = s;
         while (e < end && *e != ' ') ++e;
         const std::string tok(s, e - s);
-        if (!text::containsCI(hay, tok)) return false;
+        if (!text::containsCI(hay, tok) && !py::matches(text::displayName(it), tok)) return false;
         s = e;
     }
     return true;
@@ -142,6 +168,44 @@ std::vector<Row> computeImpl(const Container& items, const std::vector<std::stri
 }
 
 }  // namespace
+
+GroupedRows groupMatches(const ItemList& items, const std::vector<uint32_t>& ids,
+                         uint32_t pinnedId, bool sortByCount) {
+    GroupedRows out;
+    struct Group { uint32_t id; uint64_t count; };
+    std::vector<Group> groups;
+    std::unordered_map<const ItemRecord*, size_t, GroupHash, GroupEqual> index;
+    groups.reserve(ids.size());
+    for (uint32_t id : ids) {
+        const auto found = std::lower_bound(items.begin(), items.end(), id,
+                                    [](const ItemPtr& r, uint32_t key) { return r->id < key; });
+        if (found == items.end() || (*found)->id != id) continue;
+        const ItemRecord& r = **found;
+        const uint32_t count = std::max(1u, r.stackSize);
+        if (id == pinnedId || r.returnState != ReturnState::Available || r.baseRecord.empty()) {
+            groups.push_back({id, count});
+            continue;
+        }
+        const auto [slot, inserted] = index.emplace(&r, groups.size());
+        if (inserted) {
+            groups.push_back({id, count});
+        } else {
+            auto& group = groups[slot->second];
+            auto& members = out.members[group.id];
+            if (members.empty()) members.push_back(group.id);
+            members.push_back(id);
+            group.count += count;
+        }
+    }
+    if (sortByCount) {
+        std::stable_sort(groups.begin(), groups.end(), [](const Group& a, const Group& b) {
+            return a.count > b.count;
+        });
+    }
+    out.ids.reserve(groups.size());
+    for (const auto& group : groups) out.ids.push_back(group.id);
+    return out;
+}
 
 void buildTypes(const std::vector<ItemRecord>& items, bool hardcore, std::vector<std::string>& out,
                 TypeLabelResolver typeLabel) {

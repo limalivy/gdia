@@ -1,7 +1,9 @@
 // GDIB.dll 入口：一切初始化都放到独立线程（DllMain 里不能建 D3D 设备）
 #include "gdia.h"
+#include "platform/game_executable.h"
 
 static DWORD WINAPI worker(LPVOID) {
+    if (!gdia::platform::isX64GameProcess()) return 0;
     gdia::logInit();
     gdia::logf("=== GDIB 载入 pid=%lu ===", GetCurrentProcessId());
 
