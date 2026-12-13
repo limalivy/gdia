@@ -167,6 +167,8 @@ static const SymDef kSymbols[] = {
      0, true, (void**)&api().getReplica},
     {"Game.dll", "?CreateItem@Item@GAME@@SAPEAV12@AEBUItemReplicaInfo@2@@Z",
      0, true, (void**)&api().createItem},
+    {"Game.dll", "?SetCraftingDisplay@Item@GAME@@QEAAX_N@Z",
+     0, false, (void**)&api().setCraftingDisplay},
     {"Game.dll", "?AddItemAndReturnPoint@InventorySack@GAME@@QEAA?AVVec2@2@PEAVItem@2@@Z",
      0, true, (void**)&api().addItemAtPoint},
     {"Game.dll",
@@ -193,6 +195,8 @@ static const SymDef kSymbols[] = {
 
     {"Engine.dll", "?gEngine@GAME@@3PEAVEngine@1@EA", 0, false, (void**)&api().engineInstance, true},
     {"Engine.dll", "?GetGameInfo@Engine@GAME@@QEAAPEAVGameInfo@2@XZ", 0, false, (void**)&api().getGameInfo},
+    {"Engine.dll", "?GetModName@GameInfo@GAME@@QEBAAEBV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@XZ",
+     0, false, (void**)&api().getModName},
     {"Engine.dll", "?GetIsSinglePlayer@GameInfo@GAME@@QEBA_NXZ", 0, false, (void**)&api().isSinglePlayer},
     {"Engine.dll", "?IsInWorld@Entity@GAME@@UEBA_NXZ", 0, false, (void**)&api().isInWorld},
     {"Engine.dll", "?GetObjectId@Object@GAME@@QEBAIXZ", 0, false, (void**)&api().getObjectId},

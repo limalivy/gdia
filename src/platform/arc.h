@@ -2,7 +2,9 @@
 // 读 Grim Dawn 的 .arc 资源包（基础 + 资料片 gdx1/2/3），取出 .tex 贴图并解析成像素。
 // 格式依据 iagd 的 Parser/Arc（ARCHeader/Record/FilePart + LZ4 block）。
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace gdia {
@@ -27,6 +29,10 @@ size_t entryCount();
 
 // 按名字取文件原始字节（自动在多个包里找，DLC 覆盖基础包）
 bool extract(const std::string& name, std::vector<uint8_t>& out);
+
+// 本地化图鉴在自己的线程上打开独立的文本包。
+bool scanText(const std::string& path,
+              const std::function<void(std::string_view, std::string_view)>& visit);
 
 // .tex = 12 字节 GD 头 + "DDSR" + 124 字节 DDS 头 + 像素
 bool decodeTex(const std::vector<uint8_t>& tex, TexImage& img);

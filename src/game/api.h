@@ -14,6 +14,8 @@ typedef bool (*AddItemFn)(void* sack, const void* pos, void* item, bool skipSoun
 typedef bool (*AddItemDropFn)(void* sack, void* item, bool findPosition, bool skipSound);
 typedef void (*GetReplicaFn)(const void* item, void* outReplica);
 typedef void* (*CreateItemFn)(const void* replica);
+typedef void (*SetCraftingDisplayFn)(void* item, bool enabled);
+typedef const void* (*GetModNameFn)(const void* info);
 // MSVC x64 按值返回非平凡类 GAME::Vec2：RDX 为隐式 sret 输出指针，R8 才是 Item*，RAX 返回 outVec2。
 typedef void* (*AddItemAndReturnPointFn)(void* sack, void* outVec2, void* item);
 typedef void* (*GetPlayerTransferFn)(void* engine);
@@ -43,6 +45,7 @@ struct Api {
     // ---- 捕获 / 取回
     GetReplicaFn getReplica = nullptr;
     CreateItemFn createItem = nullptr;
+    SetCraftingDisplayFn setCraftingDisplay = nullptr;
     AddItemAndReturnPointFn addItemAtPoint = nullptr;
     GetPlayerTransferFn getPlayerTransfer = nullptr;
     IsTransferOpenFn isTransferOpen = nullptr;
@@ -58,6 +61,7 @@ struct Api {
     // ---- 地面拾取（仅在单人游戏使用）
     void** engineInstance = nullptr;
     void* (*getGameInfo)(void*) = nullptr;
+    GetModNameFn getModName = nullptr;
     bool (*isSinglePlayer)(const void*) = nullptr;
     bool (*isInWorld)(const void*) = nullptr;
     uint32_t (*getObjectId)(const void*) = nullptr;

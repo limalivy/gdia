@@ -83,6 +83,7 @@ void onGameFrame(void* engine) {
     pollDataStamp();
     startRefresh();
     stepRefresh();
+    stepCodexPreview();
     runIconProbe();
     processStoreConflictResolution();
     processGroundPickupRecovery();

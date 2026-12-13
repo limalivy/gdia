@@ -80,11 +80,11 @@ const std::string& gameRoot() {
     return root;
 }
 
-std::vector<std::string> expansionDirs() {
-    static const std::vector<std::string> dirs = [] {
+std::vector<std::string> expansionDirs(const std::string& root) {
+    return [&] {
         std::vector<std::pair<int, std::string>> found;
         WIN32_FIND_DATAA fd;
-        HANDLE h = FindFirstFileA((gameRoot() + "\\gdx*").c_str(), &fd);
+        HANDLE h = FindFirstFileA((root + "\\gdx*").c_str(), &fd);
         if (h != INVALID_HANDLE_VALUE) {
             do {
                 if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
@@ -107,14 +107,21 @@ std::vector<std::string> expansionDirs() {
         for (const auto& p : found) out.push_back(p.second);
         return out;
     }();
+}
+
+std::vector<std::string> expansionDirs() {
+    static const auto dirs = expansionDirs(gameRoot());
     return dirs;
 }
 
-std::string buildDataStamp() {
+static std::string buildStamp(bool expansionText) {
     std::vector<StampFile> v;
     // 本体 + 资料片 + 试炼场：物品 dbr、词缀 dbr、掉落表都在这些 ARZ 里
     addStampFile(v, "database\\database.arz");
-    for (const auto& dir : expansionDirs()) addStampGlob(v, dir + "\\database", "*.arz");
+    for (const auto& dir : expansionDirs()) {
+        addStampGlob(v, dir + "\\database", "*.arz");
+        if (expansionText) addStampGlob(v, dir + "\\resources", "Text_*.arc");
+    }
     static const char* kSurvival[] = {
         "survivalmode1\\database\\SurvivalMode1.arz",
         "survivalmode2\\database\\SurvivalMode2.arz",
@@ -137,6 +144,10 @@ std::string buildDataStamp() {
     }
     return s;
 }
+
+std::string buildDataStamp() { return buildStamp(false); }
+
+std::string buildCodexDataStamp() { return buildStamp(true); }
 
 void logStampDiff(const std::string& a, const std::string& b) {
     auto next = [](const std::string& s, size_t& p) {

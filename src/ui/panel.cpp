@@ -28,7 +28,9 @@
 #include "core/text.h"
 #include "gdia.h"
 #include "platform/arz.h"
+#include "platform/codex_store.h"
 #include "platform/icons.h"
+#include "ui/codex_panel.h"
 #include "ui/ime.h"
 #include "ui/panel_style.h"
 
@@ -465,16 +467,18 @@ struct FilterKey {
     bool rar[5];
     bool socketedOnly, ascendedOnly;
     uint32_t pinnedId;
+    std::string baseRecord;
     int hc;   // 0=普通 1=专家
     bool operator==(const FilterKey& o) const {
         return lmin == o.lmin && lmax == o.lmax && smin == o.smin && smax == o.smax &&
-               type == o.type && sort == o.sort && hc == o.hc &&
+               type == o.type && sort == o.sort && hc == o.hc && baseRecord == o.baseRecord &&
                socketedOnly == o.socketedOnly && ascendedOnly == o.ascendedOnly && pinnedId == o.pinnedId &&
                memcmp(search, o.search, sizeof(search)) == 0 &&
                memcmp(stat, o.stat, sizeof(stat)) == 0 && memcmp(rar, o.rar, sizeof(rar)) == 0;
     }
     bool textOnlyChanged(const FilterKey& o) const {
         return lmin == o.lmin && lmax == o.lmax && type == o.type && sort == o.sort && hc == o.hc &&
+               baseRecord == o.baseRecord &&
                socketedOnly == o.socketedOnly && ascendedOnly == o.ascendedOnly && pinnedId == o.pinnedId &&
                memcmp(rar, o.rar, sizeof(rar)) == 0 &&
                (smin != o.smin || smax != o.smax || memcmp(search, o.search, sizeof(search)) != 0 ||
@@ -1206,7 +1210,9 @@ static void drawGroundPickupNotice(bool busy) {
     }
 }
 
-enum class ToolbarIcon { Sort, List, Grid, Settings };
+enum class ToolbarIcon { Sort, List, Grid, Settings, Book };
+static bool g_codexPage = false;
+static std::string g_baseFromCodex;
 
 static bool toolbarIcon(ToolbarIcon icon, const char* id, const char* hint, bool active = false, ImU32 dot = 0) {
     const float size = ImGui::GetFrameHeight();
@@ -1242,6 +1248,16 @@ static bool toolbarIcon(ToolbarIcon icon, const char* id, const char* hint, bool
             line(5 * x, 5 * y, 7 * x, 7 * y);
         }
         break;
+    case ToolbarIcon::Book:
+        line(0, -5, 0, 7);
+        for (float side : {-1.0f, 1.0f}) {
+            line(0, -5, 8 * side, -7);
+            line(8 * side, -7, 8 * side, 5);
+            line(8 * side, 5, 0, 7);
+            line(2 * side, -1, 6 * side, -2);
+            line(2 * side, 2, 6 * side, 1);
+        }
+        break;
     }
     if (dot) draw->AddCircleFilled(point(11, 11), 2.0f * scale, ImGui::GetColorU32(dot));
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) ImGui::SetTooltip("%s", hint);
@@ -1256,6 +1272,7 @@ static void clearFilters() {
     g_levelMax = 100;
     g_typeFilter = 0;
     g_socketedOnly = g_ascendedOnly = false;
+    g_baseFromCodex.clear();
     for (bool& rarity : g_rar) rarity = true;
 }
 
@@ -1340,7 +1357,7 @@ static void drawSettings(bool busy, size_t total, size_t limit) {
     if (g_returned > 0) ImGui::TextDisabled("本次取回 %ld 件", g_returned);
     ImGui::Separator();
     drawGroundPickupOption(busy);
-    ImGui::BeginDisabled(busy);
+    ImGui::BeginDisabled(busy || codex::bulkActive());
     if (ImGui::Button("刷新缓存")) {
         requestRefresh();
         ImGui::CloseCurrentPopup();
@@ -1366,7 +1383,7 @@ static void drawToolbar(bool hardcore, bool busy, size_t total, size_t limit) {
     const float gap = ImGui::GetStyle().ItemSpacing.x;
     const float padding = ImGui::GetStyle().FramePadding.x * 2.0f;
     const float icon = ImGui::GetFrameHeight();
-    const float iconsWidth = 3 * icon + 2 * gap;
+    const float iconsWidth = 4 * icon + 3 * gap;
     const float modeWidth = ImGui::CalcTextSize(mode).x + 14.0f;
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(mode);
@@ -1380,7 +1397,7 @@ static void drawToolbar(bool hardcore, bool busy, size_t total, size_t limit) {
     const bool statActive = g_statName[0] || g_statMinText[0] || g_statMaxText[0];
     const int filterCount = levelActive + (qualityCount != 5) + (g_typeFilter != 0) +
                             g_socketedOnly + g_ascendedOnly + statActive;
-    const bool anyFilter = g_search[0] || filterCount;
+    const bool anyFilter = g_search[0] || filterCount || !g_baseFromCodex.empty();
     char filters[40];
     snprintf(filters, sizeof(filters), filterCount ? "筛选 %d" : "筛选", filterCount);
     const float compactWidth = ImGui::CalcTextSize(filters).x + padding;
@@ -1473,6 +1490,8 @@ static void drawToolbar(bool hardcore, bool busy, size_t total, size_t limit) {
                     g_grid ? "切换为列表" : "切换为缩略图")) setGridView(!g_grid);
     ImGui::EndDisabled();
     ImGui::SameLine();
+    if (toolbarIcon(ToolbarIcon::Book, "##codex", "装备与词缀图鉴")) g_codexPage = true;
+    ImGui::SameLine();
     const ImU32 settingsDot = groundPickupEnabled() ? IM_COL32(104, 201, 138, 255) : dataChanged() ? panelStyle::goldHot : 0;
     if (toolbarIcon(ToolbarIcon::Settings, "##settings", "设置", false, settingsDot)) ImGui::OpenPopup("设置##toolbar");
     drawSettings(busy, total, limit);
@@ -1485,6 +1504,37 @@ void drawPanel(bool* visible) {
     const uint64_t curVer = dataVersion();
     const bool hc = g_hardcore != 0;   // 普通 / 专家（HC）库存互不可见
     const int modeKey = hc ? 1 : 0;
+    const ImVec2 screen = ImGui::GetIO().DisplaySize;
+    if (screen.x <= 0 || screen.y <= 0) return;
+    beginPanelWindow(visible, screen);
+    const ImVec2 wp = ImGui::GetWindowPos();
+    const ImVec2 ws = ImGui::GetWindowSize();
+    g_panelRect = {static_cast<LONG>(wp.x), static_cast<LONG>(wp.y),
+                   static_cast<LONG>(wp.x + ws.x), static_cast<LONG>(wp.y + ws.y)};
+    const float imeBarH = ime::barHeight();
+    if (g_codexPage) {
+        if (toolbarIcon(ToolbarIcon::Book, "##warehouse", "返回装备仓库", true)) g_codexPage = false;
+        ImGui::SameLine();
+        if (textButton("仓库", panelStyle::ink)) g_codexPage = false;
+        ImGui::SameLine();
+        ImGui::TextColored(panelStyle::color(panelStyle::goldHot), "图鉴");
+        const float footerY = ImGui::GetCursorPosY() + ImGui::GetContentRegionAvail().y - imeBarH;
+        auto base = drawCodexPanel(imeBarH, hc, curVer, g_modalOpen, g_fullscreen);
+        if (!base.empty()) {
+            clearFilters();
+            g_levelMin = 0;
+            g_levelMax = 500;
+            clearPinnedItem();
+            g_baseFromCodex = std::move(base);
+            g_codexPage = false;
+        }
+        if (g_modalOpen) g_panelRect = {0, 0, static_cast<LONG>(screen.x), static_cast<LONG>(screen.y)};
+        ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(), footerY));
+        ime::drawBar(imeBarH);
+        ImGui::End();
+        savePanelPrefs();
+        return;
+    }
     const bool busy = refreshBusy();   // 重建中：功能区整体禁用，只留进度条
     const char* issue = storeIssue();
     const DeleteStatus deletion = deleteStatus();
@@ -1551,22 +1601,15 @@ void drawPanel(bool* visible) {
         }
     }
 
-    const ImVec2 screen = ImGui::GetIO().DisplaySize;
-    if (screen.x <= 0 || screen.y <= 0) return;
-    beginPanelWindow(visible, screen);
-    {
-        const ImVec2 wp = ImGui::GetWindowPos();
-        const ImVec2 ws = ImGui::GetWindowSize();
-        g_panelRect.left = (LONG)wp.x;
-        g_panelRect.top = (LONG)wp.y;
-        g_panelRect.right = (LONG)(wp.x + ws.x);
-        g_panelRect.bottom = (LONG)(wp.y + ws.y);
-    }
-
     const size_t totalCount = lib::count();
     const size_t maxCount = libraryMaxItems();
     const bool libraryFull = totalCount >= maxCount;
     drawToolbar(hc, busy, totalCount, maxCount);
+    if (!g_baseFromCodex.empty()) {
+        const auto label = "底材定位  " + text::baseName(g_baseFromCodex) + "  ×";
+        if (textButton(label.c_str(), panelStyle::goldHot)) clearFilters();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", g_baseFromCodex.c_str());
+    }
 
     if (libraryFull) {
         ImGui::PushTextWrapPos();
@@ -1591,7 +1634,9 @@ void drawPanel(bool* visible) {
         ImGui::AlignTextToFramePadding();
         ImGui::TextColored(panelStyle::color(panelStyle::goldHot), "装备描述缓存需要更新。");
         ImGui::SameLine();
+        ImGui::BeginDisabled(codex::bulkActive());
         if (ImGui::Button("刷新缓存")) requestRefresh();
+        ImGui::EndDisabled();
     }
     if (busy) {
         const long total = refreshTotal();
@@ -1602,8 +1647,6 @@ void drawPanel(bool* visible) {
         const float progress = refreshWriting() ? 1.0f : (total > 0 ? static_cast<float>(done) / total : 0.0f);
         ImGui::ProgressBar(progress, ImVec2(-1.0f, 0.0f), label);
     }
-
-    const float imeBarH = ime::barHeight();
 
     // 筛选条件：任何一项或数据版本变化时交由后台 SQLite 只读线程执行
     if (g_typesMode != modeKey) g_typeFilter = 0;
@@ -1620,6 +1663,7 @@ void drawPanel(bool* visible) {
     cur.socketedOnly = g_socketedOnly;
     cur.ascendedOnly = g_ascendedOnly;
     cur.pinnedId = g_pinned;
+    cur.baseRecord = g_baseFromCodex;
     for (int i = 0; i < 5; ++i) cur.rar[i] = g_rar[i];
 
     const uint64_t nowMs = GetTickCount64();
@@ -1636,6 +1680,7 @@ void drawPanel(bool* visible) {
             g_debouncePending = false;
             DescQueryParams params;
             params.search = g_search;
+            params.baseRecord = cur.baseRecord;
             params.statName = g_statName;
             params.statMin = g_statMin;
             params.statMax = g_statMax;
@@ -1657,6 +1702,7 @@ void drawPanel(bool* visible) {
         g_debouncePending = false;
         DescQueryParams params;
         params.search = g_search;
+        params.baseRecord = cur.baseRecord;
         params.statName = g_statName;
         params.statMin = g_statMin;
         params.statMax = g_statMax;

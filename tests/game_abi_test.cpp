@@ -90,6 +90,8 @@ static_assert(
 static_assert(
     std::is_same<gdia::GtGetTextureFn, const void* (*)(const void*)>::value,
     "GtGetTextureFn 应为 0 参成员函数 (const void* gt)");
+static_assert(std::is_same<gdia::SetCraftingDisplayFn, void (*)(void*, bool)>::value,
+              "SetCraftingDisplayFn 应接收 Item* 与 bool");
 static_assert(
     std::is_same<gdia::FindNextPositionFn, bool (*)(const void*, const void*, void*, bool)>::value,
     "FindNextPositionFn 签名不匹配");
@@ -269,6 +271,7 @@ void testSymbolTableInvariants() {
     std::set<void**> seenSlots;
     size_t requiredCount = 0;
     size_t dataCount = 0;
+    bool craftingDisplayFound = false;
 
     for (size_t i = 0; i < count; ++i) {
         const SymDef& s = table[i];
@@ -288,7 +291,13 @@ void testSymbolTableInvariants() {
         }
         if (s.required) ++requiredCount;
         if (s.data) ++dataCount;
+        if (std::strcmp(s.name, "?SetCraftingDisplay@Item@GAME@@QEAAX_N@Z") == 0) {
+            craftingDisplayFound = true;
+            CHECK(std::strcmp(s.module, "Game.dll") == 0 && !s.required && !s.data);
+            CHECK(s.slot == reinterpret_cast<void**>(&api().setCraftingDisplay));
+        }
     }
+    CHECK(craftingDisplayFound);
     CHECK(requiredCount >= 15);
     CHECK(dataCount == 1);  // 仅 Engine.dll!GAME::gEngine 为数据导出
 

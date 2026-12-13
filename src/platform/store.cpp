@@ -6392,7 +6392,10 @@ bool descQueryIds(const DescQueryParams& params, DescQueryIdsResult& out) {
     const std::string statLc = descToLowerAscii(params.statName);
     const bool hasStat = !statLc.empty();
     const bool rangeActive = (params.statMin != -999999) || (params.statMax != 999999);
-    const bool hasTextScan = !tokens.empty() || hasStat;
+    std::string baseRecord = descToLowerAscii(params.baseRecord);
+    std::replace(baseRecord.begin(), baseRecord.end(), '\\', '/');
+    const bool hasBaseRecord = !baseRecord.empty();
+    const bool hasTextScan = !tokens.empty() || hasStat || hasBaseRecord;
 
     // 只要涉及文本/属性扫描，始终用 +d.hardcore 走主键顺序扫描，避免二级索引按 level_req 随机回表拖慢 3~4 倍
     const bool forceSeqScan = hasTextScan;
@@ -6414,6 +6417,8 @@ bool descQueryIds(const DescQueryParams& params, DescQueryIdsResult& out) {
         sql += ")";
     }
     if (!params.typeLabel.empty()) sql += " AND d.type_label = ?";
+    if (hasBaseRecord)
+        sql += " AND replace(substr(d.search_text,instr(d.search_text,char(10))+1,length(?)+1),char(92),'/')=?||char(10)";
     if (params.socketedOnly) {
         sql += (params.pinnedId != 0) ? " AND ((d.flags & 1) != 0 OR d.id = ?)" : " AND (d.flags & 1) != 0";
     }
@@ -6448,6 +6453,10 @@ bool descQueryIds(const DescQueryParams& params, DescQueryIdsResult& out) {
     sqlite3_bind_int(st, b++, params.levelMax);
     if (!params.typeLabel.empty())
         sqlite3_bind_text(st, b++, params.typeLabel.data(), static_cast<int>(params.typeLabel.size()), SQLITE_STATIC);
+    if (hasBaseRecord) {
+        sqlite3_bind_text(st, b++, baseRecord.c_str(), -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, b++, baseRecord.c_str(), -1, SQLITE_STATIC);
+    }
     if (params.socketedOnly && params.pinnedId != 0)
         sqlite3_bind_int64(st, b++, params.pinnedId);
     if (params.ascendedOnly && params.pinnedId != 0)

@@ -12,6 +12,7 @@
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -33,7 +34,10 @@ struct Rec {
 struct Db {
     HANDLE f = INVALID_HANDLE_VALUE;
     std::vector<std::string> strings;
+    const uint8_t* view = nullptr;
+    uint64_t viewSize = 0;
     ~Db() {
+        if (view) UnmapViewOfFile(view);
         if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
     }
 };
@@ -41,6 +45,10 @@ struct Db {
 struct Loc {
     int db = -1;
     Rec rec;
+};
+
+struct TypedLoc : Loc {
+    std::string type;
 };
 
 std::vector<std::unique_ptr<Db>> g_dbs;
@@ -86,7 +94,19 @@ bool readAt(HANDLE f, uint64_t off, void* dst, size_t n) {
     return ReadFile(f, dst, (DWORD)n, &got, nullptr) && got == n;
 }
 
-bool loadDb(const std::string& path) {
+void mapRecordData(Db& db) {
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(db.f, &size) || size.QuadPart <= 0) return;
+    HANDLE map = CreateFileMappingW(db.f, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!map) return;
+    db.view = static_cast<const uint8_t*>(MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0));
+    CloseHandle(map);
+    if (db.view) db.viewSize = static_cast<uint64_t>(size.QuadPart);
+}
+
+template <typename Location>
+bool loadDb(const std::string& path, std::vector<std::unique_ptr<Db>>& dbs,
+            std::unordered_map<std::string, Location>& records) {
     HANDLE f = CreateFileA(path.c_str(), GENERIC_READ,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -140,8 +160,8 @@ bool loadDb(const std::string& path) {
     table.resize(tableBytes);
     if (!readAt(f, recStart, table.data(), table.size())) return false;
 
-    const int dbIndex = (int)g_dbs.size();
-    g_dbs.push_back(std::move(db));
+    const int dbIndex = (int)dbs.size();
+    dbs.push_back(std::move(db));
 
     size_t p = 0;
     for (uint32_t i = 0; i < recCount; ++i) {
@@ -151,21 +171,38 @@ bool loadDb(const std::string& path) {
         const uint32_t typeLen = rd32(&table[p]);
         p += 4;
         if (typeLen > 4096 || p + typeLen + 20 > table.size()) break;
+        Location loc;
+        if constexpr (std::is_same_v<Location, TypedLoc>) {
+            loc.type.assign(reinterpret_cast<const char*>(&table[p]), typeLen);
+            while (!loc.type.empty() && !loc.type.back()) loc.type.pop_back();
+        }
         p += typeLen;
-        Rec r;
+        Rec& r = loc.rec;
         r.offset = rd32(&table[p]);
         r.compSize = rd32(&table[p + 4]);
         r.uncompSize = rd32(&table[p + 8]);
         p += 20;
-        const Db& d = *g_dbs[dbIndex];
+        const Db& d = *dbs[dbIndex];
         if (strIdx < d.strings.size()) {
-            Loc loc;
             loc.db = dbIndex;
-            loc.rec = r;
-            g_records[d.strings[strIdx]] = loc;   // 后打开的（DLC）覆盖
+            records[d.strings[strIdx]] = std::move(loc);   // 后打开的（DLC）覆盖
         }
     }
     return true;
+}
+
+template <typename Load>
+void loadDirectory(const std::string& dir, Load load) {
+    std::vector<std::string> files;
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA((dir + "\\*.arz").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) files.push_back(fd.cFileName);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    std::sort(files.begin(), files.end());
+    for (const auto& name : files) load(dir + "\\" + name);
 }
 
 }  // namespace
@@ -183,54 +220,57 @@ void close() {
 
 bool openAll(const std::string& gameDir) {
     close();
-    loadDb(gameDir + "\\database\\database.arz");
-    // 资料片目录动态扫描（gdx<数字>，按编号升序）；每目录的 *.arz 都加载，文件名不写死
-    for (const auto& dir : platform::expansionDirs()) {
-        const std::string dbDir = gameDir + "\\" + dir + "\\database";
-        std::vector<std::string> files;
-        WIN32_FIND_DATAA fd;
-        HANDLE h = FindFirstFileA((dbDir + "\\*.arz").c_str(), &fd);
-        if (h == INVALID_HANDLE_VALUE) continue;
-        do {
-            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-            files.push_back(fd.cFileName);
-        } while (FindNextFileA(h, &fd));
-        FindClose(h);
-        // FindFirstFile 顺序不保证，排序让覆盖顺序稳定
-        std::sort(files.begin(), files.end());
-        for (const auto& name : files) loadDb(dbDir + "\\" + name);
-    }
+    loadDb(gameDir + "\\database\\database.arz", g_dbs, g_records);
+    for (const auto& dir : platform::expansionDirs(gameDir))
+        loadDirectory(gameDir + "\\" + dir + "\\database",
+                      [](const auto& path) { loadDb(path, g_dbs, g_records); });
     return !g_dbs.empty();
 }
 
 namespace {
 
 template <typename Visit>
-void visitRecordFields(const std::string& recordPath, Visit visit) {
-    auto it = g_records.find(recordPath);
-    if (it == g_records.end()) return;
-    const Db& db = *g_dbs[it->second.db];
-    const Rec& r = it->second.rec;
+void visitFields(const Db& db, const Rec& r, std::vector<uint8_t>& data, Visit visit) {
     if (r.compSize == 0 || r.compSize > 4u * 1024 * 1024 || r.uncompSize == 0 ||
         r.uncompSize > 4u * 1024 * 1024)
         return;
 
-    std::vector<uint8_t> comp(r.compSize);
-    if (!readAt(db.f, (uint64_t)r.offset + 24, comp.data(), comp.size())) return;
-    std::vector<uint8_t> data;
-    if (!arc::lz4Decompress(comp.data(), comp.size(), data, r.uncompSize)) return;
+    const auto offset = static_cast<uint64_t>(r.offset) + 24;
+    std::vector<uint8_t> copy;
+    const uint8_t* packed;
+    if (db.view) {
+        if (offset + r.compSize > db.viewSize) return;
+        packed = db.view + offset;
+    } else {
+        copy.resize(r.compSize);
+        if (!readAt(db.f, offset, copy.data(), copy.size())) return;
+        packed = copy.data();
+    }
+    if (!arc::lz4Decompress(packed, r.compSize, data, r.uncompSize)) return;
 
     size_t off = 0;
     while (off + 8 <= data.size()) {
-        const uint16_t type = *(uint16_t*)(data.data() + off);
-        const uint16_t numEntries = *(uint16_t*)(data.data() + off + 2);
+        const uint32_t header = rd32(data.data() + off);
+        const uint16_t type = static_cast<uint16_t>(header);
+        const uint16_t numEntries = static_cast<uint16_t>(header >> 16);
         const uint32_t nameIdx = rd32(data.data() + off + 4);
         const size_t vals = off + 8;
         if (vals + (size_t)numEntries * 4 > data.size()) break;
         if (numEntries > 0 && nameIdx < db.strings.size() &&
-            visit(db, db.strings[nameIdx], type, data.data() + vals)) return;
+            visit(db, db.strings[nameIdx], type, data.data() + vals, numEntries)) return;
         off = vals + (size_t)numEntries * 4;
     }
+}
+
+template <typename Visit>
+void visitRecordFields(const std::string& path, Visit visit) {
+    const auto it = g_records.find(path);
+    if (it == g_records.end()) return;
+    std::vector<uint8_t> data;
+    visitFields(*g_dbs[it->second.db], it->second.rec, data,
+                [&](const Db& db, auto name, auto type, auto* values, unsigned) {
+                    return visit(db, name, type, values);
+                });
 }
 
 std::string stringFieldOf(const std::string& recordPath, const char* field) {
@@ -279,6 +319,39 @@ void loadTextStyles() {
 }
 
 }  // namespace
+
+bool scan(const std::string& root, const std::vector<std::string>& overlays, const RecordVisitor& visit) {
+    std::vector<std::unique_ptr<Db>> dbs;
+    std::unordered_map<std::string, TypedLoc> records;
+    const auto load = [&](const auto& path) { return loadDb(path, dbs, records); };
+    if (!load(root + "\\database\\database.arz")) return false;
+    for (const auto& dir : platform::expansionDirs(root)) loadDirectory(root + "\\" + dir + "\\database", load);
+    for (const auto& dir : overlays) loadDirectory(root + "\\" + dir + "\\database", load);
+
+    for (auto& db : dbs) mapRecordData(*db);
+    std::vector<uint8_t> data;
+    for (const auto& [path, loc] : records) {
+        const auto& db = *dbs[loc.db];
+        visit(path, loc.type, [&](const FieldVisitor& field) {
+            visitFields(db, loc.rec, data, [&](const Db&, auto name, auto type, const uint8_t* values, unsigned count) {
+                for (unsigned i = 0; i < count; ++i) {
+                    const uint32_t raw = rd32(values + i * 4);
+                    if (type == 2) {
+                        if (raw < db.strings.size()) field(name, db.strings[raw], 0, true, i);
+                    } else if (type == 1) {
+                        float value;
+                        memcpy(&value, &raw, sizeof(value));
+                        if (std::isfinite(value)) field(name, {}, value, false, i);
+                    } else {
+                        field(name, {}, static_cast<int32_t>(raw), false, i);
+                    }
+                }
+                return false;
+            });
+        });
+    }
+    return true;
+}
 
 std::string_view classOf(const std::string& recordPath) {
     if (!isOpen()) return {};

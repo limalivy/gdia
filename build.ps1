@@ -3,7 +3,8 @@
 param(
     [string]$Compiler = 'C:\ProgramData\mingw64\mingw64\bin\g++.exe',
     [string]$Gcc      = 'C:\ProgramData\mingw64\mingw64\bin\gcc.exe',
-    [switch]$Test     # 额外编译并运行离线测试
+    [switch]$Test,    # 额外编译并运行离线测试
+    [string]$CodexGameDir  # -Test 时额外读取本机游戏资料，检查图鉴翻译覆盖
 )
 
 $ErrorActionPreference = 'Stop'
@@ -43,6 +44,12 @@ if (-not (Test-Path $sqliteObj) -or (Get-Item (Join-Path $sqliteDir 'sqlite3.c')
 
 $pinyinSources = @((Join-Path $root 'src\core\pinyin.cpp'), (Join-Path $root 'src\core\pinyin_data.cpp'))
 $compareSource = Join-Path $root 'src\core\compare.cpp'
+$codexSources = @(
+    (Join-Path $root 'src\core\codex_model.cpp'),
+    (Join-Path $root 'src\core\codex_localization.cpp'),
+    (Join-Path $root 'src\platform\codex_store.cpp'),
+    (Join-Path $root 'src\platform\codex_service.cpp')
+)
 $sources = @(
     (Join-Path $root 'src\app\main.cpp'),
     (Join-Path $root 'src\game\bridge.cpp'),
@@ -51,6 +58,7 @@ $sources = @(
     (Join-Path $root 'src\app\frame.cpp'),
     (Join-Path $root 'src\ui\present.cpp'),
     (Join-Path $root 'src\ui\panel.cpp'),
+    (Join-Path $root 'src\ui\codex_panel.cpp'),
     (Join-Path $root 'src\ui\ime.cpp'),
     (Join-Path $root 'src\ui\input.cpp'),
     (Join-Path $root 'src\ui\toast.cpp'),
@@ -73,7 +81,7 @@ $sources = @(
     (Join-Path $imgui 'imgui_widgets.cpp'),
     (Join-Path $imguiBackends 'imgui_impl_dx11.cpp'),
     (Join-Path $imguiBackends 'imgui_impl_win32.cpp')
-) + $pinyinSources + @($compareSource)
+) + $pinyinSources + @($compareSource) + $codexSources
 
 $flags = @(
     '-std=c++17', '-O2', '-DNDEBUG', '-Wall', '-Wno-unused-parameter',
@@ -91,7 +99,7 @@ if ($leak) {
 Write-Host "== 编译 GDIB.dll =="
 & $Compiler @flags -shared -static -static-libgcc -static-libstdc++ `
     -o (Join-Path $build 'GDIB.dll') @sources @mhObjs $sqliteObj `
-    -ld3d11 -ldxgi -ld3dcompiler -lole32 -loleaut32 -luuid -lgdi32 -luser32 -ldwmapi -limm32
+    -ld3d11 -ldxgi -ld3dcompiler -lole32 -loleaut32 -luuid -lgdi32 -luser32 -ldwmapi -limm32 -lshell32
 if ($LASTEXITCODE -ne 0) { throw "GDIB.dll 编译失败" }
 
 $dll = Get-Item (Join-Path $build 'GDIB.dll')
@@ -120,6 +128,26 @@ if ($Test) {
     if ($LASTEXITCODE -ne 0) { throw "单测编译失败" }
     & $testExe
     if ($LASTEXITCODE -ne 0) { throw "单测未通过" }
+
+    Write-Host "== 运行图鉴索引、词缀池、数值范围离线测试 =="
+    $codexTestExe = Join-Path $build 'gdib_codex_tests.exe'
+    $codexTestSources = @(
+        (Join-Path $root 'tests\codex_test.cpp'),
+        (Join-Path $root 'src\core\text.cpp'),
+        (Join-Path $root 'src\core\query.cpp'),
+        (Join-Path $root 'src\platform\arz.cpp'),
+        (Join-Path $root 'src\platform\arc.cpp'),
+        (Join-Path $root 'src\platform\paths.cpp')
+    ) + $codexSources + $pinyinSources
+    & $Compiler @flags -static -static-libgcc -static-libstdc++ -o $codexTestExe @codexTestSources $sqliteObj -lshell32
+    if ($LASTEXITCODE -ne 0) { throw "图鉴测试编译失败" }
+    if ($CodexGameDir) {
+        $codexGameRoot = (Resolve-Path -LiteralPath $CodexGameDir -ErrorAction Stop).Path
+        & $codexTestExe $codexGameRoot
+    } else {
+        & $codexTestExe
+    }
+    if ($LASTEXITCODE -ne 0) { throw "图鉴测试未通过" }
 
     Write-Host "== 运行游戏 ABI / Hook / 符号表离线测试 =="
     $abiTestExe = Join-Path $build 'gdib_game_abi_tests.exe'

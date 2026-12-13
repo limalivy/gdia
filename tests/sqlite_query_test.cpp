@@ -259,12 +259,23 @@ void testEquivalenceSuite(const std::string& workDir) {
     pinyinItem.hardcore = false;
     pinyinItem.level = 50;
     pinyinItem.name = "^K克鲁斯的护符";
+    pinyinItem.baseRecord = "Records\\Items\\GearAccessories\\Amulets\\Synthetic_Codex_Jump.dbr";
     pinyinItem.lines = {{5, pinyinItem.name}, {8, "+20% 火焰伤害"}};
     items.push_back(std::move(pinyinItem));
     gdia::ItemList list;
     list.reserve(items.size());
     for (const auto& r : items) list.push_back(std::make_shared<const gdia::ItemRecord>(r));
     require(gdia::descRebuild(list, "stamp-eq"), "descRebuild(eq)");
+
+    {
+        gdia::DescQueryParams p;
+        p.baseRecord = "records/items/gearaccessories/amulets/synthetic_codex_jump.dbr";
+        gdia::DescQueryIdsResult result;
+        require(gdia::descQueryIds(p, result) && result.ids == std::vector<uint32_t>{8000},
+                "图鉴跳转按规范化后的完整底材路径定位");
+        p.baseRecord = "synthetic_codex_jump.dbr";
+        require(gdia::descQueryIds(p, result) && result.ids.empty(), "底材定位不会按路径子串匹配");
+    }
 
     // 校验类型表完全一致（普通 & 专家）
     for (bool hc : {false, true}) {

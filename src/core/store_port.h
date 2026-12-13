@@ -15,6 +15,7 @@ using DescTypeResolver = std::string_view (*)(const ItemRecord&);
 
 struct DescQueryParams {
     std::string search;
+    std::string baseRecord;  // 图鉴跳转时精确匹配底材 DBR
     std::string statName;
     int statMin = -999999;
     int statMax = 999999;

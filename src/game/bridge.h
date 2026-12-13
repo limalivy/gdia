@@ -20,6 +20,7 @@ void processStoreConflictResolution();
 void processStoreCheckpoint();
 void startRefresh();
 void stepRefresh();
+void stepCodexPreview();
 void runIconProbe();
 void pollDataStamp();
 

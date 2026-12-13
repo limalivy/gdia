@@ -49,13 +49,13 @@ uint32_t rd32(const uint8_t* p) {
     return v;
 }
 
-bool loadArchive(const std::string& path, const char* resourcePrefix) {
+std::unique_ptr<Archive> readArchive(const std::string& path, const char* resourcePrefix) {
     FILE* f = _fsopen(path.c_str(), "rb", _SH_DENYNO);   // 允许游戏同时占用
-    if (!f) return false;
+    if (!f) return {};
     uint8_t head[28];
     if (fread(head, 1, 28, f) != 28) {
         fclose(f);
-        return false;
+        return {};
     }
     const uint32_t version = rd32(head + 4);
     const uint32_t numFiles = rd32(head + 8);
@@ -63,9 +63,10 @@ bool loadArchive(const std::string& path, const char* resourcePrefix) {
     const uint32_t recSize = rd32(head + 16);
     const uint32_t strSize = rd32(head + 20);
     const uint32_t recOffset = rd32(head + 24);
-    if (version != 3 || numFiles == 0 || numFiles > 200000 || strSize > 64u * 1024 * 1024) {
+    if (version != 3 || numFiles == 0 || numFiles > 200000 || strSize > 64u * 1024 * 1024 ||
+        recNum > 4000000) {
         fclose(f);
-        return false;
+        return {};
     }
 
     auto a = std::make_unique<Archive>();
@@ -76,13 +77,13 @@ bool loadArchive(const std::string& path, const char* resourcePrefix) {
     fseek(f, (long)recOffset, SEEK_SET);
     for (uint32_t i = 0; i < recNum; ++i) {
         uint8_t buf[12];
-        if (fread(buf, 1, 12, f) != 12) return false;
+        if (fread(buf, 1, 12, f) != 12) return {};
         a->parts[i] = {rd32(buf), rd32(buf + 4), rd32(buf + 8)};
     }
 
     std::vector<uint8_t> blob(strSize);
     fseek(f, (long)(recOffset + recSize), SEEK_SET);
-    if (strSize && fread(blob.data(), 1, strSize, f) != strSize) return false;
+    if (strSize && fread(blob.data(), 1, strSize, f) != strSize) return {};
     a->names.reserve(numFiles);
     size_t off = 0;
     for (uint32_t i = 0; i < numFiles && off < blob.size(); ++i) {
@@ -112,8 +113,7 @@ bool loadArchive(const std::string& path, const char* resourcePrefix) {
     }
     for (size_t i = 0; i < a->names.size() && i < a->tocs.size(); ++i) a->byName[a->names[i]] = i;
 
-    g_archives.push_back(std::move(a));
-    return true;
+    return a;
 }
 
 std::string stripPrefix(std::string s, const char* pfx) {
@@ -150,9 +150,11 @@ void close() { g_archives.clear(); }
 bool openAll(const std::string& gameDir) {
     close();
     const auto loadResources = [](const std::string& dir) {
-        loadArchive(dir + "\\resources\\Items.arc", "");
+        if (auto archive = readArchive(dir + "\\resources\\Items.arc", ""))
+            g_archives.push_back(std::move(archive));
         // 包内路径从 buildings/ 等目录起算，游戏里的贴图名带有 level art/ 前缀。
-        loadArchive(dir + "\\resources\\Level Art.arc", "level art/");
+        if (auto archive = readArchive(dir + "\\resources\\Level Art.arc", "level art/"))
+            g_archives.push_back(std::move(archive));
     };
     loadResources(gameDir);
     // 资料片目录动态扫描（gdx<数字>，按编号升序），新资料片不用改代码
@@ -204,35 +206,59 @@ bool lz4Decompress(const uint8_t* src, size_t srcLen, std::vector<uint8_t>& out,
     return oi == outLen;
 }
 
+static bool readEntry(Archive& a, const Toc& t, std::vector<uint8_t>& out) {
+    constexpr uint32_t limit = 256u * 1024 * 1024;
+    if (t.lenDecomp == 0 || t.lenDecomp > limit ||
+        t.index > a.parts.size() || t.numParts > a.parts.size() - t.index) return false;
+    std::vector<uint8_t> raw;
+    out.clear();
+    out.reserve(t.lenDecomp);
+    if (!t.numParts) {
+        if (t.lenComp != t.lenDecomp || fseek(a.f, (long)t.offset, SEEK_SET)) return false;
+        out.resize(t.lenDecomp);
+        return fread(out.data(), 1, out.size(), a.f) == out.size();
+    }
+    for (uint32_t p = t.index; p < t.index + t.numParts; ++p) {
+        const Part& part = a.parts[p];
+        if (part.lenComp > limit || part.lenDecomp > limit ||
+            part.lenDecomp > limit - out.size() || fseek(a.f, (long)part.offset, SEEK_SET)) return false;
+        raw.resize(part.lenComp);
+        if (part.lenComp && fread(raw.data(), 1, part.lenComp, a.f) != part.lenComp) return false;
+        if (part.lenComp == part.lenDecomp) {
+            out.insert(out.end(), raw.begin(), raw.end());
+        } else {
+            std::vector<uint8_t> dec;
+            if (!lz4Decompress(raw.data(), raw.size(), dec, part.lenDecomp)) return false;
+            out.insert(out.end(), dec.begin(), dec.end());
+        }
+    }
+    if (out.size() > t.lenDecomp) out.resize(t.lenDecomp);
+    return out.size() == t.lenDecomp;
+}
+
 bool extract(const std::string& name, std::vector<uint8_t>& out) {
-    // DLC 覆盖基础包 → 倒序查找
     for (auto it = g_archives.rbegin(); it != g_archives.rend(); ++it) {
         Archive& a = **it;
-        auto found = a.byName.find(name);
-        if (found == a.byName.end()) continue;
-        const Toc& t = a.tocs[found->second];
-        if (t.lenDecomp == 0 || t.index + t.numParts > a.parts.size()) return false;
-
-        std::vector<uint8_t> raw;
-        out.clear();
-        out.reserve(t.lenDecomp);
-        for (uint32_t p = t.index; p < t.index + t.numParts; ++p) {
-            const Part& part = a.parts[p];
-            fseek(a.f, (long)part.offset, SEEK_SET);
-            raw.resize(part.lenComp);
-            if (part.lenComp && fread(raw.data(), 1, part.lenComp, a.f) != part.lenComp) return false;
-            if (part.lenComp == part.lenDecomp) {
-                out.insert(out.end(), raw.begin(), raw.end());
-            } else {
-                std::vector<uint8_t> dec;
-                if (!lz4Decompress(raw.data(), raw.size(), dec, part.lenDecomp)) return false;
-                out.insert(out.end(), dec.begin(), dec.end());
-            }
-        }
-        if (out.size() > t.lenDecomp) out.resize(t.lenDecomp);
-        return !out.empty();
+        const auto found = a.byName.find(name);
+        if (found != a.byName.end()) return readEntry(a, a.tocs[found->second], out);
     }
     return false;
+}
+
+bool scanText(const std::string& path,
+              const std::function<void(std::string_view, std::string_view)>& visit) {
+    auto archive = readArchive(path, "");
+    if (!archive) return false;
+    std::vector<uint8_t> bytes;
+    bool read = false;
+    for (size_t i = 0; i < archive->names.size() && i < archive->tocs.size(); ++i) {
+        const auto& name = archive->names[i];
+        if (name.size() < 4 || lowerAll(name.substr(name.size() - 4)) != ".txt") continue;
+        if (!readEntry(*archive, archive->tocs[i], bytes)) continue;
+        visit(name, {reinterpret_cast<const char*>(bytes.data()), bytes.size()});
+        read = true;
+    }
+    return read;
 }
 
 bool decodeTex(const std::vector<uint8_t>& tex, TexImage& img) {

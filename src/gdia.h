@@ -98,6 +98,7 @@ long refreshDone();     // 本次已重建件数
 long refreshTotal();    // 本次总件数
 long refreshFailed();   // 上一次重建失败的件数
 void requestRefresh();  // 面板点击 → 游戏线程分帧执行
+bool codexNativeAvailable();
 
 // 面板挡住鼠标：渲染线程每帧更新，游戏线程的 GetAsyncKeyState 钩子读它
 extern volatile long g_panelBlockInput;

@@ -27,6 +27,7 @@
 #include "game/symbols.h"
 #include "gdia.h"
 #include "platform/arz.h"
+#include "platform/codex_store.h"
 #include "platform/icons.h"
 #include "platform/paths.h"
 #include "platform/store_control.h"
@@ -1396,7 +1397,7 @@ static bool refreshOne(uint32_t id) {
 }
 
 void startRefresh() {
-    if (!g_refreshReq || g_refreshBusy) return;
+    if (!g_refreshReq || g_refreshBusy || codex::bulkActive()) return;
     g_refreshReq = 0;
     if (!game::api().createItem || !game::api().getMainPlayer || !g_engine || !game::api().getMainPlayer(g_engine)) {
         logf("REFRESH 跳过：还没进世界");
@@ -1547,6 +1548,73 @@ void stepRefresh() {
     g_refreshIds.clear();
     g_refreshIdx = 0;
     logRefreshMemory("结束");
+}
+
+bool codexNativeAvailable() {
+    const auto& a = game::api();
+    return a.setCraftingDisplay && a.createItem && a.getMainPlayer && a.getObjectManager &&
+           a.destroyObjectEx && a.getNumDeletedObjects && a.engineInstance && a.getGameInfo && a.getModName;
+}
+
+static std::vector<TextLine> codexNativeText(ItemRecord& record) {
+    ScopedReplica replica;
+    buildReplica(record, replica.rep);
+    TempItem item(game::api().createItem(&replica.rep));
+    if (item) {
+        game::api().setCraftingDisplay(item.get(), true);
+        fillDisplayText(item.get(), record, true);
+    }
+    return std::move(record.lines);
+}
+
+static std::vector<TextLine> codexNativePreview(const codex::PreviewTask& task) {
+    using codex::Kind;
+    ItemRecord record;
+    record.seed = 1;
+    record.relicSeed = 1;
+    if (task.kind == Kind::Base) {
+        record.baseRecord = task.path;
+        return codexNativeText(record);
+    }
+    if (task.carrier.empty() || task.kind == Kind::Component) return {};
+    record.baseRecord = task.carrier;
+    auto baseline = codexNativeText(record);
+    if (baseline.empty()) return {};
+    switch (task.kind) {
+    case Kind::Prefix:
+    case Kind::UniquePrefix: record.prefixRecord = task.path; break;
+    case Kind::Suffix:
+    case Kind::UniqueSuffix: record.suffixRecord = task.path; break;
+    case Kind::Ascended: record.ascendant1 = task.path; break;
+    case Kind::Craft: record.modifierRecord = task.path; break;
+    case Kind::Relic: record.relicBonus = task.path; break;
+    default: return {};
+    }
+    return codex::removeBaseline(codexNativeText(record), baseline);
+}
+
+void stepCodexPreview() {
+    if (!g_worldAlive || !g_engine || !codex::catalogStarted() || !codexNativeAvailable()) return;
+    const auto& a = game::api();
+    if (!a.getMainPlayer(g_engine) || !*a.engineInstance) return;
+    const auto* info = a.getGameInfo(*a.engineInstance);
+    const auto* mod = info ? static_cast<const MsvcString*>(a.getModName(info)) : nullptr;
+    if (!mod) return;
+    codex::setWorldSource(readMsvcString(*mod));
+    if (refreshBusy() || !codex::previewPending() || !a.getObjectManager()) return;
+    const auto start = PerfClock::now();
+    if (pendingDeletedObjects() >= 96) {
+        drainDeletedObjects(32);
+        return;
+    }
+    unsigned objects = 0;
+    codex::PreviewTask task;
+    while (PerfClock::now() - start < std::chrono::milliseconds(12) &&
+           pendingDeletedObjects() < 96 && codex::takePreview(task, 40 - objects)) {
+        objects += task.objects();
+        auto lines = codexNativePreview(task);
+        codex::finishPreview(std::move(task), std::move(lines));
+    }
 }
 
 // 图标自测：用 CreateItem 造一件临时物品，走真实的 GetBitmap→RenderTexture→SRV 路径。
