@@ -92,6 +92,14 @@ static_assert(
     "GtGetTextureFn 应为 0 参成员函数 (const void* gt)");
 static_assert(std::is_same<gdia::SetCraftingDisplayFn, void (*)(void*, bool)>::value,
               "SetCraftingDisplayFn 应接收 Item* 与 bool");
+static_assert(std::is_same<gdia::GetModNameFn, const void* (*)(const void*)>::value,
+              "GetModNameFn 应接收 const GameInfo* 并返回 const std::string*");
+static_assert(std::is_same<gdia::PassLootFilterFn, bool (*)(const void*, int)>::value,
+              "PassLootFilterFn 签名不匹配");
+static_assert(std::is_same<gdia::ToggleLootBeamFn, void (*)(void*, bool)>::value,
+              "ToggleLootBeamFn 签名不匹配");
+static_assert(std::is_same<gdia::AppendDetailMapFn, void (*)(void*, void*)>::value,
+              "AppendDetailMapFn 签名不匹配");
 static_assert(
     std::is_same<gdia::FindNextPositionFn, bool (*)(const void*, const void*, void*, bool)>::value,
     "FindNextPositionFn 签名不匹配");
@@ -299,7 +307,7 @@ void testSymbolTableInvariants() {
     }
     CHECK(craftingDisplayFound);
     CHECK(requiredCount >= 15);
-    CHECK(dataCount == 1);  // 仅 Engine.dll!GAME::gEngine 为数据导出
+    CHECK(dataCount == 2);  // Engine.dll!GAME::gEngine + Game.dll!??_7CombatAttributeDefenseCap@GAME@@6B@
 
     // 校验 3 组虚函数导出表（无空项、无重复、签名后缀严格一致）
     auto checkExportList = [](const char* const* list, size_t n, size_t minCount, const char* requiredSuffix) {
@@ -470,6 +478,11 @@ void testMockGameAbiCalls() {
     CHECK(isEquipment(&artifact));
     CHECK(!isEquipment(&potion));
     CHECK(!isEquipment(&baseItem));
+
+    // 装备过滤仅作用于 ItemEquipment，不碰 ItemArtifact（遗物）
+    CHECK(isItemEquipment(&sword));
+    CHECK(!isItemEquipment(&artifact));
+    CHECK(!isItemEquipment(&potion));
 
     *eqSlot = savedEq;
     *artSlot = savedArt;

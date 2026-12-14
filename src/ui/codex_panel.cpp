@@ -12,8 +12,10 @@
 #include "gdia.h"
 #include "platform/arz.h"
 #include "platform/codex_store.h"
+#include "platform/filter_service.h"
 #include "platform/icons.h"
 #include "platform/paths.h"
+#include "ui/filter_panel.h"
 #include "ui/panel_style.h"
 
 namespace gdia::overlay {
@@ -538,7 +540,7 @@ void linkRow(View& v, const Row& row, const std::string& summary) {
     ImGui::TextDisabled("%s", summary.c_str());
 }
 
-void related(View& v, const Page& page) {
+void related(View& v, const Page& page, CodexPanelAction& action) {
     const auto& e = page.detail;
     if ((!page.setPieces.empty() || !page.setProperties.empty()) && ImGui::CollapsingHeader("套装组件与奖励")) {
         for (const auto& row : page.setPieces) {
@@ -581,6 +583,23 @@ void related(View& v, const Page& page) {
                 ImGui::Text("词缀池  %s", link.tableName.c_str());
                 ImGui::EndTooltip();
             }
+            if (e.kind == Kind::Base) {
+                ImGui::SameLine();
+                if (ImGui::SmallButton("+ 词缀过滤")) {
+                    action.createFilter = {};
+                    action.createFilter.baseRecord = e.path;
+                    action.createFilter.baseFamily = e.family;
+                    action.createFilter.baseName = rowLabel(page.selected);
+                    action.createFilter.autoAddAffixes = true;
+                    if (link.slot == Slot::Prefix || link.slot == Slot::RarePrefix) {
+                        action.createFilter.prefixRecord = link.row.path;
+                    } else if (link.slot == Slot::Suffix || link.slot == Slot::RareSuffix) {
+                        action.createFilter.suffixRecord = link.row.path;
+                    } else if (link.slot == Slot::Ascended) {
+                        action.createFilter.ascendantRecord = link.row.path;
+                    }
+                }
+            }
             ImGui::PopID();
         }
     }
@@ -602,8 +621,8 @@ void related(View& v, const Page& page) {
     }
 }
 
-std::string detail(View& v, const Page& page, ImVec2 size, bool native) {
-    std::string result;
+CodexPanelAction detail(View& v, const Page& page, ImVec2 size, bool native) {
+    CodexPanelAction result;
     if (beginCard("图鉴详情", size)) {
         if (v.resetDetail) { ImGui::SetScrollY(0); v.resetDetail = false; }
         if (page.selected.path.empty()) {
@@ -630,10 +649,24 @@ std::string detail(View& v, const Page& page, ImVec2 size, bool native) {
             if (!e.dropInfo.empty()) ImGui::TextWrapped("%s", e.dropInfo.c_str());
             tierSelector(v, page);
             if (button("复制记录路径")) ImGui::SetClipboardText(e.path.c_str());
+            if (row.kind == Kind::Base) {
+                ImGui::SameLine();
+                const int existingRules = countPrecisionRulesForBase(e.path);
+                const std::string flbl = existingRules > 0
+                                             ? ("+ 精准过滤（已有" + std::to_string(existingRules) + "条）")
+                                             : "+ 建精准过滤";
+                if (button(flbl.c_str())) {
+                    result.createFilter = {};
+                    result.createFilter.baseRecord = e.path;
+                    result.createFilter.baseFamily = e.family;
+                    result.createFilter.baseName = rowLabel(row);
+                    result.createFilter.autoAddAffixes = false;
+                }
+            }
             if (row.kind == Kind::Base && row.owned) {
                 ImGui::SameLine();
                 const auto label = "在仓库查看（" + std::to_string(row.owned) + "件）";
-                if (button(label.c_str())) result = e.path;
+                if (button(label.c_str())) result.locateInWarehouse = e.path;
             }
             if (!e.description.empty()) richText(e.description, panelStyle::color(panelStyle::dim));
             ImGui::Separator();
@@ -660,7 +693,7 @@ std::string detail(View& v, const Page& page, ImVec2 size, bool native) {
                 ImGui::TextWrapped("适用部位  %s", slots.c_str());
             }
             tierTable(v, page);
-            related(v, page);
+            related(v, page, result);
             ImGui::PopID();
         }
     }
@@ -670,8 +703,30 @@ std::string detail(View& v, const Page& page, ImVec2 size, bool native) {
 
 }  // namespace
 
-std::string drawCodexPanel(float footerHeight, bool hardcore, uint64_t version, bool& popupOpen,
-                           bool& fullscreen) {
+void focusCodexEntry(const std::string& entryPath) {
+    const std::string cp = canonical(entryPath);
+    if (cp.empty()) return;
+    auto& v = view();
+    clearFilters(v);
+    // 根据路径或图鉴库自动切换所属标签页
+    const std::string db = storeDir().empty() ? std::string{} : (storeDir() + "\\codex.db");
+    filter_svc::AffixFamilyOption af;
+    filter_svc::BaseTierInfo bi;
+    if (filter_svc::lookupBaseInfo(db, cp, bi)) {
+        if (bi.flags & Flag::Unreferenced) v.query.filter.showHidden = true;
+        v.query.filter.pageKind = 0;
+    } else if (filter_svc::lookupAffixInfo(db, cp, af)) {
+        if (af.slot == filter::AffixSlot::Prefix) v.query.filter.pageKind = 1;
+        else if (af.slot == filter::AffixSlot::Suffix) v.query.filter.pageKind = 2;
+        else v.query.filter.pageKind = 3;
+    }
+    v.query.selection = cp;
+    v.resetDetail = true;
+    changed(v);
+}
+
+CodexPanelAction drawCodexPanel(float footerHeight, bool hardcore, uint64_t version, bool& popupOpen,
+                                bool& fullscreen) {
     auto& v = view();
     auto state = codex::state();
     if (state.status == Status::Idle) {

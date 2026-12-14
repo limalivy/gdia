@@ -29,8 +29,10 @@
 #include "gdia.h"
 #include "platform/arz.h"
 #include "platform/codex_store.h"
+#include "platform/filter_service.h"
 #include "platform/icons.h"
 #include "ui/codex_panel.h"
+#include "ui/filter_panel.h"
 #include "ui/ime.h"
 #include "ui/panel_style.h"
 
@@ -98,6 +100,9 @@ static bool textButton(const char* label, ImU32 tint) {
 }
 
 // 面板自己的视图状态：选中/固定（只影响显示，不影响库存）
+enum class PanelPage { Warehouse, Codex, Filter };
+static PanelPage g_activePage = PanelPage::Warehouse;
+static FilterLinkRequest g_pendingFilterLink;
 static uint32_t g_selected = 0;   // 当前选中的物品 id
 static uint32_t g_pinned = 0;      // 被固定的物品 id；0 表示没有
 static int g_pinnedSide = -1; // 固定件所在栏：0=左 1=右
@@ -359,6 +364,42 @@ static void drawDetailPane(const ItemRecord* it, int side, bool deleteBlocked) {
     const bool requested = it->returnState != ReturnState::Available;
     const bool pickupLocked = groundPickupRecordLocked(it->id);
     drawReturnButton(*it, pickupLocked, false, !g_grid);
+    if (!it->baseRecord.empty()) {
+        ImGui::SameLine();
+        ImGui::PushID((int)it->id);
+        const bool hasAffix = !it->prefixRecord.empty() || !it->suffixRecord.empty() || !it->ascendant1.empty();
+        if (textButton("建过滤", panelStyle::goldHot)) {
+            if (hasAffix) {
+                ImGui::OpenPopup("建过滤方式");
+            } else {
+                g_pendingFilterLink = {};
+                g_pendingFilterLink.baseRecord = it->baseRecord;
+                g_pendingFilterLink.baseName = text::stripColorCodes(it->name);
+                g_pendingFilterLink.autoAddAffixes = false;
+            }
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("以此装备创建精准过滤规则");
+        if (ImGui::BeginPopup("建过滤方式")) {
+            g_modalOpen = true;
+            if (ImGui::MenuItem("仅按底材创建精准规则")) {
+                g_pendingFilterLink = {};
+                g_pendingFilterLink.baseRecord = it->baseRecord;
+                g_pendingFilterLink.baseName = text::stripColorCodes(it->name);
+                g_pendingFilterLink.autoAddAffixes = false;
+            }
+            if (ImGui::MenuItem("带入当前装备的前后缀/飞升词缀")) {
+                g_pendingFilterLink = {};
+                g_pendingFilterLink.baseRecord = it->baseRecord;
+                g_pendingFilterLink.baseName = text::stripColorCodes(it->name);
+                g_pendingFilterLink.prefixRecord = it->prefixRecord;
+                g_pendingFilterLink.suffixRecord = it->suffixRecord;
+                g_pendingFilterLink.ascendantRecord = it->ascendant1;
+                g_pendingFilterLink.autoAddAffixes = true;
+            }
+            ImGui::EndPopup();
+        }
+        ImGui::PopID();
+    }
     const float returnRight = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
 
     const char* deleteLabel = "删除";
@@ -1210,8 +1251,7 @@ static void drawGroundPickupNotice(bool busy) {
     }
 }
 
-enum class ToolbarIcon { Sort, List, Grid, Settings, Book };
-static bool g_codexPage = false;
+enum class ToolbarIcon { Sort, List, Grid, Settings, Book, Filter };
 static std::string g_baseFromCodex;
 
 static bool toolbarIcon(ToolbarIcon icon, const char* id, const char* hint, bool active = false, ImU32 dot = 0) {
@@ -1257,6 +1297,15 @@ static bool toolbarIcon(ToolbarIcon icon, const char* id, const char* hint, bool
             line(2 * side, -1, 6 * side, -2);
             line(2 * side, 2, 6 * side, 1);
         }
+        break;
+    case ToolbarIcon::Filter:
+        // 漏斗图标（装备过滤）
+        line(-7, -6, 7, -6);
+        line(-7, -6, -2, 0);
+        line(7, -6, 2, 0);
+        line(-2, 0, -2, 6);
+        line(2, 0, 2, 4);
+        line(-2, 6, 2, 4);
         break;
     }
     if (dot) draw->AddCircleFilled(point(11, 11), 2.0f * scale, ImGui::GetColorU32(dot));
@@ -1383,7 +1432,7 @@ static void drawToolbar(bool hardcore, bool busy, size_t total, size_t limit) {
     const float gap = ImGui::GetStyle().ItemSpacing.x;
     const float padding = ImGui::GetStyle().FramePadding.x * 2.0f;
     const float icon = ImGui::GetFrameHeight();
-    const float iconsWidth = 4 * icon + 3 * gap;
+    const float iconsWidth = 5 * icon + 4 * gap;
     const float modeWidth = ImGui::CalcTextSize(mode).x + 14.0f;
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(mode);
@@ -1490,7 +1539,11 @@ static void drawToolbar(bool hardcore, bool busy, size_t total, size_t limit) {
                     g_grid ? "切换为列表" : "切换为缩略图")) setGridView(!g_grid);
     ImGui::EndDisabled();
     ImGui::SameLine();
-    if (toolbarIcon(ToolbarIcon::Book, "##codex", "装备与词缀图鉴")) g_codexPage = true;
+    if (toolbarIcon(ToolbarIcon::Book, "##codex", "装备与词缀图鉴")) g_activePage = PanelPage::Codex;
+    ImGui::SameLine();
+    const ImU32 filterDot = filter_svc::isEnabled() ? IM_COL32(104, 201, 138, 255) : 0;
+    if (toolbarIcon(ToolbarIcon::Filter, "##lootfilter", "装备过滤器", false, filterDot))
+        g_activePage = PanelPage::Filter;
     ImGui::SameLine();
     const ImU32 settingsDot = groundPickupEnabled() ? IM_COL32(104, 201, 138, 255) : dataChanged() ? panelStyle::goldHot : 0;
     if (toolbarIcon(ToolbarIcon::Settings, "##settings", "设置", false, settingsDot)) ImGui::OpenPopup("设置##toolbar");
@@ -1501,6 +1554,11 @@ static void drawToolbar(bool hardcore, bool busy, size_t total, size_t limit) {
 void drawPanel(bool* visible) {
     loadPanelPrefs();
     g_modalOpen = false;
+    if (!g_pendingFilterLink.baseRecord.empty()) {
+        openFilterWithItem(g_pendingFilterLink);
+        g_pendingFilterLink = {};
+        g_activePage = PanelPage::Filter;
+    }
     const uint64_t curVer = dataVersion();
     const bool hc = g_hardcore != 0;   // 普通 / 专家（HC）库存互不可见
     const int modeKey = hc ? 1 : 0;
@@ -1512,21 +1570,51 @@ void drawPanel(bool* visible) {
     g_panelRect = {static_cast<LONG>(wp.x), static_cast<LONG>(wp.y),
                    static_cast<LONG>(wp.x + ws.x), static_cast<LONG>(wp.y + ws.y)};
     const float imeBarH = ime::barHeight();
-    if (g_codexPage) {
-        if (toolbarIcon(ToolbarIcon::Book, "##warehouse", "返回装备仓库", true)) g_codexPage = false;
+    if (g_activePage == PanelPage::Codex) {
+        if (toolbarIcon(ToolbarIcon::Book, "##warehouse", "返回装备仓库", true)) g_activePage = PanelPage::Warehouse;
         ImGui::SameLine();
-        if (textButton("仓库", panelStyle::ink)) g_codexPage = false;
+        if (textButton("仓库", panelStyle::ink)) g_activePage = PanelPage::Warehouse;
         ImGui::SameLine();
         ImGui::TextColored(panelStyle::color(panelStyle::goldHot), "图鉴");
+        ImGui::SameLine();
+        if (textButton(filter_svc::isEnabled() ? "过滤 (开)" : "过滤",
+                       filter_svc::isEnabled() ? IM_COL32(104, 201, 138, 255) : panelStyle::ink))
+            g_activePage = PanelPage::Filter;
         const float footerY = ImGui::GetCursorPosY() + ImGui::GetContentRegionAvail().y - imeBarH;
-        auto base = drawCodexPanel(imeBarH, hc, curVer, g_modalOpen, g_fullscreen);
-        if (!base.empty()) {
+        const auto act = drawCodexPanel(imeBarH, hc, curVer, g_modalOpen, g_fullscreen);
+        if (!act.locateInWarehouse.empty()) {
             clearFilters();
             g_levelMin = 0;
             g_levelMax = 500;
             clearPinnedItem();
-            g_baseFromCodex = std::move(base);
-            g_codexPage = false;
+            g_baseFromCodex = act.locateInWarehouse;
+            g_activePage = PanelPage::Warehouse;
+        } else if (!act.createFilter.baseRecord.empty()) {
+            openFilterWithItem(act.createFilter);
+            g_activePage = PanelPage::Filter;
+        }
+        if (g_modalOpen) g_panelRect = {0, 0, static_cast<LONG>(screen.x), static_cast<LONG>(screen.y)};
+        ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(), footerY));
+        ime::drawBar(imeBarH);
+        ImGui::End();
+        savePanelPrefs();
+        return;
+    }
+    if (g_activePage == PanelPage::Filter) {
+        const ImU32 filterDot = filter_svc::isEnabled() ? IM_COL32(104, 201, 138, 255) : 0;
+        if (toolbarIcon(ToolbarIcon::Filter, "##warehouseFromFilter", "返回装备仓库", true, filterDot))
+            g_activePage = PanelPage::Warehouse;
+        ImGui::SameLine();
+        if (textButton("仓库", panelStyle::ink)) g_activePage = PanelPage::Warehouse;
+        ImGui::SameLine();
+        if (textButton("图鉴", panelStyle::ink)) g_activePage = PanelPage::Codex;
+        ImGui::SameLine();
+        ImGui::TextColored(panelStyle::color(panelStyle::goldHot), "过滤");
+        const float footerY = ImGui::GetCursorPosY() + ImGui::GetContentRegionAvail().y - imeBarH;
+        const std::string jumpCodex = drawFilterPanel(imeBarH, hc, curVer, g_modalOpen);
+        if (!jumpCodex.empty()) {
+            focusCodexEntry(jumpCodex);
+            g_activePage = PanelPage::Codex;
         }
         if (g_modalOpen) g_panelRect = {0, 0, static_cast<LONG>(screen.x), static_cast<LONG>(screen.y)};
         ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(), footerY));

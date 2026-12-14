@@ -39,6 +39,31 @@ typedef void (*SoundPauseFn)(void* self);
 typedef BOOL(WINAPI* PeekMessageAFn)(LPMSG, HWND, UINT, UINT, UINT);
 typedef SHORT(WINAPI* GetAsyncKeyStateFn)(int);
 
+// ---- 装备过滤与结构化属性读取（均按导出修饰名解析，rva=0，缺失时降级）
+typedef bool (*PassLootFilterFn)(const void* item, int ignoreMode);
+typedef void (*ItemVoidFn)(void* item);
+typedef void (*ToggleLootBeamFn)(void* item, bool show);
+typedef void (*AppendDetailMapFn)(void* item, void* outMinimapVec);
+typedef void (*OnPickupFn)(void* item, void* character);
+typedef int32_t (*GetItemClassFn)(const void* item, bool includeAffixes);
+typedef int32_t (*GetItemClass0Fn)(const void* item);
+typedef uint32_t (*GetLevelReqFn)(const void* item);
+typedef const void* (*GetItemSetNameFn)(const void* item);
+typedef bool (*ItemBoolFn)(const void* item);
+typedef void* (*AccCtorFn)(void* acc);
+typedef void (*AccDtorFn)(void* acc);
+typedef void (*GetAccFn)(const void* item, void* acc);
+typedef void (*GetAccScaleFn)(const void* item, void* acc, float scale);
+typedef float (*CharAccGetFn)(const void* acc, int32_t attrType);
+typedef float (*CombatAccDmgModFn)(void* acc, void* character, int32_t combatType, int32_t dmgType);
+typedef float (*CombatAccDurModFn)(void* acc, void* character, int32_t combatType);
+typedef void (*CombatAccMinMaxFn)(const void* acc, float* outMin, float* outMax, int32_t combatType, float scale, int32_t dmgType);
+typedef float (*CombatAccDefFn)(void* acc, int32_t combatType);
+typedef const void* (*CombatAccVecFn)(const void* acc);
+typedef float (*SkillAccGetFn)(const void* acc, int32_t skillAttrType, bool isMod);
+typedef float (*ShieldFloatFn)(const void* shield);
+typedef int32_t (*ShieldIntFn)(const void* shield);
+
 namespace game {
 
 struct Api {
@@ -101,6 +126,62 @@ struct Api {
     // ---- 输入
     PeekMessageAFn peekMessageA = nullptr;
     GetAsyncKeyStateFn getAsyncKeyState = nullptr;
+
+    // ---- 装备过滤钩子与原生属性累加器（全部可选，缺失时自动降级关闭过滤）
+    PassLootFilterFn passLootFilter = nullptr;
+    ItemVoidFn createBeamLoop = nullptr;
+    ItemVoidFn createBeamEnd = nullptr;
+    ToggleLootBeamFn toggleLootBeam = nullptr;
+    AppendDetailMapFn appendDetailMapData = nullptr;
+    ItemVoidFn playDropSound = nullptr;
+    OnPickupFn onPickup = nullptr;
+
+    GetItemClassFn getItemClassification = nullptr;
+    GetItemClass0Fn getDropClassification = nullptr;
+    GetItemClass0Fn getPrefixClassification = nullptr;
+    GetItemClass0Fn getSuffixClassification = nullptr;
+    GetLevelReqFn getLevelRequirement = nullptr;
+    GetItemSetNameFn getItemSetName = nullptr;
+    ItemBoolFn hasAscendantBonus = nullptr;
+    ItemBoolFn hasPetBonus = nullptr;
+
+    GetAccFn getCharAttributes = nullptr;
+    GetAccScaleFn getOffensiveDamageAttributes = nullptr;
+    GetAccFn getOffensiveModifierAttributes = nullptr;
+    GetAccFn getDefenseAttributes = nullptr;
+    GetAccScaleFn getRetaliationAttributes = nullptr;
+    GetAccFn getRetaliationModifierAttributes = nullptr;
+    GetAccFn getSkillAttributes = nullptr;
+    GetAccFn getConversionAttributes = nullptr;
+
+    AccCtorFn ctorCharAcc = nullptr;
+    AccDtorFn dtorCharAcc = nullptr;
+    CharAccGetFn charAccGetValue = nullptr;
+    CharAccGetFn charAccGetModifier = nullptr;
+    CharAccGetFn charAccGetMultiplier = nullptr;
+
+    AccCtorFn ctorCombatAcc = nullptr;
+    AccDtorFn dtorCombatAcc = nullptr;
+    CombatAccDmgModFn combatAccGetTotalDamageMod = nullptr;
+    CombatAccDurModFn combatAccGetTotalDurMod = nullptr;
+    CombatAccMinMaxFn combatAccGetMinMaxDamage = nullptr;
+    CombatAccDefFn combatAccGetTotalDefense = nullptr;
+    CombatAccDefFn combatAccGetTotalDefenseMod = nullptr;
+    CombatAccVecFn combatAccGetDefenseVec = nullptr;
+    CombatAccVecFn combatAccGetDefenseModVec = nullptr;
+    void** vtableDefenseCap = nullptr;  // 数据导出：??_7CombatAttributeDefenseCap@GAME@@6B@
+
+    AccCtorFn ctorSkillAcc = nullptr;
+    AccDtorFn dtorSkillAcc = nullptr;
+    SkillAccGetFn skillAccGetValue = nullptr;
+
+    AccCtorFn ctorConvAcc = nullptr;
+    AccDtorFn dtorConvAcc = nullptr;
+
+    ShieldFloatFn getShieldBlockChance = nullptr;
+    ShieldFloatFn getShieldDefense = nullptr;
+    ShieldFloatFn getShieldAbsorption = nullptr;
+    ShieldIntFn getShieldRecoveryTime = nullptr;
 };
 
 inline Api& api() {

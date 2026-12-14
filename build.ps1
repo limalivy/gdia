@@ -50,6 +50,12 @@ $codexSources = @(
     (Join-Path $root 'src\platform\codex_store.cpp'),
     (Join-Path $root 'src\platform\codex_service.cpp')
 )
+$filterSources = @(
+    (Join-Path $root 'src\core\filter_model.cpp'),
+    (Join-Path $root 'src\platform\filter_service.cpp'),
+    (Join-Path $root 'src\game\filter_runtime.cpp'),
+    (Join-Path $root 'src\ui\filter_panel.cpp')
+)
 $sources = @(
     (Join-Path $root 'src\app\main.cpp'),
     (Join-Path $root 'src\game\bridge.cpp'),
@@ -81,7 +87,7 @@ $sources = @(
     (Join-Path $imgui 'imgui_widgets.cpp'),
     (Join-Path $imguiBackends 'imgui_impl_dx11.cpp'),
     (Join-Path $imguiBackends 'imgui_impl_win32.cpp')
-) + $pinyinSources + @($compareSource) + $codexSources
+) + $pinyinSources + @($compareSource) + $codexSources + $filterSources
 
 $flags = @(
     '-std=c++17', '-O2', '-DNDEBUG', '-Wall', '-Wno-unused-parameter',
@@ -148,6 +154,24 @@ if ($Test) {
         & $codexTestExe
     }
     if ($LASTEXITCODE -ne 0) { throw "图鉴测试未通过" }
+
+    Write-Host "== 运行装备过滤核心、多方案持久化、HC 隔离与图鉴联动离线测试 =="
+    $filterTestExe = Join-Path $build 'gdib_filter_tests.exe'
+    $filterTestSources = @(
+        (Join-Path $root 'tests\filter_test.cpp'),
+        (Join-Path $root 'src\core\filter_model.cpp'),
+        (Join-Path $root 'src\core\codex_model.cpp'),
+        (Join-Path $root 'src\core\codex_localization.cpp'),
+        (Join-Path $root 'src\core\library.cpp'),
+        (Join-Path $root 'src\core\text.cpp'),
+        (Join-Path $root 'src\core\query.cpp'),
+        (Join-Path $root 'src\platform\filter_service.cpp'),
+        (Join-Path $root 'src\platform\codex_store.cpp')
+    ) + $pinyinSources
+    & $Compiler @flags -static -static-libgcc -static-libstdc++ -o $filterTestExe @filterTestSources $sqliteObj
+    if ($LASTEXITCODE -ne 0) { throw "装备过滤测试编译失败" }
+    & $filterTestExe
+    if ($LASTEXITCODE -ne 0) { throw "装备过滤测试未通过" }
 
     Write-Host "== 运行游戏 ABI / Hook / 符号表离线测试 =="
     $abiTestExe = Join-Path $build 'gdib_game_abi_tests.exe'

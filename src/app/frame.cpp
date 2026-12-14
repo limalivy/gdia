@@ -6,6 +6,7 @@
 #include "core/library.h"
 #include "game/api.h"
 #include "game/bridge.h"
+#include "game/filter_runtime.h"
 #include "game/hooks.h"
 #include "gdia.h"
 
@@ -84,6 +85,7 @@ void onGameFrame(void* engine) {
     startRefresh();
     stepRefresh();
     stepCodexPreview();
+    filter_rt::tick(engine);
     runIconProbe();
     processStoreConflictResolution();
     processGroundPickupRecovery();

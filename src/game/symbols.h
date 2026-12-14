@@ -28,7 +28,12 @@ bool preflight();
 
 // 判断当前游戏物品是否属于装备类或可装备遗物类。
 bool isEquipment(const void* item);
+// 严格判断是否为 GAME::ItemEquipment 子类（装备过滤仅作用于装备，不碰遗物/消耗品/蓝图/镶嵌物）。
+bool isItemEquipment(const void* item);
+// 严格判断是否为 GAME::WeaponArmor_Shield 子类（盾牌专属属性查询）。
+bool isWeaponShield(const void* item);
 bool groundPickupSymbolsReady();
+bool lootFilterSymbolsReady();
 bool isSinglePlayer();
 void removeCharacterItem(uint32_t characterId, uint32_t itemId);
 

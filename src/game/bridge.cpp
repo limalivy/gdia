@@ -28,6 +28,7 @@
 #include "gdia.h"
 #include "platform/arz.h"
 #include "platform/codex_store.h"
+#include "platform/filter_service.h"
 #include "platform/icons.h"
 #include "platform/paths.h"
 #include "platform/store_control.h"
@@ -299,6 +300,9 @@ void initStore(GameCloudState gameCloudState) {
     // 装备本体（GSV2 + WAL v2）+ 描述缓存（SQLite schema=2，可重建）：都由 core::lib 打开
     const auto tLibInit = PerfClock::now();
     const lib::InitResult loaded = lib::init(cacheDir);
+    filter_svc::init(g_storeDir);
+    filter_svc::loadCodexIndexFromPath(g_storeDir + "\\codex.db");
+    filter_svc::syncStashCounts();
     {
         char extra[128] = {};
         snprintf(extra, sizeof(extra), "loaded=%zu storeOk=%d", loaded.loaded, loaded.storeOk ? 1 : 0);

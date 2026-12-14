@@ -20,6 +20,7 @@ struct RttiClassInfo {
 using GetStaticClassInfoFn = const RttiClassInfo* (*)();
 GetStaticClassInfoFn g_equipmentClassInfo = nullptr;
 GetStaticClassInfoFn g_artifactClassInfo = nullptr;
+GetStaticClassInfoFn g_shieldClassInfo = nullptr;
 
 // 19 个 GetUIDisplayText 实现（同一签名）。运行时在活对象的 vtable 里匹配，
 // 不硬编码槽号、也不依赖 vftable 导出——游戏更新后只要导出名还在就继续工作。
@@ -250,6 +251,94 @@ static const SymDef kSymbols[] = {
     // ---- 输入：和游戏版本无关，但要确认能挂
     {"user32.dll", "PeekMessageA", 0, true, (void**)&api().peekMessageA},
     {"user32.dll", "GetAsyncKeyState", 0, true, (void**)&api().getAsyncKeyState},
+
+    // ---- 装备过滤钩子与跨语言属性读取（全部可选，缺失时自动降级关闭过滤，不影响仓库本体）
+    {"Game.dll", "?PassLootFilter@Item@GAME@@QEBA_NW4ItemIgnore@InGameUIActorCapture@2@@Z",
+     0, false, (void**)&api().passLootFilter},
+    {"Game.dll", "?CreateBeamLoop@Item@GAME@@IEAAXXZ", 0, false, (void**)&api().createBeamLoop},
+    {"Game.dll", "?CreateBeamEnd@Item@GAME@@IEAAXXZ", 0, false, (void**)&api().createBeamEnd},
+    {"Game.dll", "?ToggleLootBeam@Item@GAME@@QEAAX_N@Z", 0, false, (void**)&api().toggleLootBeam},
+    {"Game.dll", "?AppendDetailMapData@Item@GAME@@UEAAXAEAV?$vector@UMinimapGameNugget@GAME@@@mem@@@Z",
+     0, false, (void**)&api().appendDetailMapData},
+    {"Game.dll", "?PlayDropSound@Item@GAME@@UEAAXXZ", 0, false, (void**)&api().playDropSound},
+    {"Game.dll", "?OnPickup@Item@GAME@@UEAAXPEAVCharacter@2@@Z", 0, false, (void**)&api().onPickup},
+
+    {"Game.dll", "?GetItemClassification@Item@GAME@@UEBA?AW4ItemClassification@2@_N@Z",
+     0, false, (void**)&api().getItemClassification},
+    {"Game.dll", "?GetDropClassification@Item@GAME@@QEBA?AW4ItemClassification@2@XZ",
+     0, false, (void**)&api().getDropClassification},
+    {"Game.dll", "?GetPrefixClassification@Item@GAME@@QEBA?AW4ItemClassification@2@XZ",
+     0, false, (void**)&api().getPrefixClassification},
+    {"Game.dll", "?GetSuffixClassification@Item@GAME@@QEBA?AW4ItemClassification@2@XZ",
+     0, false, (void**)&api().getSuffixClassification},
+    {"Game.dll", "?GetLevelRequirement@Item@GAME@@UEBAIXZ", 0, false, (void**)&api().getLevelRequirement},
+    {"Game.dll", "?GetItemSetName@ItemEquipment@GAME@@QEBAAEBV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@XZ",
+     0, false, (void**)&api().getItemSetName},
+    {"Game.dll", "?HasAscendantBonus@ItemEquipment@GAME@@UEBA_NXZ", 0, false, (void**)&api().hasAscendantBonus},
+    {"Game.dll", "?HasPetBonus@ItemEquipment@GAME@@UEBA_NXZ", 0, false, (void**)&api().hasPetBonus},
+    {"Game.dll", "?GetStaticClassInfo@WeaponArmor_Shield@GAME@@SAAEBVRTTI_ClassInfo@2@XZ",
+     0, false, (void**)&g_shieldClassInfo},
+
+    {"Game.dll", "?GetCharAttributes@ItemEquipment@GAME@@UEBAXAEAVCharAttributeAccumulator@2@@Z",
+     0, false, (void**)&api().getCharAttributes},
+    {"Game.dll", "?GetOffensiveDamageAttributes@ItemEquipment@GAME@@UEBAXAEAVCombatAttributeAccumulator@2@M@Z",
+     0, false, (void**)&api().getOffensiveDamageAttributes},
+    {"Game.dll", "?GetOffensiveModifierAttributes@ItemEquipment@GAME@@UEBAXAEAVCombatAttributeAccumulator@2@@Z",
+     0, false, (void**)&api().getOffensiveModifierAttributes},
+    {"Game.dll", "?GetDefenseAttributes@ItemEquipment@GAME@@UEBAXAEAVCombatAttributeAccumulator@2@@Z",
+     0, false, (void**)&api().getDefenseAttributes},
+    {"Game.dll", "?GetRetaliationAttributes@ItemEquipment@GAME@@UEBAXAEAVCombatAttributeAccumulator@2@M@Z",
+     0, false, (void**)&api().getRetaliationAttributes},
+    {"Game.dll", "?GetRetaliationModifierAttributes@ItemEquipment@GAME@@UEBAXAEAVCombatAttributeAccumulator@2@@Z",
+     0, false, (void**)&api().getRetaliationModifierAttributes},
+    {"Game.dll", "?GetSkillAttributes@ItemEquipment@GAME@@UEBAXAEAVSkillAttributeAccumulator@2@@Z",
+     0, false, (void**)&api().getSkillAttributes},
+    {"Game.dll", "?GetConversionAttributes@ItemEquipment@GAME@@UEBAXAEAVConversionAttributeAccumulator@2@@Z",
+     0, false, (void**)&api().getConversionAttributes},
+
+    {"Game.dll", "??0CharAttributeAccumulator@GAME@@QEAA@XZ", 0, false, (void**)&api().ctorCharAcc},
+    {"Game.dll", "??1CharAttributeAccumulator@GAME@@QEAA@XZ", 0, false, (void**)&api().dtorCharAcc},
+    {"Game.dll", "?GetValue@CharAttributeAccumulator@GAME@@QEBAMW4CharAttributeType@2@@Z",
+     0, false, (void**)&api().charAccGetValue},
+    {"Game.dll", "?GetModifier@CharAttributeAccumulator@GAME@@QEBAMW4CharAttributeType@2@@Z",
+     0, false, (void**)&api().charAccGetModifier},
+    {"Game.dll", "?GetMultiplier@CharAttributeAccumulator@GAME@@QEBAMW4CharAttributeType@2@@Z",
+     0, false, (void**)&api().charAccGetMultiplier},
+
+    {"Game.dll", "??0CombatAttributeAccumulator@GAME@@QEAA@XZ", 0, false, (void**)&api().ctorCombatAcc},
+    {"Game.dll", "??1CombatAttributeAccumulator@GAME@@UEAA@XZ", 0, false, (void**)&api().dtorCombatAcc},
+    {"Game.dll", "?GetTotalDamageModifierType@CombatAttributeAccumulator@GAME@@QEAAMPEAVCharacter@2@W4CombatAttributeType@2@W4DamageType@CombatAttribute@2@@Z",
+     0, false, (void**)&api().combatAccGetTotalDamageMod},
+    {"Game.dll", "?GetTotalDurationModifierType@CombatAttributeAccumulator@GAME@@QEAAMPEAVCharacter@2@W4CombatAttributeType@2@@Z",
+     0, false, (void**)&api().combatAccGetTotalDurMod},
+    {"Game.dll", "?GetMinMaxDamage@CombatAttributeAccumulator@GAME@@QEBAXAEAM0W4CombatAttributeType@2@MW4DamageType@CombatAttribute@2@@Z",
+     0, false, (void**)&api().combatAccGetMinMaxDamage},
+    {"Game.dll", "?GetTotalDefenseType@CombatAttributeAccumulator@GAME@@QEAAMW4CombatAttributeType@2@@Z",
+     0, false, (void**)&api().combatAccGetTotalDefense},
+    {"Game.dll", "?GetTotalDefenseModifierType@CombatAttributeAccumulator@GAME@@QEAAMW4CombatAttributeType@2@@Z",
+     0, false, (void**)&api().combatAccGetTotalDefenseMod},
+    {"Game.dll", "?GetDefense@CombatAttributeAccumulator@GAME@@QEBAAEBV?$vector@PEAVCombatAttribute@GAME@@@mem@@XZ",
+     0, false, (void**)&api().combatAccGetDefenseVec},
+    {"Game.dll", "?GetDefenseMod@CombatAttributeAccumulator@GAME@@QEBAAEBV?$vector@PEAVCombatAttribute@GAME@@@mem@@XZ",
+     0, false, (void**)&api().combatAccGetDefenseModVec},
+    {"Game.dll", "??_7CombatAttributeDefenseCap@GAME@@6B@", 0, false, (void**)&api().vtableDefenseCap, true},
+
+    {"Game.dll", "??0SkillAttributeAccumulator@GAME@@QEAA@XZ", 0, false, (void**)&api().ctorSkillAcc},
+    {"Game.dll", "??1SkillAttributeAccumulator@GAME@@UEAA@XZ", 0, false, (void**)&api().dtorSkillAcc},
+    {"Game.dll", "?GetValue@SkillAttributeAccumulator@GAME@@QEBAMW4SkillAttributeType@2@_N@Z",
+     0, false, (void**)&api().skillAccGetValue},
+
+    {"Game.dll", "??0ConversionAttributeAccumulator@GAME@@QEAA@XZ", 0, false, (void**)&api().ctorConvAcc},
+    {"Game.dll", "??1ConversionAttributeAccumulator@GAME@@QEAA@XZ", 0, false, (void**)&api().dtorConvAcc},
+
+    {"Game.dll", "?GetShieldBlockChance@WeaponArmor_Shield@GAME@@QEBAMXZ",
+     0, false, (void**)&api().getShieldBlockChance},
+    {"Game.dll", "?GetShieldDefense@WeaponArmor_Shield@GAME@@QEBAMXZ",
+     0, false, (void**)&api().getShieldDefense},
+    {"Game.dll", "?GetShieldAbsorption@WeaponArmor_Shield@GAME@@QEBAMXZ",
+     0, false, (void**)&api().getShieldAbsorption},
+    {"Game.dll", "?GetShieldRecoveryTime@WeaponArmor_Shield@GAME@@QEBAHXZ",
+     0, false, (void**)&api().getShieldRecoveryTime},
 };
 
 bool groundPickupSymbolsReady() {
@@ -277,7 +366,7 @@ void removeCharacterItem(uint32_t characterId, uint32_t itemId) {
 }
 
 bool isEquipment(const void* item) {
-    if (!g_equipmentClassInfo || !g_artifactClassInfo) return false;
+    if (!item || !g_equipmentClassInfo || !g_artifactClassInfo) return false;
     const auto* equipment = g_equipmentClassInfo();
     const auto* artifact = g_artifactClassInfo();  // 可装备的遗物
     using GetItemClassInfoFn = const RttiClassInfo* (*)(const void*);
@@ -287,6 +376,38 @@ bool isEquipment(const void* item) {
         if (type == equipment || type == artifact) return true;
     }
     return false;
+}
+
+bool isItemEquipment(const void* item) {
+    if (!item || !g_equipmentClassInfo) return false;
+    const auto* equipment = g_equipmentClassInfo();
+    using GetItemClassInfoFn = const RttiClassInfo* (*)(const void*);
+    const auto* vtable = *static_cast<const GetItemClassInfoFn* const*>(item);
+    if (!vtable || !vtable[0]) return false;
+    for (const auto* type = vtable[0](item); type; type = type->parent) {
+        if (type == equipment) return true;
+    }
+    return false;
+}
+
+bool isWeaponShield(const void* item) {
+    if (!item || !g_shieldClassInfo) return false;
+    const auto* shield = g_shieldClassInfo();
+    using GetItemClassInfoFn = const RttiClassInfo* (*)(const void*);
+    const auto* vtable = *static_cast<const GetItemClassInfoFn* const*>(item);
+    if (!vtable || !vtable[0]) return false;
+    for (const auto* type = vtable[0](item); type; type = type->parent) {
+        if (type == shield) return true;
+    }
+    return false;
+}
+
+bool lootFilterSymbolsReady() {
+    const auto& a = api();
+    return g_equipmentClassInfo && a.passLootFilter && a.createBeamLoop && a.toggleLootBeam &&
+           a.appendDetailMapData && a.getItemClassification && a.getDropClassification &&
+           a.getPrefixClassification && a.getSuffixClassification && a.getLevelRequirement &&
+           a.getReplica && a.getObjectId;
 }
 
 int displayTextSlot(void* item) {

@@ -12,6 +12,7 @@
 
 #include "game/api.h"
 #include "game/bridge.h"
+#include "game/filter_runtime.h"
 #include "game/hook_plan.h"
 #include "game/hooks.h"
 #include "game/symbols.h"
@@ -26,6 +27,13 @@ static SetTransferOpenFn o_setTransferOpen = nullptr;
 static void (*o_executePickup)(void*) = nullptr;
 static void (*o_removeWorldEntity)(void*, void*, bool) = nullptr;
 static bool (*o_giveItemToPlayer)(void*, uint32_t, bool) = nullptr;
+static PassLootFilterFn o_passLootFilter = nullptr;
+static ItemVoidFn o_createBeamLoop = nullptr;
+static ItemVoidFn o_createBeamEnd = nullptr;
+static ToggleLootBeamFn o_toggleLootBeam = nullptr;
+static AppendDetailMapFn o_appendDetailMapData = nullptr;
+static ItemVoidFn o_playDropSound = nullptr;
+static OnPickupFn o_onPickup = nullptr;
 static std::atomic<bool> g_groundPickupAvailable{false};
 
 struct GroundPickupContext {
@@ -97,6 +105,19 @@ static void hkSetTransferOpen(void* engine, bool open) {
     }
     o_setTransferOpen(engine, open);
 }
+
+// ---- 装备过滤钩子（最短路径转交 filter_runtime）
+static bool hkPassLootFilter(const void* item, int ignoreMode) {
+    return filter_rt::onPassLootFilter(item, ignoreMode, o_passLootFilter);
+}
+static void hkCreateBeamLoop(void* item) { filter_rt::onCreateBeamLoop(item, o_createBeamLoop); }
+static void hkCreateBeamEnd(void* item) { filter_rt::onCreateBeamEnd(item, o_createBeamEnd); }
+static void hkToggleLootBeam(void* item, bool show) { filter_rt::onToggleLootBeam(item, show, o_toggleLootBeam); }
+static void hkAppendDetailMapData(void* item, void* outVec) {
+    filter_rt::onAppendDetailMapData(item, outVec, o_appendDetailMapData);
+}
+static void hkPlayDropSound(void* item) { filter_rt::onPlayDropSound(item, o_playDropSound); }
+static void hkOnPickup(void* item, void* character) { filter_rt::onPickup(item, character, o_onPickup); }
 
 // 游戏通过轮询 GetAsyncKeyState 读鼠标按键（exe 和 Game.dll 都导入），
 // 所以在窗口过程里吞消息不够，必须把轮询结果也改成"没按"。
@@ -312,13 +333,22 @@ bool installHooks() {
         {"AddItemDrop", (void*)a.addItemDrop, (void*)hkAddItemDrop, (void**)&o_addItemDrop},
         {"Update", (void*)a.update, (void*)hkUpdate, (void**)&o_update},
     };
-    game::HookSpec optionalHooks[6] = {
+    const bool filterReady = game::lootFilterSymbolsReady();
+    if (!filterReady) logf("装备过滤钩子不可用：原版过滤接口不完整（已自动降级）");
+    game::HookSpec optionalHooks[13] = {
         {"UnpauseGameTime", (void*)a.unpauseGameTime, (void*)hkUnpauseGameTime, (void**)&o_unpauseGameTime},
         {"SoundManager::Update", a.soundUpdate, (void*)hkSoundUpdate, (void**)&o_soundUpdate},
         {"SoundManager::UnPause", (void*)a.soundUnPause, (void*)hkSoundUnPause, (void**)&o_soundUnPause},
         {"SetTransferOpen", (void*)a.setTransferOpen, (void*)hkSetTransferOpen, (void**)&o_setTransferOpen},
         {"PeekMessageA", (void*)a.peekMessageA, (void*)hkPeekMessageA, (void**)&o_peekMessageA},
         {"GetAsyncKeyState", (void*)a.getAsyncKeyState, (void*)hkGetAsyncKeyState, (void**)&o_getAsyncKeyState},
+        {"Item::PassLootFilter", filterReady ? (void*)a.passLootFilter : nullptr, (void*)hkPassLootFilter, (void**)&o_passLootFilter},
+        {"Item::CreateBeamLoop", filterReady ? (void*)a.createBeamLoop : nullptr, (void*)hkCreateBeamLoop, (void**)&o_createBeamLoop},
+        {"Item::CreateBeamEnd", filterReady ? (void*)a.createBeamEnd : nullptr, (void*)hkCreateBeamEnd, (void**)&o_createBeamEnd},
+        {"Item::ToggleLootBeam", filterReady ? (void*)a.toggleLootBeam : nullptr, (void*)hkToggleLootBeam, (void**)&o_toggleLootBeam},
+        {"Item::AppendDetailMapData", filterReady ? (void*)a.appendDetailMapData : nullptr, (void*)hkAppendDetailMapData, (void**)&o_appendDetailMapData},
+        {"Item::PlayDropSound", filterReady ? (void*)a.playDropSound : nullptr, (void*)hkPlayDropSound, (void**)&o_playDropSound},
+        {"Item::OnPickup", filterReady ? (void*)a.onPickup : nullptr, (void*)hkOnPickup, (void**)&o_onPickup},
     };
     const bool pickupReady = game::groundPickupSymbolsReady();
     if (!pickupReady) logf("地面拾取转存不可用：原版接口不完整");
@@ -344,7 +374,7 @@ bool installHooks() {
     };
 
     const game::HookInstallReport r =
-        game::runHookInstallPlan(ops, requiredHooks, 3, optionalHooks, 6, pickupHooks, pickupReady ? 3 : 0);
+        game::runHookInstallPlan(ops, requiredHooks, 3, optionalHooks, 13, pickupHooks, pickupReady ? 3 : 0);
 
     if (!r.initialized) {
         logf("FATAL MinHook 初始化失败");
@@ -352,6 +382,7 @@ bool installHooks() {
     }
     if (!r.requiredOk) {
         g_groundPickupAvailable.store(false);
+        filter_rt::setHooksActive(false);
         logf("FATAL 必需钩子安装或启用失败（batch=%d），已全量回滚（rolledBack=%d）",
              r.batchEnableStatus, r.rolledBack ? 1 : 0);
         return false;
@@ -359,6 +390,15 @@ bool installHooks() {
     if (!r.batchEnableOk) {
         logf("WARN MH_EnableHook(MH_ALL_HOOKS)=%d，已通过逐个启用恢复必需钩子（兼容 MH_ERROR_ENABLED）",
              r.batchEnableStatus);
+    }
+
+    const bool filterHooksOk = filterReady && optionalHooks[6].enabled && optionalHooks[7].enabled &&
+                               optionalHooks[9].enabled && optionalHooks[10].enabled;
+    filter_rt::setHooksActive(filterHooksOk);
+    if (filterHooksOk) {
+        logf("装备过滤钩子已就绪（PassLootFilter/Beam/Minimap/Sound/Pickup）");
+    } else if (filterReady) {
+        logf("WARN 装备过滤钩子未完整启用，过滤功能已降级");
     }
 
     if (optionalHooks[0].enabled) logf("已挂钩 UnpauseGameTime（面板打开期间禁止恢复世界时间）");
