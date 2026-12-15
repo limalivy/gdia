@@ -11,9 +11,10 @@ struct FilterLinkRequest {
     std::string baseRecord;       // 目标底材 DBR（规范路径或原始路径）
     std::string baseFamily;       // 可选：图鉴家族（空时自动按 baseRecord 查图鉴）
     std::string baseName;         // 可选：展示名
-    std::string prefixRecord;     // 可选：预填前缀 DBR
-    std::string suffixRecord;     // 可选：预填后缀 DBR
-    std::string ascendantRecord;  // 可选：预填飞升词缀 DBR
+    std::string prefixRecord;      // 可选：预填前缀 DBR
+    std::string suffixRecord;      // 可选：预填后缀 DBR
+    std::string ascendantRecord;   // 可选：预填飞升词缀 1 DBR
+    std::string ascendantRecord2;  // 可选：预填飞升词缀 2 DBR
     bool autoAddAffixes = false;
 };
 

@@ -49,6 +49,11 @@ struct GroupedRows {
 GroupedRows groupMatches(const ItemList& items, const std::vector<uint32_t>& ids,
                          uint32_t pinnedId, bool sortByCount);
 
+// 列表模式（不合并同类装备）：每件装备单独占一行，members 始终为空；
+// sortByCount 为 true 时按同款件数与堆叠量降序展开单件，其余情况保持 ids 原序。
+GroupedRows ungroupedMatches(const ItemList& items, const std::vector<uint32_t>& ids,
+                             bool sortByCount);
+
 // 类型下拉和筛选使用同一个类型解析函数。离线调用默认按目录判断。
 using TypeLabelResolver = std::string_view (*)(const ItemRecord&);
 void buildTypes(const std::vector<ItemRecord>& items, bool hardcore, std::vector<std::string>& out,

@@ -5,11 +5,13 @@
 namespace gdia {
 
 volatile long g_panelBlockInput = 0;
+volatile long g_panelBlockKeyboard = 0;
 volatile long g_wantPause = 0;
 volatile long g_worldAlive = 0;
 volatile long g_hardcore = 0;    // 当前角色是否专家模式（HC）：1=专家 0=普通
 volatile long g_panelVisible = 0;
 volatile long g_requestClosePanel = 0;
+volatile long g_requestEscape = 0;
 volatile long g_stashOpen = 0;   // 共享仓库是否打开，每帧用 IsTransferOpen() 刷新
 RECT g_panelRect = {0, 0, 0, 0};
 

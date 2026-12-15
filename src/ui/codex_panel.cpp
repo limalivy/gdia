@@ -29,8 +29,9 @@ const char* const tabs[] = {"底材", "前缀", "后缀", "特殊词缀"};
 struct View {
     Query query;
     char name[160]{}, stat[120]{}, low[24]{}, high[24]{};
-    std::string mod, preview;
+    std::string mod;
     std::vector<std::string> mods;
+    bool modsLoaded = false;
     bool grid = false, dirty = true, resetList = false, resetDetail = false;
     double due = 0;
     uint64_t seq = 0, epoch = 0, version = 0;
@@ -366,9 +367,11 @@ std::string rowInfo(const Row& row) {
     return result;
 }
 
-void list(View& v, const Page& page, ImVec2 size) {
+void list(View& v, const Page& page, ImVec2 size, bool stale) {
     if (beginCard("图鉴目录", size)) {
-        ImGui::TextColored(panelStyle::color(panelStyle::goldHot), "%s · %d", tabs[v.query.filter.pageKind], page.total);
+        const int tabIdx = std::clamp(page.pageKind, 0, 3);
+        ImGui::TextColored(panelStyle::color(panelStyle::goldHot), "%s · %d%s",
+                           tabs[tabIdx], page.total, stale ? "  (查询中…)" : "");
         if (pager("目录分页", v.query.filter.page, page.total)) {
             v.query.selection.clear();
             v.query.relationPage = 0;
@@ -377,9 +380,9 @@ void list(View& v, const Page& page, ImVec2 size) {
         }
         ImGui::Separator();
         ImGui::BeginChild("##目录滚动");
-        if (v.resetList) { ImGui::SetScrollY(0); v.resetList = false; }
+        if (!stale && v.resetList) { ImGui::SetScrollY(0); v.resetList = false; }
         if (page.rows.empty()) ImGui::TextDisabled("没有匹配的条目");
-        if (v.grid && v.query.filter.pageKind == 0) {
+        if (v.grid && tabIdx == 0) {
             const float width = ImGui::GetContentRegionAvail().x;
             const float gap = ImGui::GetStyle().ItemSpacing.x;
             const int columns = std::clamp(static_cast<int>((width + gap) / 114), 1, 8);
@@ -441,24 +444,73 @@ void list(View& v, const Page& page, ImVec2 size) {
     ImGui::EndChild();
 }
 
-std::string format(const Property& p) {
-    if (!p.numeric) return p.value;
-    const auto name = std::string_view(p.key).substr(p.key.find_last_of('.') + 1);
-    const bool duration = p.label.find("持续时间") != p.label.npos || p.label.find("技能冷却") != p.label.npos ||
-                          p.label.find("恢复时间") != p.label.npos;
-    const bool percentage = name.find("Modifier") != name.npos ||
-        (name.find("Chance") != name.npos && name != "skillChanceWeight") ||
-        name.find("Pct") != name.npos || name.find("Percent") != name.npos ||
-        name == "blockAbsorption" ||
-        (p.label.find("抗性") != p.label.npos && !duration) || p.label == "护甲穿透" ||
-        (name.substr(0, 9) == "defensive" && duration);
-    const auto suffix = percentage ? "%" : duration ? " 秒" : "";
-    char buffer[100];
-    if (std::abs(p.range.low - p.range.high) < 0.00001)
-        snprintf(buffer, sizeof(buffer), "%.6g%s", p.range.low, suffix);
-    else
-        snprintf(buffer, sizeof(buffer), "[%.6g%s ~ %.6g%s]", p.range.low, suffix, p.range.high, suffix);
-    return buffer;
+std::string format(const Property& p) { return formatProperty(p); }
+
+ImVec4 sectionHeaderTint(PropertySectionKind kind) {
+    switch (kind) {
+    case PropertySectionKind::GrantedSkill: return ImVec4(0.45f, 0.85f, 0.96f, 1.0f);
+    case PropertySectionKind::PetBonus:     return ImVec4(0.58f, 0.88f, 0.62f, 1.0f);
+    case PropertySectionKind::SkillModifier:
+    case PropertySectionKind::SetTier:      return panelStyle::color(panelStyle::goldHot);
+    case PropertySectionKind::Base:         return panelStyle::color(panelStyle::ink);
+    }
+    return panelStyle::color(panelStyle::ink);
+}
+
+void drawPropertyLine(const Property& prop, ImVec4 color) {
+    const std::string val = format(prop);
+    richText(val.empty() ? prop.label : (prop.label + "    " + val), color);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", prop.key.c_str());
+}
+
+void drawPropertySections(const std::vector<PropertySection>& sections, ImVec4 baseColor) {
+    const float indentStep = std::max(14.0f, ImGui::GetFontSize() * 0.85f);
+    bool drewAny = false;
+    for (const auto& sec : sections) {
+        const float outerIndent = static_cast<float>(sec.indent) * indentStep;
+        if (outerIndent > 0.0f) ImGui::Indent(outerIndent);
+
+        if (sec.kind == PropertySectionKind::Base) {
+            if (!sec.description.empty()) {
+                richText(sec.description, panelStyle::color(panelStyle::dim));
+                drewAny = true;
+            }
+            for (const auto& prop : sec.items) {
+                drawPropertyLine(prop, baseColor);
+                drewAny = true;
+            }
+        } else {
+            if (drewAny) ImGui::Spacing();
+            const ImVec4 hdrTint = sectionHeaderTint(sec.kind);
+            if (!sec.title.empty()) {
+                richText(sec.title, hdrTint);
+                if (!sec.tooltipKey.empty() && ImGui::IsItemHovered())
+                    ImGui::SetTooltip("%s", sec.tooltipKey.c_str());
+                drewAny = true;
+            }
+            if (!sec.subtitle.empty()) {
+                ImGui::Indent(indentStep * 0.5f);
+                richText(sec.subtitle, panelStyle::color(panelStyle::dim));
+                ImGui::Unindent(indentStep * 0.5f);
+                drewAny = true;
+            }
+            const bool hasBody = !sec.description.empty() || !sec.items.empty();
+            if (hasBody) {
+                ImGui::Indent(indentStep);
+                if (!sec.description.empty()) {
+                    richText(sec.description, panelStyle::color(panelStyle::dim));
+                    drewAny = true;
+                }
+                for (const auto& prop : sec.items) {
+                    drawPropertyLine(prop, baseColor);
+                    drewAny = true;
+                }
+                ImGui::Unindent(indentStep);
+            }
+        }
+
+        if (outerIndent > 0.0f) ImGui::Unindent(outerIndent);
+    }
 }
 
 void tierSelector(View& v, const Page& page) {
@@ -498,21 +550,30 @@ void tierTable(View& v, const Page& page) {
         ImGui::EndDisabled();
     }
     const int columns = static_cast<int>(tiers.size()) + 1;
-    std::map<std::string, std::pair<std::string, std::vector<std::string>>> values;
-    for (size_t i = 0; i < tiers.size(); ++i)
-        for (const auto& prop : tiers[i].second) {
-            auto& row = values[prop.key];
-            row.first = prop.label;
-            row.second.resize(tiers.size());
-            row.second[i] = text::stripColorCodes(format(prop));
+    struct TierRow {
+        std::string section;
+        std::string label;
+        std::vector<std::string> cells;
+    };
+    std::map<std::string, TierRow> values;
+    for (size_t i = 0; i < tiers.size(); ++i) {
+        for (const auto& sec : groupProperties(tiers[i].second, false)) {
+            for (const auto& prop : sec.items) {
+                auto& row = values[prop.key];
+                if (sec.kind != PropertySectionKind::Base) row.section = sec.title;
+                row.label = prop.label;
+                row.cells.resize(tiers.size());
+                row.cells[i] = text::stripColorCodes(format(prop));
+            }
         }
+    }
     ImGui::TextDisabled("档位对照使用资料库属性");
     const auto flags = ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders | ImGuiTableFlags_ScrollX |
                        ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit;
     const float height = std::min(240.0f, (values.size() + 2) * ImGui::GetTextLineHeightWithSpacing());
     if (ImGui::BeginTable("图鉴档位对照", columns, flags, ImVec2(0, height))) {
         ImGui::TableSetupScrollFreeze(1, 1);
-        ImGui::TableSetupColumn("属性", ImGuiTableColumnFlags_WidthFixed, 158);
+        ImGui::TableSetupColumn("属性", ImGuiTableColumnFlags_WidthFixed, 178);
         for (const auto& [row, props] : tiers) {
             const auto level = row.level > 0 ? "Lv" + std::to_string(row.level) : "不限等级";
             ImGui::TableSetupColumn(level.c_str(), ImGuiTableColumnFlags_WidthFixed, 111);
@@ -521,11 +582,18 @@ void tierTable(View& v, const Page& page) {
         for (const auto& [key, row] : values) {
             ImGui::TableNextRow();
             ImGui::TableSetColumnIndex(0);
-            ImGui::TextUnformatted(row.first.c_str());
+            if (!row.section.empty()) {
+                ImGui::TextDisabled("%s", row.section.c_str());
+                ImGui::Indent(10.0f);
+                ImGui::TextWrapped("%s", row.label.c_str());
+                ImGui::Unindent(10.0f);
+            } else {
+                ImGui::TextWrapped("%s", row.label.c_str());
+            }
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", key.c_str());
-            for (size_t i = 0; i < row.second.size(); ++i) {
+            for (size_t i = 0; i < row.cells.size(); ++i) {
                 ImGui::TableSetColumnIndex(static_cast<int>(i + 1));
-                ImGui::TextWrapped("%s", row.second[i].empty() ? "—" : row.second[i].c_str());
+                ImGui::TextWrapped("%s", row.cells[i].empty() ? "—" : row.cells[i].c_str());
             }
         }
         ImGui::EndTable();
@@ -542,16 +610,26 @@ void linkRow(View& v, const Row& row, const std::string& summary) {
 
 void related(View& v, const Page& page, CodexPanelAction& action) {
     const auto& e = page.detail;
-    if ((!page.setPieces.empty() || !page.setProperties.empty()) && ImGui::CollapsingHeader("套装组件与奖励")) {
+    std::string setName;
+    for (const auto& prop : e.properties) {
+        if (prop.key == "itemSetName" && !prop.value.empty()) {
+            setName = prop.value;
+            break;
+        }
+    }
+    if ((!setName.empty() || !page.setPieces.empty() || !page.setProperties.empty()) &&
+        ImGui::CollapsingHeader("套装组件与奖励")) {
+        if (!setName.empty()) {
+            richText(setName, panelStyle::color(panelStyle::goldHot));
+        }
         for (const auto& row : page.setPieces) {
             ImGui::PushID(row.path.c_str());
             linkRow(v, row, rowInfo(row));
             ImGui::PopID();
         }
-        for (const auto& prop : page.setProperties) {
-            const auto value = format(prop);
-            richText(prop.label + "    " + value, panelStyle::color(panelStyle::dim));
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", prop.key.c_str());
+        if (!page.setProperties.empty()) {
+            ImGui::Separator();
+            drawPropertySections(groupProperties(page.setProperties, true), panelStyle::color(panelStyle::dim));
         }
     }
     if ((page.relationTotal || v.query.relationSlot >= 0) &&
@@ -583,7 +661,7 @@ void related(View& v, const Page& page, CodexPanelAction& action) {
                 ImGui::Text("词缀池  %s", link.tableName.c_str());
                 ImGui::EndTooltip();
             }
-            if (e.kind == Kind::Base) {
+            if (e.kind == Kind::Base && link.slot != Slot::Relic) {
                 ImGui::SameLine();
                 if (ImGui::SmallButton("+ 词缀过滤")) {
                     action.createFilter = {};
@@ -607,11 +685,7 @@ void related(View& v, const Page& page, CodexPanelAction& action) {
         for (size_t i = 0; i < page.sources.size(); ++i) {
             const auto& source = page.sources[i];
             ImGui::PushID(static_cast<int>(i));
-            const bool virtualSource = source.record.compare(0, 8, "virtual:") == 0;
-            if (ImGui::SmallButton(source.label.c_str()) && !virtualSource)
-                ImGui::SetClipboardText(source.record.c_str());
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("%s", virtualSource ? source.name.c_str() : "复制来源记录路径");
+            ImGui::TextColored(panelStyle::color(panelStyle::goldHot), "[%s]", source.label.c_str());
             if (source.name != source.label) {
                 ImGui::SameLine();
                 ImGui::TextWrapped("%s", source.name.c_str());
@@ -621,10 +695,10 @@ void related(View& v, const Page& page, CodexPanelAction& action) {
     }
 }
 
-CodexPanelAction detail(View& v, const Page& page, ImVec2 size, bool native) {
+CodexPanelAction detail(View& v, const Page& page, ImVec2 size, bool stale) {
     CodexPanelAction result;
     if (beginCard("图鉴详情", size)) {
-        if (v.resetDetail) { ImGui::SetScrollY(0); v.resetDetail = false; }
+        if (!stale && v.resetDetail) { ImGui::SetScrollY(0); v.resetDetail = false; }
         if (page.selected.path.empty()) {
             ImGui::TextDisabled("选择左侧条目查看详情");
         } else {
@@ -648,9 +722,7 @@ CodexPanelAction detail(View& v, const Page& page, ImVec2 size, bool native) {
             if (e.flags & Flag::Unreferenced) ImGui::TextDisabled("未检出资料来源");
             if (!e.dropInfo.empty()) ImGui::TextWrapped("%s", e.dropInfo.c_str());
             tierSelector(v, page);
-            if (button("复制记录路径")) ImGui::SetClipboardText(e.path.c_str());
             if (row.kind == Kind::Base) {
-                ImGui::SameLine();
                 const int existingRules = countPrecisionRulesForBase(e.path);
                 const std::string flbl = existingRules > 0
                                              ? ("+ 精准过滤（已有" + std::to_string(existingRules) + "条）")
@@ -671,19 +743,10 @@ CodexPanelAction detail(View& v, const Page& page, ImVec2 size, bool native) {
             if (!e.description.empty()) richText(e.description, panelStyle::color(panelStyle::dim));
             ImGui::Separator();
             ImGui::TextColored(panelStyle::color(panelStyle::goldHot), "%s",
-                               !page.preview.empty() ? "游戏原生属性预览" :
-                               native ? "资料库属性范围 · 原生预览可用时自动更新" : "资料库属性范围");
-            if (!page.preview.empty()) {
-                for (const auto& line : page.preview) {
-                    const auto* color = arz::textStyleColor(line.cls);
-                    richText(line.text, color ? ImVec4(color->r, color->g, color->b, 1) :
-                             panelStyle::color(panelStyle::ink));
-                }
-            } else if (!e.properties.empty()) {
-                for (const auto& prop : e.properties) {
-                    richText(prop.label + "    " + format(prop), panelStyle::color(panelStyle::ink));
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", prop.key.c_str());
-                }
+                               e.kind == Kind::Base ? "装备属性范围" : "词缀属性范围");
+            const auto groupedProps = groupProperties(e.properties, false);
+            if (!groupedProps.empty()) {
+                drawPropertySections(groupedProps, panelStyle::color(panelStyle::ink));
             } else {
                 ImGui::TextDisabled("此档位没有可显示的属性");
             }
@@ -729,17 +792,18 @@ CodexPanelAction drawCodexPanel(float footerHeight, bool hardcore, uint64_t vers
                                 bool& fullscreen) {
     auto& v = view();
     auto state = codex::state();
-    if (state.status == Status::Idle) {
+    if (!v.modsLoaded && !platform::gameRoot().empty()) {
         v.mods = installedMods(platform::gameRoot());
+        v.modsLoaded = true;
+    }
+    if (state.status == Status::Idle) {
         openCatalog(platform::gameRoot(), storeDir());
         state = codex::state();
     }
-    const bool native = codexNativeAvailable() && sameWorldSource(v.mod) && !state.outdated;
     if (v.epoch != state.epoch || v.version != version || v.mode != static_cast<int>(hardcore)) {
         v.epoch = state.epoch;
         v.version = version;
         v.mode = hardcore;
-        v.preview.clear();
         changed(v);
     }
     toolbar(v, state, popupOpen, fullscreen);
@@ -764,37 +828,21 @@ CodexPanelAction drawCodexPanel(float footerHeight, bool hardcore, uint64_t vers
         if (button("重试")) openCatalog(platform::gameRoot(), storeDir(), true, v.mod);
         return {};
     }
-    if (!state.page || state.seq != v.seq) return {};
+    if (!state.page) return {};
 
+    const bool stale = (state.seq != v.seq);
     const auto& page = *state.page;
-    if (!native) v.preview.clear();
-    if (native && !page.selected.path.empty() && v.preview != page.selected.path) {
-        v.preview = page.selected.path;
-        requestPreview(v.preview);
-    }
-    if (native && page.previewed < page.previewTotal) {
-        ImGui::BeginDisabled(refreshBusy());
-        if (button(state.bulk ? "暂停范围索引" : "预生成全部原生范围", state.bulk)) {
-            enableBulk(!state.bulk);
-            if (state.bulk && !v.preview.empty()) requestPreview(v.preview);
-        }
-        ImGui::EndDisabled();
-        if (state.bulk || page.previewed) {
-            ImGui::SameLine();
-            ImGui::TextDisabled("已处理 %d / %d", page.previewed, page.previewTotal);
-        }
-    }
     const auto available = ImGui::GetContentRegionAvail();
     const auto spacing = ImGui::GetStyle().ItemSpacing;
     const float usable = std::max(1.0f, available.y - footerHeight - spacing.y);
     if (available.x < 470) {
         const float top = usable * 0.40f;
-        list(v, page, ImVec2(0, top));
-        return detail(v, page, ImVec2(0, std::max(1.0f, usable - top - spacing.y)), native);
+        list(v, page, ImVec2(0, top), stale);
+        return detail(v, page, ImVec2(0, std::max(1.0f, usable - top - spacing.y)), stale);
     }
-    list(v, page, ImVec2(std::clamp(available.x * 0.36f, 213.0f, 550.0f), usable));
+    list(v, page, ImVec2(std::clamp(available.x * 0.36f, 213.0f, 550.0f), usable), stale);
     ImGui::SameLine();
-    return detail(v, page, ImVec2(0, usable), native);
+    return detail(v, page, ImVec2(0, usable), stale);
 }
 
 }  // namespace gdia::overlay

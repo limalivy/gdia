@@ -17,41 +17,77 @@
 #include "core/codex_model.h"
 #include "core/library.h"
 #include "platform/log.h"
+#include "platform/paths.h"
 
 namespace gdia::filter_svc {
 namespace {
 
-std::wstring utf8ToWide(const std::string& s) {
-    if (s.empty()) return {};
-    const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
-    if (n <= 0) return {};
-    std::wstring out(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), &out[0], n);
-    return out;
-}
+enum class FileReadStatus { Ok, NotFound, IoError };
 
-bool readFileUtf8(const std::string& path, std::string& out) {
-    const std::wstring wpath = utf8ToWide(path);
-    if (wpath.empty()) return false;
-    HANDLE h = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
+FileReadStatus readFileUtf8(const std::string& path, std::string& out, DWORD* outErr = nullptr) {
+    out.clear();
+    if (outErr) *outErr = 0;
+    const std::wstring wpath = platform::pathToWide(path);
+    if (wpath.empty()) return FileReadStatus::IoError;
+    HANDLE h = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        const DWORD err = GetLastError();
+        if (outErr) *outErr = err;
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return FileReadStatus::NotFound;
+        return FileReadStatus::IoError;
+    }
     LARGE_INTEGER sz{};
-    if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0 || sz.QuadPart > 16 * 1024 * 1024) {
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0 || sz.QuadPart > 16 * 1024 * 1024) {
+        if (outErr) *outErr = GetLastError();
         CloseHandle(h);
-        return false;
+        return FileReadStatus::IoError;
+    }
+    if (sz.QuadPart == 0) {
+        CloseHandle(h);
+        return FileReadStatus::Ok;
     }
     out.resize(static_cast<size_t>(sz.QuadPart));
-    DWORD got = 0;
-    const BOOL ok = ReadFile(h, &out[0], static_cast<DWORD>(out.size()), &got, nullptr);
+    DWORD total = 0;
+    while (total < out.size()) {
+        DWORD got = 0;
+        if (!ReadFile(h, &out[total], static_cast<DWORD>(out.size() - total), &got, nullptr) || got == 0) {
+            if (outErr) *outErr = GetLastError();
+            CloseHandle(h);
+            out.clear();
+            return FileReadStatus::IoError;
+        }
+        total += got;
+    }
     CloseHandle(h);
-    return ok && got == out.size();
+    return FileReadStatus::Ok;
+}
+
+bool archiveCorruptFile(const std::string& path, std::string& backupOut) {
+    backupOut.clear();
+    const std::wstring wpath = platform::pathToWide(path);
+    if (wpath.empty()) return false;
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char suffix[64];
+    std::snprintf(suffix, sizeof(suffix), ".corrupt.%04u%02u%02u_%02u%02u%02u",
+                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    const std::string backupPath = path + suffix;
+    const std::wstring wbackup = platform::pathToWide(backupPath);
+    if (MoveFileExW(wpath.c_str(), wbackup.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) {
+        backupOut = backupPath;
+        return true;
+    }
+    return false;
 }
 
 bool writeFileAtomicUtf8(const std::string& path, const std::string& content) {
-    const std::wstring wpath = utf8ToWide(path);
+    const std::wstring wpath = platform::pathToWide(path);
     if (wpath.empty()) return false;
-    const std::wstring wtmp = wpath + L".tmp";
+    static std::atomic<uint64_t> tmpSeq{0};
+    const uint64_t seq = tmpSeq.fetch_add(1, std::memory_order_relaxed) + 1;
+    const std::wstring wtmp = wpath + L"." + std::to_wstring(GetCurrentProcessId()) + L"." +
+                              std::to_wstring(seq) + L".tmp";
     HANDLE h = CreateFileW(wtmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     DWORD written = 0;
@@ -62,18 +98,34 @@ bool writeFileAtomicUtf8(const std::string& path, const std::string& content) {
         DeleteFileW(wtmp.c_str());
         return false;
     }
-    return MoveFileExW(wtmp.c_str(), wpath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    if (MoveFileExW(wtmp.c_str(), wpath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
+        DeleteFileW(wtmp.c_str());
+        return false;
+    }
+    return true;
 }
 
-// 轻量只读 SQLite 包装（仅用于读取 codex.db）
+// 轻量只读 SQLite 包装（仅用于读取 codex.db，统一做 ACP/UTF-8 路径归一并兼容 WAL 只读恢复）
 class RoDb {
 public:
     explicit RoDb(const std::string& path) {
         if (path.empty()) return;
-        if (sqlite3_open_v2(path.c_str(), &db_, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
-            if (db_) sqlite3_close(db_);
-            db_ = nullptr;
-            return;
+        const std::wstring wpath = platform::pathToWide(path);
+        if (wpath.empty() || GetFileAttributesW(wpath.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+        const std::string u8 = platform::pathToUtf8(path);
+        if (u8.empty()) return;
+        if (sqlite3_open_v2(u8.c_str(), &db_, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+            if (db_) {
+                sqlite3_close(db_);
+                db_ = nullptr;
+            }
+            // 若旧进程异常退出遗留未恢复的 WAL 文件，只读打开可能失败；回退 RW + query_only 仅做只读查询
+            if (sqlite3_open_v2(u8.c_str(), &db_, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) {
+                if (db_) sqlite3_close(db_);
+                db_ = nullptr;
+                return;
+            }
+            sqlite3_exec(db_, "PRAGMA query_only=ON;", nullptr, nullptr, nullptr);
         }
         sqlite3_busy_timeout(db_, 1500);
     }
@@ -99,9 +151,21 @@ public:
     }
     ~Stmt() { sqlite3_finalize(st_); }
     explicit operator bool() const { return st_ != nullptr; }
+    void reset() {
+        if (!st_) return;
+        sqlite3_reset(st_);
+        sqlite3_clear_bindings(st_);
+        idx_ = 1;
+        lastRc_ = SQLITE_OK;
+    }
     void bindText(const std::string& s) { sqlite3_bind_text(st_, idx_++, s.c_str(), -1, SQLITE_TRANSIENT); }
     void bindInt(int v) { sqlite3_bind_int(st_, idx_++, v); }
-    bool next() { return sqlite3_step(st_) == SQLITE_ROW; }
+    bool next() {
+        if (!st_) return false;
+        lastRc_ = sqlite3_step(st_);
+        return lastRc_ == SQLITE_ROW;
+    }
+    bool finishedOk() const { return st_ != nullptr && lastRc_ == SQLITE_DONE; }
     int colInt(int c) const { return sqlite3_column_int(st_, c); }
     double colDouble(int c) const { return sqlite3_column_double(st_, c); }
     std::string colStr(int c) const {
@@ -112,6 +176,7 @@ public:
 private:
     sqlite3_stmt* st_ = nullptr;
     int idx_ = 1;
+    int lastRc_ = SQLITE_OK;
 };
 
 filter::AffixSlot codexKindToSlot(int kind) {
@@ -132,6 +197,8 @@ filter::AffixSlot codexSlotIntToAffixSlot(int slot) {
 
 struct ServiceState {
     std::mutex mu;
+    std::mutex ioMu;
+    std::mutex codexRefreshMu;
     std::string dir;
     std::string configPath;
     filter::FilterConfig config;
@@ -143,10 +210,18 @@ struct ServiceState {
     std::atomic<bool> enabled{false};
     std::atomic<uint64_t> version{1};
     std::atomic<uint64_t> loadedCodexEpoch{0};
+    ConfigLoadStatus loadStatus = ConfigLoadStatus::Ok;
+    std::string loadNotice;
+    bool blockAutoWrite = false;
+    bool saveFailed = false;
+    std::string saveNotice;
+    bool dirtyPending = false;
+    uint64_t dirtySinceMs = 0;
 
-    // 普通模式与专家（HC）模式严格分离的同底材库存计数与副本索引
+    // 普通模式、专家（HC）模式与 MOD 严格分离的同底材库存计数与副本索引
+    // key = "<mod>\n<canonicalBase>"（原版 mod 为空串）
     std::mutex stashMu;
-    uint64_t syncedLibVersion = 0;
+    std::atomic<uint64_t> syncedLibVersion{0};
     std::unordered_map<std::string, int> normalCounts;
     std::unordered_map<std::string, int> hardcoreCounts;
     std::unordered_map<std::string, std::vector<std::shared_ptr<const ItemRecord>>> normalItemsByBase;
@@ -156,6 +231,13 @@ struct ServiceState {
     std::mutex evalMu;
     std::deque<DropEvalRecord> recentEvals;
 };
+
+std::string stashBucketKey(std::string_view canonicalBase, std::string_view mod) {
+    std::string k = codex::canonical(mod);
+    k.push_back('\n');
+    k.append(canonicalBase.data(), canonicalBase.size());
+    return k;
+}
 
 ServiceState& svc() {
     static auto* s = new ServiceState;
@@ -176,26 +258,99 @@ std::string buildDisplayName(const std::string& style, const std::string& name) 
     return style + " " + name;
 }
 
+bool loadConfigLocked(ServiceState& s) {
+    filter::FilterConfig loaded;
+    std::string raw;
+    DWORD err = 0;
+    const FileReadStatus rs = readFileUtf8(s.configPath, raw, &err);
+    s.saveFailed = false;
+    s.saveNotice.clear();
+    s.dirtyPending = false;
+
+    if (rs == FileReadStatus::NotFound) {
+        s.config = filter::FilterConfig{};
+        s.config.ensureValid();
+        s.loadStatus = ConfigLoadStatus::DefaultCreated;
+        s.loadNotice.clear();
+        s.blockAutoWrite = false;
+        rebuildCompiledLocked(s);
+        logf("[filter] 使用默认装备过滤配置（尚未创建 %s）", s.configPath.c_str());
+        return true;
+    }
+    if (rs == FileReadStatus::IoError) {
+        s.config = filter::FilterConfig{};
+        s.config.ensureValid();
+        s.loadStatus = ConfigLoadStatus::IoErrorBlocked;
+        s.blockAutoWrite = true;
+        s.loadNotice = "过滤配置读取失败（错误码 " + std::to_string(err) + "，可能正被同步盘/杀软占用），已暂停自动覆盖原文件";
+        rebuildCompiledLocked(s);
+        logf("[filter] WARN %s: %s", s.loadNotice.c_str(), s.configPath.c_str());
+        return false;
+    }
+    if (!raw.empty() && filter::parseConfigJson(raw, loaded)) {
+        s.config = std::move(loaded);
+        s.loadStatus = ConfigLoadStatus::Ok;
+        s.loadNotice.clear();
+        s.blockAutoWrite = false;
+        rebuildCompiledLocked(s);
+        logf("[filter] 已加载装备过滤配置: %s (enabled=%d, profiles=%zu)",
+             s.configPath.c_str(), s.config.enabled ? 1 : 0, s.config.profiles.size());
+        return true;
+    }
+    std::string backup;
+    const bool backedUp = archiveCorruptFile(s.configPath, backup);
+    s.config = filter::FilterConfig{};
+    s.config.ensureValid();
+    s.loadStatus = ConfigLoadStatus::ParseErrorBackedUp;
+    s.blockAutoWrite = !backedUp;
+    if (backedUp) {
+        s.loadNotice = "原过滤配置解析失败，已备份至 " + backup + " 并恢复默认配置";
+    } else {
+        s.loadNotice = "原过滤配置解析失败且无法备份，已暂停自动覆盖以保护原文件";
+    }
+    rebuildCompiledLocked(s);
+    logf("[filter] WARN %s", s.loadNotice.c_str());
+    return false;
+}
+
+bool persistLatestConfigLockedIo(ServiceState& s) {
+    std::string json;
+    std::string path;
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        if (s.blockAutoWrite) {
+            s.saveFailed = true;
+            s.saveNotice = s.loadNotice.empty() ? "配置处于只读保护状态，未写入磁盘" : s.loadNotice;
+            return false;
+        }
+        if (s.configPath.empty()) {
+            s.dirtyPending = false;
+            return true;
+        }
+        json = filter::serializeConfigJson(s.config);
+        path = s.configPath;
+        s.dirtyPending = false;
+    }
+    const bool ok = writeFileAtomicUtf8(path, json);
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        s.saveFailed = !ok;
+        s.saveNotice = ok ? std::string{} : ("保存过滤配置失败：" + path);
+        if (!ok) s.dirtyPending = false;
+    }
+    if (!ok) logf("[filter] WARN 写入过滤配置失败: %s", path.c_str());
+    return ok;
+}
+
 }  // namespace
 
 void init(const std::string& dir) {
     auto& s = svc();
+    std::lock_guard<std::mutex> iolk(s.ioMu);
     std::lock_guard<std::mutex> lk(s.mu);
     s.dir = dir;
     s.configPath = dir.empty() ? "filter_rules.json" : (dir + "\\filter_rules.json");
-
-    filter::FilterConfig loaded;
-    std::string raw;
-    if (readFileUtf8(s.configPath, raw) && filter::parseConfigJson(raw, loaded)) {
-        s.config = std::move(loaded);
-        logf("[filter] 已加载装备过滤配置: %s (enabled=%d, profiles=%zu)",
-             s.configPath.c_str(), s.config.enabled ? 1 : 0, s.config.profiles.size());
-    } else {
-        s.config = filter::FilterConfig{};
-        s.config.ensureValid();
-        logf("[filter] 使用默认装备过滤配置（未找到或尚未创建 %s）", s.configPath.c_str());
-    }
-    rebuildCompiledLocked(s);
+    loadConfigLocked(s);
 }
 
 std::string configFilePath() {
@@ -204,32 +359,88 @@ std::string configFilePath() {
     return s.configPath;
 }
 
+ConfigPersistenceStatus persistenceStatus() {
+    auto& s = svc();
+    std::lock_guard<std::mutex> lk(s.mu);
+    ConfigPersistenceStatus st;
+    st.loadStatus = s.loadStatus;
+    st.loadNotice = s.loadNotice;
+    st.saveFailed = s.saveFailed;
+    st.saveNotice = s.saveNotice;
+    st.dirtyPending = s.dirtyPending;
+    return st;
+}
+
+bool retryLoadConfig() {
+    auto& s = svc();
+    std::lock_guard<std::mutex> iolk(s.ioMu);
+    std::lock_guard<std::mutex> lk(s.mu);
+    return loadConfigLocked(s);
+}
+
+void allowOverwriteAfterIoError() {
+    auto& s = svc();
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.blockAutoWrite = false;
+    s.loadStatus = ConfigLoadStatus::Ok;
+    s.loadNotice.clear();
+    s.saveFailed = false;
+    s.saveNotice.clear();
+}
+
 bool isEnabled() { return svc().enabled.load(std::memory_order_acquire); }
 
 uint64_t filterVersion() { return svc().version.load(std::memory_order_acquire); }
 
-filter::FilterConfig configSnapshot() {
+filter::FilterConfig configSnapshot(uint64_t* outVersion) {
     auto& s = svc();
     std::lock_guard<std::mutex> lk(s.mu);
+    if (outVersion) *outVersion = s.version.load(std::memory_order_acquire);
     return s.config;
 }
 
 bool updateConfig(const std::function<void(filter::FilterConfig&)>& mutator) {
     auto& s = svc();
-    std::string json;
-    std::string path;
+    std::lock_guard<std::mutex> iolk(s.ioMu);
     {
         std::lock_guard<std::mutex> lk(s.mu);
         if (mutator) mutator(s.config);
         s.config.ensureValid();
         rebuildCompiledLocked(s);
-        json = filter::serializeConfigJson(s.config);
-        path = s.configPath;
+        s.dirtyPending = true;
+        s.dirtySinceMs = GetTickCount64();
     }
-    if (path.empty()) return true;
-    const bool ok = writeFileAtomicUtf8(path, json);
-    if (!ok) logf("[filter] WARN 写入过滤配置失败: %s", path.c_str());
-    return ok;
+    return persistLatestConfigLockedIo(s);
+}
+
+bool updateConfigMemory(const std::function<void(filter::FilterConfig&)>& mutator, uint64_t expectedVersion) {
+    auto& s = svc();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (expectedVersion != 0 && s.version.load(std::memory_order_acquire) != expectedVersion) {
+        return false;
+    }
+    if (mutator) mutator(s.config);
+    s.config.ensureValid();
+    rebuildCompiledLocked(s);
+    s.dirtyPending = true;
+    s.dirtySinceMs = GetTickCount64();
+    return true;
+}
+
+void flushPendingSave(bool force) {
+    auto& s = svc();
+    bool shouldWrite = false;
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        if (!s.dirtyPending) return;
+        const uint64_t now = GetTickCount64();
+        if (force || now - s.dirtySinceMs >= 350) {
+            shouldWrite = true;
+        }
+    }
+    if (!shouldWrite) return;
+    std::lock_guard<std::mutex> iolk(s.ioMu);
+    persistLatestConfigLockedIo(s);
 }
 
 std::shared_ptr<const filter::CompiledProfile> compiledProfile() {
@@ -238,9 +449,21 @@ std::shared_ptr<const filter::CompiledProfile> compiledProfile() {
     return s.compiled;
 }
 
-void loadCodexIndexFromPath(const std::string& codexDbPath) {
+RuntimeSnapshot runtimeSnapshot() {
+    auto& s = svc();
+    std::lock_guard<std::mutex> lk(s.mu);
+    RuntimeSnapshot snap;
+    snap.enabled = s.enabled.load(std::memory_order_acquire);
+    snap.filterVersion = s.version.load(std::memory_order_acquire);
+    snap.syncedLibVersion = s.syncedLibVersion.load(std::memory_order_acquire);
+    snap.compiled = s.compiled;
+    snap.affixIndex = s.affixIndex;
+    return snap;
+}
+
+bool loadCodexIndexFromPath(const std::string& codexDbPath) {
     RoDb db(codexDbPath);
-    if (!db) return;
+    if (!db) return false;
 
     auto idx = std::make_shared<filter::AffixStatIndex>();
     std::unordered_map<std::string, std::string> names;
@@ -250,7 +473,7 @@ void loadCodexIndexFromPath(const std::string& codexDbPath) {
     // 1) 加载全部条目的家族映射与当前语言/汉化包本地化名称、图标
     {
         Stmt st(db.get(), "SELECT path, family, style, name, icon FROM entry ORDER BY lv, itemLv, path");
-        if (!st) return;
+        if (!st) return false;
         while (st.next()) {
             const std::string path = filter::canonicalPath(st.colStr(0));
             const std::string family = st.colStr(1);
@@ -265,23 +488,24 @@ void loadCodexIndexFromPath(const std::string& codexDbPath) {
                 if (!icon.empty()) icons[path] = icon;
             }
         }
+        if (!st.finishedOk()) return false;
     }
 
     // 2) 加载词缀 -> 规范 statId 倒排索引（供精准规则 AffixStat O(1) 判定）
     {
         Stmt st(db.get(),
                 "SELECT p.path, p.key FROM prop p JOIN entry e ON e.path=p.path WHERE e.kind IN(1,2,3,4,5)");
-        if (st) {
-            while (st.next()) {
-                const std::string path = filter::canonicalPath(st.colStr(0));
-                const std::string key = st.colStr(1);
-                const auto specs = filter::findStatsByDbrKey(key);
-                if (!specs.empty()) {
-                    auto& set = idx->affixToStats[path];
-                    for (const auto* spec : specs) set.insert(spec->id);
-                }
+        if (!st) return false;
+        while (st.next()) {
+            const std::string path = filter::canonicalPath(st.colStr(0));
+            const std::string key = st.colStr(1);
+            const auto specs = filter::findStatsByDbrKey(key);
+            if (!specs.empty()) {
+                auto& set = idx->affixToStats[path];
+                for (const auto* spec : specs) set.insert(spec->id);
             }
         }
+        if (!st.finishedOk()) return false;
     }
 
     // 3) 加载全部套装当前语言/汉化包名称
@@ -292,13 +516,13 @@ void loadCodexIndexFromPath(const std::string& codexDbPath) {
                 "LEFT JOIN prop p ON p.path=e.path AND p.key='itemSetName' "
                 "LEFT JOIN source_name sn ON sn.record=e.setPath "
                 "WHERE e.kind=0 AND e.setPath<>'' GROUP BY e.setPath");
-        if (st) {
-            while (st.next()) {
-                const std::string sp = filter::canonicalPath(st.colStr(0));
-                const std::string nm = st.colStr(1);
-                if (!sp.empty() && !nm.empty()) sets[sp] = nm;
-            }
+        if (!st) return false;
+        while (st.next()) {
+            const std::string sp = filter::canonicalPath(st.colStr(0));
+            const std::string nm = st.colStr(1);
+            if (!sp.empty() && !nm.empty()) sets[sp] = nm;
         }
+        if (!st.finishedOk()) return false;
     }
 
     auto& s = svc();
@@ -312,14 +536,18 @@ void loadCodexIndexFromPath(const std::string& codexDbPath) {
     rebuildCompiledLocked(s);
     logf("[filter] 图鉴联动索引已刷新: 词缀属性=%zu 家族=%zu 套装=%zu",
          affixCnt, famCnt, s.setNames.size());
+    return true;
 }
 
-void refreshCodexIndexIfNeeded(const std::string& codexDbPath, uint64_t codexEpoch) {
-    if (codexEpoch == 0 || codexDbPath.empty()) return;
+bool refreshCodexIndexIfNeeded(const std::string& codexDbPath, uint64_t codexEpoch) {
+    if (codexEpoch == 0 || codexDbPath.empty()) return false;
     auto& s = svc();
-    if (s.loadedCodexEpoch.load(std::memory_order_acquire) == codexEpoch) return;
-    loadCodexIndexFromPath(codexDbPath);
+    if (s.loadedCodexEpoch.load(std::memory_order_acquire) >= codexEpoch) return true;
+    std::lock_guard<std::mutex> rlk(s.codexRefreshMu);
+    if (s.loadedCodexEpoch.load(std::memory_order_acquire) >= codexEpoch) return true;
+    if (!loadCodexIndexFromPath(codexDbPath)) return false;
     s.loadedCodexEpoch.store(codexEpoch, std::memory_order_release);
+    return true;
 }
 
 std::shared_ptr<const filter::AffixStatIndex> affixStatIndex() {
@@ -358,10 +586,8 @@ std::string localizedSetName(std::string_view setPath, std::string_view fallback
 void syncStashCounts() {
     auto& s = svc();
     const uint64_t curVer = lib::version();
-    {
-        std::lock_guard<std::mutex> lk(s.stashMu);
-        if (s.syncedLibVersion == curVer && curVer != 0) return;
-    }
+    if (s.syncedLibVersion.load(std::memory_order_acquire) == curVer && curVer != 0) return;
+
     uint64_t snapVer = 0;
     auto snap = lib::snapshot(&snapVer);
     std::unordered_map<std::string, int> normal;
@@ -373,13 +599,14 @@ void syncStashCounts() {
             if (!it || it->returnState != ReturnState::Available) continue;
             const std::string base = filter::canonicalPath(it->baseRecord);
             if (base.empty()) continue;
-            // 普通与专家（HC）严格隔离，绝不混算
+            const std::string bkey = stashBucketKey(base, it->mod);
+            // 普通、专家（HC）与 MOD 严格隔离，绝不混算
             if (it->hardcore) {
-                ++hc[base];
-                hcItems[base].push_back(it);
+                ++hc[bkey];
+                hcItems[bkey].push_back(it);
             } else {
-                ++normal[base];
-                normalItems[base].push_back(it);
+                ++normal[bkey];
+                normalItems[bkey].push_back(it);
             }
         }
     }
@@ -389,25 +616,27 @@ void syncStashCounts() {
         s.hardcoreCounts = std::move(hc);
         s.normalItemsByBase = std::move(normalItems);
         s.hardcoreItemsByBase = std::move(hcItems);
-        s.syncedLibVersion = snapVer;
+        s.syncedLibVersion.store(snapVer, std::memory_order_release);
     }
 }
 
-int stashCountSameBase(std::string_view canonicalBase, bool hardcore) {
+int stashCountSameBase(std::string_view canonicalBase, bool hardcore, std::string_view mod) {
     if (canonicalBase.empty()) return 0;
     auto& s = svc();
     std::lock_guard<std::mutex> lk(s.stashMu);
     const auto& tbl = hardcore ? s.hardcoreCounts : s.normalCounts;
-    auto it = tbl.find(std::string(canonicalBase));
+    auto it = tbl.find(stashBucketKey(canonicalBase, mod));
     return it == tbl.end() ? 0 : it->second;
 }
 
-std::vector<std::shared_ptr<const ItemRecord>> stashItemsSameBase(std::string_view canonicalBase, bool hardcore) {
+std::vector<std::shared_ptr<const ItemRecord>> stashItemsSameBase(std::string_view canonicalBase,
+                                                                  bool hardcore,
+                                                                  std::string_view mod) {
     if (canonicalBase.empty()) return {};
     auto& s = svc();
     std::lock_guard<std::mutex> lk(s.stashMu);
     const auto& tbl = hardcore ? s.hardcoreItemsByBase : s.normalItemsByBase;
-    auto it = tbl.find(std::string(canonicalBase));
+    auto it = tbl.find(stashBucketKey(canonicalBase, mod));
     return it == tbl.end() ? std::vector<std::shared_ptr<const ItemRecord>>{} : it->second;
 }
 
@@ -538,7 +767,7 @@ bool lookupBaseInfo(const std::string& codexDbPath, const std::string& basePath,
     RoDb db(codexDbPath);
     if (!db) return false;
     Stmt st(db.get(),
-            "SELECT path, family, name, style, icon, slot, lv, grade, flags FROM entry WHERE path=?");
+            "SELECT path, family, name, style, icon, slot, lv, grade, flags FROM entry WHERE path=? AND kind=0");
     if (!st) return false;
     st.bindText(cp);
     if (!st.next()) return false;
@@ -559,7 +788,7 @@ bool lookupAffixInfo(const std::string& codexDbPath, const std::string& affixPat
     if (cp.empty()) return false;
     RoDb db(codexDbPath);
     if (!db) return false;
-    Stmt st(db.get(), "SELECT family, name, grade, kind FROM entry WHERE path=?");
+    Stmt st(db.get(), "SELECT family, name, grade, kind FROM entry WHERE path=? AND kind<>0");
     if (!st) return false;
     st.bindText(cp);
     if (!st.next()) return false;
@@ -570,7 +799,7 @@ bool lookupAffixInfo(const std::string& codexDbPath, const std::string& affixPat
     out.slot = codexKindToSlot(st.colInt(3));
     out.search = codex::searchText(out.name) + "\n" + cp;
 
-    Stmt tiers(db.get(), "SELECT path, lv FROM entry WHERE family=? ORDER BY lv, itemLv, path");
+    Stmt tiers(db.get(), "SELECT path, lv FROM entry WHERE family=? AND kind<>0 ORDER BY lv, itemLv, path");
     if (tiers) {
         tiers.bindText(out.family);
         while (tiers.next()) {
@@ -658,21 +887,20 @@ std::vector<AffixFamilyOption> listAffixesForBases(const std::string& codexDbPat
         }
     }
 
-    // 为每组词缀补充简短属性预览（取最高档位前 3 条属性）
+    // 为每组词缀补充简短属性预览（复用单个预编译语句，避免 N+1 prepare）
+    Stmt ps(db.get(), "SELECT label FROM prop WHERE path=? AND numeric=1 ORDER BY pos LIMIT 3");
     for (auto& opt : out) {
         std::sort(opt.tiers.begin(), opt.tiers.end(), [](const AffixTierInfo& a, const AffixTierInfo& b) {
             return a.level != b.level ? a.level < b.level : a.path < b.path;
         });
-        if (!opt.tiers.empty()) {
-            Stmt ps(db.get(), "SELECT label FROM prop WHERE path=? AND numeric=1 ORDER BY pos LIMIT 3");
-            if (ps) {
-                ps.bindText(opt.tiers.back().path);
-                while (ps.next()) {
-                    const std::string lbl = ps.colStr(0);
-                    if (lbl.empty()) continue;
-                    if (!opt.preview.empty()) opt.preview += " / ";
-                    opt.preview += lbl;
-                }
+        if (!opt.tiers.empty() && ps) {
+            ps.reset();
+            ps.bindText(opt.tiers.back().path);
+            while (ps.next()) {
+                const std::string lbl = ps.colStr(0);
+                if (lbl.empty()) continue;
+                if (!opt.preview.empty()) opt.preview += " / ";
+                opt.preview += lbl;
             }
         }
     }
@@ -735,7 +963,11 @@ std::vector<StatHint> listStatHintsForBases(const std::string& codexDbPath,
                 const bool num = st.colInt(1) != 0;
                 const double lo = st.colDouble(2);
                 const double hi = st.colDouble(3);
-                for (const auto* spec : specs) mergeStat(spec->id, num, lo, hi, true);
+                for (const auto* spec : specs) {
+                    // DBR blockRecoveryTime 单位为秒，运行时 getShieldRecoveryTime 单位为毫秒
+                    const double scale = (std::string_view(spec->id) == "block_recovery") ? 1000.0 : 1.0;
+                    mergeStat(spec->id, num, lo * scale, hi * scale, true);
+                }
             }
         }
     }
@@ -755,7 +987,10 @@ std::vector<StatHint> listStatHintsForBases(const std::string& codexDbPath,
                 const double lo = st.colDouble(1);
                 const double hi = st.colDouble(2);
                 const bool num = st.colInt(3) != 0;
-                for (const auto* spec : specs) mergeStat(spec->id, num, lo, hi, false);
+                for (const auto* spec : specs) {
+                    const double scale = (std::string_view(spec->id) == "block_recovery") ? 1000.0 : 1.0;
+                    mergeStat(spec->id, num, lo * scale, hi * scale, false);
+                }
             }
         }
     }
@@ -792,14 +1027,6 @@ bool loadEntryPreview(const std::string& codexDbPath, const std::string& entryPa
         out.meta += "Lv" + std::to_string(out.level);
     }
 
-    Stmt nat(db.get(), "SELECT cls, line FROM native WHERE path=? ORDER BY pos");
-    if (nat) {
-        nat.bindText(cp);
-        while (nat.next()) {
-            out.nativeLines.push_back({static_cast<uint32_t>(nat.colInt(0)), nat.colStr(1)});
-        }
-    }
-
     Stmt prop(db.get(), "SELECT key, label, value, numeric, lo, hi FROM prop WHERE path=? ORDER BY pos");
     if (prop) {
         prop.bindText(cp);
@@ -820,13 +1047,23 @@ void recordDropEval(const DropEvalRecord& rec) {
     auto& s = svc();
     std::lock_guard<std::mutex> lk(s.evalMu);
     for (auto it = s.recentEvals.begin(); it != s.recentEvals.end(); ++it) {
-        if (rec.objectId != 0 && it->objectId == rec.objectId) {
+        if (rec.objectId != 0 && it->objectId == rec.objectId && it->hardcore == rec.hardcore) {
             s.recentEvals.erase(it);
             break;
         }
     }
     s.recentEvals.push_front(rec);
-    if (s.recentEvals.size() > 24) s.recentEvals.pop_back();
+    if (s.recentEvals.size() > 48) s.recentEvals.pop_back();
+}
+
+std::vector<DropEvalRecord> recentDropEvals(bool hardcore) {
+    auto& s = svc();
+    std::lock_guard<std::mutex> lk(s.evalMu);
+    std::vector<DropEvalRecord> out;
+    for (const auto& r : s.recentEvals) {
+        if (r.hardcore == hardcore) out.push_back(r);
+    }
+    return out;
 }
 
 std::vector<DropEvalRecord> recentDropEvals() {
@@ -839,6 +1076,15 @@ void clearDropEvals() {
     auto& s = svc();
     std::lock_guard<std::mutex> lk(s.evalMu);
     s.recentEvals.clear();
+}
+
+void clearDropEvals(bool hardcore) {
+    auto& s = svc();
+    std::lock_guard<std::mutex> lk(s.evalMu);
+    s.recentEvals.erase(
+        std::remove_if(s.recentEvals.begin(), s.recentEvals.end(),
+                       [hardcore](const DropEvalRecord& r) { return r.hardcore == hardcore; }),
+        s.recentEvals.end());
 }
 
 }  // namespace gdia::filter_svc

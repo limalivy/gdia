@@ -10,11 +10,12 @@
 
 #include "core/query.h"
 #include "core/text.h"
+#include "platform/paths.h"
 
 namespace gdia::codex {
 namespace {
 
-constexpr int kSchema = 7;
+constexpr int kSchema = 11;
 
 bool run(sqlite3* db, const char* sql) {
     return db && sqlite3_exec(db, sql, nullptr, nullptr, nullptr) == SQLITE_OK;
@@ -119,11 +120,6 @@ constexpr auto schema = R"SQL(
         value TEXT NOT NULL, search TEXT NOT NULL, numeric INTEGER NOT NULL, lo REAL, hi REAL,
         PRIMARY KEY(path,pos)
     ) WITHOUT ROWID;
-    CREATE TABLE native (
-        path TEXT NOT NULL, pos INTEGER NOT NULL, cls INTEGER NOT NULL, line TEXT NOT NULL,
-        search TEXT NOT NULL, numeric INTEGER NOT NULL, lo REAL, hi REAL, PRIMARY KEY(path,pos)
-    ) WITHOUT ROWID;
-    CREATE TABLE rendered (path TEXT PRIMARY KEY, hasLines INTEGER NOT NULL) WITHOUT ROWID;
     CREATE TABLE pool (
         base TEXT NOT NULL, tbl TEXT NOT NULL, source TEXT NOT NULL, slot INTEGER NOT NULL,
         lo INTEGER NOT NULL, hi INTEGER NOT NULL, weight REAL NOT NULL
@@ -143,7 +139,6 @@ constexpr auto schema = R"SQL(
     CREATE TABLE applicable (
         affix TEXT NOT NULL, slot TEXT NOT NULL, PRIMARY KEY(affix,slot)
     ) WITHOUT ROWID;
-    CREATE TABLE carrier (type INTEGER PRIMARY KEY, path TEXT NOT NULL);
 )SQL";
 
 constexpr auto rowColumns =
@@ -200,37 +195,32 @@ const char* kindClause(int tab) {
 }
 
 bool readRows(sqlite3* db, const Filters& f, Page& page) {
-    std::string where = std::string(" FROM entry e") + ownedJoin + " WHERE " + kindClause(f.pageKind) +
-                        " AND e.lv BETWEEN ? AND ?";
-    if (f.grade >= 0) where += " AND e.grade=?";
-    if (f.kind >= 0) where += " AND e.kind=?";
-    if (f.flags) where += " AND (e.flags & ?)=?";
-    if (!f.showHidden && f.pageKind == 0) where += " AND (e.flags & 4)=0";
-    if (f.unowned && f.pageKind == 0) where += " AND o.qty IS NULL";
+    // 非拥有过滤子句（合并同名档位模式下，拥有数与“仅仓库未拥有”必须在整个 family 分区上聚合后再筛选）
+    std::string baseWhere = std::string(" FROM entry e") + ownedJoin + " WHERE " + kindClause(f.pageKind) +
+                            " AND e.lv BETWEEN ? AND ?";
+    if (f.grade >= 0) baseWhere += " AND e.grade=?";
+    if (f.kind >= 0) baseWhere += " AND e.kind=?";
+    if (f.flags) baseWhere += " AND (e.flags & ?)=?";
+    if (!f.showHidden && f.pageKind == 0) baseWhere += " AND (e.flags & 4)=0";
+    if (!f.grouped && f.unowned && f.pageKind == 0) baseWhere += " AND o.qty IS NULL";
     if (!f.slot.empty()) {
-        if (f.pageKind == 0) where += " AND e.slot=?";
-        else where += " AND EXISTS(SELECT 1 FROM applicable a WHERE a.affix=e.path AND a.slot=?)";
+        if (f.pageKind == 0) baseWhere += " AND e.slot=?";
+        else baseWhere += " AND EXISTS(SELECT 1 FROM applicable a WHERE a.affix=e.path AND a.slot=?)";
     }
     std::vector<std::string> tokens;
     std::istringstream words(canonical(f.name));
     for (std::string token; words >> token;) {
         tokens.push_back(std::move(token));
-        where += " AND instr(e.search,?)>0";
+        baseWhere += " AND instr(e.search,?)>0";
     }
     const auto stat = canonical(f.stat);
     if (!stat.empty() || f.withRange) {
-        const auto clause = [&](const char* table) {
-            std::string sql = std::string("EXISTS(SELECT 1 FROM ") + table +
-                              " s WHERE s.path=e.path AND instr(s.search,?)>0";
-            if (f.withRange) sql += " AND s.numeric=1 AND s.lo<=? AND s.hi>=?";
-            return sql + ")";
-        };
-        where += " AND (" + clause("native") +
-                 " OR (NOT EXISTS(SELECT 1 FROM rendered v WHERE v.path=e.path AND v.hasLines=1) AND " +
-                 clause("prop") + "))";
+        std::string sql = "EXISTS(SELECT 1 FROM prop s WHERE s.path=e.path AND instr(s.search,?)>0";
+        if (f.withRange) sql += " AND s.numeric=1 AND s.lo<=? AND s.hi>=?";
+        baseWhere += " AND " + sql + ")";
     }
     if (!f.feature.empty())
-        where += " AND EXISTS(SELECT 1 FROM prop p WHERE p.path=e.path AND substr(p.key,1,length(?))=?)";
+        baseWhere += " AND EXISTS(SELECT 1 FROM prop p WHERE p.path=e.path AND substr(p.key,1,length(?))=?)";
 
     const auto bind = [&](Statement& st) {
         st.add(f.minLevel);
@@ -241,15 +231,25 @@ bool readRows(sqlite3* db, const Filters& f, Page& page) {
         if (!f.slot.empty()) st.add(f.slot);
         for (const auto& token : tokens) st.add(token);
         if (!stat.empty() || f.withRange) {
-            for (int pass = 0; pass < 2; ++pass) {
-                st.add(stat);
-                if (f.withRange) { st.add(f.high); st.add(f.low); }
-            }
+            st.add(stat);
+            if (f.withRange) { st.add(f.high); st.add(f.low); }
         }
         if (!f.feature.empty()) { st.add(f.feature); st.add(f.feature); }
     };
     if (f.withRange && f.low > f.high) return true;
-    Statement count(db, std::string(f.grouped ? "SELECT count(DISTINCT e.family)" : "SELECT count(*)") + where);
+
+    std::string countSql;
+    if (f.grouped) {
+        if (f.unowned && f.pageKind == 0) {
+            countSql = "SELECT count(*) FROM (SELECT 1" + baseWhere +
+                       " GROUP BY e.family HAVING sum(coalesce(o.qty,0))=0)";
+        } else {
+            countSql = "SELECT count(DISTINCT e.family)" + baseWhere;
+        }
+    } else {
+        countSql = "SELECT count(*)" + baseWhere;
+    }
+    Statement count(db, countSql);
     if (!count) return false;
     bind(count);
     if (!count.next()) return false;
@@ -258,13 +258,17 @@ bool readRows(sqlite3* db, const Filters& f, Page& page) {
 
     const char* order = f.sort == 1 ? "9 ASC,4,1" : f.sort == 2 ? "4,9 DESC,1" : "9 DESC,4,1";
     const std::string select = std::string("SELECT ") + rowColumns;
-    std::string sql = select + ",1,e.lv,e.lv" + where;
+    std::string sql = select + ",1,e.lv,e.lv" + baseWhere;
     if (f.grouped) {
-        sql = select + ",e.tiers,e.lowest,e.highest FROM (SELECT entry_filtered.*, "
+        sql = "SELECT e.path,e.kind,e.family,e.name,e.slot,e.icon,e.style,e.grade,e.lv,e.flags,"
+              "e.familyOwned,e.tiers,e.lowest,e.highest FROM ("
+              "SELECT entry_filtered.*, "
+              "sum(entry_filtered.rowOwned) OVER(PARTITION BY family) familyOwned,"
               "count(*) OVER(PARTITION BY family) tiers,min(lv) OVER(PARTITION BY family) lowest,"
               "max(lv) OVER(PARTITION BY family) highest,"
               "row_number() OVER(PARTITION BY family ORDER BY lv DESC,itemLv DESC,path) rank "
-              "FROM (SELECT e.*" + where + ") entry_filtered) e" + ownedJoin + "WHERE e.rank=1";
+              "FROM (SELECT e.*, coalesce(o.qty,0) AS rowOwned" + baseWhere + ") entry_filtered) e "
+              "WHERE e.rank=1" + (f.unowned && f.pageKind == 0 ? " AND e.familyOwned=0" : "");
     }
     Statement rows(db, sql + " ORDER BY " + order + " LIMIT ? OFFSET ?");
     if (!rows) return false;
@@ -322,47 +326,34 @@ bool readLinks(sqlite3* db, const Query& q, Page& page) {
     return rows.done();
 }
 
-bool pairedRange(std::string text, double& low, double& high) {
-    for (const auto& [from, to] : {std::pair{"–", "~"}, {"—", "~"}, {"−", "-"}, {"～", "~"}}) {
-        for (size_t at = 0; (at = text.find(from, at)) != text.npos; ++at)
-            text.replace(at, std::strlen(from), to);
-    }
-    const auto index = text.find_first_of("0123456789");
-    if (index == text.npos) return false;
-    auto start = text.c_str() + index;
-    if (index && (start[-1] == '-' || start[-1] == '+')) --start;
-    char* end = nullptr;
-    const double first = std::strtod(start, &end);
-    while (*end == '%' || *end == ' ' || *end == '\t') ++end;
-    if (*end != '-' && *end != '~') return false;
-    const char* second = end + 1;
-    while (*second == ' ' || *second == '\t') ++second;
-    const double value = std::strtod(second, &end);
-    if (end == second) return false;
-    low = std::min(first, value);
-    high = std::max(first, value);
-    return true;
-}
-
-bool previewRange(const std::string& line, double& low, double& high) {
-    const auto bracket = line.find_last_of('[');
-    const auto close = line.find_last_of(']');
-    if (bracket != line.npos && close != line.npos && close > bracket &&
-        pairedRange(line.substr(bracket + 1, close - bracket - 1), low, high)) return true;
-    const auto nominal = line.substr(0, bracket);
-    return pairedRange(nominal, low, high) || query::parseLineValue(nominal, low, high);
-}
-
 }  // namespace
 
-Database::~Database() { sqlite3_close(db_); }
+Database::~Database() { close(); }
+
+void Database::close() {
+    if (db_) {
+        sqlite3_close(db_);
+        db_ = nullptr;
+    }
+}
 
 bool Database::open(const std::string& path) {
     if (db_) return false;
-    if (sqlite3_open_v2(path.c_str(), &db_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX,
-                        nullptr) != SQLITE_OK) return false;
-    sqlite3_busy_timeout(db_, 1500);
-    return run(db_, "PRAGMA cache_size=-800; CREATE TEMP TABLE owned(path TEXT PRIMARY KEY, qty INTEGER) WITHOUT ROWID;");
+    const std::string u8 = platform::pathToUtf8(path);
+    if (u8.empty()) return false;
+    if (sqlite3_open_v2(u8.c_str(), &db_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX,
+                        nullptr) != SQLITE_OK) {
+        close();
+        return false;
+    }
+    sqlite3_busy_timeout(db_, 3000);
+    // 启用 WAL 模式与 8 MiB 页缓存，支持图鉴写入原生预览时与过滤面板只读并发查询不互锁
+    if (!run(db_, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-8192; "
+                  "CREATE TEMP TABLE owned(path TEXT PRIMARY KEY, qty INTEGER) WITHOUT ROWID;")) {
+        close();
+        return false;
+    }
+    return true;
 }
 
 bool Database::matches(const std::string& stamp) const {
@@ -384,7 +375,6 @@ bool Database::replace(const Catalog& catalog, const std::string& stamp) {
     Statement source(db_, "INSERT INTO source VALUES(?,?,?,?)");
     Statement sourceName(db_, "INSERT INTO source_name VALUES(?,?)");
     Statement scope(db_, "INSERT INTO scope VALUES(?,?,?,?)");
-    Statement carrier(db_, "INSERT INTO carrier VALUES(?,?)");
     Statement meta(db_, "INSERT INTO meta VALUES(?,?)");
     const auto addProps = [&](const std::string& path, const std::vector<Property>& properties) {
         int pos = 0;
@@ -412,15 +402,15 @@ bool Database::replace(const Catalog& catalog, const std::string& stamp) {
         if (!sourceName.insert(record, name)) return false;
     for (const auto& s : catalog.scopes)
         if (!scope.insert(s.table, s.source, s.slot, s.label)) return false;
-    for (size_t i = 0; i < catalog.carriers.size(); ++i)
-        if (!carrier.insert(static_cast<int>(i), catalog.carriers[i])) return false;
     return run(db_, indexApplicable) && meta.insert(kSchema, stamp) && tx.commit();
 }
 
-bool Database::setOwnership(const ItemList& items, bool hardcore) {
+bool Database::setOwnership(const ItemList& items, bool hardcore, const std::string& mod) {
+    const std::string wantMod = canonical(mod);
     std::unordered_map<std::string, int> counts;
     for (const auto& item : items)
-        if (item && item->hardcore == hardcore && item->returnState == ReturnState::Available)
+        if (item && item->hardcore == hardcore && item->returnState == ReturnState::Available &&
+            canonical(item->mod) == wantMod)
             ++counts[canonical(item->baseRecord)];
     Transaction tx(db_, false);
     if (!tx || !run(db_, "DELETE FROM owned")) return false;
@@ -441,15 +431,12 @@ bool Database::read(const Query& q, Page& page, const std::string* stamp,
 
 bool Database::readPage(const Query& q, Page& page) const {
     page = {};
+    page.pageKind = q.filter.pageKind;
     if (!db_ || !readRows(db_, q.filter, page)) return false;
     Statement types(db_, "SELECT DISTINCT slot FROM entry WHERE kind=0 AND slot<>'' ORDER BY slot");
     if (!types) return false;
     while (types.next()) page.types.push_back(types.str(0));
     if (!types.done()) return false;
-    Statement progress(db_, "SELECT (SELECT count(*) FROM rendered), (SELECT count(*) FROM entry)");
-    if (!progress || !progress.next()) return false;
-    page.previewed = progress.integer(0);
-    page.previewTotal = progress.integer(1);
     const auto selection = q.selection.empty() && !page.rows.empty() ? page.rows.front().path : q.selection;
     if (selection.empty()) return true;
 
@@ -468,11 +455,6 @@ bool Database::readPage(const Query& q, Page& page) const {
     e.dropInfo = details.str(14); e.jitter = details.real(15); e.scale = details.real(16);
     if (!readProps(db_, selection, e.properties)) return false;
 
-    Statement preview(db_, "SELECT cls,line FROM native WHERE path=? ORDER BY pos");
-    if (!preview) return false;
-    preview.add(selection);
-    while (preview.next()) page.preview.push_back({static_cast<uint32_t>(preview.integer(0)), preview.str(1)});
-    if (!preview.done()) return false;
     Statement tiers(db_, select + " FROM entry e" + ownedJoin + "WHERE e.family=? ORDER BY e.lv,e.itemLv,e.path");
     if (!tiers) return false;
     tiers.add(e.family);
@@ -506,41 +488,6 @@ bool Database::readPage(const Query& q, Page& page) const {
     sources.add(e.path);
     while (sources.next()) page.sources.push_back({sources.str(0), sources.str(1), sources.str(2)});
     return sources.done() && readLinks(db_, q, page);
-}
-
-bool Database::pending(const std::string& path, size_t limit, std::vector<PreviewTask>& tasks) const {
-    const std::string select = "SELECT e.path,e.kind,coalesce(c.path,'') FROM entry e "
-        "LEFT JOIN carrier c ON c.type=CASE WHEN e.kind=7 THEN 2 WHEN (e.flags & 8)<>0 THEN 1 ELSE 0 END "
-        "WHERE NOT EXISTS(SELECT 1 FROM rendered r WHERE r.path=e.path)";
-    Statement st(db_, select + (path.empty() ? " ORDER BY e.kind,e.path LIMIT ?" : " AND e.path=? LIMIT ?"));
-    if (!st) return false;
-    if (!path.empty()) st.add(path);
-    st.add(static_cast<int>(limit));
-    while (st.next()) tasks.push_back({0, st.str(0), st.str(2), static_cast<Kind>(st.integer(1))});
-    return st.done();
-}
-
-bool Database::writePreviews(const std::string& stamp,
-                             const std::vector<std::pair<std::string, std::vector<TextLine>>>& entries) {
-    Transaction tx(db_);
-    if (!tx || !matches(stamp)) return false;
-    Statement clear(db_, "DELETE FROM native WHERE path=?");
-    Statement mark(db_, "INSERT OR REPLACE INTO rendered VALUES(?,?)");
-    Statement line(db_, "INSERT INTO native VALUES(?,?,?,?,?,?,?,?)");
-    for (const auto& [path, lines] : entries) {
-        if (!clear.insert(path)) return false;
-        int pos = 0;
-        for (const auto& textLine : lines) {
-            if (!isPreviewProperty(textLine)) continue;
-            const auto clean = text::stripColorCodes(textLine.text);
-            double low = 0, high = 0;
-            const bool numeric = previewRange(clean, low, high);
-            if (!line.insert(path, pos++, static_cast<int>(textLine.cls), textLine.text, searchText(clean),
-                             numeric ? 1 : 0, low, high)) return false;
-        }
-        if (!mark.insert(path, pos > 0 ? 1 : 0)) return false;
-    }
-    return tx.commit();
 }
 
 }  // namespace gdia::codex

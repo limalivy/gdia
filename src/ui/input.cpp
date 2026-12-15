@@ -66,9 +66,12 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // 只要指针在面板上，一律不往游戏那边传（避免拖动角色/触发技能）
             if (io.WantCaptureMouse || pointInPanel(x, y)) return 1;
         }
-        // 面板开着时 ESC 不传给游戏
-        if (g_visible && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && wp == VK_ESCAPE) {
-            g_requestClosePanel = 1;
+        // 面板开着时 ESC 不传给游戏；交给渲染帧按「IME组合 → 弹窗 → 主面板」逐层消费
+        if (g_visible && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYUP) &&
+            wp == VK_ESCAPE) {
+            const bool isDown = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
+            const bool isRepeat = (lp & 0x40000000) != 0;
+            if (isDown && !isRepeat) InterlockedExchange(&g_requestEscape, 1);
             return 1;
         }
         if (io.WantCaptureKeyboard &&
@@ -111,7 +114,7 @@ void feedInputChar(HWND hwnd, unsigned int wp) {
         return;
     }
     // 组合（拼音）阶段的 ASCII 是按键回显，不是提交的文本
-    if (imeComposing() && wp >= 0x20 && wp < 0x7F) return;
+    if ((imeComposing() || ime::active()) && wp >= 0x20 && wp < 0x7F) return;
 
     const char b = (char)wp;
     const uint64_t now = GetTickCount64();

@@ -301,6 +301,9 @@ void initStore(GameCloudState gameCloudState) {
     const auto tLibInit = PerfClock::now();
     const lib::InitResult loaded = lib::init(cacheDir);
     filter_svc::init(g_storeDir);
+    codex::setOnCatalogReady([](const std::string& dbPath, uint64_t epoch) {
+        filter_svc::refreshCodexIndexIfNeeded(dbPath, epoch);
+    });
     filter_svc::loadCodexIndexFromPath(g_storeDir + "\\codex.db");
     filter_svc::syncStashCounts();
     {
@@ -1401,7 +1404,7 @@ static bool refreshOne(uint32_t id) {
 }
 
 void startRefresh() {
-    if (!g_refreshReq || g_refreshBusy || codex::bulkActive()) return;
+    if (!g_refreshReq || g_refreshBusy) return;
     g_refreshReq = 0;
     if (!game::api().createItem || !game::api().getMainPlayer || !g_engine || !game::api().getMainPlayer(g_engine)) {
         logf("REFRESH 跳过：还没进世界");
@@ -1554,73 +1557,6 @@ void stepRefresh() {
     logRefreshMemory("结束");
 }
 
-bool codexNativeAvailable() {
-    const auto& a = game::api();
-    return a.setCraftingDisplay && a.createItem && a.getMainPlayer && a.getObjectManager &&
-           a.destroyObjectEx && a.getNumDeletedObjects && a.engineInstance && a.getGameInfo && a.getModName;
-}
-
-static std::vector<TextLine> codexNativeText(ItemRecord& record) {
-    ScopedReplica replica;
-    buildReplica(record, replica.rep);
-    TempItem item(game::api().createItem(&replica.rep));
-    if (item) {
-        game::api().setCraftingDisplay(item.get(), true);
-        fillDisplayText(item.get(), record, true);
-    }
-    return std::move(record.lines);
-}
-
-static std::vector<TextLine> codexNativePreview(const codex::PreviewTask& task) {
-    using codex::Kind;
-    ItemRecord record;
-    record.seed = 1;
-    record.relicSeed = 1;
-    if (task.kind == Kind::Base) {
-        record.baseRecord = task.path;
-        return codexNativeText(record);
-    }
-    if (task.carrier.empty() || task.kind == Kind::Component) return {};
-    record.baseRecord = task.carrier;
-    auto baseline = codexNativeText(record);
-    if (baseline.empty()) return {};
-    switch (task.kind) {
-    case Kind::Prefix:
-    case Kind::UniquePrefix: record.prefixRecord = task.path; break;
-    case Kind::Suffix:
-    case Kind::UniqueSuffix: record.suffixRecord = task.path; break;
-    case Kind::Ascended: record.ascendant1 = task.path; break;
-    case Kind::Craft: record.modifierRecord = task.path; break;
-    case Kind::Relic: record.relicBonus = task.path; break;
-    default: return {};
-    }
-    return codex::removeBaseline(codexNativeText(record), baseline);
-}
-
-void stepCodexPreview() {
-    if (!g_worldAlive || !g_engine || !codex::catalogStarted() || !codexNativeAvailable()) return;
-    const auto& a = game::api();
-    if (!a.getMainPlayer(g_engine) || !*a.engineInstance) return;
-    const auto* info = a.getGameInfo(*a.engineInstance);
-    const auto* mod = info ? static_cast<const MsvcString*>(a.getModName(info)) : nullptr;
-    if (!mod) return;
-    codex::setWorldSource(readMsvcString(*mod));
-    if (refreshBusy() || !codex::previewPending() || !a.getObjectManager()) return;
-    const auto start = PerfClock::now();
-    if (pendingDeletedObjects() >= 96) {
-        drainDeletedObjects(32);
-        return;
-    }
-    unsigned objects = 0;
-    codex::PreviewTask task;
-    while (PerfClock::now() - start < std::chrono::milliseconds(12) &&
-           pendingDeletedObjects() < 96 && codex::takePreview(task, 40 - objects)) {
-        objects += task.objects();
-        auto lines = codexNativePreview(task);
-        codex::finishPreview(std::move(task), std::move(lines));
-    }
-}
-
 // 图标自测：用 CreateItem 造一件临时物品，走真实的 GetBitmap→RenderTexture→SRV 路径。
 // 全程在游戏线程，探测完成后经 TempItem 交还 ObjectManager 回收。
 static bool g_probeTriedMenu = false;
@@ -1720,6 +1656,30 @@ bool tryCapture(void* sack, void* item) {
 }
 
 size_t sackCount() { return transferSackCount(); }
+
+// 仅在游戏主线程调用：快照 Engine.dll::LocalizationManager 当前生效的语言名与路径，
+// 交给后台图鉴工作线程以纯文件 I/O 方式读取，确保跨线程安全且不阻塞渲染帧。
+void syncRuntimeLanguage() {
+    const auto instFn = game::api().locManagerInstance;
+    const auto getLangFn = game::api().locGetLanguage;
+    if (!instFn || !getLangFn) return;
+    void* loc = instFn();
+    if (!loc) return;
+    std::string rawName;
+    if (const void* s = getLangFn(loc)) {
+        rawName = readMsvcString(*static_cast<const MsvcString*>(s));
+    }
+    std::string locPath;
+    if (const auto getPathFn = game::api().locGetLocalizationPath) {
+        MsvcString out{};
+        initMsvcString(out);
+        getPathFn(loc, &out);
+        locPath = readMsvcString(out);
+        freeMsvcString(out);
+    }
+    if (rawName.empty() && locPath.empty()) return;
+    codex::setRuntimeLanguage(std::move(rawName), std::move(locPath));
+}
 
 // 测试开关：autotest.txt 存在时，进世界 6 秒后自动取回第一件（无人值守验证）
 void runAutoRequest() {

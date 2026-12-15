@@ -152,6 +152,7 @@ struct StatSpec {
 const std::vector<StatSpec>& allStats();
 const StatSpec* findStat(std::string_view id);
 std::vector<const StatSpec*> findStatsByDbrKey(std::string_view dbrKey);
+bool statSupportsAffixIndex(const StatSpec& spec);
 const std::vector<const char*>& statCategories();
 
 // ---- 通用规则（作用于所有装备，仅包含 5 类可选条件，规则内为且关系）
@@ -265,15 +266,26 @@ struct CompiledProfile {
     std::vector<GeneralRule> generalStorage;
     // canonical baseRecord -> 按用户手动顺序排列的启用精准规则
     std::unordered_map<std::string, std::vector<const PrecisionRule*>> byBaseRecord;
+    // 需要仓库同底材极值比较的 (canonicalBase -> 去重后的 StatSpec 列表)，供游戏线程帧初分片预计算
+    std::unordered_map<std::string, std::vector<const StatSpec*>> stashBoundSpecsByBase;
 };
 
 CompiledProfile compileActiveProfile(const FilterConfig& config, const AffixStatIndex* index = nullptr);
+
+// 仓库同底材极值查询状态（严格区分「空仓」「就绪」「预计算中」「不可用」，禁止将失败误判为空仓）
+enum class StashStatStatus : uint8_t {
+    Empty       = 0,  // 当前模式仓库确实无该底材装备
+    Ready       = 1,  // 已完成统计，minVal/maxVal/count 有效
+    Pending     = 2,  // 正在帧初分片物化，稍后自动重评
+    Unavailable = 3,  // 引擎接口缺失或物化全部失败
+};
 
 // 当前模式仓库中同底材装备某数值属性的统计边界（普通/专家严格隔离）
 struct StashStatBounds {
     int count = 0;      // 仓库中同底材有效装备件数
     float minVal = 0.0f;
     float maxVal = 0.0f;
+    StashStatStatus status = StashStatStatus::Empty;
 };
 
 // ---- 装备只读抽象视图（游戏线程由 GameItemInspector 实现，离线测试由 Mock 实现）
@@ -311,6 +323,7 @@ public:
 struct FilterDecision {
     bool matched = false;
     bool fromPrecision = false;
+    bool deferred = false;  // 命中尚未完成分片预计算的仓库极值条件，运行时勿永久钉死缓存
     uint64_t matchedRuleId = 0;
     FilterAction action;
 };

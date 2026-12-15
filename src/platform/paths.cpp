@@ -19,13 +19,29 @@ struct StampFile {
     unsigned long long ftime;
 };
 
+std::string wideToUtf8(const wchar_t* ws) {
+    if (!ws || !*ws) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return {};
+    std::string out(static_cast<size_t>(n - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws, -1, &out[0], n - 1, nullptr, nullptr);
+    return out;
+}
+
+bool dirExistsW(const std::wstring& wpath) {
+    if (wpath.empty()) return false;
+    const DWORD attr = GetFileAttributesW(wpath.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
 void addStampFile(std::vector<StampFile>& out, const std::string& rel) {
     StampFile f;
     f.rel = rel;
     f.size = 0;
     f.ftime = 0;
     WIN32_FILE_ATTRIBUTE_DATA ad = {};
-    if (GetFileAttributesExA((gameRoot() + "\\" + rel).c_str(), GetFileExInfoStandard, &ad)) {
+    const std::wstring wfull = pathToWide(gameRoot() + "\\" + rel);
+    if (!wfull.empty() && GetFileAttributesExW(wfull.c_str(), GetFileExInfoStandard, &ad)) {
         f.size = ((unsigned long long)ad.nFileSizeHigh << 32) | ad.nFileSizeLow;
         f.ftime = ((unsigned long long)ad.ftLastWriteTime.dwHighDateTime << 32) |
                   ad.ftLastWriteTime.dwLowDateTime;
@@ -35,78 +51,131 @@ void addStampFile(std::vector<StampFile>& out, const std::string& rel) {
 
 // 通配一批文件：Text_*.arc 这样不写死语言，语言包增减也能覆盖到
 void addStampGlob(std::vector<StampFile>& out, const std::string& dirRel, const char* pattern) {
-    const std::string dir = gameRoot() + "\\" + dirRel;
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA((dir + "\\" + pattern).c_str(), &fd);
+    const std::wstring wpat = pathToWide(gameRoot() + "\\" + dirRel + "\\" + pattern);
+    if (wpat.empty()) return;
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW(wpat.c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) return;
     do {
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        addStampFile(out, dirRel + "\\" + fd.cFileName);
-    } while (FindNextFileA(h, &fd));
+        addStampFile(out, dirRel + "\\" + wideToUtf8(fd.cFileName));
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+// 解压式社区汉化目录：localization\<语言目录>\*.txt + *.def
+void addStampLocalizationDirs(std::vector<StampFile>& out) {
+    const std::wstring wpat = pathToWide(gameRoot() + "\\localization\\*");
+    if (wpat.empty()) return;
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW(wpat.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        if (fd.cFileName[0] == L'.') continue;
+        const std::string sub = "localization\\" + wideToUtf8(fd.cFileName);
+        addStampGlob(out, sub, "*.def");
+        addStampGlob(out, sub, "*.txt");
+    } while (FindNextFileW(h, &fd));
     FindClose(h);
 }
 
 // mods\<名字>\database\*.arz + resources\Text_*.arc（玩 mod 时属性来自这里）
 void addStampMods(std::vector<StampFile>& out) {
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA((gameRoot() + "\\mods\\*").c_str(), &fd);
+    const std::wstring wpat = pathToWide(gameRoot() + "\\mods\\*");
+    if (wpat.empty()) return;
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW(wpat.c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) return;
     do {
         if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
-        if (fd.cFileName[0] == '.') continue;
-        const std::string sub = std::string("mods\\") + fd.cFileName;
+        if (fd.cFileName[0] == L'.') continue;
+        const std::string sub = std::string("mods\\") + wideToUtf8(fd.cFileName);
         addStampGlob(out, sub + "\\database", "*.arz");
         addStampGlob(out, sub + "\\resources", "Text_*.arc");
-    } while (FindNextFileA(h, &fd));
+    } while (FindNextFileW(h, &fd));
     FindClose(h);
 }
 
-}  // namespace
-
-const std::string& gameRoot() {
-    static const std::string root = [] {
-        char buf[MAX_PATH] = {};
-        const DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
-        if (!n) return std::string();
-        std::string exe(buf, n);
-        size_t p = exe.find_last_of("\\/");
-        if (p == std::string::npos) return std::string();
-        exe.resize(p);   // ...\Grim Dawn\x64
-        p = exe.find_last_of("\\/");
-        if (p == std::string::npos) return std::string();
-        exe.resize(p);   // ...\Grim Dawn
-        return exe;
-    }();
-    return root;
-}
-
-std::vector<std::string> expansionDirs(const std::string& root) {
-    return [&] {
-        std::vector<std::pair<int, std::string>> found;
-        WIN32_FIND_DATAA fd;
-        HANDLE h = FindFirstFileA((root + "\\gdx*").c_str(), &fd);
+std::vector<std::string> numberedDirs(const std::string& root, const char* prefix) {
+    std::vector<std::pair<int, std::string>> found;
+    const size_t pfxLen = strlen(prefix);
+    const std::wstring wpat = pathToWide(root + "\\" + prefix + "*");
+    if (!wpat.empty()) {
+        WIN32_FIND_DATAW fd{};
+        HANDLE h = FindFirstFileW(wpat.c_str(), &fd);
         if (h != INVALID_HANDLE_VALUE) {
             do {
                 if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
-                const std::string name = fd.cFileName;
-                // 只认 gdx<数字>：万一有 gdx_backup 之类的目录，不能当资料片加载
-                size_t i = 3;
+                const std::string name = wideToUtf8(fd.cFileName);
+                size_t i = pfxLen;
                 if (i >= name.size() || name[i] < '0' || name[i] > '9') continue;
                 int num = 0;
                 while (i < name.size() && name[i] >= '0' && name[i] <= '9')
                     num = num * 10 + (name[i++] - '0');
                 if (i != name.size()) continue;
                 found.emplace_back(num, name);
-            } while (FindNextFileA(h, &fd));
+            } while (FindNextFileW(h, &fd));
             FindClose(h);
         }
-        std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) {
-            return a.first != b.first ? a.first < b.first : a.second < b.second;
-        });
-        std::vector<std::string> out;
-        for (const auto& p : found) out.push_back(p.second);
-        return out;
+    }
+    std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) {
+        return a.first != b.first ? a.first < b.first : a.second < b.second;
+    });
+    std::vector<std::string> out;
+    for (const auto& p : found) out.push_back(p.second);
+    return out;
+}
+
+}  // namespace
+
+std::wstring pathToWide(std::string_view path) {
+    if (path.empty()) return {};
+    const int srcLen = static_cast<int>(path.size());
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(), srcLen, nullptr, 0);
+    UINT cp = CP_UTF8;
+    DWORD flags = MB_ERR_INVALID_CHARS;
+    if (n <= 0) {
+        cp = CP_ACP;
+        flags = 0;
+        n = MultiByteToWideChar(cp, flags, path.data(), srcLen, nullptr, 0);
+        if (n <= 0) return {};
+    }
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(cp, flags, path.data(), srcLen, &out[0], n);
+    return out;
+}
+
+std::string pathToUtf8(std::string_view path) {
+    const std::wstring w = pathToWide(path);
+    if (w.empty()) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
+                                      nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), &out[0], n, nullptr, nullptr);
+    return out;
+}
+
+const std::string& gameRoot() {
+    static const std::string root = [] {
+        wchar_t buf[MAX_PATH] = {};
+        const DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+        if (!n) return std::string();
+        std::wstring exe(buf, n);
+        size_t p = exe.find_last_of(L"\\/");
+        if (p == std::wstring::npos) return std::string();
+        exe.resize(p);   // ...\Grim Dawn\x64
+        p = exe.find_last_of(L"\\/");
+        if (p == std::wstring::npos) return std::string();
+        exe.resize(p);   // ...\Grim Dawn
+        return wideToUtf8(exe.c_str());
     }();
+    return root;
+}
+
+std::vector<std::string> expansionDirs(const std::string& root) {
+    return numberedDirs(root, "gdx");
 }
 
 std::vector<std::string> expansionDirs() {
@@ -114,21 +183,42 @@ std::vector<std::string> expansionDirs() {
     return dirs;
 }
 
+std::vector<std::string> survivalDirs(const std::string& root) {
+    std::vector<std::string> out;
+    if (dirExistsW(pathToWide(root + "\\mods\\survivalmode"))) {
+        out.emplace_back("mods\\survivalmode");
+    }
+    for (auto& s : numberedDirs(root, "survivalmode")) out.push_back(std::move(s));
+    return out;
+}
+
+std::vector<std::string> survivalDirs() {
+    static const auto dirs = survivalDirs(gameRoot());
+    return dirs;
+}
+
+std::vector<std::string> dlcDirs(const std::string& root) {
+    std::vector<std::string> out = survivalDirs(root);
+    for (auto& g : expansionDirs(root)) out.push_back(std::move(g));
+    return out;
+}
+
+std::vector<std::string> dlcDirs() {
+    static const auto dirs = dlcDirs(gameRoot());
+    return dirs;
+}
+
 static std::string buildStamp(bool expansionText) {
     std::vector<StampFile> v;
     // 本体 + 资料片 + 试炼场：物品 dbr、词缀 dbr、掉落表都在这些 ARZ 里
     addStampFile(v, "database\\database.arz");
-    for (const auto& dir : expansionDirs()) {
+    for (const auto& dir : dlcDirs()) {
         addStampGlob(v, dir + "\\database", "*.arz");
         if (expansionText) addStampGlob(v, dir + "\\resources", "Text_*.arc");
     }
-    static const char* kSurvival[] = {
-        "survivalmode1\\database\\SurvivalMode1.arz",
-        "survivalmode2\\database\\SurvivalMode2.arz",
-        "survivalmode3\\database\\SurvivalMode3.arz",
-    };
-    for (const char* rel : kSurvival) addStampFile(v, rel);
     addStampGlob(v, "resources", "Text_*.arc");
+    addStampGlob(v, "localization", "*.zip");
+    if (expansionText) addStampLocalizationDirs(v);
     addStampMods(v);
     // 版本也纳进来：Game.dll 一变就是整个游戏换版，文本同样要重建
     addStampFile(v, "x64\\Game.dll");

@@ -131,12 +131,20 @@ try {
     if ($proxyBackup) { Remove-Item -LiteralPath $proxyBackup -Force -ErrorAction SilentlyContinue }
 } catch {
     if ($proxyTouched) {
-        if ($proxyBackup) { Move-Item -LiteralPath $proxyBackup -Destination $proxyDst -Force }
-        elseif (Test-Path -LiteralPath $proxyDst -PathType Leaf) { Remove-Item -LiteralPath $proxyDst }
+        try {
+            if ($proxyBackup) { Move-Item -LiteralPath $proxyBackup -Destination $proxyDst -Force }
+            elseif (Test-Path -LiteralPath $proxyDst -PathType Leaf) { Remove-Item -LiteralPath $proxyDst -Force }
+        } catch {
+            Write-Warning "回滚 winmm.dll 失败：$($_.Exception.Message)"
+        }
     }
     if ($dllTouched) {
-        if ($dllBackup) { Move-Item -LiteralPath $dllBackup -Destination $dllDst -Force }
-        elseif (Test-Path -LiteralPath $dllDst -PathType Leaf) { Remove-Item -LiteralPath $dllDst }
+        try {
+            if ($dllBackup) { Move-Item -LiteralPath $dllBackup -Destination $dllDst -Force }
+            elseif (Test-Path -LiteralPath $dllDst -PathType Leaf) { Remove-Item -LiteralPath $dllDst -Force }
+        } catch {
+            Write-Warning "回滚 GDIB.dll 失败：$($_.Exception.Message)"
+        }
     }
     throw
 }

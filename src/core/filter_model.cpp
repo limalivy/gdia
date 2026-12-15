@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <sstream>
 
 namespace gdia::filter {
@@ -13,18 +15,26 @@ namespace {
 
 constexpr double kEqEpsilon = 1e-3;
 
-std::string formatNumber(double v) {
-    if (std::fabs(v - std::round(v)) < 1e-4) {
+double sanitizeFinite(double v, double def = 0.0) {
+    return std::isfinite(v) ? v : def;
+}
+
+std::string formatNumber(double v, bool jsonMode = false) {
+    if (!std::isfinite(v)) return "0";
+    if (std::fabs(v) < 1e-12) return "0";
+    // 仅在 64 位整数可精确表达的安全范围内以整数格式输出，避免 |v|>=2^63 时 llround UB
+    if (std::fabs(v) < 9e15 && std::fabs(v - std::round(v)) < 1e-6) {
         char buf[32];
-        std::snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(std::llround(v)));
-        return buf;
+        const long long iv = static_cast<long long>(std::llround(v));
+        auto res = std::to_chars(buf, buf + sizeof(buf), iv);
+        if (res.ec == std::errc{}) return std::string(buf, res.ptr);
     }
-    char buf[48];
-    std::snprintf(buf, sizeof(buf), "%.2f", v);
-    std::string s(buf);
-    while (!s.empty() && s.back() == '0') s.pop_back();
-    if (!s.empty() && s.back() == '.') s.pop_back();
-    return s;
+    char buf[64];
+    auto res = jsonMode
+                   ? std::to_chars(buf, buf + sizeof(buf), v, std::chars_format::general)
+                   : std::to_chars(buf, buf + sizeof(buf), v, std::chars_format::general, 6);
+    if (res.ec == std::errc{}) return std::string(buf, res.ptr);
+    return "0";
 }
 
 std::string jsonEscape(std::string_view src) {
@@ -69,17 +79,34 @@ struct JsonVal {
         return it == obj.end() ? nullptr : &it->second;
     }
     bool asBool(bool def = false) const { return type == Type::Bool ? b : def; }
-    int asInt(int def = 0) const { return type == Type::Number ? static_cast<int>(std::llround(num)) : def; }
-    uint64_t asU64(uint64_t def = 0) const {
-        return (type == Type::Number && num >= 0.0) ? static_cast<uint64_t>(std::llround(num)) : def;
+    int asInt(int def = 0) const {
+        if (type != Type::Number || !std::isfinite(num)) return def;
+        const double clamped = std::clamp(std::round(num),
+                                          static_cast<double>(std::numeric_limits<int>::min()),
+                                          static_cast<double>(std::numeric_limits<int>::max()));
+        return static_cast<int>(clamped);
     }
-    double asDouble(double def = 0.0) const { return type == Type::Number ? num : def; }
+    uint64_t asU64(uint64_t def = 0) const {
+        if (type != Type::Number || !std::isfinite(num) || num < 0.0) return def;
+        if (num >= 9007199254740992.0) return def;
+        return static_cast<uint64_t>(std::llround(num));
+    }
+    double asDouble(double def = 0.0) const {
+        return (type == Type::Number && std::isfinite(num)) ? num : def;
+    }
     std::string asString(const std::string& def = {}) const { return type == Type::String ? str : def; }
 };
 
 class JsonParser {
 public:
-    explicit JsonParser(std::string_view s) : s_(s) {}
+    explicit JsonParser(std::string_view s) : s_(s) {
+        // 兼容记事本等编辑器带 UTF-8 BOM (EF BB BF) 保存的 JSON
+        if (s_.size() >= 3 && static_cast<unsigned char>(s_[0]) == 0xEF &&
+            static_cast<unsigned char>(s_[1]) == 0xBB &&
+            static_cast<unsigned char>(s_[2]) == 0xBF) {
+            pos_ = 3;
+        }
+    }
 
     bool parse(JsonVal& out) {
         skipWs();
@@ -200,10 +227,11 @@ private:
             if (pos_ >= s_.size() || !std::isdigit(static_cast<unsigned char>(s_[pos_]))) return false;
             while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
         }
-        std::string tmp(s_.substr(start, pos_ - start));
-        char* end = nullptr;
-        const double v = std::strtod(tmp.c_str(), &end);
-        if (!end || *end != '\0' || !std::isfinite(v)) return false;
+        double v = 0.0;
+        const char* first = s_.data() + start;
+        const char* last = s_.data() + pos_;
+        auto res = std::from_chars(first, last, v);
+        if (res.ec != std::errc{} || res.ptr != last || !std::isfinite(v)) return false;
         out = v;
         return true;
     }
@@ -486,7 +514,8 @@ bool matchAffixStatInSlot(AffixSlot slot, std::string_view statId, IItemView& it
     return false;
 }
 
-bool evalPrecisionRule(const PrecisionRule& rule, IItemView& item, const AffixStatIndex* index) {
+bool evalPrecisionRule(const PrecisionRule& rule, IItemView& item, const AffixStatIndex* index,
+                       bool& deferredOut) {
     // 规则内所有条件为且关系；先执行最廉价的词缀路径与词缀属性索引，再执行 Accumulator 数值读取，任一失败立即短路
     for (const auto& c : rule.conditions) {
         if (c.kind == PrecisionCondition::Kind::Affix) {
@@ -504,11 +533,21 @@ bool evalPrecisionRule(const PrecisionRule& rule, IItemView& item, const AffixSt
             if (!spec) return false;
             if (c.op == CompareOp::GtStashMax) {
                 const StashStatBounds b = item.stashStatBounds(*spec);
-                if (b.count == 0) continue;  // 当前模式仓库无同底材装备：视为破纪录满足
+                if (b.status == StashStatStatus::Pending) {
+                    deferredOut = true;
+                    return false;
+                }
+                if (b.status == StashStatStatus::Unavailable) return false;
+                if (b.count == 0) continue;  // 当前模式仓库确实无同底材装备：视为破纪录满足
                 const double actual = static_cast<double>(item.readStat(*spec));
                 if (!(actual > static_cast<double>(b.maxVal) + kEqEpsilon)) return false;
             } else if (c.op == CompareOp::LtStashMin) {
                 const StashStatBounds b = item.stashStatBounds(*spec);
+                if (b.status == StashStatStatus::Pending) {
+                    deferredOut = true;
+                    return false;
+                }
+                if (b.status == StashStatStatus::Unavailable) return false;
                 if (b.count == 0) return false;  // 当前模式仓库无同底材装备：绝不视为低于最小值
                 const double actual = static_cast<double>(item.readStat(*spec));
                 if (!(actual < static_cast<double>(b.minVal) - kEqEpsilon)) return false;
@@ -768,7 +807,7 @@ const std::vector<StatSpec>& allStats() {
         add("res.petrify",      "石化抗性 (%)",        "抗性", StatBinding::Combat, 8, 46, 1, "defensivePetrify", nullptr, true);
         add("res.sleep",        "睡眠抗性 (%)",        "抗性", StatBinding::Combat, 8, 43, 1, "defensiveSleep", nullptr, true);
         add("res.disrupt",      "技能打断抗性 (%)",    "抗性", StatBinding::Combat, 8, 13, 1, "defensiveDisruption", nullptr, true);
-        add("res.life_leech",   "生命偷取抗性 (%)",    "抗性", StatBinding::Combat, 8, 20, 1, "defensiveLifeLeech", nullptr, true);
+        add("res.life_leech",   "生命偷取抗性 (%)",    "抗性", StatBinding::Combat, 8, 20, 1, "defensiveSlowLifeLeach", nullptr, true);
         add("res.cc",           "全控制抗性 (%)",      "抗性", StatBinding::Combat, 8, 54, 1, "defensiveCrowdControl", nullptr, true);
         add("res_dur.poison",   "缩短中毒时长 (%)",    "抗性", StatBinding::Combat, 12,  7, 2, "defensivePoisonDuration", nullptr, true);
         add("res_dur.bleed",    "缩短流血时长 (%)",    "抗性", StatBinding::Combat, 12, 15, 2, "defensiveBleedingDuration", nullptr, true);
@@ -902,20 +941,20 @@ const std::vector<StatSpec>& allStats() {
             add(c.id, c.label, "转化", StatBinding::Conversion, 0, c.from, c.to, nullptr, nullptr, true);
         }
 
-        // ---- 宠物常用属性
-        add("pet.dmg_all",      "宠物所有伤害 (%)",  "宠物", StatBinding::PetCombat, 2, 60, 1, nullptr, nullptr, true);
-        add("pet.crit",         "宠物暴击伤害 (%)",  "宠物", StatBinding::PetCombat, 2, 59, 1, nullptr, nullptr, true);
-        add("pet.oa",           "宠物攻击能力 OA",   "宠物", StatBinding::PetChar,  21,  0, 0, nullptr, nullptr, false);
-        add("pet.da",           "宠物防御能力 DA",   "宠物", StatBinding::PetChar,  23,  0, 0, nullptr, nullptr, false);
-        add("pet.hp_pct",       "宠物生命值 (%)",    "宠物", StatBinding::PetChar,   4,  1, 0, nullptr, nullptr, true);
-        add("pet.atk_spd",      "宠物攻击速度 (%)",  "宠物", StatBinding::PetChar,  15,  1, 0, nullptr, nullptr, true);
-        add("pet.tot_spd",      "宠物总速度 (%)",    "宠物", StatBinding::PetChar,  13,  1, 0, nullptr, nullptr, true);
-        add("pet.res.elem",     "宠物元素抗性 (%)",  "宠物", StatBinding::PetCombat, 8, 58, 1, nullptr, nullptr, true);
-        add("pet.res.poison",   "宠物毒酸抗性 (%)",  "宠物", StatBinding::PetCombat, 8,  7, 1, nullptr, nullptr, true);
-        add("pet.res.vit",      "宠物活力抗性 (%)",  "宠物", StatBinding::PetCombat, 8,  9, 1, nullptr, nullptr, true);
-        add("pet.res.chaos",    "宠物混乱抗性 (%)",  "宠物", StatBinding::PetCombat, 8, 10, 1, nullptr, nullptr, true);
-        add("pet.res.aether",   "宠物虚化抗性 (%)",  "宠物", StatBinding::PetCombat, 8, 11, 1, nullptr, nullptr, true);
-        add("pet.res.bleed",    "宠物流血抗性 (%)",  "宠物", StatBinding::PetCombat, 8, 15, 1, nullptr, nullptr, true);
+        // ---- 宠物常用属性（绑定图鉴展开后的 petBonusName.* 字段，使过滤器的「本装备常见」与词缀属性索引均能识别宠物属性）
+        add("pet.dmg_all",      "宠物所有伤害 (%)",  "宠物", StatBinding::PetCombat, 2, 60, 1, "petBonusName.offensiveTotalDamageModifier", nullptr, true);
+        add("pet.crit",         "宠物暴击伤害 (%)",  "宠物", StatBinding::PetCombat, 2, 59, 1, "petBonusName.offensiveCritDamageModifier", nullptr, true);
+        add("pet.oa",           "宠物攻击能力 OA",   "宠物", StatBinding::PetChar,  21,  0, 0, "petBonusName.characterOffensiveAbility", nullptr, false);
+        add("pet.da",           "宠物防御能力 DA",   "宠物", StatBinding::PetChar,  23,  0, 0, "petBonusName.characterDefensiveAbility", nullptr, false);
+        add("pet.hp_pct",       "宠物生命值 (%)",    "宠物", StatBinding::PetChar,   4,  1, 0, "petBonusName.characterLifeModifier", nullptr, true);
+        add("pet.atk_spd",      "宠物攻击速度 (%)",  "宠物", StatBinding::PetChar,  15,  1, 0, "petBonusName.characterAttackSpeedModifier", nullptr, true);
+        add("pet.tot_spd",      "宠物总速度 (%)",    "宠物", StatBinding::PetChar,  13,  1, 0, "petBonusName.characterTotalSpeedModifier", nullptr, true);
+        add("pet.res.elem",     "宠物元素抗性 (%)",  "宠物", StatBinding::PetCombat, 8, 58, 1, "petBonusName.defensiveElementalResistance", "petBonusName.defensiveElemental", true);
+        add("pet.res.poison",   "宠物毒酸抗性 (%)",  "宠物", StatBinding::PetCombat, 8,  7, 1, "petBonusName.defensivePoison", nullptr, true);
+        add("pet.res.vit",      "宠物活力抗性 (%)",  "宠物", StatBinding::PetCombat, 8,  9, 1, "petBonusName.defensiveLife", nullptr, true);
+        add("pet.res.chaos",    "宠物混乱抗性 (%)",  "宠物", StatBinding::PetCombat, 8, 10, 1, "petBonusName.defensiveChaos", nullptr, true);
+        add("pet.res.aether",   "宠物虚化抗性 (%)",  "宠物", StatBinding::PetCombat, 8, 11, 1, "petBonusName.defensiveAether", nullptr, true);
+        add("pet.res.bleed",    "宠物流血抗性 (%)",  "宠物", StatBinding::PetCombat, 8, 15, 1, "petBonusName.defensiveBleeding", nullptr, true);
 
         return v;
     }();
@@ -932,16 +971,75 @@ const StatSpec* findStat(std::string_view id) {
     return it == map.end() ? nullptr : it->second;
 }
 
+bool statSupportsAffixIndex(const StatSpec& spec) {
+    return (spec.dbrKey && spec.dbrKey[0]) || (spec.altDbrKey && spec.altDbrKey[0]);
+}
+
 std::vector<const StatSpec*> findStatsByDbrKey(std::string_view dbrKey) {
     static const std::unordered_map<std::string_view, std::vector<const StatSpec*>> map = []() {
         std::unordered_map<std::string_view, std::vector<const StatSpec*>> m;
+        auto pushUnique = [&](std::string_view key, const StatSpec* s) {
+            if (!s) return;
+            auto& vec = m[key];
+            if (std::find(vec.begin(), vec.end(), s) == vec.end()) vec.push_back(s);
+        };
         for (const auto& s : allStats()) {
-            if (s.dbrKey && s.dbrKey[0]) m[s.dbrKey].push_back(&s);
-            if (s.altDbrKey && s.altDbrKey[0]) m[s.altDbrKey].push_back(&s);
+            if (s.dbrKey && s.dbrKey[0]) pushUnique(s.dbrKey, &s);
+            if (s.altDbrKey && s.altDbrKey[0]) pushUnique(s.altDbrKey, &s);
         }
+        // 防具基础护甲字段 defensiveProtection 同样对应 armor；饰品/词缀附加物理点伤同样对应 flat_dmg.phys
+        pushUnique("defensiveProtection", findStat("armor"));
+        pushUnique("offensiveBonusPhysicalMin", findStat("flat_dmg.phys"));
+        // 复合抗性与复合伤害展开到对应单属性，与运行时 DefenseEffective / OffenseModEffective 口径一致
+        const char* kElemRes[] = {"res.fire", "res.cold", "res.lightning"};
+        for (const char* id : kElemRes) {
+            const StatSpec* sp = findStat(id);
+            pushUnique("defensiveElementalResistance", sp);
+            pushUnique("defensiveElemental", sp);
+        }
+        const char* kAllRes[] = {
+            "res.phys", "res.pierce", "res.fire", "res.cold", "res.lightning",
+            "res.poison", "res.vit", "res.bleed", "res.aether", "res.chaos",
+            "res.elem",
+        };
+        for (const char* id : kAllRes) pushUnique("defensiveAllResistance", findStat(id));
+        const char* kAllMaxRes[] = {
+            "res_max.phys", "res_max.pierce", "res_max.fire", "res_max.cold",
+            "res_max.lightning", "res_max.poison", "res_max.vit", "res_max.bleed",
+            "res_max.aether", "res_max.chaos",
+        };
+        for (const char* id : kAllMaxRes) pushUnique("defensiveAllMaxResist", findStat(id));
+        const char* kElemDmg[] = {"dmg.fire", "dmg.cold", "dmg.lightning"};
+        for (const char* id : kElemDmg) pushUnique("offensiveElementalModifier", findStat(id));
+        const char* kAllDmg[] = {
+            "dmg.phys", "dmg.pierce", "dmg.cold", "dmg.fire", "dmg.poison",
+            "dmg.lightning", "dmg.vit", "dmg.chaos", "dmg.aether", "dmg.elem",
+            "dmg.trauma", "dmg.frostburn", "dmg.burn", "dmg.poison_dot",
+            "dmg.electrocute", "dmg.decay", "dmg.bleed",
+        };
+        for (const char* id : kAllDmg) pushUnique("offensiveTotalDamageModifier", findStat(id));
+        const char* kPetAllRes[] = {
+            "pet.res.elem", "pet.res.poison", "pet.res.vit", "pet.res.chaos", "pet.res.aether", "pet.res.bleed",
+        };
+        for (const char* id : kPetAllRes) pushUnique("petBonusName.defensiveAllResistance", findStat(id));
         return m;
     }();
-    auto it = map.find(dbrKey);
+    // 兼容 ARZ 多值数组属性在图鉴中生成的 key[1]/key[2] 后缀
+    std::string_view key = dbrKey;
+    if (!key.empty() && key.back() == ']') {
+        const size_t lb = key.rfind('[');
+        if (lb != std::string_view::npos && lb > 0) {
+            bool allDigits = (lb + 1 < key.size() - 1);
+            for (size_t i = lb + 1; i + 1 < key.size(); ++i) {
+                if (!std::isdigit(static_cast<unsigned char>(key[i]))) {
+                    allDigits = false;
+                    break;
+                }
+            }
+            if (allDigits) key = key.substr(0, lb);
+        }
+    }
+    auto it = map.find(key);
     return it == map.end() ? std::vector<const StatSpec*>{} : it->second;
 }
 
@@ -969,17 +1067,32 @@ void FilterConfig::ensureValid() {
     }
     bool found = false;
     uint64_t maxId = 0;
+    std::unordered_set<std::string> seenProfileIds;
+    std::unordered_set<uint64_t> seenRuleIds;
+    size_t profSeq = 1;
     for (auto& p : profiles) {
-        if (p.id.empty()) p.id = "profile_" + std::to_string(&p - profiles.data() + 1);
+        if (p.id.empty() || seenProfileIds.count(p.id)) {
+            std::string cand;
+            do {
+                cand = "profile_" + std::to_string(profSeq++);
+            } while (seenProfileIds.count(cand));
+            p.id = std::move(cand);
+        }
+        seenProfileIds.insert(p.id);
         if (p.name.empty()) p.name = "未命名方案";
         if (p.id == activeProfileId) found = true;
         for (auto& r : p.precisionRules) {
-            if (r.id == 0) r.id = ++maxId;
+            if (r.id == 0 || seenRuleIds.count(r.id)) r.id = ++maxId;
             if (r.id > maxId) maxId = r.id;
+            seenRuleIds.insert(r.id);
+            for (auto& c : r.conditions) {
+                c.value = sanitizeFinite(c.value, 0.0);
+            }
         }
         for (auto& r : p.generalRules) {
-            if (r.id == 0) r.id = ++maxId;
+            if (r.id == 0 || seenRuleIds.count(r.id)) r.id = ++maxId;
             if (r.id > maxId) maxId = r.id;
+            seenRuleIds.insert(r.id);
         }
     }
     if (!found) activeProfileId = profiles.front().id;
@@ -1064,6 +1177,16 @@ CompiledProfile compileActiveProfile(const FilterConfig& config, const AffixStat
     for (const auto& r : out.precisionStorage) {
         for (const auto& base : r.targetBaseRecords) {
             out.byBaseRecord[base].push_back(&r);
+            for (const auto& c : r.conditions) {
+                if (c.kind == PrecisionCondition::Kind::ItemStat && isStashStatCompareOp(c.op)) {
+                    if (const StatSpec* sp = findStat(c.statId)) {
+                        auto& specs = out.stashBoundSpecsByBase[base];
+                        if (std::find(specs.begin(), specs.end(), sp) == specs.end()) {
+                            specs.push_back(sp);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1092,13 +1215,15 @@ FilterDecision evaluate(const CompiledProfile& profile, IItemView& item, const A
         auto it = profile.byBaseRecord.find(std::string(base));
         if (it != profile.byBaseRecord.end()) {
             for (const PrecisionRule* rule : it->second) {
-                if (evalPrecisionRule(*rule, item, index)) {
+                bool deferred = false;
+                if (evalPrecisionRule(*rule, item, index, deferred)) {
                     dec.matched = true;
                     dec.fromPrecision = true;
                     dec.matchedRuleId = rule->id;
                     dec.action = rule->action;
                     return dec;
                 }
+                if (deferred) dec.deferred = true;
             }
         }
     }
@@ -1246,7 +1371,7 @@ std::string serializeConfigJson(const FilterConfig& config) {
                     << ",\"statId\":\"" << jsonEscape(c.statId) << "\""
                     << ",\"statLabel\":\"" << jsonEscape(c.statLabel) << "\""
                     << ",\"op\":\"" << opToCode(c.op) << "\""
-                    << ",\"value\":" << formatNumber(c.value)
+                    << ",\"value\":" << formatNumber(c.value, true)
                     << ",\"affixSlot\":\"" << slotToCode(c.affixSlot) << "\""
                     << ",\"affixName\":\"" << jsonEscape(c.affixName) << "\""
                     << ",\"allTiers\":" << (c.allTiers ? "true" : "false")

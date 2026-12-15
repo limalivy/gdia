@@ -1,6 +1,9 @@
 // 装备过滤核心引擎、多方案持久化、普通/专家隔离与图鉴联动离线测试。
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <limits>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -396,7 +399,7 @@ void testStashStatBoundsAndLanguageIndependence() {
     // 1) 同族另一档位 b101d_legs 也能通过纯 DBR 展开命中
     MockItem item;
     item.base = "records/items/gearlegs/b101d_legs.dbr";
-    item.stashBounds["oa"] = {2, 60.0f, 90.0f};
+    item.stashBounds["oa"] = {2, 60.0f, 90.0f, StashStatStatus::Ready};
 
     item.stats["oa"] = 95.0f;  // > 90 -> 命中 rMax
     auto dec = evaluate(cp, item, &idx);
@@ -410,10 +413,21 @@ void testStashStatBoundsAndLanguageIndependence() {
     dec = evaluate(cp, item, &idx);
     CHECK(dec.matched && dec.matchedRuleId == 402 && dec.action.visibility == VisibilityAction::Hide);
 
-    // 2) 仓库无同装备（count == 0）：GtStashMax 默认满足；若仅配 LtStashMin，则不满足且短路不读属性
+    // 1.5) Pending / Unavailable 状态严格区分于 Empty，不得误判空仓放行
+    MockItem pendingItem = item;
+    pendingItem.stashBounds["oa"] = {0, 0.0f, 0.0f, StashStatStatus::Pending};
+    dec = evaluate(cp, pendingItem, &idx);
+    CHECK(!dec.matched && dec.deferred);
+
+    MockItem unavailItem = item;
+    unavailItem.stashBounds["oa"] = {0, 0.0f, 0.0f, StashStatStatus::Unavailable};
+    dec = evaluate(cp, unavailItem, &idx);
+    CHECK(!dec.matched && !dec.deferred);
+
+    // 2) 仓库无同装备（count == 0, Empty）：GtStashMax 默认满足；若仅配 LtStashMin，则不满足且短路不读属性
     MockItem emptyStash;
     emptyStash.base = "records/items/gearlegs/b101e_legs.dbr";
-    emptyStash.stashBounds["oa"] = {0, 0.0f, 0.0f};
+    emptyStash.stashBounds["oa"] = {0, 0.0f, 0.0f, StashStatStatus::Empty};
     emptyStash.stats["oa"] = 10.0f;
     dec = evaluate(cp, emptyStash, &idx);
     CHECK(dec.matched && dec.matchedRuleId == 401);
@@ -423,6 +437,32 @@ void testStashStatBoundsAndLanguageIndependence() {
     emptyStash.statReadCalls = 0;
     dec = evaluate(cp, emptyStash, &idx);
     CHECK(!dec.matched && emptyStash.statReadCalls == 0);
+
+    // 3) 词缀索引支持判断与 DBR 键数组后缀/元素复合键展开
+    const auto* oaSpec = findStat("oa");
+    CHECK(oaSpec != nullptr && statSupportsAffixIndex(*oaSpec));
+    bool sawUnsupportedAffixStat = false;
+    for (const auto& sp : allStats()) {
+        if (!statSupportsAffixIndex(sp)) {
+            sawUnsupportedAffixStat = true;
+            break;
+        }
+    }
+    CHECK(sawUnsupportedAffixStat);
+    const auto fireArr = findStatsByDbrKey("defensiveFire[1]");
+    CHECK(fireArr.size() == 1 && std::string(fireArr[0]->id) == "res.fire");
+    const auto elemRes = findStatsByDbrKey("defensiveElementalResistance");
+    CHECK(elemRes.size() == 4);  // res.elem + res.fire / res.cold / res.lightning
+    const auto allRes = findStatsByDbrKey("defensiveAllResistance");
+    CHECK(allRes.size() == 12);  // res.all + 10单抗 + res.elem
+    const auto allMaxRes = findStatsByDbrKey("defensiveAllMaxResist");
+    CHECK(allMaxRes.size() == 11);  // res_max.all + 10单抗上限
+    const auto elemDmg = findStatsByDbrKey("offensiveElementalModifier");
+    CHECK(elemDmg.size() == 4);  // dmg.elem + fire / cold / lightning
+    const auto baseArmor = findStatsByDbrKey("defensiveProtection");
+    CHECK(baseArmor.size() == 1 && std::string(baseArmor[0]->id) == "armor");
+    const auto petDmg = findStatsByDbrKey("petBonusName.offensiveTotalDamageModifier");
+    CHECK(petDmg.size() == 1 && std::string(petDmg[0]->id) == "pet.dmg_all");
 }
 
 // 3) JSON 多方案序列化往返 & 非法输入容错
@@ -499,6 +539,24 @@ void testJsonRoundTrip() {
 
     FilterConfig bad;
     CHECK(!parseConfigJson("{not valid json", bad));
+
+    // UTF-8 BOM 容错 + NaN/Inf/超大数安全序列化 + 重复方案 ID 去重
+    const std::string withBom = std::string("\xEF\xBB\xBF") + json;
+    FilterConfig bomParsed;
+    CHECK(parseConfigJson(withBom, bomParsed) && bomParsed.profiles.size() == 2);
+
+    FilterConfig edge = orig;
+    edge.profiles[1].precisionRules[0].conditions[0].value = std::numeric_limits<double>::quiet_NaN();
+    const std::string safeJson = serializeConfigJson(edge);
+    CHECK(safeJson.find("nan") == std::string::npos && safeJson.find("NaN") == std::string::npos);
+    FilterConfig safeParsed;
+    CHECK(parseConfigJson(safeJson, safeParsed));
+    CHECK(std::isfinite(safeParsed.profiles[1].precisionRules[0].conditions[0].value));
+
+    edge.profiles[0].id = "dup";
+    edge.profiles[1].id = "dup";
+    edge.ensureValid();
+    CHECK(edge.profiles[0].id != edge.profiles[1].id);
 }
 
 // 4) 普通模式与专家（HC）模式仓库库存严格隔离测试 + 磁盘持久化测试
@@ -546,6 +604,35 @@ void testNormalHardcoreIsolationAndPersistence() {
     CHECK(gdia::filter_svc::stashItemsSameBase(baseA, true).empty());
     CHECK(gdia::filter_svc::stashItemsSameBase(baseB, false).empty());
     CHECK(gdia::filter_svc::stashItemsSameBase(baseB, true).size() == 5);
+
+    // MOD 维度严格隔离：同名底材在不同 MOD 下互不串数
+    gdia::ItemRecord modItem;
+    modItem.baseRecord = baseA;
+    modItem.hardcore = false;
+    modItem.mod = "grimarillion";
+    modItem.returnState = gdia::ReturnState::Available;
+    CHECK(gdia::lib::add(modItem, "stamp"));
+    gdia::filter_svc::syncStashCounts();
+    CHECK(gdia::filter_svc::stashCountSameBase(baseA, false, "") == 3);
+    CHECK(gdia::filter_svc::stashCountSameBase(baseA, false, "grimarillion") == 1);
+    CHECK(gdia::filter_svc::stashCountSameBase(baseA, true, "grimarillion") == 0);
+
+    // 掉落诊断日志普通/专家严格隔离
+    gdia::filter_svc::clearDropEvals();
+    gdia::filter_svc::DropEvalRecord dNorm;
+    dNorm.objectId = 101;
+    dNorm.hardcore = false;
+    dNorm.displayName = "普通裤子";
+    gdia::filter_svc::DropEvalRecord dHc;
+    dHc.objectId = 202;
+    dHc.hardcore = true;
+    dHc.displayName = "专家头盔";
+    gdia::filter_svc::recordDropEval(dNorm);
+    gdia::filter_svc::recordDropEval(dHc);
+    CHECK(gdia::filter_svc::recentDropEvals(false).size() == 1 &&
+          gdia::filter_svc::recentDropEvals(false)[0].displayName == "普通裤子");
+    CHECK(gdia::filter_svc::recentDropEvals(true).size() == 1 &&
+          gdia::filter_svc::recentDropEvals(true)[0].displayName == "专家头盔");
 
     // 写入磁盘后重新加载，验证持久化生效
     CHECK(gdia::filter_svc::updateConfig([](FilterConfig& cfg) {
@@ -620,6 +707,38 @@ void testNormalHardcoreIsolationAndPersistence() {
     const auto hints = gdia::filter_svc::listStatHintsForBases(codexPath, {baseA});
     CHECK(hints.size() >= 2);
 
+    // 验证修复后的过滤器 DBR 绑定（defensiveSlowLifeLeach / offensiveBonusPhysicalMin / offensiveTotalDamageModifier）
+    // 与 blockRecoveryTime 秒→毫秒 1000x 单位换算
+    {
+        const auto ll = findStatsByDbrKey("defensiveSlowLifeLeach");
+        CHECK(ll.size() == 1 && std::string(ll[0]->id) == "res.life_leech");
+        const auto bp = findStatsByDbrKey("offensiveBonusPhysicalMin");
+        CHECK(bp.size() == 1 && std::string(bp[0]->id) == "flat_dmg.phys");
+        const auto allDmg = findStatsByDbrKey("offensiveTotalDamageModifier");
+        CHECK(allDmg.size() >= 10);
+
+        gdia::codex::Catalog catShield;
+        gdia::codex::Entry sh;
+        sh.kind = gdia::codex::Kind::Base;
+        sh.path = "records/items/gearweapons/shields/test_sh.dbr";
+        sh.family = "fam_sh";
+        sh.name = "测试盾";
+        sh.slot = "盾牌";
+        sh.level = 94;
+        sh.properties.push_back({"blockRecoveryTime", "格挡恢复时间", {}, {2.0, 2.0}, true});
+        catShield.entries = {sh};
+        gdia::codex::Database shDb;
+        const std::string shDbPath = workDir + "\\codex_sh.db";
+        CHECK(shDb.open(shDbPath) && shDb.replace(catShield, "sh_stamp"));
+        const auto shHints = gdia::filter_svc::listStatHintsForBases(shDbPath, {sh.path});
+        CHECK(shHints.size() == 1 && shHints[0].statId == "block_recovery" &&
+              std::abs(shHints[0].minVal - 2000.0) < 1e-3 && std::abs(shHints[0].maxVal - 2000.0) < 1e-3);
+        shDb.close();
+        DeleteFileA(shDbPath.c_str());
+        DeleteFileA((shDbPath + "-wal").c_str());
+        DeleteFileA((shDbPath + "-shm").c_str());
+    }
+
     gdia::filter_svc::EntryPreview basePrev;
     CHECK(gdia::filter_svc::loadEntryPreview(codexPath, baseA, basePrev));
     CHECK(basePrev.title == "亚历山大的皮护腿" && basePrev.level == 94 && !basePrev.properties.empty());
@@ -649,6 +768,48 @@ void testNormalHardcoreIsolationAndPersistence() {
     gdia::filter_svc::loadCodexIndexFromPath(codexPath);
     CHECK(gdia::filter_svc::localizedEntryName(baseA, "旧缓存名") == "亚历山大的胫甲（新汉化）");
     CHECK(gdia::filter_svc::localizedSetName("records/items/lootsets/set_01.dbr", "旧套装名") == "新汉化套装名");
+
+    // lookupBaseInfo 只查底材（拒收词缀）；lookupAffixInfo 只查词缀（拒收底材）
+    {
+        gdia::codex::Catalog cat3;
+        gdia::codex::Entry b;
+        b.kind = gdia::codex::Kind::Base;
+        b.path = baseA;
+        b.family = "fam_aleks";
+        b.name = "底材A";
+        gdia::codex::Entry p;
+        p.kind = gdia::codex::Kind::Prefix;
+        p.path = "records/items/lootaffixes/prefix/p_oa.dbr";
+        p.family = "fam_p_oa";
+        p.name = "词缀P";
+        cat3.entries = {b, p};
+        gdia::codex::Database db;
+        CHECK(db.open(codexPath) && db.replace(cat3, "stamp_kind"));
+    }
+    gdia::filter_svc::BaseTierInfo baseInfo;
+    gdia::filter_svc::AffixFamilyOption affixInfo;
+    CHECK(gdia::filter_svc::lookupBaseInfo(codexPath, baseA, baseInfo));
+    CHECK(!gdia::filter_svc::lookupBaseInfo(codexPath, "records/items/lootaffixes/prefix/p_oa.dbr", baseInfo));
+    CHECK(gdia::filter_svc::lookupAffixInfo(codexPath, "records/items/lootaffixes/prefix/p_oa.dbr", affixInfo));
+    CHECK(!gdia::filter_svc::lookupAffixInfo(codexPath, baseA, affixInfo));
+
+    // 损坏 JSON 持久化保护：保留 .corrupt 备份并上报 ParseErrorBackedUp
+    {
+        std::ofstream ofs(workDir + "\\filter_rules.json", std::ios::binary | std::ios::trunc);
+        ofs << "{corrupted_json";
+    }
+    gdia::filter_svc::init(workDir);
+    const auto st = gdia::filter_svc::persistenceStatus();
+    CHECK(st.loadStatus == gdia::filter_svc::ConfigLoadStatus::ParseErrorBackedUp);
+    WIN32_FIND_DATAA fd{};
+    HANDLE hFind = FindFirstFileA((workDir + "\\filter_rules.json.corrupt.*").c_str(), &fd);
+    CHECK(hFind != INVALID_HANDLE_VALUE);
+    if (hFind != INVALID_HANDLE_VALUE) {
+        do {
+            DeleteFileA((workDir + "\\" + fd.cFileName).c_str());
+        } while (FindNextFileA(hFind, &fd));
+        FindClose(hFind);
+    }
 
     DeleteFileA((workDir + "\\filter_rules.json").c_str());
     DeleteFileA(codexPath.c_str());

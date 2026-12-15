@@ -145,7 +145,7 @@ std::string stripColorCodes(const std::string& s) {
     return out.substr(b, e - b + 1);
 }
 
-bool containsCI(const std::string& hay, std::string_view needle) {
+bool containsCI(std::string_view hay, std::string_view needle) {
     const size_t n = needle.size();
     if (n == 0) return true;
     if (hay.size() < n) return false;

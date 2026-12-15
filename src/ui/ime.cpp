@@ -100,6 +100,10 @@ void reset(HWND hwnd) {
     }
 }
 
+bool active() {
+    return !g_comp.empty() || !g_cands.empty();
+}
+
 bool handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, WNDPROC orig, LRESULT& out) {
     // 自绘输入法 UI：告诉系统不要弹出组合/候选窗口（SDL3 同款做法）
     if (msg == WM_IME_SETCONTEXT) {
@@ -199,7 +203,7 @@ void drawBar(float height) {
                            "输入法：%s", st == 3 ? "中文" : st == 2 ? "英文（按 Shift 切中文）" : "关闭");
         ImGui::SameLine(0.0f, 24.0f);
     }
-    ImGui::TextDisabled("点列表选择 · 搜索支持名称/词缀/属性/路径 · F8 / ESC 关闭面板");
+    ImGui::TextDisabled("点列表选择 · 搜索支持名称/拼音(仅名称)/词缀/属性/路径 · Ctrl+F 聚焦搜索 · F8 / ESC 关闭");
     ImGui::EndChild();
 }
 

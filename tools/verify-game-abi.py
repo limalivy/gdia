@@ -666,6 +666,17 @@ def check_vtable_invariants(game_img: PEImage, arrays: dict, errors: list):
     if rep_overrides:
         errors.append(f"检测到 Item 子类覆写了 GetItemReplicaInfo（当前直接调用基类实现，需改为虚表分发）: {rep_overrides}")
 
+    # 核对是否有除 Item/ItemEquipment 外的子类覆写了 GetLevelRequirement
+    lvl_overrides = [
+        n for n in game_img.exports
+        if "GetLevelRequirement@" in n and n not in (
+            "?GetLevelRequirement@Item@GAME@@UEBAIXZ",
+            "?GetLevelRequirement@ItemEquipment@GAME@@UEBAIXZ",
+        )
+    ]
+    if lvl_overrides:
+        errors.append(f"检测到更多子类覆写了 GetLevelRequirement（当前直接绑定 ItemEquipment::GetLevelRequirement）: {lvl_overrides}")
+
     bitmap_set = set(arrays.get("kBitmapExports", ()))
     bitmap_name_set = set(arrays.get("kBitmapNameExports", ()))
     display_text_set = set(arrays.get("kDisplayTextExports", ()))
@@ -898,6 +909,114 @@ def check_binary_abi_invariants(game_img: PEImage, eng_img: PEImage, errors: lis
             errors.append("GraphicsTexture::GetTexture 入口读取了 RDX/EDX，签名可能已增加参数")
         else:
             print("  [OK] GraphicsTexture::GetTexture 入口确认 0 参数（仅使用 RCX=this）")
+
+    # 7. 过滤运行时：Item 品质与光柱字段偏移 (+0x878/+0x87C/+0x880/+0x884/+0xB78/+0xB88)
+    cls_checks = [
+        ("?GetItemClassification@Item@GAME@@UEBA?AW4ItemClassification@2@_N@Z", ("0x878", "0x87c"), "Item 品质字段 +0x878/+0x87C"),
+        ("?GetPrefixClassification@Item@GAME@@QEBA?AW4ItemClassification@2@XZ", ("0x880",), "Item 前缀品质 +0x880"),
+        ("?GetSuffixClassification@Item@GAME@@QEBA?AW4ItemClassification@2@XZ", ("0x884",), "Item 后缀品质 +0x884"),
+        ("?ToggleLootBeam@Item@GAME@@QEAAX_N@Z", ("0xb78",), "Item 光柱指针 +0xB78"),
+        ("?CreateBeamLoop@Item@GAME@@IEAAXXZ", ("0xb78", "0xb88"), "Item 光柱请求标志 +0xB78/+0xB88"),
+    ]
+    item_off_ok = True
+    for sym, needles, label in cls_checks:
+        ent = game_img.exports.get(sym)
+        if ent is None:
+            skipped.append((label, f"Game.dll!{sym}", "装备过滤光柱/品质覆写"))
+            item_off_ok = False
+            continue
+        insns = disasm_list(game_img, ent[0], 0x260)
+        ops = " ".join(i.op_str.lower() for i in insns)
+        missing = [n for n in needles if n not in ops]
+        if missing:
+            errors.append(f"过滤运行时偏移漂移 [{label}]：{sym} 未匹配偏移 {missing}")
+            item_off_ok = False
+    if item_off_ok:
+        print("  [OK] 过滤运行时 Item 品质/光柱偏移 (+0x878/+0x87C/+0x880/+0x884/+0xB78/+0xB88) 核对一致")
+
+    # 8. 过滤运行时：4 个 Accumulator 栈缓冲尺寸 (0x340/0x80/0x60/0x18)
+    acc_checks = [
+        ("??0CharAttributeAccumulator@GAME@@QEAA@XZ", 0x330, 0x340, "CharAttributeAccumulator"),
+        ("??0CombatAttributeAccumulator@GAME@@QEAA@XZ", 0x78, 0x80, "CombatAttributeAccumulator"),
+        ("??0SkillAttributeAccumulator@GAME@@QEAA@XZ", 0x58, 0x60, "SkillAttributeAccumulator"),
+        ("??0ConversionAttributeAccumulator@GAME@@QEAA@XZ", 0x10, 0x18, "ConversionAttributeAccumulator"),
+    ]
+    acc_ok = True
+    for sym, min_off, buf_sz, label in acc_checks:
+        ent = game_img.exports.get(sym)
+        if ent is None:
+            skipped.append((f"{label} 栈尺寸 (0x{buf_sz:X})", f"Game.dll!{sym}", "精准规则装备属性读取"))
+            acc_ok = False
+            continue
+        insns = disasm_list(game_img, ent[0], 0x140)
+        max_w = 0
+        for i in insns:
+            for m in re.finditer(r"\[(?:rcx|rbx) \+ (0x[0-9a-fA-F]+)\]", i.op_str):
+                v = int(m.group(1), 16)
+                if v < 0x1000:
+                    max_w = max(max_w, v)
+            if i.mnemonic == "ret":
+                break
+        if max_w < min_off or max_w >= buf_sz:
+            errors.append(f"{label} 构造写入最高偏移=0x{max_w:X}，与缓冲区 0x{buf_sz:X}（预期 >=0x{min_off:X}）不符")
+            acc_ok = False
+    if acc_ok:
+        print("  [OK] 4 个 Accumulator 构造写入范围均匹配 filter_runtime.cpp 栈缓冲区 (0x340/0x80/0x60/0x18)")
+
+    # 9. 过滤运行时：ItemEquipment 种族/宠物/技能加成偏移 (+0x1388/+0x13A0/+0x1468)
+    ie_checks = [
+        ("?ContributeRacialBonusDamage@ItemEquipment@GAME@@UEBAXAEBV?$vector@V?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@mem@@AEAURacialBonus_Damage@2@M@Z", "0x1388", "ItemEquipment::racialBonuses +0x1388"),
+        ("?HasPetBonus@ItemEquipment@GAME@@UEBA_NXZ", "0x13a0", "ItemEquipment::petBonuses +0x13A0"),
+        ("?HasMastery@ItemEquipment@GAME@@UEBA_NAEAVCharacter@2@_N@Z", "0x1468", "ItemEquipment::skillAugment +0x1468"),
+    ]
+    ie_ok = True
+    for sym, needle, label in ie_checks:
+        ent = game_img.exports.get(sym)
+        if ent is None:
+            skipped.append((label, f"Game.dll!{sym}", "精准规则种族/宠物/全技能属性"))
+            ie_ok = False
+            continue
+        insns = disasm_list(game_img, ent[0], 0x80)
+        if not any(needle in i.op_str.lower() for i in insns):
+            errors.append(f"过滤运行时偏移漂移 [{label}]：{sym} 未出现偏移 {needle}")
+            ie_ok = False
+    if ie_ok:
+        print("  [OK] ItemEquipment 种族/宠物/全技能偏移 (+0x1388/+0x13A0/+0x1468) 核对一致")
+
+    # 10. 过滤运行时：Actor::Detach、AttributePak 与 CombatAttribute* 虚表槽位
+    vt_checks = [
+        (eng_img, "Engine.dll", "??_7Actor@GAME@@6BObject@1@@", 0x3A0, "Detach@Actor@GAME@@"),
+        (game_img, "Game.dll", "??_7AttributePak@GAME@@6B@", 0x20, "GetCharAttributes@AttributePak@GAME@@"),
+        (game_img, "Game.dll", "??_7AttributePak@GAME@@6B@", 0x30, "GetOffensiveDamageAttributes@AttributePak@GAME@@"),
+        (game_img, "Game.dll", "??_7AttributePak@GAME@@6B@", 0x38, "GetOffensiveModifierAttributes@AttributePak@GAME@@"),
+        (game_img, "Game.dll", "??_7AttributePak@GAME@@6B@", 0x40, "GetRetaliationAttributes@AttributePak@GAME@@"),
+        (game_img, "Game.dll", "??_7AttributePak@GAME@@6B@", 0x48, "GetRetaliationModifierAttributes@AttributePak@GAME@@"),
+        (game_img, "Game.dll", "??_7AttributePak@GAME@@6B@", 0x50, "GetDefenseAttributes@AttributePak@GAME@@"),
+        (game_img, "Game.dll", "??_7AttributePak@GAME@@6B@", 0x58, "GetConversionAttributes@AttributePak@GAME@@"),
+        (game_img, "Game.dll", "??_7CombatAttributeDefenseCap@GAME@@6B@", 0x10, "GetType@CombatAttribute@GAME@@"),
+        (game_img, "Game.dll", "??_7CombatAttributeDefenseCap@GAME@@6B@", 0x78, "GetMinMaxValues@CombatAttributeDefenseCap@GAME@@"),
+        (game_img, "Game.dll", "??_7CombatAttributeDurDefense@GAME@@6B@", 0x10, "GetType@CombatAttribute@GAME@@"),
+        (game_img, "Game.dll", "??_7CombatAttributeDurDefense@GAME@@6B@", 0x50, "GetTotalDefense@CombatAttributeDurDefense@GAME@@"),
+    ]
+    vt_ok = True
+    for img, dll_name, vt_sym, slot_off, expect_substr in vt_checks:
+        ent = img.exports.get(vt_sym)
+        if ent is None:
+            skipped.append((f"{vt_sym}+0x{slot_off:X}", f"{dll_name}!{vt_sym}", "过滤运行时虚表派发"))
+            vt_ok = False
+            continue
+        off = img.rva_to_off(ent[0])
+        if off is None or off + slot_off + 8 > len(img.data):
+            errors.append(f"虚表槽位越界：{dll_name}!{vt_sym}+0x{slot_off:X}")
+            vt_ok = False
+            continue
+        ptr = struct.unpack_from("<Q", img.data, off + slot_off)[0]
+        names = img.va_to_exports.get(ptr, ())
+        if not any(expect_substr in n for n in names):
+            errors.append(f"虚表槽位漂移：{dll_name}!{vt_sym}+0x{slot_off:X} 期望包含 {expect_substr}，实际 ptr=0x{ptr:X}")
+            vt_ok = False
+    if vt_ok:
+        print("  [OK] Actor::Detach (+0x3A0)、AttributePak 与 CombatAttribute* 全部 12 个虚表槽位核对一致")
 
     for check_name, dep_sym, impact in skipped:
         warnings.append(f"跳过反汇编检查 [{check_name}]：依赖导出缺失 ({dep_sym})，受影响能力：{impact}")

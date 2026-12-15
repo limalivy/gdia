@@ -15,7 +15,7 @@ std::string full(const std::string& utf8);
 //   "克鲁斯的护符" → "klsdhf"
 std::string initials(const std::string& utf8);
 bool canMatch(std::string_view token);
-bool matches(const std::string& displayName, std::string_view token);
+bool matches(std::string_view displayName, std::string_view token);
 
 }  // namespace py
 }  // namespace gdia

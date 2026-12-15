@@ -248,6 +248,16 @@ static const SymDef kSymbols[] = {
     {"Engine.dll", "?Pause@SoundManager@GAME@@QEAAXXZ", 0, false, (void**)&api().soundPause},
     {"Engine.dll", "?UnPause@SoundManager@GAME@@QEAAXXZ", 0, false, (void**)&api().soundUnPause},
 
+    // ---- Engine.dll：实时本地化语言（可选，主线程读取快照，缺失时回退到 options.txt）
+    {"Engine.dll", "?Instance@LocalizationManager@GAME@@SAAEAV12@XZ", 0, false,
+     (void**)&api().locManagerInstance},
+    {"Engine.dll",
+     "?GetLanguage@LocalizationManager@GAME@@QEBAAEBV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@XZ",
+     0, false, (void**)&api().locGetLanguage},
+    {"Engine.dll",
+     "?GetLocalizationPath@LocalizationManager@GAME@@QEBA?AV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@XZ",
+     0, false, (void**)&api().locGetLocalizationPath},
+
     // ---- 输入：和游戏版本无关，但要确认能挂
     {"user32.dll", "PeekMessageA", 0, true, (void**)&api().peekMessageA},
     {"user32.dll", "GetAsyncKeyState", 0, true, (void**)&api().getAsyncKeyState},
@@ -271,7 +281,7 @@ static const SymDef kSymbols[] = {
      0, false, (void**)&api().getPrefixClassification},
     {"Game.dll", "?GetSuffixClassification@Item@GAME@@QEBA?AW4ItemClassification@2@XZ",
      0, false, (void**)&api().getSuffixClassification},
-    {"Game.dll", "?GetLevelRequirement@Item@GAME@@UEBAIXZ", 0, false, (void**)&api().getLevelRequirement},
+    {"Game.dll", "?GetLevelRequirement@ItemEquipment@GAME@@UEBAIXZ", 0, false, (void**)&api().getLevelRequirement},
     {"Game.dll", "?GetItemSetName@ItemEquipment@GAME@@QEBAAEBV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@XZ",
      0, false, (void**)&api().getItemSetName},
     {"Game.dll", "?HasAscendantBonus@ItemEquipment@GAME@@UEBA_NXZ", 0, false, (void**)&api().hasAscendantBonus},
@@ -404,10 +414,10 @@ bool isWeaponShield(const void* item) {
 
 bool lootFilterSymbolsReady() {
     const auto& a = api();
-    return g_equipmentClassInfo && a.passLootFilter && a.createBeamLoop && a.toggleLootBeam &&
-           a.appendDetailMapData && a.getItemClassification && a.getDropClassification &&
-           a.getPrefixClassification && a.getSuffixClassification && a.getLevelRequirement &&
-           a.getReplica && a.getObjectId;
+    return g_equipmentClassInfo && a.passLootFilter && a.createBeamLoop && a.createBeamEnd &&
+           a.toggleLootBeam && a.appendDetailMapData && a.playDropSound && a.onPickup &&
+           a.getItemClassification && a.getDropClassification && a.getPrefixClassification &&
+           a.getSuffixClassification && a.getLevelRequirement && a.getReplica && a.getObjectId;
 }
 
 int displayTextSlot(void* item) {

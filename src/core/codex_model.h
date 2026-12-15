@@ -12,7 +12,6 @@ namespace gdia::codex {
 
 enum class Kind { Base, Prefix, Suffix, UniquePrefix, UniqueSuffix, Ascended, Craft, Relic, Component };
 enum Flag { Monster = 1, Awakened = 2, Unreferenced = 4, Shield = 8 };
-enum class Carrier { General, Shield, Relic, Count };
 enum class Slot { Prefix, RarePrefix, Suffix, RareSuffix, Relic, Ascended };
 
 struct Interval {
@@ -25,6 +24,25 @@ struct Property {
     Interval range;
     bool numeric = false;
     size_t valueIndex = 0, valueCount = 1;
+};
+
+enum class PropertySectionKind {
+    Base,          // 装备/词缀自身基础属性
+    SetTier,       // 套装件数奖励分组（如 (2) 套装）
+    PetBonus,      // 战宠加成块
+    SkillModifier, // 技能修正块（每个目标技能一组）
+    GrantedSkill,  // 赋予技能块（含技能名、等级、触发条件、技能说明与属性）
+};
+
+struct PropertySection {
+    PropertySectionKind kind = PropertySectionKind::Base;
+    int tier = 0;                   // >0 表示套装 N 件套分组
+    int indent = 0;                 // 层级缩进（0=顶层，1=套装件数内嵌套块）
+    std::string title;              // 分组标题（Base 为空）
+    std::string subtitle;           // 附加元信息（等级 / 触发条件等）
+    std::string description;        // 独立说明段（skillBaseDescription / setDescription）
+    std::string tooltipKey;         // 悬停提示对应的原始 DBR key（可选）
+    std::vector<Property> items;    // 已剥离冗余前缀的子属性
 };
 
 struct Entry {
@@ -72,7 +90,6 @@ struct Catalog {
     std::unordered_map<std::string, std::string> sourceNames;
     std::vector<PoolScope> scopes;
     std::unordered_map<std::string, std::vector<Property>> sets;
-    std::array<std::string, static_cast<size_t>(Carrier::Count)> carriers;
 };
 
 struct Fields {
@@ -90,8 +107,9 @@ const char* kindLabel(Kind kind, int grade = 0);
 const char* slotLabel(Slot slot);
 bool wantsRecord(std::string_view path, std::string_view cls);
 Interval rollRange(double value, double jitter, double scale, bool integral);
-bool isPreviewProperty(const TextLine& line);
-std::vector<TextLine> removeBaseline(std::vector<TextLine> lines, const std::vector<TextLine>& baseline);
+const char* propertyUnit(std::string_view key);
+std::string formatProperty(const Property& prop);
+std::vector<PropertySection> groupProperties(const std::vector<Property>& props, bool isSet = false);
 std::string searchText(std::string_view name);
 
 class Builder {
@@ -120,7 +138,7 @@ private:
     std::string localizedSkillName(std::string_view path) const;
     std::string localizedTag(std::string_view tag) const;
     void localizeProperty(Property& prop, int itemLevel) const;
-    void expandProperties(std::vector<Property>& props, int itemLevel, int skillLevel) const;
+    void expandProperties(std::vector<Property>& props, int itemLevel, int skillLevel, double parentJitter = 0) const;
 
     const Tags& tags_;
     bool simplifiedChinese_;
@@ -135,7 +153,7 @@ private:
     std::unordered_map<std::string, std::string> factionTier_;
     std::unordered_map<std::string, DropMeta> dropTables_;
     std::unordered_map<std::string, std::vector<LevelEntry>> levelTables_;
-    std::array<double, static_cast<size_t>(Carrier::Count)> carrierScores_{{1e9, 1e9, 1e9}};
+    std::unordered_map<std::string, int> setSkillLevels_;
 };
 
 }  // namespace gdia::codex

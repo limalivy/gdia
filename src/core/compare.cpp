@@ -1,6 +1,7 @@
 #include "core/compare.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdlib>
 #include <string_view>
@@ -33,12 +34,19 @@ std::string cleanStat(const std::string& raw) {
 
 bool isDigit(char c) { return c >= '0' && c <= '9'; }
 
-// 从 pos 起读一个数字（含小数），返回字符数；读不到返回 0
+// 从 pos 起读一个数字（含千分位逗号与小数），返回字符数；读不到返回 0
 size_t readNumber(const std::string& s, size_t pos) {
     size_t i = pos;
     if (i < s.size() && (s[i] == '-' || s[i] == '+')) ++i;
     size_t digits = 0;
     while (i < s.size() && isDigit(s[i])) { ++i; ++digits; }
+    // 支持千分位逗号（如 1,050 / 12,345.5），要求逗号后紧跟 3 位数字且不再连着第 4 位数字
+    while (digits > 0 && i + 3 < s.size() && s[i] == ',' &&
+           isDigit(s[i + 1]) && isDigit(s[i + 2]) && isDigit(s[i + 3]) &&
+           (i + 4 >= s.size() || !isDigit(s[i + 4]))) {
+        i += 4;
+        digits += 3;
+    }
     if (i < s.size() && s[i] == '.') {
         ++i;
         while (i < s.size() && isDigit(s[i])) { ++i; ++digits; }
@@ -63,22 +71,93 @@ size_t rangeSecondStart(const std::string& s, size_t firstEnd) {
     return readNumber(s, second) ? second : std::string::npos;
 }
 
+// 剥离行内任意位置的浮动区间提示 [lo-hi] / [lo~hi]，保留非数值技能括号（如 [冰弹]）
 void removeRollHint(std::string& s) {
-    const size_t open = s.rfind('[');
-    if (open == std::string::npos || s.back() != ']') return;
-    const size_t first = skipSpaces(s, open + 1);
-    const size_t length = readNumber(s, first);
-    if (!length) return;
-    const size_t second = rangeSecondStart(s, first + length);
-    if (second != std::string::npos && skipPercent(s, second + readNumber(s, second)) == s.size() - 1)
-        s.resize(open);
+    size_t pos = 0;
+    while (pos < s.size()) {
+        const size_t open = s.find('[', pos);
+        if (open == std::string::npos) break;
+        const size_t close = s.find(']', open + 1);
+        if (close == std::string::npos) break;
+        const size_t first = skipSpaces(s, open + 1);
+        const size_t length = readNumber(s, first);
+        if (length) {
+            const size_t second = rangeSecondStart(s, first + length);
+            if (second != std::string::npos &&
+                skipPercent(s, second + readNumber(s, second)) == close) {
+                size_t eraseFrom = open;
+                while (eraseFrom > 0 && s[eraseFrom - 1] == ' ') --eraseFrom;
+                s.erase(eraseFrom, close - eraseFrom + 1);
+                pos = eraseFrom;
+                continue;
+            }
+        }
+        pos = close + 1;
+    }
 }
 
 bool readValue(const std::string& s, size_t pos, size_t length, double& value) {
-    const std::string number = s.substr(pos, length);
-    char* end = nullptr;
-    value = std::strtod(number.c_str(), &end);
-    return !number.empty() && *end == '\0' && std::isfinite(value);
+    char buf[64];
+    size_t outLen = 0;
+    for (size_t i = 0; i < length; ++i) {
+        const char c = s[pos + i];
+        if (c == ',' || c == '+') continue;
+        if (outLen + 1 >= sizeof(buf)) return false;
+        buf[outLen++] = c;
+    }
+    if (outLen == 0) return false;
+    buf[outLen] = '\0';
+    auto res = std::from_chars(buf, buf + outLen, value);
+    return res.ec == std::errc{} && res.ptr == buf + outLen && std::isfinite(value);
+}
+
+bool isDurationTail(const std::string& t, size_t from) {
+    const std::string_view tail(t.data() + from, t.size() - from);
+    return text::containsCI(tail, "持续") || text::containsCI(tail, "秒") ||
+           text::containsCI(tail, "over ") || text::containsCI(tail, "second");
+}
+
+// 显式语义方向表：判定“数值更小/更负代表更优”的属性（严格单调，不随样本正负个数反转）
+bool preferLowerDirection(std::string_view line) {
+    constexpr std::string_view kLowerBetter[] = {
+        "冷却", "恢复时间", "shield recovery", "recovery time", "cooldown", "recharge",
+        "需求降低", "要求降低", "requirement reduction", "less ",
+    };
+    for (const auto kw : kLowerBetter) {
+        if (text::containsCI(line, kw)) return true;
+    }
+    // 明确标注“降低目标/敌人抗性或伤害”且为负值表达（如 "-12% 目标元素抗性"）时，越负越强
+    if (!line.empty() && line.front() == '-') {
+        if (text::containsCI(line, "目标") || text::containsCI(line, "敌人") ||
+            text::containsCI(line, "target") || text::containsCI(line, "enemy") ||
+            text::containsCI(line, "reduced")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool isSectionHeaderClass(uint32_t cls) {
+    // 对应 gameengine.dbr 的分段标题样式：套装/镶嵌物/附魔/技能/宠物/效果标题
+    switch (cls) {
+        case 21:  // ItemSetName
+        case 25:  // ItemSetComponentTitle
+        case 26:  // ItemSetBonuses
+        case 29:  // ItemRelicName
+        case 34:  // ItemRelicCompleteTitle
+        case 36:  // ItemSkillHeading
+        case 37:  // ItemSkillName
+        case 38:  // ItemSkillNameSet
+        case 43:  // ItemEnchantmentName
+        case 67:  // ArtifactBonusTitle
+        case 70:  // PetBonusTitle
+        case 72:  // PetBonusNextTitle
+        case 74:  // EffectHeading
+        case 75:  // EffectName
+            return true;
+        default:
+            return false;
+    }
 }
 
 // ---------------------------------------------------------------- 行序列对齐
@@ -91,6 +170,7 @@ constexpr double kEps = 1e-9;
 struct Line {
     std::string text;
     std::string key;
+    bool isHeader = false;
 };
 
 struct Op {
@@ -223,18 +303,21 @@ std::vector<Line> visibleLines(const ItemRecord& it) {
         // （把 t 移走），后求值的 alignKey(t) 拿到空串 → 所有行 key 都是 ""，
         // 对齐退化成"任意两行都能配"，把不同属性硬凑成一行。
         const std::string key = alignKey(t);
-        lines.push_back({t, key});
+        lines.push_back({t, key, isSectionHeaderClass(l.cls)});
     }
     return lines;
 }
 
-// 左侧属性名：首个非空格文本剥数字与标点（仅美观；对齐已按 key 完成）
+// 左侧属性名：首个非空格文本剥数字与标点（保留 % 区分点伤与百分比，仅美观；对齐已按 key 完成）
 std::string labelOf(const std::string& first) {
+    std::string clean = first;
+    removeRollHint(clean);
+    const bool hasPercent = clean.find('%') != std::string::npos;
     std::string out;
-    out.reserve(first.size());
+    out.reserve(clean.size() + 4);
     bool lastSpace = true;
-    for (size_t i = 0; i < first.size(); ++i) {
-        const char c = first[i];
+    for (size_t i = 0; i < clean.size(); ++i) {
+        const char c = clean[i];
         if (isDigit(c) || c == '.' || c == ',' || c == '-') {
             if (!out.empty() && !lastSpace) { out.push_back(' '); lastSpace = true; }
             continue;
@@ -248,7 +331,9 @@ std::string labelOf(const std::string& first) {
         lastSpace = (c == ' ');
     }
     while (!out.empty() && out.back() == ' ') out.pop_back();
-    return out.empty() ? first : out;
+    if (out.empty()) return first;
+    if (hasPercent) out += " (%)";
+    return out;
 }
 
 }  // namespace
@@ -293,14 +378,24 @@ std::string alignKey(const std::string& textIn) {
 bool rankValue(const std::string& raw, double& out) {
     std::string t = cleanStat(raw);
     if (t.empty()) return false;
-    // 需求、耗能可以查看，但不计入最优。
-    constexpr std::string_view excluded[] = {"需求", "需要", "消耗", "能量消耗", "Requires ", "Required ",
-                                             "Level Requirement", "Energy Cost", "Mana Cost"};
-    for (const auto prefix : excluded) {
-        if (text::containsCI(t.substr(0, prefix.size()), prefix)) return false;
+    // 需求、要求、能量消耗、保留能量与技能固定冷却时间可以查看，但不计入最优。
+    constexpr std::string_view excludedContains[] = {
+        "需求", "要求", "需要", "能量消耗", "能量保留", "保留能量", "秒技能冷却",
+        "requires ", "required ", "requirement", "energy cost", "mana cost",
+        "energy reserved", "active energy cost", "seconds skill recharge",
+    };
+    const bool isReductionLine = (!t.empty() && t.front() == '-') ||
+                                 text::containsCI(t, "降低") || text::containsCI(t, "减少") ||
+                                 text::containsCI(t, "reduction");
+    if (!isReductionLine) {
+        for (const auto kw : excludedContains) {
+            if (text::containsCI(t, kw)) return false;
+        }
+        if (text::containsCI(t.substr(0, std::min<size_t>(t.size(), 6)), "消耗")) return false;
+        if (text::containsCI(t, "保留") && text::containsCI(t, "能量")) return false;
     }
 
-    // 先去掉浮动提示，再解析实际单值或区间。例如 "10-15 伤害 [8-20]" 的上界是 15。
+    // 先去掉浮动提示，再解析实际单值或区间（范围取均值，单值取本身）。
     removeRollHint(t);
     size_t first = 0;
     while (first < t.size() && !readNumber(t, first)) ++first;
@@ -310,11 +405,27 @@ bool rankValue(const std::string& raw, double& out) {
     if (second != std::string::npos) {
         double lo = 0.0, hi = 0.0;
         if (!readValue(t, first, length, lo) || !readValue(t, second, readNumber(t, second), hi)) return false;
-        out = std::max(lo, hi);
+        out = (lo + hi) * 0.5;
         return true;
     }
-    for (size_t i = first + length; i < t.size(); ++i)
-        if (readNumber(t, i)) return false;
+    // 检查后续是否还出现额外数字：
+    // 若首数字位于行首且后续仅是 DoT 持续时间（如 "180 燃烧伤害，持续 3 秒"），仍按首数值比较；
+    // 其余多数值行（如 "每 2 秒造成 4 点伤害"）退出排序。
+    size_t extraCount = 0;
+    size_t extraPos = std::string::npos;
+    for (size_t i = first + length; i < t.size();) {
+        const size_t nlen = readNumber(t, i);
+        if (nlen) {
+            ++extraCount;
+            if (extraPos == std::string::npos) extraPos = i;
+            i += nlen;
+        } else {
+            ++i;
+        }
+    }
+    if (extraCount > 0) {
+        if (!(first == 0 && extraCount == 1 && isDurationTail(t, first + length))) return false;
+    }
     return readValue(t, first, length, out);
 }
 
@@ -342,8 +453,12 @@ std::vector<Row> buildRows(const std::vector<const ItemRecord*>& items) {
     for (const auto& slot : slots) {
         Row row;
         row.cells.assign((size_t)total, std::string());
-        for (int c = 0; c < total; ++c)
-            if (slot[(size_t)c]) row.cells[(size_t)canon[(size_t)c]] = slot[(size_t)c]->text;
+        for (int c = 0; c < total; ++c) {
+            if (slot[(size_t)c]) {
+                row.cells[(size_t)canon[(size_t)c]] = slot[(size_t)c]->text;
+                if (slot[(size_t)c]->isHeader) row.isHeader = true;
+            }
+        }
 
         int present = 0;
         std::string first;
@@ -369,7 +484,7 @@ std::vector<Row> buildRows(const std::vector<const ItemRecord*>& items) {
             double lo = 0.0, hi = 0.0;
             bool allRanked = true;
             std::vector<double> vals((size_t)total, 0.0);
-            int negatives = 0, ranked = 0;
+            int ranked = 0;
             for (int i = 0; i < total; ++i) {
                 if (row.cells[(size_t)i].empty()) continue;   // 缺该属性不参与
                 if (!rankValue(row.cells[(size_t)i], vals[(size_t)i])) {
@@ -377,7 +492,6 @@ std::vector<Row> buildRows(const std::vector<const ItemRecord*>& items) {
                     break;
                 }
                 ++ranked;
-                if (vals[(size_t)i] < 0) ++negatives;
                 if (ranked == 1) {
                     lo = hi = vals[(size_t)i];
                 } else {
@@ -386,7 +500,7 @@ std::vector<Row> buildRows(const std::vector<const ItemRecord*>& items) {
                 }
             }
             if (allRanked && ranked >= 2 && hi - lo >= kEps) {
-                const bool preferMin = negatives > ranked / 2;
+                const bool preferMin = preferLowerDirection(first);
                 const double target = preferMin ? lo : hi;
                 for (int i = 0; i < total; ++i)
                     if (!row.cells[(size_t)i].empty() && std::fabs(vals[(size_t)i] - target) < 1e-9)

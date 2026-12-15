@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <iterator>
+#include <map>
 #include <tuple>
 #include <unordered_set>
 
@@ -71,15 +73,20 @@ bool isChestContainer(std::string_view path, std::string_view cls) {
            (cls == "Destructible" && (has(path, "/lootchests/") || has(path, "chest")));
 }
 
-Kind affixKind(std::string_view path) {
+Kind affixKind(std::string_view path, bool allowFallback = false) {
     if (has(path, "/prefixunique/")) return Kind::UniquePrefix;
     if (has(path, "/suffixunique/")) return Kind::UniqueSuffix;
     if (has(path, "/prefix/")) return Kind::Prefix;
     if (has(path, "/suffix/")) return Kind::Suffix;
-    if (has(path, "/ascended/")) return Kind::Ascended;
+    if (has(path, "/ascended/") || has(path, "/ascendedrandomizers/")) return Kind::Ascended;
     if (has(path, "/crafting/")) return Kind::Craft;
     if (has(path, "/completionrelics/")) return Kind::Relic;
     if (has(path, "/completion/")) return Kind::Component;
+    if (allowFallback) {
+        if (has(path, "suffix")) return Kind::Suffix;
+        if (has(path, "ascend")) return Kind::Ascended;
+        return Kind::Prefix;
+    }
     return Kind::Base;
 }
 
@@ -127,9 +134,14 @@ bool populatedCombo(const Fields& f) {
 }
 
 bool numericalKey(std::string_view key) {
+    // 跳过纯引擎动画/内部控制标志，不作为玩家可见属性展示
+    if (key == "skillAllowsWarmUp") return false;
     for (auto prefix : {"character", "offensive", "defensive", "retaliation", "skill", "augment",
-                        "modifiedSkill", "conversion", "petBonus", "strengthRequirement",
-                        "dexterityRequirement", "intelligenceRequirement", "armorProtection", "weaponDamagePct",
+                        "modifiedSkill", "conversion", "petBonus", "petLimit", "petBurstSpawn",
+                        "sparkChance", "sparkGap", "sparkMaxNumber",
+                        "piercingProjectile", "projectilePiercingChance", "projectileExplosionRadius",
+                        "strengthRequirement", "dexterityRequirement", "intelligenceRequirement",
+                        "armorProtection", "weaponDamagePct",
                         "blockAbsorption", "blockRecoveryTime", "racialBonusPercentDamage",
                         "racialBonusPercentDefense", "racialBonusAbsoluteDamage", "racialBonusAbsoluteDefense",
                         "untradeable", "projectileLaunchNumber", "projectileLaunchRotation",
@@ -148,80 +160,375 @@ bool referenceKey(std::string_view key) {
     return false;
 }
 
-bool fixed(std::string_view key, bool weapon) {
-    if (key == "characterBaseAttackSpeed" || key == "blockRecoveryTime" || key == "untradeable" ||
-        has(key, "ReqReduction") || has(key, "Requirement") ||
-        starts(key, "augment") || has(key, "DamageMultiplier")) return true;
-    if (!weapon) return false;
-    for (auto name : {"Physical", "Fire", "Cold", "Lightning", "Poison", "Acid", "Pierce",
-                      "Life", "Aether", "Chaos", "Elemental", "Bleeding"}) {
-        const auto stem = std::string("offensive") + name;
-        if (key == stem + "Min" || key == stem + "Max") return true;
-    }
+bool ends(std::string_view value, std::string_view suffix) {
+    return value.size() >= suffix.size() &&
+           value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+std::string_view leafKey(std::string_view key) {
+    if (const auto dot = key.find_last_of('.'); dot != key.npos) key.remove_prefix(dot + 1);
+    if (const auto br = key.find('['); br != key.npos) key = key.substr(0, br);
+    return key;
+}
+
+bool isSkillRollable(std::string_view key) {
+    key = leafKey(key);
+    return key == "skillCooldownReduction" || key == "skillManaCostReduction" ||
+           key == "skillComboChargeSpendReduction" || key == "skillProjectileSpeedModifier" ||
+           key == "skillCooldownReductionModifier" || key == "skillManaCostReductionModifier";
+}
+
+bool isCcStem(std::string_view stem) {
+    if (starts(stem, "offensive")) stem.remove_prefix(9);
+    else if (starts(stem, "retaliation")) stem.remove_prefix(11);
+    else return false;
+    for (auto cc : {"Stun", "Freeze", "Petrify", "Trap", "Confusion", "Fear",
+                    "Knockdown", "Sleep", "Convert", "Disruption", "Taunt"})
+        if (stem == cc) return true;
     return false;
 }
 
-bool scaled(std::string_view key) {
+bool isDotStem(std::string_view stem) {
+    if (starts(stem, "offensive")) stem.remove_prefix(9);
+    else if (starts(stem, "retaliation")) stem.remove_prefix(11);
+    else return false;
+    for (auto dot : {"SlowPhysical", "SlowFire", "SlowCold", "SlowLightning", "SlowLife",
+                     "SlowPoison", "SlowBleeding", "SlowPierce", "SlowAether", "SlowChaos",
+                     "SlowLifeLeach", "SlowManaLeach"})
+        if (stem == dot) return true;
+    return false;
+}
+
+// 严格对齐 IAGD ItemStatEngine.cs / Jitter.cs：零浮动固定字段集合
+bool fixed(std::string_view rawKey, std::string_view cls = {}) {
+    const auto key = leafKey(rawKey);
+    if (key == "characterBaseAttackSpeed" || key == "characterManaRegen" ||
+        key == "characterConstitution" || key == "characterAttackSpeed" ||
+        key == "characterSpellCastSpeed" || key == "characterRunSpeed" ||
+        key == "characterIncreasedExperience" || key == "characterIncreasedGold" ||
+        key == "characterLightRadius" || key == "characterGlobalReqReduction" ||
+        key == "characterLevelReqReduction" || key == "characterModifierPoints" ||
+        key == "defensiveProtection" || key == "armorProtection" ||
+        key == "defensiveBlock" || key == "defensiveBlockChance" ||
+        key == "blockAbsorption" || key == "blockRecoveryTime" ||
+        key == "untradeable" || key == "petLimit" || key == "petBurstSpawn" ||
+        key == "weaponDamagePct" || key == "piercingProjectile" ||
+        starts(key, "spark") || starts(key, "projectile") ||
+        starts(key, "refreshCooldown") || starts(key, "refreshDuration") ||
+        (starts(key, "character") && ends(key, "ReqReduction")) ||
+        has(key, "MaxResist") || starts(key, "racialBonus") ||
+        ends(key, "DurationMin") || ends(key, "DurationMax") ||
+        has(key, "Requirement") || starts(key, "augment"))
+        return true;
+    // 武器基础点伤（offensiveBase*Min/Max）及 Weapon*（含盾牌）的 offensivePhysicalMin/Max 固定不浮动
+    if (starts(key, "offensiveBase") && (ends(key, "Min") || ends(key, "Max"))) return true;
+    if (starts(cls, "Weapon") && (key == "offensivePhysicalMin" || key == "offensivePhysicalMax")) return true;
+    // 护甲穿透等 RatioMin、全部触发几率 Chance 与 *Global / *XOR 标记均不消耗随机数
+    if (starts(key, "offensive") && ends(key, "RatioMin")) return true;
+    if (ends(key, "Chance") && (starts(key, "offensive") || starts(key, "retaliation") || starts(key, "skill")))
+        return true;
+    if ((starts(key, "offensive") || starts(key, "retaliation")) && (ends(key, "Global") || ends(key, "XOR")))
+        return true;
+    // 仅 6 个 skill* 字段参与 Skill 浮动，其余技能参数（冷却时间、蓝耗、半径等）均固定
+    if (starts(key, "skill") && !isSkillRollable(key)) return true;
+    return false;
+}
+
+// 严格对齐 IAGD ItemStatEngine.cs：参与 attributeScalePercent 缩放的进攻字段
+bool scaled(std::string_view rawKey) {
+    const auto key = leafKey(rawKey);
     if (!starts(key, "offensive")) return false;
-    for (auto fragment : {"CritDamage", "LifeLeech", "Influence", "Reflex", "Fumble", "Disruption",
-                          "SlowDefensive", "SlowOffensive", "SlowResistance", "SlowTotalDamage",
-                          "Reduced", "Duration", "Chance"})
+    if (key == "offensiveTotalDamageModifier") return false;
+    if (ends(key, "DurationMin") || ends(key, "DurationMax") || ends(key, "Chance") ||
+        ends(key, "Global") || ends(key, "XOR") || ends(key, "RatioMin"))
+        return false;
+    for (auto fragment : {"CritDamage", "LifeLeech", "Fumble", "Disruption", "Reduction",
+                          "SlowDefensive", "SlowOffensive", "SlowAttackSpeed",
+                          "SlowRunSpeed", "SlowTotalSpeed", "SlowSpellCastSpeed",
+                          "PercentCurrentLife", "ManaBurn"})
         if (has(key, fragment)) return false;
+    // 所有控制效果（OffReflex）均不参与缩放
+    auto stem = key;
+    if (ends(stem, "Min")) stem.remove_suffix(3);
+    else if (ends(stem, "Max")) stem.remove_suffix(3);
+    if (isCcStem(stem)) return false;
     return true;
 }
 
-void readProperties(Entry& entry, const Fields& f, bool weapon, bool isSet = false) {
+double applyScaleExact(double val, double scale) {
+    if (scale == 0.0) return val;
+    const float num = static_cast<float>(val) * static_cast<float>(100.0 + scale);
+    return static_cast<double>(static_cast<int>(num / 100.0f));
+}
+
+enum class RollMode { CharInt, SkillInt, FloatConversion, FloatGeneral };
+
+Interval rollRangeMode(double value, double jitter, double scale, RollMode mode) {
+    if (mode == RollMode::FloatConversion) {
+        double lo = value, hi = value;
+        if (value != 0.0 && jitter > 0.0) {
+            const double j = jitter * 0.01;
+            lo = value * (1.0 - j);
+            hi = value * (1.0 + j);
+        }
+        lo = std::clamp(std::min(lo, hi), 0.0, 100.0);
+        hi = std::clamp(std::max(lo, hi), 0.0, 100.0);
+        return {lo, hi};
+    }
+    const float base = static_cast<float>(value);
+    const float pct = static_cast<float>(jitter);
+    double lo = base, hi = base;
+    if (base != 0.0f && pct > 0.0f) {
+        if (mode == RollMode::CharInt || mode == RollMode::SkillInt) {
+            float delta = std::trunc(base * pct * 0.01f);
+            if (mode == RollMode::CharInt && delta == 0.0f) delta = 1.0f;
+            lo = base - delta;
+            hi = base + delta;
+            if (mode == RollMode::CharInt) {
+                if (std::abs(lo) < 1.0) lo = base;
+                if (std::abs(hi) < 1.0) hi = base;
+            }
+        } else {
+            const float delta = std::abs(base) * (pct * 0.01f);
+            lo = base - delta;
+            hi = base + delta;
+        }
+    }
+    if (scale != 0.0) {
+        lo = applyScaleExact(lo, scale);
+        hi = applyScaleExact(hi, scale);
+    }
+    return {std::min(lo, hi), std::max(lo, hi)};
+}
+
+std::string formatNum(double v, const char* unit) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.4g%s", v, unit ? unit : "");
+    return buf;
+}
+
+std::string formatInterval(const Interval& r, const char* unit) {
+    const char* u = unit ? unit : "";
+    char buf[96];
+    if (std::abs(r.low - r.high) < 1e-5)
+        std::snprintf(buf, sizeof(buf), "%.4g%s", r.low, u);
+    else
+        std::snprintf(buf, sizeof(buf), "[%.4g%s ~ %.4g%s]", r.low, u, r.high, u);
+    return buf;
+}
+
+std::string stripMinLabel(std::string label) {
+    constexpr std::string_view suf = "下限";
+    if (label.size() >= suf.size() && label.compare(label.size() - suf.size(), suf.size(), suf) == 0)
+        label.resize(label.size() - suf.size());
+    return label;
+}
+
+bool isLanguageDependentUnit(std::string_view baseUnit) {
+    return !baseUnit.empty() && baseUnit != "%" && baseUnit != "°";
+}
+
+// 仅在存在对应有效 Min/效果字段时，Max / DurationMin / Chance / Conversion 类型行被合并隐藏
+void readProperties(Entry& entry, const Fields& f, std::string_view cls, const Tags& tags, bool preferChinese,
+                    bool isSet = false, bool isSkill = false) {
+    auto hasNonZeroAt = [&](const std::string& k, size_t idx) -> double {
+        const auto it = f.numbers.find(k);
+        if (it == f.numbers.end()) return 0.0;
+        if (idx < it->second.size()) return it->second[idx];
+        return it->second.size() == 1 ? it->second[0] : 0.0;
+    };
+    auto strAt = [&](const std::string& k, size_t idx) -> std::string_view {
+        const auto it = f.strings.find(k);
+        if (it == f.strings.end()) return {};
+        if (idx < it->second.size()) return it->second[idx];
+        return it->second.size() == 1 ? std::string_view(it->second[0]) : std::string_view{};
+    };
+
+    std::unordered_set<std::string> consumedNumeric;
+    std::unordered_set<std::string> consumedString;
+
+    // 1) 预先识别有效伤害转化三元组（conversionInType/OutType/Percentage 与 *2）
+    for (const char* suf : {"", "2"}) {
+        const std::string pctKey = std::string("conversionPercentage") + suf;
+        const std::string inKey = std::string("conversionInType") + suf;
+        const std::string outKey = std::string("conversionOutType") + suf;
+        const auto pit = f.numbers.find(pctKey);
+        if (pit == f.numbers.end()) continue;
+        consumedNumeric.insert(pctKey);
+        consumedString.insert(inKey);
+        consumedString.insert(outKey);
+        double prevSet = 0;
+        bool hasPrev = false;
+        for (size_t i = 0; i < pit->second.size(); ++i) {
+            const double val = pit->second[i];
+            if (val <= 0.0) continue;
+            if (isSet && pit->second.size() > 1 && hasPrev && std::abs(val - prevSet) < 1e-6) continue;
+            prevSet = val;
+            hasPrev = true;
+            const auto inRaw = strAt(inKey, i);
+            const auto outRaw = strAt(outKey, i);
+            if (inRaw.empty() || outRaw.empty() || has(inRaw, ";") || has(outRaw, ";")) continue;
+            std::string lbl = formatDamageConversionLabel(inRaw, outRaw, tags, preferChinese);
+            if (isSet && pit->second.size() > 1) lbl = formatSetPrefix(i + 1, tags, preferChinese) + lbl;
+            const double j = (isSet || isSkill) ? 0.0 : entry.jitter;
+            const Interval r = rollRangeMode(val, j, 0.0, RollMode::FloatConversion);
+            entry.properties.push_back({pctKey + (pit->second.size() > 1 ? "[" + std::to_string(i + 1) + "]" : ""),
+                                        std::move(lbl), {}, r, true, i, pit->second.size()});
+        }
+    }
+
+    // 2) 扫描数值字段：合并 (Min, Max) 的 (min, spread) 公式、DoT × DurationMin、减益持续时间与触发几率
     for (const auto& [key, values] : f.numbers) {
-        if (!numericalKey(key)) continue;
-        // 模板中常残留无对应技能/专精名称的 augmentSkillLevelN / augmentMasteryLevelN，忽略以免污染属性与命名。
+        if (!numericalKey(key) || consumedNumeric.count(key)) continue;
+        // 抑制内部布尔配置标志 *Global / *XOR
+        if ((starts(key, "offensive") || starts(key, "retaliation")) && (ends(key, "Global") || ends(key, "XOR")))
+            continue;
+        // 模板中常残留无对应技能/专精名称的 augmentSkillLevelN / augmentMasteryLevelN
         if (starts(key, "augmentSkillLevel") &&
             f.str("augmentSkillName" + key.substr(std::string_view("augmentSkillLevel").size())).empty()) continue;
         if (starts(key, "augmentMasteryLevel") &&
             f.str("augmentMasteryName" + key.substr(std::string_view("augmentMasteryLevel").size())).empty()) continue;
-        auto label = propertyLabel(key);
-        if (label.empty()) label = "未识别属性";
+
+        // 若是伴随 Max / DurationMin / Chance 且同记录存在对应主属性，则跳过单独输出（已并入主属性）
+        if (ends(key, "Max") && !ends(key, "DurationMax")) {
+            const std::string minKey = key.substr(0, key.size() - 3) + "Min";
+            if (f.numbers.count(minKey)) continue;
+        }
+        if (ends(key, "DurationMin")) {
+            const std::string minKey = key.substr(0, key.size() - 11) + "Min";
+            if (f.numbers.count(minKey)) continue;
+        }
+        if (ends(key, "Chance") && key != "offensiveGlobalChance" && key != "retaliationGlobalChance" &&
+            key != "defensiveBlockChance" && key != "sparkChance" && key != "projectilePiercingChance" &&
+            key != "refreshCooldownChance" && key != "refreshDurationChance") {
+            const std::string stem = key.substr(0, key.size() - 6);
+            if (f.numbers.count(stem) || f.numbers.count(stem + "Min")) continue;
+        }
+
+        auto baseLabel = propertyLabel(key, tags, preferChinese);
+        if (baseLabel.empty()) baseLabel = preferChinese ? "未识别属性" : key;
         if (key == "untradeable") {
             if (!values.empty() && values[0] != 0)
-                entry.properties.push_back({key, label, "不可交易", {}, false, 0, 1});
+                entry.properties.push_back(
+                    {key, baseLabel, localizedUiTerm("tagUntradeable", tags, "Untradeable", "不可交易", preferChinese),
+                     {}, false, 0, 1});
             continue;
         }
+
+        const bool isMinKey = ends(key, "Min") && !ends(key, "DurationMin");
+        const std::string stem = isMinKey ? key.substr(0, key.size() - 3) : key;
+        const bool isDot = isMinKey && isDotStem(stem);
+        const bool offhand = (cls == "WeaponArmor_Offhand");
+        // IAGD ItemStatEngine.cs:441：法器副手不滚不显 offensiveSlow* DoT
+        if (offhand && isDot && starts(key, "offensiveSlow")) continue;
+
+        const std::string_view rawUnit = propertyUnit(key);
+        const std::string unitStr = localizedUnit(key, tags, preferChinese);
+        const bool langUnit = isLanguageDependentUnit(rawUnit);
+
         double previousSetValue = 0;
         bool hasPreviousSetValue = false;
         for (size_t i = 0; i < values.size(); ++i) {
-            const auto value = values[i];
-            if (!value) continue;
-            // 套装奖励数组下标 i 对应 (i + 1) 件套，后续档位若与前一件数完全一致则属延续生效而非新增。
+            const double value = values[i];
+            if (value == 0.0) continue;
             if (isSet && values.size() > 1 && hasPreviousSetValue && std::abs(value - previousSetValue) < 1e-6)
                 continue;
             previousSetValue = value;
             hasPreviousSetValue = true;
-            const bool isFixed = fixed(key, weapon);
-            const bool speed = (starts(key, "character") && has(key, "Speed") && !isFixed) ||
-                               key == "blockRecoveryTime";
-            const auto jitter = isFixed ? 0.0 : starts(key, "skill") ? std::min(50.0, entry.jitter) : entry.jitter;
-            const auto range = rollRange(value, jitter, !isFixed && scaled(key) ? entry.scale : 0, !speed);
-            auto propLabel = label;
+
+            const double dur = isMinKey ? hasNonZeroAt(stem + "DurationMin", i) : 0.0;
+            // IAGD ItemStatEngine.cs:532-539：装备底材上的 DoT 若缺 DurationMin 则不显示
+            if (isDot && dur <= 0.0 && !isSet && !isSkill && !cls.empty() && cls != "LootRandomizer") continue;
+
+            const bool isFixed = fixed(key, cls) || isSet || isSkill;
+            const double j = isFixed ? 0.0 : entry.jitter;
+            const double sc = (!isFixed && scaled(key)) ? entry.scale : 0.0;
+            const RollMode mode = isSkillRollable(key)
+                                      ? RollMode::SkillInt
+                                      : (std::abs(value - std::trunc(value)) > 1e-5 ? RollMode::FloatGeneral
+                                                                                    : RollMode::CharInt);
+
+            Interval rMin = rollRangeMode(value, j, sc, mode);
+            const double mx = isMinKey ? hasNonZeroAt(stem + "Max", i) : 0.0;
+            const bool hasPairMax = isMinKey && mx > value;
+            Interval rMax = rMin;
+            if (hasPairMax) {
+                if (isFixed) {
+                    rMax = {mx, mx};
+                } else {
+                    // IAGD ItemStatEngine.cs:482-526：先浮动 spread=(max-min)（不缩放），再加回缩放后的 min
+                    const Interval rSpread = rollRangeMode(mx - value, j, 0.0, RollMode::CharInt);
+                    rMax = {std::trunc(rMin.low + rSpread.low), std::trunc(rMin.high + rSpread.high)};
+                }
+            }
+            if (isDot && dur > 0.0) {
+                rMin.low *= dur;
+                rMin.high *= dur;
+                rMax.low *= dur;
+                rMax.high *= dur;
+            }
+
+            const double chance = hasNonZeroAt(stem + "Chance", i);
+            const char* unit = unitStr.c_str();
+            Interval storedRange = hasPairMax ? Interval{rMin.low, rMax.high} : rMin;
+            std::string formatted;
+            if (hasPairMax || dur > 0.0 || chance > 0.0 || langUnit) {
+                if (chance > 0.0) formatted += formatChancePrefix(formatNum(chance, ""), tags, preferChinese);
+                if (hasPairMax) {
+                    const bool fixedBoth = (std::abs(rMin.low - rMin.high) < 1e-5 &&
+                                            std::abs(rMax.low - rMax.high) < 1e-5);
+                    if (fixedBoth) {
+                        formatted += formatNum(rMin.low, "") + " – " + formatNum(rMax.low, unit);
+                    } else {
+                        formatted += formatInterval(rMin, unit) + " – " + formatInterval(rMax, unit);
+                    }
+                } else {
+                    formatted += formatInterval(rMin, unit);
+                }
+                if (dur > 0.0) formatted += formatDurationSuffix(formatNum(dur, ""), tags, preferChinese);
+            }
+
+            auto propLabel = (hasPairMax || isDot || dur > 0.0) ? stripMinLabel(baseLabel) : baseLabel;
             if (isSet && values.size() > 1)
-                propLabel = std::to_string(i + 1) + "件套 · " + propLabel;
+                propLabel = formatSetPrefix(i + 1, tags, preferChinese) + propLabel;
             entry.properties.push_back({key + (values.size() > 1 ? "[" + std::to_string(i + 1) + "]" : ""),
-                                        std::move(propLabel), {}, range, true, i, values.size()});
-            if (starts(key, "defensiveBlock")) entry.flags |= Flag::Shield;
+                                        std::move(propLabel), std::move(formatted), storedRange, true, i, values.size()});
+            if (starts(key, "defensiveBlock") || key == "blockAbsorption" || key == "blockRecoveryTime" ||
+                key == "characterDefensiveBlockRecoveryReduction") {
+                entry.flags |= Flag::Shield;
+            }
         }
     }
+
+    // 3) 字符串/引用字段（套装保留 "(N) Set · " / "(N) 套装 · " 前缀并去重延续档位）
     for (const auto& [key, values] : f.strings) {
+        if (consumedString.count(key)) continue;
         if (!referenceKey(key) && key != "characterBaseAttackSpeedTag") continue;
         if (key == "refreshCooldownTrigger" && f.str("refreshCooldownSkill").empty() &&
             f.num("refreshCooldownAmount") == 0 && f.num("refreshCooldownChance") == 0) continue;
         if (key == "refreshDurationTrigger" && f.str("refreshDurationSkill").empty() &&
             f.num("refreshDurationAmount") == 0 && f.num("refreshDurationChance") == 0) continue;
-        auto label = propertyLabel(key);
-        if (label.empty()) label = "未识别属性";
+        // 反向空值过滤：augmentSkillNameN / augmentMasteryNameN 无对应正等级时丢弃
+        if (starts(key, "augmentSkillName") &&
+            f.num("augmentSkillLevel" + key.substr(std::string_view("augmentSkillName").size())) <= 0.0) continue;
+        if (starts(key, "augmentMasteryName") &&
+            f.num("augmentMasteryLevel" + key.substr(std::string_view("augmentMasteryName").size())) <= 0.0) continue;
+        auto label = propertyLabel(key, tags, preferChinese);
+        if (label.empty()) label = preferChinese ? "未识别属性" : key;
+        std::string prevSetStr;
+        bool hasPrevSetStr = false;
         for (size_t i = 0; i < values.size(); ++i) {
-            if (values[i].empty() || values[i] == "CharacterAttackSpeedAverage") continue;
-            // 未选中的伤害类型保留模板里的候选枚举列表。
+            if (values[i].empty() || values[i] == "CharacterAttackSpeedAverage" ||
+                canonical(values[i]) == "tagattackspeedaverage") continue;
             if (starts(key, "conversion") && has(values[i], ";")) continue;
+            if (isSet && values.size() > 1 && hasPrevSetStr && values[i] == prevSetStr) continue;
+            prevSetStr = values[i];
+            hasPrevSetStr = true;
+            auto propLabel = label;
+            if (isSet && values.size() > 1)
+                propLabel = formatSetPrefix(i + 1, tags, preferChinese) + propLabel;
             entry.properties.push_back({key + (values.size() > 1 ? "[" + std::to_string(i + 1) + "]" : ""),
-                                        label, values[i], {}, false, i, values.size()});
+                                        std::move(propLabel), values[i], {}, false, i, values.size()});
         }
     }
     std::sort(entry.properties.begin(), entry.properties.end(),
@@ -257,30 +564,52 @@ std::string canonical(std::string_view value) {
 
 std::string cleanName(std::string_view value) {
     std::string name = text::stripColorCodes(std::string(value));
-    for (size_t pos = 0; (pos = name.find('[', pos)) != name.npos;) {
-        const auto token = std::string_view(name).substr(pos, 4);
-        if (token == "[ms]" || token == "[fs]" || token == "[mp]" || token == "[fp]" ||
-            token == "[ns]" || token == "[np]") {
-            if (pos) { name.resize(pos); break; }
-            name.erase(pos, 4);
-        } else {
-            ++pos;
+    // 处理多语种性别/单复数标记（[ms]/[fs]/[mp]/[fp]/[ns]/[np] 及大小写 2 字母标记）与 $ 省音符
+    auto isAlpha = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); };
+    for (size_t pos = 0; pos < name.size();) {
+        if (name[pos] == '[' && pos + 3 < name.size() && name[pos + 3] == ']' &&
+            isAlpha(name[pos + 1]) && isAlpha(name[pos + 2])) {
+            const char a = static_cast<char>(name[pos + 1] | 0x20);
+            const char b = static_cast<char>(name[pos + 2] | 0x20);
+            const bool genderTag = (a == 'm' || a == 'f' || a == 'n') && (b == 's' || b == 'p');
+            if (genderTag) {
+                if (pos > 0) {
+                    // 仅截断同一词条后的替代词形（例如 "[ms]Foo[fs]Bar" -> "Foo"），保留前置修饰
+                    name.resize(pos);
+                    break;
+                }
+                name.erase(pos, 4);
+                continue;
+            }
         }
+        ++pos;
     }
+    name.erase(std::remove(name.begin(), name.end(), '$'), name.end());
+    while (!name.empty() && (name.front() == ' ' || name.front() == '\t')) name.erase(name.begin());
+    while (!name.empty() && (name.back() == ' ' || name.back() == '\t')) name.pop_back();
     return text::stripColorCodes(name);
 }
 
 void addTags(Tags& tags, std::string_view buffer) {
     if (starts(buffer, "\xef\xbb\xbf")) buffer.remove_prefix(3);
     while (!buffer.empty()) {
-        const size_t end = buffer.find('\n');
+        size_t end = buffer.find_first_of("\r\n");
         auto line = buffer.substr(0, end);
-        buffer.remove_prefix(end == buffer.npos ? buffer.size() : end + 1);
+        if (end == buffer.npos) {
+            buffer = {};
+        } else {
+            const size_t skip = (buffer[end] == '\r' && end + 1 < buffer.size() && buffer[end + 1] == '\n') ? 2 : 1;
+            buffer.remove_prefix(end + skip);
+        }
+        while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) line.remove_prefix(1);
+        if (line.empty() || starts(line, "//") || starts(line, "#")) continue;
         const auto equals = line.find('=');
-        if (equals == line.npos || !equals || starts(line, "//") || starts(line, "#")) continue;
-        if (line.back() == '\r') line.remove_suffix(1);
-        if (equals + 1 < line.size())
-            tags[canonical(line.substr(0, equals))] = line.substr(equals + 1);
+        if (equals == line.npos || !equals) continue;
+        auto key = line.substr(0, equals);
+        while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) key.remove_suffix(1);
+        if (key.empty()) continue;
+        // 允许空值覆盖（如 DLC/MOD 用 tagFoo= 清空原版词条）
+        tags[canonical(key)] = std::string(line.substr(equals + 1));
     }
 }
 
@@ -321,54 +650,374 @@ bool wantsRecord(std::string_view path, std::string_view cls) {
     return equipmentClass(cls) || cls == "LootRandomizer" || sourceClass(cls, path) ||
            starts(cls, "Skill") || cls == "ItemSet" || has(path, "/lootsets/") ||
            cls == "ItemAscensionFormula" || cls == "ItemRelic" || starts(cls, "PetBonus") ||
+           has(path, "petbonus") ||
            (cls == "QuestItem" && has(path, "/crafting/materials/")) ||
            starts(path, "records/skills/") || controllerPath(path);
 }
 
 Interval rollRange(double value, double jitter, double scale, bool integral) {
-    const float base = static_cast<float>(value);
-    const float pct = static_cast<float>(jitter);
-    float lo = base, hi = base;
-    if (base && pct > 0) {
-        if (integral) {
-            float delta = std::trunc(base * pct * 0.01f);
-            if (delta == 0) delta = 1;
-            lo = base - delta;
-            hi = base + delta;
-            if (std::abs(lo) < 1) lo = base;
-            if (std::abs(hi) < 1) hi = base;
-        } else {
-            const float delta = base * (pct * 0.01f);
-            lo = std::max(0.0f, base - delta);
-            hi = std::max(0.0f, base + delta);
-        }
+    return rollRangeMode(value, jitter, scale, integral ? RollMode::CharInt : RollMode::FloatGeneral);
+}
+
+// 权威 DBR 键单位表：取代 UI 层的脆弱中文子串猜测
+const char* propertyUnit(std::string_view rawKey) {
+    const auto key = leafKey(rawKey);
+    // 明确百分比单位
+    if (key == "skillCooldownReduction" || key == "skillCooldownReductionModifier" ||
+        key == "skillManaCostReduction" || key == "skillManaCostReductionModifier" ||
+        key == "skillComboChargeSpendReduction" || key == "characterDefensiveBlockRecoveryReduction" ||
+        key == "characterDeflectProjectile" || key == "characterIncreasedExperience" ||
+        key == "characterIncreasedGold" || key == "characterLightRadius" ||
+        key == "characterManaLimitReserveModifier" ||
+        key == "blockAbsorption" || key == "offensivePierceRatioMin" ||
+        key == "offensiveLifeLeechMin" || key == "defensiveReflect" || key == "defensiveReflectModifier" ||
+        key == "defensiveAllResistance" || key == "defensiveAllMaxResist" ||
+        key == "defensiveTotalSpeedResistance" || key == "defensivePercentReflectionResistance" ||
+        key == "offensiveSlowTotalSpeedMin" || key == "offensiveSlowAttackSpeedMin" ||
+        key == "offensiveSlowRunSpeedMin" || key == "offensiveSlowSpellCastSpeedMin" ||
+        key == "retaliationSlowTotalSpeedMin" || key == "retaliationSlowAttackSpeedMin" ||
+        key == "retaliationSlowRunSpeedMin" || key == "retaliationSlowSpellCastSpeedMin" ||
+        key == "offensiveFumbleMin" || key == "offensiveProjectileFumbleMin" ||
+        key == "offensiveManaBurnDrainMin" || key == "offensivePercentCurrentLifeMin" ||
+        key == "racialBonusPercentDamage" || key == "racialBonusPercentDefense" ||
+        key == "skillChanceWeight" || starts(key, "conversionPercentage") ||
+        (starts(key, "character") && ends(key, "ReqReduction") && key != "characterLevelReqReduction") ||
+        has(key, "Modifier") || has(key, "Chance") || has(key, "Percent") || has(key, "Pct") ||
+        has(key, "MaxResist")) {
+        return "%";
     }
-    const auto factor = static_cast<float>(scale);
-    lo += std::trunc(lo * factor * 0.01f);
-    hi += std::trunc(hi * factor * 0.01f);
-    return {std::min(lo, hi), std::max(lo, hi)};
+    if (starts(key, "defensive") &&
+        key != "defensiveProtection" && key != "defensiveBonusProtection" &&
+        key != "defensiveBlock" && key != "defensiveBlockAmount") {
+        return "%";
+    }
+    // 明确秒单位（控制时长 / 冷却 / 持续时间 / 格挡恢复）
+    if (ends(key, "DurationMin") || ends(key, "DurationMax") || ends(key, "Duration") ||
+        key == "blockRecoveryTime" || key == "skillCooldownTime" || key == "skillActiveDuration" ||
+        key == "skillChargeTime" || key == "skillChargeTimeRanged" || key == "skillTargetInterval" ||
+        key == "skillProjectileHitTimeToLive" || key == "skillProjectileMissTimeToLive" ||
+        key == "refreshCooldownAmount" || key == "refreshDurationAmount") {
+        return " 秒";
+    }
+    if (ends(key, "Min") || ends(key, "Max")) {
+        const auto stem = key.substr(0, key.size() - 3);
+        if (isCcStem(stem)) return " 秒";
+    }
+    // 其余物理单位
+    if (key == "characterLifeRegen" || key == "characterManaRegen") return "/秒";
+    if (key == "skillTargetRadius" || key == "projectileExplosionRadius" || key == "sparkGap") return " 米";
+    if (key == "skillTargetAngle" || key == "skillProjectileAngle" || key == "projectileLaunchRotation") return "°";
+    if (key == "characterBaseAttackSpeed") return " 次/秒";
+    return "";
 }
 
-bool isPreviewProperty(const TextLine& line) {
-    return !text::isNameClass(line.cls) && line.cls != 2 && line.cls != 17 && line.cls != 20 &&
-           !text::stripColorCodes(line.text).empty();
+std::string formatProperty(const Property& prop) {
+    if (!prop.value.empty()) return prop.value;
+    if (!prop.numeric) return {};
+    return formatInterval(prop.range, propertyUnit(prop.key));
 }
 
-std::vector<TextLine> removeBaseline(std::vector<TextLine> lines, const std::vector<TextLine>& baseline) {
-    std::vector<bool> used(baseline.size());
-    std::vector<TextLine> result;
-    for (auto& line : lines) {
-        if (!isPreviewProperty(line)) continue;
-        size_t i = 0;
-        for (; i < baseline.size(); ++i) {
-            if (!used[i] && baseline[i].cls == line.cls && baseline[i].text == line.text) {
-                used[i] = true;
-                break;
+namespace {
+
+struct ParsedPropKey {
+    std::string headBase; // 去掉 [N] 和 .sub 后的顶层键（如 "itemSkillName" / "modifierSkillName1"）
+    std::string subKey;   // 首个 '.' 之后的子键（空表示非嵌套）
+    int tier = 0;         // [N] 中的件数编号（0 表示无）
+};
+
+ParsedPropKey parsePropKey(std::string_view key) {
+    ParsedPropKey out;
+    const auto dot = key.find('.');
+    std::string_view head = (dot == key.npos) ? key : key.substr(0, dot);
+    if (dot != key.npos) out.subKey = std::string(key.substr(dot + 1));
+    const auto lb = head.find('[');
+    if (lb != head.npos && head.back() == ']') {
+        const auto numStr = std::string(head.substr(lb + 1, head.size() - lb - 2));
+        out.tier = std::atoi(numStr.c_str());
+        head = head.substr(0, lb);
+    }
+    out.headBase = std::string(head);
+    return out;
+}
+
+// 按首个 " · " 拆分（用于分离套装前缀 "(2) 套装 · ..." 或 "授予技能 · ..."）
+std::pair<std::string, std::string> splitFirstMidDot(std::string_view s) {
+    constexpr std::string_view sep = " · ";
+    const auto pos = s.find(sep);
+    if (pos == s.npos) return {{}, std::string(s)};
+    return {std::string(s.substr(0, pos)), std::string(s.substr(pos + sep.size()))};
+}
+
+// 按末尾 " · " 拆分（用于分离技能修正组 "技能修正效果 · 火焰打击 · 火焰伤害" / "至 火焰打击 · 火焰伤害"）
+std::pair<std::string, std::string> splitLastMidDot(std::string_view s) {
+    constexpr std::string_view sep = " · ";
+    const auto pos = s.rfind(sep);
+    if (pos == s.npos) return {{}, std::string(s)};
+    return {std::string(s.substr(0, pos)), std::string(s.substr(pos + sep.size()))};
+}
+
+int skillChildOrder(std::string_view subKey) {
+    if (subKey == "skillCooldownTime") return 10;
+    if (subKey == "skillManaCost" || subKey == "skillActiveManaCost" || subKey == "skillActiveLifeCost") return 20;
+    if (subKey == "skillActiveDuration") return 30;
+    if (subKey == "skillTargetRadius" || subKey == "projectileExplosionRadius") return 40;
+    if (subKey == "skillTargetNumber" || subKey == "skillTargetAngle") return 50;
+    if (subKey == "skillProjectileNumber" || subKey == "projectileLaunchNumber" ||
+        subKey == "sparkMaxNumber" || subKey == "sparkChance") return 60;
+    if (subKey == "weaponDamagePct") return 70;
+    if (subKey == "petLimit" || subKey == "petBurstSpawn") return 80;
+    return 100;
+}
+
+std::string joinNonEmpty(std::string_view a, std::string_view b, std::string_view sep) {
+    if (a.empty()) return std::string(b);
+    if (b.empty()) return std::string(a);
+    return std::string(a) + std::string(sep) + std::string(b);
+}
+
+}  // namespace
+
+std::vector<PropertySection> groupProperties(const std::vector<Property>& props, bool isSet) {
+    struct SkillBuilder {
+        std::string labelPrefix, name, levelText, triggerText, description, tooltipKey;
+        std::vector<Property> items;
+        bool hasAny = false;
+    };
+    struct PetBuilder {
+        std::string title, levelText, tooltipKey;
+        std::vector<Property> items;
+        bool hasAny = false;
+    };
+    struct ModBuilder {
+        std::string title, description, tooltipKey;
+        std::vector<Property> items;
+    };
+    struct TierBucket {
+        std::string tierTitle;
+        std::vector<Property> baseItems;
+        PetBuilder pet;
+        std::map<std::string, ModBuilder> modifiers;
+        SkillBuilder skill;
+    };
+
+    std::string setDescription;
+    std::map<int, TierBucket> buckets;
+
+    for (const auto& orig : props) {
+        const auto pk = parsePropKey(orig.key);
+        const int tier = isSet ? pk.tier : 0;
+        auto& b = buckets[tier];
+
+        Property p = orig;
+        std::string label = p.label;
+        if (isSet && tier > 0) {
+            auto [pfx, rest] = splitFirstMidDot(label);
+            if (!pfx.empty()) {
+                if (b.tierTitle.empty()) b.tierTitle = pfx;
+                label = std::move(rest);
             }
         }
-        if (i == baseline.size()) result.push_back(std::move(line));
+        p.label = label;
+
+        if (isSet && pk.headBase == "setDescription" && pk.subKey.empty()) {
+            if (!p.value.empty()) setDescription = p.value;
+            continue;
+        }
+
+        // 1) 赋予技能组：itemSkillName / itemSkillLevel / itemSkillLevelEq / itemSkillAutoController / itemSkillName.*
+        if (pk.headBase == "itemSkillName") {
+            b.skill.hasAny = true;
+            if (pk.subKey.empty()) {
+                if (b.skill.labelPrefix.empty()) b.skill.labelPrefix = label;
+                if (!p.value.empty()) b.skill.name = p.value;
+                if (b.skill.tooltipKey.empty()) b.skill.tooltipKey = orig.key;
+            } else if (pk.subKey == "skillBaseDescription") {
+                if (!p.value.empty()) b.skill.description = p.value;
+            } else {
+                auto [pfx, subLbl] = splitFirstMidDot(label);
+                if (b.skill.labelPrefix.empty() && !pfx.empty()) b.skill.labelPrefix = pfx;
+                p.label = subLbl.empty() ? label : std::move(subLbl);
+                b.skill.items.push_back(std::move(p));
+            }
+            continue;
+        }
+        if ((pk.headBase == "itemSkillLevel" || pk.headBase == "itemSkillLevelEq") && pk.subKey.empty()) {
+            b.skill.hasAny = true;
+            const std::string formatted = formatProperty(p);
+            if (!formatted.empty()) {
+                if (pk.headBase == "itemSkillLevelEq") {
+                    b.skill.levelText = formatted;
+                } else if (b.skill.levelText.empty()) {
+                    b.skill.levelText = "Lv" + formatted;
+                }
+            }
+            continue;
+        }
+        if (pk.headBase == "itemSkillAutoController" && pk.subKey.empty()) {
+            b.skill.hasAny = true;
+            if (!p.value.empty()) b.skill.triggerText = p.value;
+            continue;
+        }
+
+        // 2) 战宠加成本组：petBonusName / petBonusLevel / petBonusName.*
+        if (pk.headBase == "petBonusName") {
+            b.pet.hasAny = true;
+            if (pk.subKey.empty()) {
+                if (b.pet.title.empty()) b.pet.title = !label.empty() ? label : p.value;
+                if (b.pet.tooltipKey.empty()) b.pet.tooltipKey = orig.key;
+            } else {
+                auto [pfx, subLbl] = splitFirstMidDot(label);
+                if (b.pet.title.empty() && !pfx.empty()) b.pet.title = pfx;
+                p.label = subLbl.empty() ? label : std::move(subLbl);
+                b.pet.items.push_back(std::move(p));
+            }
+            continue;
+        }
+        if (pk.headBase == "petBonusLevel" && pk.subKey.empty()) {
+            b.pet.hasAny = true;
+            if (p.numeric && p.range.low > 1.0) b.pet.levelText = "Lv" + formatProperty(p);
+            continue;
+        }
+
+        // 3) 技能修正组：modifierSkillName<N> / modifierSkillName<N>.*
+        if (starts(pk.headBase, "modifierSkillName")) {
+            auto& mod = b.modifiers[pk.headBase];
+            if (pk.subKey.empty()) {
+                if (mod.title.empty()) mod.title = !p.value.empty() ? p.value : label;
+                if (mod.tooltipKey.empty()) mod.tooltipKey = orig.key;
+            } else if (pk.subKey == "skillBaseDescription") {
+                auto [hdr, _] = splitLastMidDot(label);
+                if (mod.title.empty() && !hdr.empty()) mod.title = hdr;
+                if (!p.value.empty()) mod.description = p.value;
+            } else {
+                auto [hdr, subLbl] = splitLastMidDot(label);
+                if (mod.title.empty() && !hdr.empty()) mod.title = hdr;
+                if (mod.tooltipKey.empty()) mod.tooltipKey = pk.headBase;
+                p.label = subLbl.empty() ? label : std::move(subLbl);
+                mod.items.push_back(std::move(p));
+            }
+            continue;
+        }
+
+        // 4) 常规属性（itemSetName 保留在底层索引供搜索/过滤器查询，展示迁移到“套装组件与奖励”首行）
+        if (pk.headBase == "itemSetName" && pk.subKey.empty()) {
+            continue;
+        }
+        b.baseItems.push_back(std::move(p));
     }
-    return result;
+
+    // 套装中常见的标量 itemSkillLevel / itemSkillAutoController（tier=0）自动归并到唯一拥有 itemSkillName[T] 的档位
+    if (isSet && buckets.count(0)) {
+        auto& b0 = buckets[0];
+        if (b0.skill.hasAny && b0.skill.name.empty() && b0.skill.items.empty()) {
+            int targetTier = 0;
+            for (const auto& [t, bt] : buckets) {
+                if (t > 0 && bt.skill.hasAny && (!bt.skill.name.empty() || !bt.skill.items.empty())) {
+                    targetTier = targetTier == 0 ? t : -1;
+                }
+            }
+            if (targetTier > 0) {
+                auto& dst = buckets[targetTier].skill;
+                if (dst.levelText.empty()) dst.levelText = std::move(b0.skill.levelText);
+                if (dst.triggerText.empty()) dst.triggerText = std::move(b0.skill.triggerText);
+                b0.skill = {};
+            }
+        }
+        if (b0.pet.hasAny && b0.pet.items.empty() && b0.pet.title.empty()) {
+            int targetTier = 0;
+            for (const auto& [t, bt] : buckets) {
+                if (t > 0 && bt.pet.hasAny && !bt.pet.items.empty()) {
+                    targetTier = targetTier == 0 ? t : -1;
+                }
+            }
+            if (targetTier > 0) {
+                auto& dst = buckets[targetTier].pet;
+                if (dst.levelText.empty()) dst.levelText = std::move(b0.pet.levelText);
+                b0.pet = {};
+            }
+        }
+    }
+
+    std::vector<PropertySection> out;
+    if (isSet && !setDescription.empty()) {
+        PropertySection desc;
+        desc.kind = PropertySectionKind::Base;
+        desc.description = std::move(setDescription);
+        out.push_back(std::move(desc));
+    }
+
+    for (auto& [tier, b] : buckets) {
+        const bool hasNested = b.pet.hasAny || !b.modifiers.empty() || b.skill.hasAny;
+        if (b.baseItems.empty() && !hasNested) continue;
+
+        const int nestedIndent = (isSet && tier > 0) ? 1 : 0;
+        if (isSet && tier > 0) {
+            PropertySection tierSec;
+            tierSec.kind = PropertySectionKind::SetTier;
+            tierSec.tier = tier;
+            tierSec.title = !b.tierTitle.empty() ? b.tierTitle : ("(" + std::to_string(tier) + ")");
+            tierSec.items = std::move(b.baseItems);
+            out.push_back(std::move(tierSec));
+        } else if (!b.baseItems.empty()) {
+            PropertySection baseSec;
+            baseSec.kind = PropertySectionKind::Base;
+            baseSec.items = std::move(b.baseItems);
+            out.push_back(std::move(baseSec));
+        }
+
+        // 战宠加成块
+        if (b.pet.hasAny && (!b.pet.items.empty() || !b.pet.title.empty())) {
+            PropertySection petSec;
+            petSec.kind = PropertySectionKind::PetBonus;
+            petSec.tier = tier;
+            petSec.indent = nestedIndent;
+            petSec.title = !b.pet.title.empty() ? b.pet.title : "Pet Bonus";
+            petSec.subtitle = std::move(b.pet.levelText);
+            petSec.tooltipKey = std::move(b.pet.tooltipKey);
+            petSec.items = std::move(b.pet.items);
+            out.push_back(std::move(petSec));
+        }
+
+        // 技能修正块（按 modifierSkillName1, 2, 3... 顺序）
+        for (auto& [modKey, mod] : b.modifiers) {
+            if (mod.items.empty() && mod.title.empty() && mod.description.empty()) continue;
+            PropertySection modSec;
+            modSec.kind = PropertySectionKind::SkillModifier;
+            modSec.tier = tier;
+            modSec.indent = nestedIndent;
+            modSec.title = !mod.title.empty() ? mod.title : modKey;
+            modSec.description = std::move(mod.description);
+            modSec.tooltipKey = std::move(mod.tooltipKey);
+            modSec.items = std::move(mod.items);
+            out.push_back(std::move(modSec));
+        }
+
+        // 赋予技能块（技能名 + 等级 + 触发条件 + 独立描述 + 按游戏顺序排布的技能属性）
+        if (b.skill.hasAny && (!b.skill.name.empty() || !b.skill.items.empty() || !b.skill.description.empty() ||
+                               !b.skill.triggerText.empty() || !b.skill.levelText.empty())) {
+            PropertySection skSec;
+            skSec.kind = PropertySectionKind::GrantedSkill;
+            skSec.tier = tier;
+            skSec.indent = nestedIndent;
+            const std::string colon = containsHan(b.skill.labelPrefix) ? "：" : ": ";
+            if (!b.skill.labelPrefix.empty() && !b.skill.name.empty()) {
+                skSec.title = b.skill.labelPrefix + colon + b.skill.name;
+            } else if (!b.skill.name.empty()) {
+                skSec.title = b.skill.name;
+            } else {
+                skSec.title = !b.skill.labelPrefix.empty() ? b.skill.labelPrefix : "Granted Skill";
+            }
+            skSec.subtitle = joinNonEmpty(b.skill.levelText, b.skill.triggerText, " · ");
+            skSec.description = std::move(b.skill.description);
+            skSec.tooltipKey = std::move(b.skill.tooltipKey);
+            std::stable_sort(b.skill.items.begin(), b.skill.items.end(), [](const Property& x, const Property& y) {
+                return skillChildOrder(parsePropKey(x.key).subKey) < skillChildOrder(parsePropKey(y.key).subKey);
+            });
+            skSec.items = std::move(b.skill.items);
+            out.push_back(std::move(skSec));
+        }
+    }
+    return out;
 }
 
 std::string searchText(std::string_view name) {
@@ -379,14 +1028,16 @@ std::string searchText(std::string_view name) {
 std::string Builder::localizedTag(std::string_view tag) const {
     if (tag.empty()) return {};
     auto result = translate(tags_, tag);
+    const bool unresolvedTag = (result == tag && starts(canonical(tag), "tag") && tag.find(' ') == tag.npos);
     if (!simplifiedChinese_) {
-        if (result == tag && starts(canonical(tag), "tag") && tag.find(' ') == tag.npos) return {};
-        return result;
+        return unresolvedTag ? std::string{} : result;
     }
     if (containsHan(result)) return result;
     const auto key = canonical(tag);
     if (key == "taggdx3itemsetc301desc")
         return "洛科尔曾是莫格卓根的萨满，绝望之中却投向了更黑暗的力量。他立下血契，将部族的命运永远系于冥神。";
+    // 已成功匹配英文文本包或英文 MOD 词条时保留原译文，仅丢弃未解析的裸 tag 占位符，避免英文 MOD 退化为「未命名底材」
+    if (!unresolvedTag && !result.empty() && result != tag) return result;
     return {};
 }
 
@@ -415,62 +1066,91 @@ void Builder::localizeProperty(Property& prop, int itemLevel) const {
     const auto raw = std::move(prop.value);
     if (starts(prop.key, "itemSkillAutoController")) {
         const auto found = controllers_.find(canonical(raw));
-        prop.value = found == controllers_.end() ? "未识别的技能触发条件" : found->second;
+        prop.value = found == controllers_.end()
+                         ? (simplifiedChinese_ ? "未识别的技能触发条件" : "Skill Trigger")
+                         : found->second;
     } else if (starts(prop.key, "itemSkillLevelEq")) {
         const int level = skillLevelFromEquation(raw, itemLevel);
-        prop.value = level ? std::to_string(level) + " 级" : "随装备等级变化";
+        prop.value = formatLevelValue(level, tags_, simplifiedChinese_);
     } else if (starts(prop.key, "conversionInType") || starts(prop.key, "conversionOutType")) {
-        const auto type = damageTypeLabel(raw);
-        prop.value = type.empty() ? "未识别的伤害类型" : std::string(type);
+        const auto type = damageTypeLabel(raw, tags_, simplifiedChinese_);
+        prop.value = type.empty() ? (simplifiedChinese_ ? "未识别的伤害类型" : raw) : type;
     } else if (prop.key == "artifactClassification") {
-        const auto label = artifactClassLabel(raw);
-        prop.value = label.empty() ? "未识别的圣物阶位" : std::string(label);
+        const auto label = artifactClassLabel(raw, tags_, simplifiedChinese_);
+        prop.value = label.empty() ? (simplifiedChinese_ ? "未识别的圣物阶位" : raw) : label;
     } else if (starts(prop.key, "racialBonusRace")) {
         auto race = cleanName(localizedTag("tag" + raw));
         if (race.empty()) race = cleanName(localizedTag(raw));
-        prop.value = race.empty() ? "特定种族" : std::move(race);
+        prop.value = race.empty() ? (simplifiedChinese_ ? "特定种族" : raw) : std::move(race);
     } else if (prop.key == "refreshCooldownTrigger" || prop.key == "refreshDurationTrigger") {
         std::string_view events = raw;
         while (!events.empty()) {
             const auto end = events.find(';');
-            const auto event = triggerLabel(events.substr(0, end));
+            const auto event = triggerLabel(events.substr(0, end), tags_, simplifiedChinese_);
             if (!event.empty()) {
-                if (!prop.value.empty()) prop.value += "、";
+                if (!prop.value.empty()) prop.value += simplifiedChinese_ ? "、" : ", ";
                 prop.value += event;
             }
             if (end == events.npos) break;
             events.remove_prefix(end + 1);
         }
-        if (prop.value.empty()) prop.value = "未识别的技能触发条件";
+        if (prop.value.empty()) prop.value = simplifiedChinese_ ? "未识别的技能触发条件" : raw;
     } else if (recordPath(canonical(raw))) {
         prop.value = localizedSkillName(raw);
         if (prop.value.empty()) {
-            if (starts(prop.key, "petBonusName")) prop.value = "宠物获得下列属性加成";
-            else if (starts(prop.key, "modifierSkillName")) prop.value = "技能获得下列修正效果";
-            else prop.value = "未命名技能";
+            if (starts(prop.key, "petBonusName"))
+                prop.value = simplifiedChinese_ ? "宠物获得下列属性加成" : "Bonus to All Pets";
+            else if (starts(prop.key, "modifierSkillName"))
+                prop.value = simplifiedChinese_ ? "技能获得下列修正效果" : "Skill Modifier";
+            else
+                prop.value = simplifiedChinese_ ? "未命名技能" : text::baseName(raw);
         }
     } else if (auto localized = localizedTag(raw); !localized.empty()) {
         prop.value = std::move(localized);
     } else {
-        prop.value = "未识别的属性值";
+        prop.value = simplifiedChinese_ ? "未识别的属性值" : raw;
     }
 }
 
-void Builder::expandProperties(std::vector<Property>& props, int itemLevel, int skillLevel) const {
+void Builder::expandProperties(std::vector<Property>& props, int itemLevel, int skillLevel, double parentJitter) const {
+    auto stripArrayIdx = [](std::string_view k) {
+        const auto br = k.find('[');
+        return br == k.npos ? k : k.substr(0, br);
+    };
+    auto setPrefixOf = [&](const Property& p) -> std::string {
+        if (p.valueCount <= 1) return {};
+        const std::string expected = formatSetPrefix(p.valueIndex + 1, tags_, simplifiedChinese_);
+        if (starts(p.label, expected)) return expected;
+        return {};
+    };
+    const std::string petSentinel = simplifiedChinese_ ? "宠物获得下列属性加成" : "Bonus to All Pets";
+    const std::string modSentinel = simplifiedChinese_ ? "技能获得下列修正效果" : "Skill Modifier";
+
     std::vector<Property> extra;
     std::unordered_map<std::string, std::string> targets;
-    for (const auto& prop : props)
-        if (starts(prop.key, "modifiedSkillName"))
-            targets.emplace(prop.key.substr(std::string_view("modifiedSkillName").size()), localizedSkillName(prop.value));
+    std::unordered_set<std::string> expandedModifiers;
+    std::unordered_map<std::string, std::string> augSkills, augMasteries;
+    for (const auto& prop : props) {
+        if (starts(prop.key, "modifiedSkillName")) {
+            const auto slot = std::string(stripArrayIdx(prop.key).substr(std::string_view("modifiedSkillName").size()));
+            targets.emplace(slot, localizedSkillName(prop.value));
+        }
+    }
     std::string raceName;
     for (auto& prop : props) {
         if (prop.value.empty()) continue;
         const auto raw = canonical(prop.value);
-        if (prop.key != "setDescription" && prop.key != "skillBaseDescription")
+        if (prop.key != "setDescription" && prop.key != "skillBaseDescription" && !prop.numeric)
             localizeProperty(prop, itemLevel);
         if (starts(prop.key, "racialBonusRace") && !prop.value.empty()) {
             if (!raceName.empty() && raceName.find(prop.value) == raceName.npos) raceName += " / ";
             if (raceName.find(prop.value) == raceName.npos) raceName += prop.value;
+        }
+        if (starts(prop.key, "augmentSkillName") && !prop.value.empty()) {
+            augSkills[std::string(prop.key.substr(std::string_view("augmentSkillName").size()))] = prop.value;
+        }
+        if (starts(prop.key, "augmentMasteryName") && !prop.value.empty()) {
+            augMasteries[std::string(prop.key.substr(std::string_view("augmentMasteryName").size()))] = prop.value;
         }
         const bool granted = starts(prop.key, "itemSkillName");
         const bool modifier = starts(prop.key, "modifierSkillName");
@@ -478,24 +1158,50 @@ void Builder::expandProperties(std::vector<Property>& props, int itemLevel, int 
         if (granted || modifier || petBonus) {
             auto category = prop.label;
             if (modifier) {
-                const auto target = targets.find(prop.key.substr(std::string_view("modifierSkillName").size()));
+                const auto slot = std::string(stripArrayIdx(prop.key).substr(std::string_view("modifierSkillName").size()));
+                const auto target = targets.find(slot);
                 if (target != targets.end() && !target->second.empty()) {
-                    category += " · " + target->second;
-                    // 同一编号的目标技能已经显示，保留具体修正属性。
+                    category = setPrefixOf(prop) + formatSkillModifierLabel(target->second, tags_, simplifiedChinese_);
                     prop.value.clear();
+                    expandedModifiers.insert(slot);
                 }
             }
             const size_t level = granted ? static_cast<size_t>(std::max(1, skillLevel)) : 1;
             auto node = raw;
             size_t added = 0;
             std::unordered_set<std::string> seenSkills, seenProperties;
+            std::string subRaceName;
+            const size_t extraStart = extra.size();
             for (unsigned depth = 0; depth < 8 && seenSkills.insert(node).second; ++depth) {
                 const auto detail = skillDetails_.find(node);
                 if (detail != skillDetails_.end()) for (auto sub : detail->second) {
-                    if (sub.valueIndex + 1 != std::min(level, sub.valueCount) ||
-                        !seenProperties.insert(sub.key).second) continue;
-                    if (sub.key != "skillBaseDescription") localizeProperty(sub, itemLevel);
-                    sub.key = prop.key + "." + sub.key;
+                    const auto baseKey = std::string(leafKey(sub.key));
+                    // 多种族等非等级字符串数组不按技能等级截断
+                    const bool isRaceList = starts(baseKey, "racialBonusRace");
+                    if (!isRaceList && sub.valueIndex + 1 != std::min(level, sub.valueCount)) continue;
+                    if (!isRaceList && !seenProperties.insert(baseKey).second) continue;
+                    if (sub.key != "skillBaseDescription" && !sub.numeric) localizeProperty(sub, itemLevel);
+                    if (isRaceList && !sub.value.empty()) {
+                        if (!subRaceName.empty() && subRaceName.find(sub.value) == subRaceName.npos) subRaceName += " / ";
+                        if (subRaceName.find(sub.value) == subRaceName.npos) subRaceName += sub.value;
+                        continue;
+                    }
+                    if (petBonus && sub.numeric && parentJitter > 0 && !fixed(baseKey) &&
+                        std::abs(sub.range.low - sub.range.high) < 1e-6) {
+                        const double baseVal = sub.range.low;
+                        if (starts(baseKey, "conversionPercentage")) {
+                            sub.range = rollRangeMode(baseVal, parentJitter, 0.0, RollMode::FloatConversion);
+                        } else {
+                            sub.range = rollRangeMode(baseVal, parentJitter, 0.0,
+                                                      isSkillRollable(baseKey) ? RollMode::SkillInt : RollMode::CharInt);
+                        }
+                        if (isLanguageDependentUnit(propertyUnit(baseKey))) {
+                            sub.value = formatInterval(sub.range, localizedUnit(baseKey, tags_, simplifiedChinese_).c_str());
+                        } else {
+                            sub.value.clear();
+                        }
+                    }
+                    sub.key = prop.key + "." + baseKey;
                     sub.label = category + " · " + sub.label;
                     extra.push_back(std::move(sub));
                     ++added;
@@ -504,32 +1210,61 @@ void Builder::expandProperties(std::vector<Property>& props, int itemLevel, int 
                 if (link == skillLinks_.end()) break;
                 node = link->second;
             }
-            // 已展开宠物子属性时移除占位的"宠物获得下列属性加成"，避免重复噪音。
-            if (petBonus && added > 0 && prop.value == "宠物获得下列属性加成") prop.value.clear();
-            if (modifier && added > 0 && prop.value == "技能获得下列修正效果") prop.value.clear();
+            if (!subRaceName.empty()) {
+                for (size_t ei = extraStart; ei < extra.size(); ++ei) {
+                    const auto bk = leafKey(extra[ei].key);
+                    if (starts(bk, "racialBonus") && bk != "racialBonusRace") {
+                        extra[ei].label = category + " · " + formatRacialLabel(bk, subRaceName, tags_, simplifiedChinese_);
+                    }
+                }
+            }
+            if (petBonus && added > 0 && prop.value == petSentinel) prop.value.clear();
+            if (modifier && added > 0 && prop.value == modSentinel) prop.value.clear();
         }
     }
+
+    // 合并 +技能 / +专精 等级与名称为单行可读词条（保留套装前缀）
+    std::unordered_set<std::string> mergedAugSkills, mergedAugMasteries;
+    for (auto& prop : props) {
+        if (!prop.numeric) continue;
+        if (starts(prop.key, "augmentSkillLevel")) {
+            const auto slot = prop.key.substr(std::string_view("augmentSkillLevel").size());
+            if (const auto it = augSkills.find(slot); it != augSkills.end() && !it->second.empty()) {
+                prop.label = setPrefixOf(prop) + formatAugmentSkillLabel(it->second, tags_, simplifiedChinese_);
+                prop.value = "+" + formatNum(prop.range.low, "");
+                mergedAugSkills.insert(slot);
+            }
+        } else if (starts(prop.key, "augmentMasteryLevel")) {
+            const auto slot = prop.key.substr(std::string_view("augmentMasteryLevel").size());
+            if (const auto it = augMasteries.find(slot); it != augMasteries.end() && !it->second.empty()) {
+                prop.label = setPrefixOf(prop) + formatAugmentMasteryLabel(it->second, tags_, simplifiedChinese_);
+                prop.value = "+" + formatNum(prop.range.low, "");
+                mergedAugMasteries.insert(slot);
+            }
+        }
+    }
+
     bool mergedRace = false;
     if (!raceName.empty()) {
         for (auto& prop : props) {
             if (!prop.numeric) continue;
-            if (starts(prop.key, "racialBonusPercentDamage")) {
-                prop.label = "对" + raceName + "伤害加成";
-                mergedRace = true;
-            } else if (starts(prop.key, "racialBonusPercentDefense")) {
-                prop.label = "来自" + raceName + "伤害降低";
-                mergedRace = true;
-            } else if (starts(prop.key, "racialBonusAbsoluteDamage")) {
-                prop.label = "对" + raceName + "附加伤害";
-                mergedRace = true;
-            } else if (starts(prop.key, "racialBonusAbsoluteDefense")) {
-                prop.label = "来自" + raceName + "伤害减免";
+            const std::string pfx = setPrefixOf(prop);
+            if (starts(prop.key, "racialBonus") && !starts(prop.key, "racialBonusRace")) {
+                prop.label = pfx + formatRacialLabel(prop.key, raceName, tags_, simplifiedChinese_);
                 mergedRace = true;
             }
         }
     }
     props.erase(std::remove_if(props.begin(), props.end(), [&](const auto& p) {
         if ((starts(p.key, "modifierSkillName") || starts(p.key, "petBonusName")) && p.value.empty()) return true;
+        if (starts(p.key, "modifiedSkillName")) {
+            const auto slot = std::string(stripArrayIdx(p.key).substr(std::string_view("modifiedSkillName").size()));
+            if (expandedModifiers.count(slot)) return true;
+        }
+        if (starts(p.key, "augmentSkillName") &&
+            mergedAugSkills.count(p.key.substr(std::string_view("augmentSkillName").size()))) return true;
+        if (starts(p.key, "augmentMasteryName") &&
+            mergedAugMasteries.count(p.key.substr(std::string_view("augmentMasteryName").size()))) return true;
         if (mergedRace && starts(p.key, "racialBonusRace")) return true;
         return false;
     }), props.end());
@@ -555,7 +1290,7 @@ void Builder::add(std::string path, std::string_view cls, const Fields& f) {
             altarInfo_.emplace(path, std::pair{std::move(effect), std::move(reagent)});
     }
     if (controllerPath(path)) {
-        auto description = triggerDescription(f);
+        auto description = triggerDescription(f, tags_, simplifiedChinese_);
         if (!description.empty()) controllers_.emplace(std::move(path), std::move(description));
     } else if (equipmentClass(cls) || cls == "LootRandomizer") {
         addEquipment(std::move(path), cls, f);
@@ -601,31 +1336,40 @@ void Builder::add(std::string path, std::string_view cls, const Fields& f) {
         if (tag.empty()) tag = f.str("itemSetName");
         if (!tag.empty()) setNames_[path] = cleanName(localizedTag(tag));
         Entry set;
-        readProperties(set, f, false, true);
+        readProperties(set, f, cls, tags_, simplifiedChinese_, true, false);
+        int setSkillLv = static_cast<int>(f.num("itemSkillLevel"));
+        if (setSkillLv <= 0) setSkillLv = skillLevelFromEquation(f.str("itemSkillLevelEq"), static_cast<int>(f.num("itemLevel")));
+        if (setSkillLv > 0) setSkillLevels_[path] = setSkillLv;
         if (const auto desc = f.str("setDescription"); !desc.empty()) {
             auto localized = localizedTag(desc);
             if (!localized.empty())
-                set.properties.insert(set.properties.begin(), {"setDescription", "套装说明", std::move(localized), {}, false});
+                set.properties.insert(
+                    set.properties.begin(),
+                    {"setDescription", simplifiedChinese_ ? "套装说明" : "Set Description", std::move(localized), {}, false});
         }
         out_.sets.emplace(path, std::move(set.properties));
-    } else if (starts(cls, "Skill") || starts(cls, "PetBonus") || starts(path, "records/skills/")) {
+    } else if (starts(cls, "Skill") || starts(cls, "PetBonus") || starts(path, "records/skills/") || has(path, "petbonus")) {
         auto tag = f.str("skillDisplayName");
         if (tag.empty()) tag = f.str("description");
         if (!tag.empty()) skillNames_[path] = cleanName(localizedTag(tag));
-        for (const char* key : {"buffSkillName", "petSkillName", "skillName"}) {
+        // 优先链接 petSkillName 再 buffSkillName / skillName（对齐 IAGD ArzParser.cs）
+        for (const char* key : {"petSkillName", "buffSkillName", "skillName"}) {
             const auto link = canonical(f.str(key));
             if (recordPath(link)) {
                 skillLinks_[path] = link;
                 break;
             }
         }
-        if (has(path, "/itemskills") || has(path, "petbonus") || cls == "Skill_Modifier") {
+        // 兼容原版空 Class 的 petbonus 记录，同时不再按 /itemskills 硬路径过滤 MOD/星座技能
+        if (starts(cls, "Skill") || starts(cls, "PetBonus") || has(path, "petbonus")) {
             Entry skill;
-            readProperties(skill, f, false);
+            readProperties(skill, f, cls, tags_, simplifiedChinese_, false, true);
             auto desc = localizedTag(f.str("skillBaseDescription"));
             if (!desc.empty())
-                skill.properties.insert(skill.properties.begin(), {"skillBaseDescription", "技能说明",
-                                         std::move(desc), {}, false});
+                skill.properties.insert(
+                    skill.properties.begin(),
+                    {"skillBaseDescription", simplifiedChinese_ ? "技能说明" : "Skill Description",
+                     std::move(desc), {}, false});
             if (!skill.properties.empty()) skillDetails_.emplace(path, std::move(skill.properties));
         }
     }
@@ -690,7 +1434,7 @@ void Builder::addSourceName(const std::string& path, std::string_view cls, const
 void Builder::addEquipment(std::string path, std::string_view cls, const Fields& f) {
     Entry entry;
     const bool base = cls != "LootRandomizer";
-    entry.kind = base ? Kind::Base : affixKind(path);
+    entry.kind = base ? Kind::Base : affixKind(path, true);
     if (!base && entry.kind == Kind::Base) return;
     auto tag = f.str(base ? "itemNameTag" : "lootRandomizerName");
     if (tag.empty()) tag = f.str("description");
@@ -699,17 +1443,22 @@ void Builder::addEquipment(std::string path, std::string_view cls, const Fields&
     entry.grade = rarity(classification);
     entry.level = static_cast<int>(f.num("levelRequirement"));
     entry.itemLevel = static_cast<int>(f.num("itemLevel"));
-    entry.jitter = f.num("lootRandomizerJitter", base ? 20 : 0);
+    // 对齐 IAGD ItemStatEngine.cs:48：装备底材恒用 20% 基础浮动，仅词缀读取 lootRandomizerJitter
+    entry.jitter = base ? 20.0 : f.num("lootRandomizerJitter", 0.0);
     entry.scale = f.num(base ? "attributeScalePercent" : "lootRandomizerScale");
-    const auto skillLevel = skillLevelFromEquation(f.str("itemSkillLevelEq"), entry.itemLevel);
-    if (skillLevel) entry.skillLevel = skillLevel;
+    int skillLevel = static_cast<int>(f.num("itemSkillLevel"));
+    if (skillLevel <= 0) skillLevel = skillLevelFromEquation(f.str("itemSkillLevelEq"), entry.itemLevel);
+    if (skillLevel > 0) entry.skillLevel = skillLevel;
     entry.path = std::move(path);
     entry.icon = f.str(cls == "ItemArtifact" ? "artifactBitmap" : "bitmap");
-    entry.style = localizedTag(f.str("itemStyleTag"));
+    entry.style = cleanName(localizedTag(f.str("itemStyleTag")));
+    if (const auto qualityTag = cleanName(localizedTag(f.str("itemQualityTag"))); !qualityTag.empty()) {
+        if (entry.style.empty()) entry.style = qualityTag;
+        else if (entry.style.find(qualityTag) == std::string::npos) entry.style += " " + qualityTag;
+    }
     entry.description = localizedTag(f.str("itemText"));
     entry.set = canonical(f.str("itemSetName"));
-    const bool weapon = base && (starts(cls, "WeaponMelee_") || starts(cls, "WeaponHunting_"));
-    readProperties(entry, f, weapon);
+    readProperties(entry, f, cls, tags_, simplifiedChinese_, false, false);
     if (base) {
         ItemRecord item;
         item.baseRecord = entry.path;
@@ -719,21 +1468,6 @@ void Builder::addEquipment(std::string path, std::string_view cls, const Fields&
         if (has(entry.path, "/ascended/") || has(entry.path, "/awakened/") ||
             has(canonical(f.str("itemStyleTag")), "awaken") || has(canonical(f.str("itemStyleTag")), "ascend"))
             entry.flags |= Flag::Awakened;
-        const auto takeCarrier = [&](Carrier carrier, double score) {
-            const auto index = static_cast<size_t>(carrier);
-            if (score < carrierScores_[index] ||
-                (score == carrierScores_[index] && entry.path < out_.carriers[index])) {
-                out_.carriers[index] = entry.path;
-                carrierScores_[index] = score;
-            }
-        };
-        const double score = entry.properties.size() + 10000 * std::abs(entry.scale) + 10 * entry.grade;
-        const bool backer = has(entry.path, "/transmutes/") && has(entry.path, "medal_backer");
-        if ((cls == "ArmorJewelry_Ring" || cls == "ArmorJewelry_Medal") &&
-            (backer || !hiddenPath(entry.path)) && entry.grade == 0)
-            takeCarrier(Carrier::General, score);
-        if (cls == "WeaponArmor_Shield" && !hiddenPath(entry.path)) takeCarrier(Carrier::Shield, score);
-        if (cls == "ItemArtifact" && !hiddenPath(entry.path)) takeCarrier(Carrier::Relic, score);
     }
     if (hiddenPath(entry.path) || (base && tag.empty())) return;
     entry.name = cleanName(localizedTag(tag));
@@ -1328,10 +2062,12 @@ Catalog Builder::finish() {
 
     // 6) 统一展开底材/词缀与套装的技能、修正、宠物加成与种族克制属性。
     for (auto& entry : out_.entries) {
-        expandProperties(entry.properties, entry.itemLevel, entry.skillLevel);
+        expandProperties(entry.properties, entry.itemLevel, entry.skillLevel, entry.jitter);
         const auto set = setNames_.find(entry.set);
         if (set != setNames_.end() && !set->second.empty())
-            entry.properties.push_back({"itemSetName", "套装", set->second, {}, false});
+            entry.properties.push_back(
+                {"itemSetName", localizedUiTerm("tagSetItems", tags_, "Set", "套装", simplifiedChinese_),
+                 set->second, {}, false});
         if (entry.name.empty()) {
             if (entry.kind == Kind::Base) {
                 entry.name = "未命名底材 · " + entry.slot;
@@ -1345,22 +2081,36 @@ Catalog Builder::finish() {
                 if (named != entry.properties.end()) {
                     entry.name += " · " + named->value;
                 } else {
-                    const auto stat = std::find_if(entry.properties.begin(), entry.properties.end(), [](const auto& p) {
-                        return p.numeric && !starts(p.label, "未识别") && !starts(p.key, "skillMaxLevel");
+                    const auto augMerged = std::find_if(entry.properties.begin(), entry.properties.end(), [](const auto& p) {
+                        return (starts(p.key, "augmentSkillLevel") || starts(p.key, "augmentMasteryLevel")) &&
+                               !p.label.empty();
                     });
-                    if (stat != entry.properties.end()) {
-                        entry.name += " · " + stat->label;
+                    if (augMerged != entry.properties.end()) {
+                        const auto sep = augMerged->label.find(" · ");
+                        entry.name += " · " + (sep != std::string::npos
+                                                   ? augMerged->label.substr(sep + std::string_view(" · ").size())
+                                                   : augMerged->label);
                     } else {
-                        const auto other = std::find_if(entry.properties.begin(), entry.properties.end(), [](const auto& p) {
-                            return !p.label.empty() && !starts(p.label, "未识别");
+                        const auto stat = std::find_if(entry.properties.begin(), entry.properties.end(), [](const auto& p) {
+                            return p.numeric && !starts(p.label, "未识别") && !starts(p.key, "skillMaxLevel");
                         });
-                        if (other != entry.properties.end()) entry.name += " · " + other->label;
+                        if (stat != entry.properties.end()) {
+                            entry.name += " · " + stat->label;
+                        } else {
+                            const auto other = std::find_if(entry.properties.begin(), entry.properties.end(), [](const auto& p) {
+                                return !p.label.empty() && !starts(p.label, "未识别");
+                            });
+                            if (other != entry.properties.end()) entry.name += " · " + other->label;
+                        }
                     }
                 }
             }
         }
     }
-    for (auto& [_, set] : out_.sets) expandProperties(set, 0, 1);
+    for (auto& [setPath, set] : out_.sets) {
+        const auto slIt = setSkillLevels_.find(setPath);
+        expandProperties(set, 0, slIt != setSkillLevels_.end() ? slIt->second : 1);
+    }
 
     out_.pools.erase(std::remove_if(out_.pools.begin(), out_.pools.end(),
                      [&](const auto& pool) { return !entries.count(pool.base); }), out_.pools.end());

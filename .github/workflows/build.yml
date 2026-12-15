@@ -2,7 +2,7 @@ name: 构建并发布 GDIB
 
 on:
   push:
-    branches: [main, 'codex/**']
+    branches: [main, develop, 'codex/**']
   pull_request:
     branches: [main]
   workflow_dispatch:

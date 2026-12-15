@@ -1,9 +1,11 @@
 #include "ui/filter_panel.h"
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -69,8 +71,153 @@ bool beginCard(const char* id, ImVec2 size) {
     return shown;
 }
 
+// 按 UTF-8 字符边界安全拷贝到定长缓冲，避免超长中文在多字节中间被截断
+void copyUtf8Truncated(char* dst, size_t cap, const std::string& src) {
+    if (!dst || cap == 0) return;
+    if (src.size() < cap) {
+        std::memcpy(dst, src.data(), src.size());
+        dst[src.size()] = '\0';
+        return;
+    }
+    size_t len = cap - 1;
+    while (len > 0 && (static_cast<unsigned char>(src[len]) & 0xC0) == 0x80) {
+        --len;
+    }
+    std::memcpy(dst, src.data(), len);
+    dst[len] = '\0';
+}
+
+// 计算控件实际可见宽度（自动忽略 ## 后的 ImGui 隐藏 ID）
+float textWidth(const char* label) {
+    return ImGui::CalcTextSize(label, nullptr, true).x;
+}
+
+float buttonWidth(const char* label) {
+    return textWidth(label) + ImGui::GetStyle().FramePadding.x * 2.0f;
+}
+
+float checkboxWidth(const char* label) {
+    const float tw = textWidth(label);
+    return ImGui::GetFrameHeight() + (tw > 0.0f ? (ImGui::GetStyle().ItemInnerSpacing.x + tw) : 0.0f);
+}
+
+float comboWidth(float boxW, const char* label) {
+    const float tw = textWidth(label);
+    return boxW + (tw > 0.0f ? (ImGui::GetStyle().ItemInnerSpacing.x + tw) : 0.0f);
+}
+
+// 水平流式布局器：自行追踪当前行右边界，横向空间足够时自动 SameLine，不足时自动换行；
+// 不依赖跨窗口共享的 GImGui->LastItemData，避免悬停 Tooltip 或 Popup 干扰同行判定。
+struct FlowRow {
+    float lineLeft = 0.0f;
+    float lineRight = 0.0f;
+    float lastRight = 0.0f;
+    float spacing = 0.0f;
+    bool hasItem = false;
+
+    FlowRow()
+        : lineLeft(ImGui::GetCursorScreenPos().x),
+          lineRight(lineLeft + ImGui::GetContentRegionAvail().x),
+          lastRight(lineLeft),
+          spacing(ImGui::GetStyle().ItemSpacing.x) {}
+
+    void place(float nextWidth) {
+        if (hasItem && lastRight + spacing + nextWidth <= lineRight + 0.5f) {
+            ImGui::SameLine();
+            lastRight += spacing + nextWidth;
+        } else {
+            lastRight = lineLeft + nextWidth;
+            hasItem = true;
+        }
+    }
+
+    // 仅在提交不含内部弹窗的常规控件后、触发 Tooltip/Popup 之前调用，记录精确右边界
+    void commitLastItem() {
+        lastRight = ImGui::GetItemRectMax().x;
+        hasItem = true;
+    }
+};
+
+// 为 BeginPopup（内部恒带 AlwaysAutoResize）锁定目标尺寸，避免首次弹出时第 2 帧被自动收缩为极小窗口
+void prepareSizedPopup(const ImVec2& size) {
+    ImGui::SetNextWindowSizeConstraints(size, size);
+    ImGui::SetNextWindowSize(size, ImGuiCond_Always);
+}
+
+void drawWrappedDisabled(const char* text) {
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    ImGui::TextWrapped("%s", text);
+    ImGui::PopStyleColor();
+}
+
+std::string makeUniqueProfileId(const FilterConfig& cfg) {
+    static uint64_t seq = 1;
+    while (true) {
+        const std::string cand = "profile_" + std::to_string(seq++);
+        bool dup = false;
+        for (const auto& p : cfg.profiles) {
+            if (p.id == cand) { dup = true; break; }
+        }
+        if (!dup) return cand;
+    }
+}
+
+void drawPreviewPropertySections(const std::vector<codex::Property>& props, int maxLines) {
+    const float indentStep = std::max(12.0f, ImGui::GetFontSize() * 0.75f);
+    int shown = 0;
+    bool truncated = false;
+    auto takeLine = [&]() -> bool {
+        if (shown >= maxLines) { truncated = true; return false; }
+        ++shown;
+        return true;
+    };
+    for (const auto& sec : codex::groupProperties(props, false)) {
+        if (truncated) break;
+        if (sec.kind == codex::PropertySectionKind::Base) {
+            for (const auto& p : sec.items) {
+                if (!takeLine()) break;
+                const std::string val = text::stripColorCodes(codex::formatProperty(p));
+                ImGui::TextWrapped("%s  %s", p.label.c_str(), val.c_str());
+            }
+            continue;
+        }
+        if (!takeLine()) break;
+        ImVec4 hdrColor = panelStyle::color(panelStyle::goldHot);
+        if (sec.kind == codex::PropertySectionKind::GrantedSkill) hdrColor = ImVec4(0.45f, 0.85f, 0.96f, 1.0f);
+        else if (sec.kind == codex::PropertySectionKind::PetBonus) hdrColor = ImVec4(0.58f, 0.88f, 0.62f, 1.0f);
+        ImGui::PushStyleColor(ImGuiCol_Text, hdrColor);
+        ImGui::TextWrapped("%s", sec.title.c_str());
+        ImGui::PopStyleColor();
+        ImGui::Indent(indentStep);
+        if (!sec.subtitle.empty() && takeLine()) {
+            drawWrappedDisabled(sec.subtitle.c_str());
+        }
+        if (!sec.description.empty() && takeLine()) {
+            drawWrappedDisabled(text::stripColorCodes(sec.description).c_str());
+        }
+        for (const auto& p : sec.items) {
+            if (!takeLine()) break;
+            const std::string val = text::stripColorCodes(codex::formatProperty(p));
+            ImGui::TextWrapped("%s  %s", p.label.c_str(), val.c_str());
+        }
+        ImGui::Unindent(indentStep);
+    }
+    if (truncated) ImGui::TextDisabled("…");
+}
+
+void prepareConfirmModal(const char* name, float fs) {
+    if (!ImGui::IsPopupOpen(name)) return;
+    const float minW = std::max(380.0f, fs * 22.0f);
+    const float maxW = std::max(540.0f, fs * 32.0f);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(minW, 0.0f), ImVec2(maxW, FLT_MAX));
+    if (const auto* vp = ImGui::GetMainViewport()) {
+        ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    }
+}
+
 void drawSmallIcon(const std::string& basePath, const std::string& iconName, float size,
-                   bool hoverZoom = false, const EntryPreview* preview = nullptr) {
+                   bool hoverZoom = false,
+                   const std::function<const EntryPreview*()>& lazyPreview = {}) {
     ItemRecord rec;
     rec.baseRecord = basePath;
     rec.bitmapName = iconName.empty() ? localizedEntryIcon(basePath) : iconName;
@@ -86,9 +233,12 @@ void drawSmallIcon(const std::string& basePath, const std::string& iconName, flo
         ImGui::GetWindowDrawList()->AddImage(reinterpret_cast<ImTextureID>(srv), a, ImVec2(a.x + sz.x, a.y + sz.y));
     }
     if (hoverZoom && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        const EntryPreview* preview = lazyPreview ? lazyPreview() : nullptr;
+        const float fs = ImGui::GetFontSize();
         ImGui::BeginTooltip();
+        ImGui::PushTextWrapPos(fs * 22.0f);
         if (srv && w && h) {
-            const float box = 112.0f;
+            const float box = std::max(112.0f, fs * 4.0f);
             const float scale = std::min(box / static_cast<float>(w), box / static_cast<float>(h));
             const ImVec2 sz(w * scale, h * scale);
             const ImVec2 p0 = ImGui::GetCursorScreenPos();
@@ -105,103 +255,42 @@ void drawSmallIcon(const std::string& basePath, const std::string& iconName, flo
         if (preview && !preview->title.empty()) {
             ImGui::BeginGroup();
             ImGui::PushStyleColor(ImGuiCol_Text, gradeTint(preview->grade));
-            ImGui::TextUnformatted(preview->title.c_str());
+            ImGui::TextWrapped("%s", preview->title.c_str());
             ImGui::PopStyleColor();
-            if (!preview->meta.empty()) ImGui::TextDisabled("%s", preview->meta.c_str());
-            if (!preview->nativeLines.empty() || !preview->properties.empty()) ImGui::Separator();
-            int shown = 0;
-            if (!preview->nativeLines.empty()) {
-                for (const auto& line : preview->nativeLines) {
-                    const std::string clean = text::stripColorCodes(line.text);
-                    if (clean.empty()) continue;
-                    ImGui::TextUnformatted(clean.c_str());
-                    if (++shown >= 14) { ImGui::TextDisabled("…"); break; }
-                }
-            } else {
-                for (const auto& p : preview->properties) {
-                    std::string val;
-                    if (!p.numeric) {
-                        val = text::stripColorCodes(p.value);
-                    } else {
-                        const auto name = std::string_view(p.key).substr(p.key.find_last_of('.') + 1);
-                        const bool duration = p.label.find("持续时间") != p.label.npos ||
-                                              p.label.find("技能冷却") != p.label.npos ||
-                                              p.label.find("恢复时间") != p.label.npos;
-                        const bool percentage = name.find("Modifier") != name.npos ||
-                            (name.find("Chance") != name.npos && name != "skillChanceWeight") ||
-                            name.find("Pct") != name.npos || name.find("Percent") != name.npos ||
-                            name == "blockAbsorption" ||
-                            (p.label.find("抗性") != p.label.npos && !duration) || p.label == "护甲穿透" ||
-                            (name.substr(0, 9) == "defensive" && duration);
-                        const char* suffix = percentage ? "%" : duration ? " 秒" : "";
-                        char buf[96];
-                        if (std::abs(p.range.low - p.range.high) < 1e-5)
-                            std::snprintf(buf, sizeof(buf), "%.6g%s", p.range.low, suffix);
-                        else
-                            std::snprintf(buf, sizeof(buf), "[%.6g%s ~ %.6g%s]", p.range.low, suffix, p.range.high, suffix);
-                        val = buf;
-                    }
-                    ImGui::Text("%s  %s", p.label.c_str(), val.c_str());
-                    if (++shown >= 14) { ImGui::TextDisabled("…"); break; }
-                }
+            if (!preview->meta.empty()) drawWrappedDisabled(preview->meta.c_str());
+            if (!preview->properties.empty()) {
+                ImGui::Separator();
+                drawPreviewPropertySections(preview->properties, 14);
             }
             ImGui::EndGroup();
         }
+        ImGui::PopTextWrapPos();
         ImGui::EndTooltip();
     }
 }
 
 void drawEntryPreviewTooltip(const EntryPreview* preview, const std::string& fallbackPath) {
+    const float fs = ImGui::GetFontSize();
     ImGui::BeginTooltip();
+    ImGui::PushTextWrapPos(fs * 22.0f);
     if (!preview || preview->title.empty()) {
-        ImGui::TextDisabled("%s", fallbackPath.c_str());
+        drawWrappedDisabled(fallbackPath.c_str());
+        ImGui::PopTextWrapPos();
         ImGui::EndTooltip();
         return;
     }
     ImGui::PushStyleColor(ImGuiCol_Text, gradeTint(preview->grade));
-    ImGui::TextUnformatted(preview->title.c_str());
+    ImGui::TextWrapped("%s", preview->title.c_str());
     ImGui::PopStyleColor();
-    if (!preview->meta.empty()) ImGui::TextDisabled("%s", preview->meta.c_str());
-    if (!preview->nativeLines.empty() || !preview->properties.empty()) ImGui::Separator();
+    if (!preview->meta.empty()) drawWrappedDisabled(preview->meta.c_str());
+    if (!preview->properties.empty()) ImGui::Separator();
 
-    int shown = 0;
-    if (!preview->nativeLines.empty()) {
-        for (const auto& line : preview->nativeLines) {
-            const std::string clean = text::stripColorCodes(line.text);
-            if (clean.empty()) continue;
-            ImGui::TextUnformatted(clean.c_str());
-            if (++shown >= 16) { ImGui::TextDisabled("…"); break; }
-        }
-    } else if (!preview->properties.empty()) {
-        for (const auto& p : preview->properties) {
-            std::string val;
-            if (!p.numeric) {
-                val = text::stripColorCodes(p.value);
-            } else {
-                const auto name = std::string_view(p.key).substr(p.key.find_last_of('.') + 1);
-                const bool duration = p.label.find("持续时间") != p.label.npos ||
-                                      p.label.find("技能冷却") != p.label.npos ||
-                                      p.label.find("恢复时间") != p.label.npos;
-                const bool percentage = name.find("Modifier") != name.npos ||
-                    (name.find("Chance") != name.npos && name != "skillChanceWeight") ||
-                    name.find("Pct") != name.npos || name.find("Percent") != name.npos ||
-                    name == "blockAbsorption" ||
-                    (p.label.find("抗性") != p.label.npos && !duration) || p.label == "护甲穿透" ||
-                    (name.substr(0, 9) == "defensive" && duration);
-                const char* suffix = percentage ? "%" : duration ? " 秒" : "";
-                char buf[96];
-                if (std::abs(p.range.low - p.range.high) < 1e-5)
-                    std::snprintf(buf, sizeof(buf), "%.6g%s", p.range.low, suffix);
-                else
-                    std::snprintf(buf, sizeof(buf), "[%.6g%s ~ %.6g%s]", p.range.low, suffix, p.range.high, suffix);
-                val = buf;
-            }
-            ImGui::Text("%s  %s", p.label.c_str(), val.c_str());
-            if (++shown >= 16) { ImGui::TextDisabled("…"); break; }
-        }
+    if (!preview->properties.empty()) {
+        drawPreviewPropertySections(preview->properties, 16);
     } else {
-        ImGui::TextDisabled("此档位无基础属性");
+        drawWrappedDisabled("此档位无基础属性");
     }
+    ImGui::PopTextWrapPos();
     ImGui::EndTooltip();
 }
 
@@ -247,17 +336,24 @@ struct PanelState {
     bool openNewProfile = false;
     bool openRenameProfile = false;
     bool openDeleteProfileConfirm = false;
+    bool openDeleteRuleConfirm = false;
+    bool pendingDeleteIsPrecision = true;
+    uint64_t pendingDeleteRuleId = 0;
+    std::string pendingDeleteRuleTitle;
     bool showDropLog = false;
 
-    // 装备选择器弹窗（新增精准规则 / 更换装备）
+    // 装备选择器弹窗（新增精准规则 / 更换装备，含 180ms 防抖）
     bool basePickerForReplace = false;
     char basePickerSearch[128]{};
     std::string lastBaseQuery;
+    std::string pendingBaseQuery;
+    uint64_t baseQueryEditedAt = 0;
     uint64_t lastBaseEpoch = 0;
     std::vector<BaseSearchItem> baseResults;
 
     // 套装选择器缓存
     char setSearch[128]{};
+    bool setsLoaded = false;
     uint64_t cachedSetsEpoch = 0;
     std::vector<SetInfo> cachedSets;
 
@@ -269,12 +365,10 @@ struct PanelState {
     std::vector<StatHint> cachedStatHints;
     std::unordered_map<std::string, StatHint> cachedStatHintMap;
 
-    // 词缀选择器缓存
+    // 词缀选择器多槽位缓存（避免双绿规则前后缀同帧互踢缓存）
     int activeCondIndex = -1;
-    AffixSlot cachedAffixSlot = AffixSlot::Any;
-    std::string cachedAffixBasesKey;
     uint64_t cachedAffixEpoch = 0;
-    std::vector<AffixFamilyOption> cachedAffixOpts;
+    std::unordered_map<std::string, std::vector<AffixFamilyOption>> cachedAffixByKey;
     char affixSearch[128]{};
 
     // 属性选择器状态
@@ -282,7 +376,7 @@ struct PanelState {
     int statCategoryIdx = 0;  // 0=本装备常见, 1=全部, 2..=按分类
     bool statPickerForAffix = false;
 
-    // 悬停属性预览缓存（按 codexIndexEpoch 自动失效，避免悬停时重复查 SQLite）
+    // 悬停属性预览缓存（按 codexIndexEpoch 自动失效）
     uint64_t previewCacheEpoch = 0;
     std::unordered_map<std::string, EntryPreview> previewCache;
 
@@ -307,6 +401,12 @@ const EntryPreview* getCachedPreview(PanelState& st, const std::string& path) {
     if (it != st.previewCache.end()) {
         return it->second.path.empty() ? nullptr : &it->second;
     }
+    if (st.previewCache.size() >= 256) {
+        size_t toDrop = st.previewCache.size() / 2;
+        for (auto eit = st.previewCache.begin(); eit != st.previewCache.end() && toDrop > 0; --toDrop) {
+            eit = st.previewCache.erase(eit);
+        }
+    }
     EntryPreview epv;
     if (loadEntryPreview(codexDbPath(), cp, epv)) {
         auto [ins, _] = st.previewCache.emplace(cp, std::move(epv));
@@ -327,9 +427,10 @@ std::string makeBaseKey(const std::vector<std::string>& paths) {
 
 void ensureSetsLoaded(PanelState& st) {
     const uint64_t ep = codexIndexEpoch();
-    if (!st.cachedSets.empty() && st.cachedSetsEpoch == ep) return;
+    if (st.setsLoaded && st.cachedSetsEpoch == ep) return;
     st.cachedSets = listSets(codexDbPath());
     st.cachedSetsEpoch = ep;
+    st.setsLoaded = true;
 }
 
 void ensureBaseDetailLoaded(PanelState& st, const PrecisionRule& rule) {
@@ -353,24 +454,26 @@ void ensureBaseDetailLoaded(PanelState& st, const PrecisionRule& rule) {
     for (const auto& h : st.cachedStatHints) st.cachedStatHintMap[h.statId] = h;
 }
 
-void ensureAffixOptionsLoaded(PanelState& st, const PrecisionRule& rule, AffixSlot slot) {
+const std::vector<AffixFamilyOption>& getAffixOptionsCached(PanelState& st, const PrecisionRule& rule, AffixSlot slot) {
     const uint64_t ep = codexIndexEpoch();
-    const std::string bkey = makeBaseKey(rule.targetBaseRecords);
-    if (st.cachedAffixBasesKey == bkey && st.cachedAffixSlot == slot && st.cachedAffixEpoch == ep &&
-        !st.cachedAffixOpts.empty()) {
-        return;
+    if (st.cachedAffixEpoch != ep) {
+        st.cachedAffixByKey.clear();
+        st.cachedAffixEpoch = ep;
     }
-    st.cachedAffixBasesKey = bkey;
-    st.cachedAffixSlot = slot;
-    st.cachedAffixEpoch = ep;
+    const std::string key = makeBaseKey(rule.targetBaseRecords) + "#" + std::to_string(static_cast<int>(slot));
+    auto it = st.cachedAffixByKey.find(key);
+    if (it != st.cachedAffixByKey.end()) return it->second;
+    if (st.cachedAffixByKey.size() >= 32) st.cachedAffixByKey.clear();
     std::vector<std::string> targets = rule.targetBaseRecords;
     if (targets.empty() && !rule.primaryBaseRecord.empty()) targets.push_back(rule.primaryBaseRecord);
-    st.cachedAffixOpts = listAffixesForBases(codexDbPath(), targets, slot);
+    auto [ins, _] = st.cachedAffixByKey.emplace(key, listAffixesForBases(codexDbPath(), targets, slot));
+    return ins->second;
 }
 
-bool drawCompareOpCombo(const char* id, CompareOp& op, bool allowStashBounds = false, float width = 76.0f) {
+bool drawCompareOpCombo(const char* id, CompareOp& op, bool allowStashBounds = false) {
     bool changed = false;
-    const float w = (allowStashBounds && isStashStatCompareOp(op)) ? 188.0f : width;
+    const float fs = ImGui::GetFontSize();
+    const float w = (allowStashBounds && isStashStatCompareOp(op)) ? (fs * 11.5f) : (fs * 4.2f);
     ImGui::SetNextItemWidth(w);
     if (ImGui::BeginCombo(id, compareOpSymbol(op))) {
         constexpr CompareOp kBaseOps[] = {CompareOp::Ge, CompareOp::Gt, CompareOp::Le, CompareOp::Lt, CompareOp::Eq};
@@ -395,9 +498,9 @@ bool drawCompareOpCombo(const char* id, CompareOp& op, bool allowStashBounds = f
     return changed;
 }
 
-bool drawAffixSlotCombo(const char* id, AffixSlot& slot, float width = 104.0f) {
+bool drawAffixSlotCombo(const char* id, AffixSlot& slot) {
     bool changed = false;
-    ImGui::SetNextItemWidth(width);
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 5.8f);
     if (ImGui::BeginCombo(id, affixSlotLabel(slot))) {
         constexpr AffixSlot kSlots[] = {AffixSlot::Any, AffixSlot::Prefix, AffixSlot::Suffix, AffixSlot::Ascendant};
         for (AffixSlot s : kSlots) {
@@ -435,11 +538,15 @@ bool drawActionEditor(FilterAction& action) {
     }
 
     if (action.visibility == VisibilityAction::Hide) {
-        ImGui::TextDisabled("隐藏装备时将同步关闭光柱、小地图星标与掉落音效。");
+        drawWrappedDisabled("隐藏装备时将同步关闭光柱、小地图星标与掉落音效。");
         return changed;
     }
 
-    ImGui::SetNextItemWidth(150.0f);
+    const float fs = ImGui::GetFontSize();
+    const float comboW = fs * 8.2f;
+    FlowRow actRow;
+    actRow.place(comboWidth(comboW, "光柱样式##act"));
+    ImGui::SetNextItemWidth(comboW);
     if (ImGui::BeginCombo("光柱样式##act", beamStyleLabel(action.beam))) {
         for (int i = 0; i <= static_cast<int>(BeamStyle::MiDoubleRare); ++i) {
             const auto b = static_cast<BeamStyle>(i);
@@ -450,8 +557,8 @@ bool drawActionEditor(FilterAction& action) {
         }
         ImGui::EndCombo();
     }
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(150.0f);
+    actRow.place(comboWidth(comboW, "小地图星标##act"));
+    ImGui::SetNextItemWidth(comboW);
     if (ImGui::BeginCombo("小地图星标##act", minimapStyleLabel(action.minimap))) {
         for (int i = 0; i <= static_cast<int>(MinimapStyle::MiDoubleRare); ++i) {
             const auto m = static_cast<MinimapStyle>(i);
@@ -462,7 +569,8 @@ bool drawActionEditor(FilterAction& action) {
         }
         ImGui::EndCombo();
     }
-    ImGui::SetNextItemWidth(150.0f);
+    actRow.place(comboWidth(comboW, "掉落音效##act"));
+    ImGui::SetNextItemWidth(comboW);
     if (ImGui::BeginCombo("掉落音效##act", soundStyleLabel(action.sound))) {
         for (int i = 0; i <= static_cast<int>(SoundStyle::None); ++i) {
             const auto s = static_cast<SoundStyle>(i);
@@ -479,7 +587,10 @@ bool drawActionEditor(FilterAction& action) {
 bool drawStatPickerPopup(const char* popupId, PanelState& st, std::string& statId, std::string& statLabel,
                          bool forAffix, bool& popupOpen) {
     bool picked = false;
-    ImGui::SetNextWindowSize(ImVec2(440, 420), ImGuiCond_Appearing);
+    const float fs = ImGui::GetFontSize();
+    const ImVec2 disp = ImGui::GetIO().DisplaySize;
+    prepareSizedPopup(ImVec2(std::min(disp.x * 0.80f, std::max(460.0f, fs * 26.0f)),
+                             std::min(disp.y * 0.76f, std::max(380.0f, fs * 20.0f))));
     if (!ImGui::BeginPopup(popupId)) return false;
     popupOpen = true;
 
@@ -487,21 +598,42 @@ bool drawStatPickerPopup(const char* popupId, PanelState& st, std::string& statI
     ImGui::InputTextWithHint("##statSearch", "搜索属性中文 / 拼音 / 英文ID（如 oa / huokang / 冷却）",
                              st.statSearch, sizeof(st.statSearch));
 
-    // 快捷分类栏
+    // 快捷分类栏：横向流式填充，超出弹窗可用宽度时自动换行（词缀属性模式隐藏无 DBR 键的永假项与空分类）
     const auto& cats = statCategories();
-    const bool hasHints = !st.cachedStatHints.empty();
+    bool hasHints = false;
+    for (const auto& h : st.cachedStatHints) {
+        if (forAffix && !h.fromAffix) continue;
+        const StatSpec* sp = findStat(h.statId);
+        if (sp && (!forAffix || statSupportsAffixIndex(*sp))) { hasHints = true; break; }
+    }
+    FlowRow catRow;
     if (hasHints) {
-        if (styledButton(forAffix ? "可用词缀属性" : "本装备常见", st.statCategoryIdx == 0)) st.statCategoryIdx = 0;
-        ImGui::SameLine();
+        const char* hintLbl = forAffix ? "可用词缀属性" : "本装备常见";
+        catRow.place(buttonWidth(hintLbl));
+        if (styledButton(hintLbl, st.statCategoryIdx == 0)) st.statCategoryIdx = 0;
+        catRow.commitLastItem();
     } else if (st.statCategoryIdx == 0) {
         st.statCategoryIdx = 1;
     }
+    catRow.place(buttonWidth("全部"));
     if (styledButton("全部", st.statCategoryIdx == 1)) st.statCategoryIdx = 1;
+    catRow.commitLastItem();
     for (size_t i = 0; i < cats.size(); ++i) {
-        if (i % 5 != 4) ImGui::SameLine();
+        if (forAffix) {
+            bool anyInCat = false;
+            for (const auto& sp : allStats()) {
+                if (std::strcmp(sp.category, cats[i]) == 0 && statSupportsAffixIndex(sp)) {
+                    anyInCat = true;
+                    break;
+                }
+            }
+            if (!anyInCat) continue;
+        }
+        catRow.place(buttonWidth(cats[i]));
         if (styledButton(cats[i], st.statCategoryIdx == static_cast<int>(i + 2))) {
             st.statCategoryIdx = static_cast<int>(i + 2);
         }
+        catRow.commitLastItem();
     }
     ImGui::Separator();
 
@@ -511,7 +643,7 @@ bool drawStatPickerPopup(const char* popupId, PanelState& st, std::string& statI
         for (const auto& h : st.cachedStatHints) {
             if (forAffix && !h.fromAffix) continue;
             const StatSpec* spec = findStat(h.statId);
-            if (!spec) continue;
+            if (!spec || (forAffix && !statSupportsAffixIndex(*spec))) continue;
             std::string row = spec->label;
             if (h.hasRange) {
                 char rangeBuf[64];
@@ -532,6 +664,7 @@ bool drawStatPickerPopup(const char* popupId, PanelState& st, std::string& statI
                                   ? cats[static_cast<size_t>(st.statCategoryIdx - 2)]
                                   : nullptr;
         for (const auto& spec : allStats()) {
+            if (forAffix && !statSupportsAffixIndex(spec)) continue;
             if (wantCat && st.statSearch[0] == '\0' && std::strcmp(spec.category, wantCat) != 0) continue;
             auto sit = sidx.find(spec.id);
             if (st.statSearch[0] != '\0' && (sit == sidx.end() || !matchSearch(sit->second, st.statSearch))) continue;
@@ -558,21 +691,24 @@ bool drawStatPickerPopup(const char* popupId, PanelState& st, std::string& statI
 bool drawAffixPickerPopup(const char* popupId, PanelState& st, const PrecisionRule& rule,
                           PrecisionCondition& cond, bool& popupOpen) {
     bool picked = false;
-    ImGui::SetNextWindowSize(ImVec2(460, 420), ImGuiCond_Appearing);
+    const float fs = ImGui::GetFontSize();
+    const ImVec2 disp = ImGui::GetIO().DisplaySize;
+    prepareSizedPopup(ImVec2(std::min(disp.x * 0.78f, std::max(460.0f, fs * 26.0f)),
+                             std::min(disp.y * 0.76f, std::max(380.0f, fs * 20.0f))));
     if (!ImGui::BeginPopup(popupId)) return false;
     popupOpen = true;
 
-    ensureAffixOptionsLoaded(st, rule, cond.affixSlot);
+    const auto& opts = getAffixOptionsCached(st, rule, cond.affixSlot);
     ImGui::SetNextItemWidth(-1.0f);
     ImGui::InputTextWithHint("##affixSearch", "搜索词缀名称 / 拼音（已优先联动该装备可用词缀池）",
                              st.affixSearch, sizeof(st.affixSearch));
     ImGui::Separator();
 
     ImGui::BeginChild("##affixList", ImVec2(0, 0));
-    if (st.cachedAffixOpts.empty()) {
-        ImGui::TextDisabled("图鉴索引尚未就绪或该装备无可用词缀。");
+    if (opts.empty()) {
+        drawWrappedDisabled("图鉴索引尚未就绪或该装备无可用词缀。");
     }
-    for (const auto& opt : st.cachedAffixOpts) {
+    for (const auto& opt : opts) {
         if (!matchSearch(opt.search, st.affixSearch)) continue;
         ImGui::PushID(opt.family.c_str());
         ImGui::PushStyleColor(ImGuiCol_Text, gradeTint(opt.grade));
@@ -591,7 +727,7 @@ bool drawAffixPickerPopup(const char* popupId, PanelState& st, const PrecisionRu
         }
         ImGui::PopStyleColor();
         if (!opt.preview.empty()) {
-            ImGui::TextDisabled("  %s", opt.preview.c_str());
+            drawWrappedDisabled(("  " + opt.preview).c_str());
         }
         ImGui::PopID();
     }
@@ -601,71 +737,99 @@ bool drawAffixPickerPopup(const char* popupId, PanelState& st, const PrecisionRu
 }
 
 void drawGeneralRuleEditor(GeneralRule& rule, PanelState& st, bool hardcore, bool& dirty, bool& popupOpen) {
-    // 1. 装备品质（多选）
+    // 1. 装备品质（多选，横向流式排布并自动换行）
     ImGui::TextColored(panelStyle::color(panelStyle::goldHot), "1. 装备品质（多选，全不选表示不限品质）");
+    const float fs = ImGui::GetFontSize();
     const auto& qopts = qualityOptions();
+    FlowRow qualRow;
     for (size_t i = 0; i < qopts.size(); ++i) {
-        if (i % 4 != 0) ImGui::SameLine();
+        qualRow.place(checkboxWidth(qopts[i].label));
         bool checked = (rule.qualityMask & qopts[i].bit) != 0;
         if (ImGui::Checkbox(qopts[i].label, &checked)) {
             if (checked) rule.qualityMask |= qopts[i].bit;
             else rule.qualityMask &= ~qopts[i].bit;
             dirty = true;
         }
+        qualRow.commitLastItem();
     }
 
     ImGui::Separator();
     // 2. 穿戴需求等级
     ImGui::TextColored(panelStyle::color(panelStyle::goldHot), "2. 装备等级（穿戴需求等级）");
-    if (ImGui::Checkbox("启用等级条件##genLv", &rule.hasReqLevel)) dirty = true;
-    if (rule.hasReqLevel) {
-        ImGui::SameLine();
-        if (drawCompareOpCombo("##genLvOp", rule.reqLevelOp)) dirty = true;
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(120.0f);
-        if (ImGui::InputInt("级##genLvVal", &rule.reqLevel, 0, 0)) {
-            rule.reqLevel = std::clamp(rule.reqLevel, 0, 200);
-            dirty = true;
+    {
+        FlowRow lvRow;
+        lvRow.place(checkboxWidth("启用等级条件##genLv"));
+        if (ImGui::Checkbox("启用等级条件##genLv", &rule.hasReqLevel)) dirty = true;
+        lvRow.commitLastItem();
+        if (rule.hasReqLevel) {
+            const float opW = fs * 4.2f;
+            const float valW = comboWidth(fs * 5.0f, "级##genLvVal");
+            lvRow.place(opW + ImGui::GetStyle().ItemSpacing.x + valW);
+            if (drawCompareOpCombo("##genLvOp", rule.reqLevelOp)) dirty = true;
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(fs * 5.0f);
+            if (ImGui::InputInt("级##genLvVal", &rule.reqLevel, 0, 0)) {
+                rule.reqLevel = std::clamp(rule.reqLevel, 0, 200);
+                dirty = true;
+            }
+            lvRow.commitLastItem();
         }
     }
 
     ImGui::Separator();
     // 3. 仓库中装备数量（普通/专家模式独立统计）
     ImGui::TextColored(panelStyle::color(panelStyle::goldHot), "3. 仓库中同底材装备数量");
-    if (ImGui::Checkbox("启用库存数量条件##genQty", &rule.hasStashCount)) dirty = true;
-    if (rule.hasStashCount) {
-        ImGui::SameLine();
-        if (drawCompareOpCombo("##genQtyOp", rule.stashCountOp)) dirty = true;
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(140.0f);
-        if (ImGui::InputInt("件##genQtyVal", &rule.stashCount, 0, 0)) {
-            rule.stashCount = std::clamp(rule.stashCount, 0, 500000);
-            dirty = true;
+    {
+        FlowRow qtyRow;
+        qtyRow.place(checkboxWidth("启用库存数量条件##genQty"));
+        if (ImGui::Checkbox("启用库存数量条件##genQty", &rule.hasStashCount)) dirty = true;
+        qtyRow.commitLastItem();
+        if (rule.hasStashCount) {
+            const float opW = fs * 4.2f;
+            const float valW = comboWidth(fs * 5.6f, "件##genQtyVal");
+            qtyRow.place(opW + ImGui::GetStyle().ItemSpacing.x + valW);
+            if (drawCompareOpCombo("##genQtyOp", rule.stashCountOp)) dirty = true;
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(fs * 5.6f);
+            if (ImGui::InputInt("件##genQtyVal", &rule.stashCount, 0, 0)) {
+                rule.stashCount = std::clamp(rule.stashCount, 0, 500000);
+                dirty = true;
+            }
+            qtyRow.commitLastItem();
         }
     }
-    ImGui::TextDisabled("当前模式：%s（普通与专家库存严格分离，互不可见）", hardcore ? "专家 (HC)" : "普通");
+    drawWrappedDisabled(hardcore ? "当前模式：专家 (HC)（普通与专家库存严格分离，互不可见）"
+                                 : "当前模式：普通（普通与专家库存严格分离，互不可见）");
 
     ImGui::Separator();
-    // 4. 是否飞升装备
+    // 4. 是否飞升装备（附加 ##asc 避免与下方套装栏 "不限" 发生 ImGui ID 冲突）
     ImGui::TextColored(panelStyle::color(panelStyle::goldHot), "4. 是否是飞升装备");
-    const char* ascLabels[] = {"不限", "仅飞升装备", "仅非飞升装备"};
-    for (int i = 0; i < 3; ++i) {
-        if (i) ImGui::SameLine();
-        if (ImGui::RadioButton(ascLabels[i], rule.ascendedMode == i)) {
-            rule.ascendedMode = i;
-            dirty = true;
+    const char* ascLabels[] = {"不限##asc", "仅飞升装备##asc", "仅非飞升装备##asc"};
+    {
+        FlowRow ascRow;
+        for (int i = 0; i < 3; ++i) {
+            ascRow.place(checkboxWidth(ascLabels[i]));
+            if (ImGui::RadioButton(ascLabels[i], rule.ascendedMode == i)) {
+                rule.ascendedMode = i;
+                dirty = true;
+            }
+            ascRow.commitLastItem();
         }
     }
 
     ImGui::Separator();
-    // 5. 是否属于 x 套装
+    // 5. 是否属于 x 套装（附加 ##set 避免与飞升栏 "不限" 发生 ImGui ID 冲突）
     ImGui::TextColored(panelStyle::color(panelStyle::goldHot), "5. 是否属于套装");
-    const char* setLabels[] = {"不限", "属于套装", "不属于套装"};
-    for (int i = 0; i < 3; ++i) {
-        if (i) ImGui::SameLine();
-        if (ImGui::RadioButton(setLabels[i], rule.setMode == i)) {
-            rule.setMode = i;
-            dirty = true;
+    const char* setLabels[] = {"不限##set", "属于套装##set", "不属于套装##set"};
+    {
+        FlowRow setRow;
+        for (int i = 0; i < 3; ++i) {
+            setRow.place(checkboxWidth(setLabels[i]));
+            if (ImGui::RadioButton(setLabels[i], rule.setMode == i)) {
+                rule.setMode = i;
+                dirty = true;
+            }
+            setRow.commitLastItem();
         }
     }
     if (rule.setMode != 0) {
@@ -700,7 +864,9 @@ void drawGeneralRuleEditor(GeneralRule& rule, PanelState& st, bool hardcore, boo
             ImGui::PopID();
         }
 
-        ImGui::SetNextWindowSize(ImVec2(400, 380), ImGuiCond_Appearing);
+        const ImVec2 disp = ImGui::GetIO().DisplaySize;
+        prepareSizedPopup(ImVec2(std::min(disp.x * 0.74f, std::max(420.0f, fs * 24.0f)),
+                                 std::min(disp.y * 0.74f, std::max(360.0f, fs * 19.0f))));
         if (ImGui::BeginPopup("套装选择器")) {
             popupOpen = true;
             ensureSetsLoaded(st);
@@ -709,7 +875,7 @@ void drawGeneralRuleEditor(GeneralRule& rule, PanelState& st, bool hardcore, boo
             ImGui::Separator();
             ImGui::BeginChild("##setList", ImVec2(0, 0));
             if (st.cachedSets.empty()) {
-                ImGui::TextDisabled("请先打开一次「图鉴」建立游戏资料索引。");
+                drawWrappedDisabled("请先打开一次「图鉴」建立游戏资料索引。");
             }
             for (const auto& s : st.cachedSets) {
                 if (!matchSearch(s.search, st.setSearch)) continue;
@@ -743,9 +909,12 @@ void drawPrecisionRuleEditor(PrecisionRule& rule, PanelState& st, bool hardcore,
     ensureBaseDetailLoaded(st, rule);
 
     // 1. 目标装备与档位选择
+    const float fs = ImGui::GetFontSize();
+    const float fh = ImGui::GetFrameHeight();
     ImGui::TextColored(panelStyle::color(panelStyle::goldHot), "目标装备");
     const EntryPreview* basePreview = getCachedPreview(st, rule.primaryBaseRecord);
-    drawSmallIcon(rule.primaryBaseRecord, {}, 40.0f, true, basePreview);
+    drawSmallIcon(rule.primaryBaseRecord, {}, std::max(44.0f, fh * 1.3f), true,
+                  [&]() { return getCachedPreview(st, rule.primaryBaseRecord); });
     ImGui::SameLine();
     ImGui::BeginGroup();
     const std::string liveBaseName = localizedEntryName(rule.primaryBaseRecord, rule.baseName);
@@ -780,9 +949,11 @@ void drawPrecisionRuleEditor(PrecisionRule& rule, PanelState& st, bool hardcore,
         tierMode = 2;
     }
 
+    FlowRow modeRow;
     char curTierLbl[64];
     if (primaryLv > 0) std::snprintf(curTierLbl, sizeof(curTierLbl), "仅当前档位 (Lv%d)##tm0", primaryLv);
     else std::snprintf(curTierLbl, sizeof(curTierLbl), "仅当前档位##tm0");
+    modeRow.place(checkboxWidth(curTierLbl));
     if (ImGui::RadioButton(curTierLbl, tierMode == 0)) {
         st.customTierRules.erase(rule.id);
         rule.allTiers = false;
@@ -791,14 +962,15 @@ void drawPrecisionRuleEditor(PrecisionRule& rule, PanelState& st, bool hardcore,
         tierMode = 0;
         dirty = true;
     }
+    modeRow.commitLastItem();
     if (ImGui::IsItemHovered()) {
         drawEntryPreviewTooltip(basePreview, rule.primaryBaseRecord);
     }
 
     if (hasMultiTiers) {
-        ImGui::SameLine();
         char allTierLbl[64];
         std::snprintf(allTierLbl, sizeof(allTierLbl), "全部同名档位 (共%zu档)##tm1", st.cachedBaseTiers.size());
+        modeRow.place(checkboxWidth(allTierLbl));
         if (ImGui::RadioButton(allTierLbl, tierMode == 1)) {
             st.customTierRules.erase(rule.id);
             rule.allTiers = true;
@@ -807,7 +979,8 @@ void drawPrecisionRuleEditor(PrecisionRule& rule, PanelState& st, bool hardcore,
             tierMode = 1;
             dirty = true;
         }
-        ImGui::SameLine();
+        modeRow.commitLastItem();
+        modeRow.place(checkboxWidth("自选多档位##tm2"));
         if (ImGui::RadioButton("自选多档位##tm2", tierMode == 2)) {
             st.customTierRules.insert(rule.id);
             if (rule.allTiers) {
@@ -818,23 +991,25 @@ void drawPrecisionRuleEditor(PrecisionRule& rule, PanelState& st, bool hardcore,
             tierMode = 2;
             dirty = true;
         }
+        modeRow.commitLastItem();
 
-        // 具体档位复选框：仅在「自选多档位」下可勾选；选择「全部同名档位」或「仅当前档位」时置灰且清空单档勾选以明确互斥
+        // 具体档位复选框：横向流式展开，超出横向空间自动换行；选择「全部同名档位」或「仅当前档位」时置灰以明确互斥
         const bool customEditable = (tierMode == 2);
         if (tierMode == 1) {
-            ImGui::TextDisabled("已启用「全部同名档位」（与下方单档勾选互斥，悬停可查看各档属性）");
+            drawWrappedDisabled("已启用「全部同名档位」（与下方单档勾选互斥，悬停可查看各档属性）");
         } else if (tierMode == 0) {
-            ImGui::TextDisabled("已启用「仅当前档位」（切换「自选多档位」可勾选多个档位，悬停可预览）");
+            drawWrappedDisabled("已启用「仅当前档位」（切换「自选多档位」可勾选多个档位，悬停可预览）");
         }
         ImGui::BeginDisabled(!customEditable);
+        FlowRow tierRow;
         for (size_t i = 0; i < st.cachedBaseTiers.size(); ++i) {
             const auto& t = st.cachedBaseTiers[i];
-            if (i % 5 != 0) ImGui::SameLine();
             bool selected = customEditable &&
                             (std::find(rule.targetBaseRecords.begin(), rule.targetBaseRecords.end(), t.path) !=
                              rule.targetBaseRecords.end());
             char lbl[64];
             std::snprintf(lbl, sizeof(lbl), "Lv%d##btier%zu", t.level, i);
+            tierRow.place(checkboxWidth(lbl));
             if (ImGui::Checkbox(lbl, &selected) && customEditable) {
                 auto it = std::find(rule.targetBaseRecords.begin(), rule.targetBaseRecords.end(), t.path);
                 if (selected && it == rule.targetBaseRecords.end()) {
@@ -845,6 +1020,7 @@ void drawPrecisionRuleEditor(PrecisionRule& rule, PanelState& st, bool hardcore,
                     dirty = true;
                 }
             }
+            tierRow.commitLastItem();
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
                 drawEntryPreviewTooltip(getCachedPreview(st, t.path), t.path);
             }
@@ -904,17 +1080,22 @@ void drawPrecisionRuleEditor(PrecisionRule& rule, PanelState& st, bool hardcore,
         ImGui::PopStyleColor(2);
         if (cardOpen) {
             if (cond.kind == PrecisionCondition::Kind::ItemStat) {
+                FlowRow condRow;
+                condRow.place(textWidth("装备属性"));
+                ImGui::AlignTextToFramePadding();
                 ImGui::TextDisabled("装备属性");
-                ImGui::SameLine();
+                condRow.commitLastItem();
                 const StatSpec* spec = findStat(cond.statId);
-                const std::string btnLbl = std::string(spec ? spec->label :
-                                                       (cond.statLabel.empty() ? "选择属性" : cond.statLabel)) +
-                                           "##pickStat";
+                const std::string statName = spec ? spec->label :
+                                             (cond.statLabel.empty() ? "选择属性" : cond.statLabel);
+                const std::string btnLbl = statName + "##pickStat";
+                condRow.place(buttonWidth(btnLbl.c_str()));
                 if (styledButton(btnLbl.c_str())) {
                     st.statSearch[0] = '\0';
                     st.statCategoryIdx = st.cachedStatHints.empty() ? 1 : 0;
                     ImGui::OpenPopup("属性选择器");
                 }
+                condRow.commitLastItem();
                 if (drawStatPickerPopup("属性选择器", st, cond.statId, cond.statLabel, false, popupOpen)) {
                     auto hit = st.cachedStatHintMap.find(cond.statId);
                     if (hit != st.cachedStatHintMap.end() && hit->second.hasRange) {
@@ -922,53 +1103,72 @@ void drawPrecisionRuleEditor(PrecisionRule& rule, PanelState& st, bool hardcore,
                     }
                     dirty = true;
                 }
-                ImGui::SameLine();
+                condRow.place(isStashStatCompareOp(cond.op) ? (fs * 11.5f) : (fs * 4.2f));
                 if (drawCompareOpCombo("##statOp", cond.op, true)) dirty = true;
                 if (!isStashStatCompareOp(cond.op)) {
-                    ImGui::SameLine();
-                    ImGui::SetNextItemWidth(120.0f);
-                    if (ImGui::InputDouble("##statVal", &cond.value, 0.0, 0.0, "%.4g")) dirty = true;
+                    condRow.place(fs * 5.0f);
+                    ImGui::SetNextItemWidth(fs * 5.0f);
+                    if (ImGui::InputDouble("##statVal", &cond.value, 0.0, 0.0, "%.6g")) {
+                        if (!std::isfinite(cond.value)) cond.value = 0.0;
+                        dirty = true;
+                    }
+                    condRow.commitLastItem();
                 }
-                ImGui::SameLine();
+                condRow.place(buttonWidth("删"));
                 if (ImGui::SmallButton("删")) removeCondIdx = static_cast<int>(i);
+                condRow.commitLastItem();
 
                 if (isStashStatCompareOp(cond.op)) {
-                    ImGui::TextDisabled("与当前模式（%s）仓库内全部同底材装备的实测数值实时比较；仓库无同底材时：%s",
-                                        hardcore ? "专家 HC" : "普通",
-                                        cond.op == CompareOp::GtStashMax ? "默认满足" : "不满足");
+                    char msg[256];
+                    std::snprintf(msg, sizeof(msg),
+                                  "与当前模式（%s）仓库内全部同底材装备的实测裸装数值比较；仓库无同底材时：%s",
+                                  hardcore ? "专家 HC" : "普通",
+                                  cond.op == CompareOp::GtStashMax ? "默认满足" : "不满足");
+                    drawWrappedDisabled(msg);
                 } else {
                     auto hit = st.cachedStatHintMap.find(cond.statId);
                     if (hit != st.cachedStatHintMap.end() && hit->second.hasRange) {
-                        ImGui::TextDisabled("图鉴参考范围: %.4g – %.4g（按整件装备合并后实测数值判定）",
-                                            hit->second.minVal, hit->second.maxVal);
+                        char msg[192];
+                        std::snprintf(msg, sizeof(msg),
+                                      "图鉴参考范围: %.4g – %.4g（按整件装备合并后实测数值判定）",
+                                      hit->second.minVal, hit->second.maxVal);
+                        drawWrappedDisabled(msg);
                     }
                 }
             } else if (cond.kind == PrecisionCondition::Kind::Affix) {
+                FlowRow condRow;
+                condRow.place(textWidth("指定词缀"));
+                ImGui::AlignTextToFramePadding();
                 ImGui::TextDisabled("指定词缀");
-                ImGui::SameLine();
+                condRow.commitLastItem();
+                condRow.place(fs * 5.8f);
                 if (drawAffixSlotCombo("##afSlot", cond.affixSlot)) dirty = true;
-                ImGui::SameLine();
                 const std::string liveAfName = !cond.affixPaths.empty()
                                                    ? localizedEntryName(cond.affixPaths.front(), cond.affixName)
                                                    : cond.affixName;
-                const std::string btnLbl = (liveAfName.empty() ? "选择词缀..." : liveAfName) + "##pickAffix";
+                const std::string dispAf = liveAfName.empty() ? "选择词缀..." : liveAfName;
+                const std::string btnLbl = dispAf + "##pickAffix";
+                condRow.place(buttonWidth(btnLbl.c_str()));
                 if (styledButton(btnLbl.c_str())) {
                     st.affixSearch[0] = '\0';
                     ImGui::OpenPopup("词缀选择器");
                 }
+                condRow.commitLastItem();
                 if (drawAffixPickerPopup("词缀选择器", st, rule, cond, popupOpen)) dirty = true;
                 if (!cond.affixPaths.empty()) {
-                    ImGui::SameLine();
+                    condRow.place(buttonWidth("图鉴"));
                     if (ImGui::SmallButton("图鉴")) jumpCodexPath = cond.affixPaths.front();
+                    condRow.commitLastItem();
                 }
-                ImGui::SameLine();
+                condRow.place(buttonWidth("删"));
                 if (ImGui::SmallButton("删")) removeCondIdx = static_cast<int>(i);
+                condRow.commitLastItem();
 
-                // 词缀多档位选择（严格按规范 DBR 路径反查同族档位，跨汉化包零失效）
+                // 词缀多档位选择（多槽位独立缓存，严格按规范 DBR 路径反查同族档位，跨汉化包零失效）
                 if (!cond.affixPaths.empty() || !cond.affixFamily.empty()) {
-                    ensureAffixOptionsLoaded(st, rule, cond.affixSlot);
+                    const auto& afOpts = getAffixOptionsCached(st, rule, cond.affixSlot);
                     const AffixFamilyOption* matchedOpt = nullptr;
-                    for (const auto& opt : st.cachedAffixOpts) {
+                    for (const auto& opt : afOpts) {
                         if (cond.affixSlot != AffixSlot::Any && opt.slot != cond.affixSlot) continue;
                         bool pathMatch = false;
                         for (const auto& t : opt.tiers) {
@@ -985,13 +1185,16 @@ void drawPrecisionRuleEditor(PrecisionRule& rule, PanelState& st, bool hardcore,
                     }
                     if (matchedOpt && matchedOpt->tiers.size() > 1) {
                         // 词缀档位二态严格互斥：全部同名档位 vs 自选多档位
+                        FlowRow afModeRow;
+                        afModeRow.place(checkboxWidth("全部同名档位##afAll"));
                         if (ImGui::RadioButton("全部同名档位##afAll", cond.allTiers)) {
                             cond.allTiers = true;
                             cond.affixPaths.clear();
                             for (const auto& t : matchedOpt->tiers) cond.affixPaths.push_back(t.path);
                             dirty = true;
                         }
-                        ImGui::SameLine();
+                        afModeRow.commitLastItem();
+                        afModeRow.place(checkboxWidth("自选多档位##afCustom"));
                         if (ImGui::RadioButton("自选多档位##afCustom", !cond.allTiers)) {
                             if (cond.allTiers) {
                                 cond.allTiers = false;
@@ -1001,19 +1204,21 @@ void drawPrecisionRuleEditor(PrecisionRule& rule, PanelState& st, bool hardcore,
                                 dirty = true;
                             }
                         }
+                        afModeRow.commitLastItem();
                         if (cond.allTiers) {
-                            ImGui::TextDisabled("已启用「全部同名档位」（与下方单档勾选互斥，悬停可预览词缀属性）");
+                            drawWrappedDisabled("已启用「全部同名档位」（与下方单档勾选互斥，悬停可预览词缀属性）");
                         }
                         const bool customAf = !cond.allTiers;
                         ImGui::BeginDisabled(!customAf);
+                        FlowRow afTierRow;
                         for (size_t ti = 0; ti < matchedOpt->tiers.size(); ++ti) {
                             const auto& t = matchedOpt->tiers[ti];
-                            if (ti % 6 != 0) ImGui::SameLine();
                             bool checked = customAf &&
                                            (std::find(cond.affixPaths.begin(), cond.affixPaths.end(), t.path) !=
                                             cond.affixPaths.end());
                             char tlbl[48];
                             std::snprintf(tlbl, sizeof(tlbl), "Lv%d##at%zu", t.level, ti);
+                            afTierRow.place(checkboxWidth(tlbl));
                             if (ImGui::Checkbox(tlbl, &checked) && customAf) {
                                 auto it = std::find(cond.affixPaths.begin(), cond.affixPaths.end(), t.path);
                                 if (checked && it == cond.affixPaths.end()) {
@@ -1024,6 +1229,7 @@ void drawPrecisionRuleEditor(PrecisionRule& rule, PanelState& st, bool hardcore,
                                     dirty = true;
                                 }
                             }
+                            afTierRow.commitLastItem();
                             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
                                 drawEntryPreviewTooltip(getCachedPreview(st, t.path), t.path);
                             }
@@ -1033,27 +1239,35 @@ void drawPrecisionRuleEditor(PrecisionRule& rule, PanelState& st, bool hardcore,
                 }
             } else {
                 // AffixStat（方案 A：词缀本身包含某属性）
+                FlowRow condRow;
+                condRow.place(textWidth("词缀属性"));
+                ImGui::AlignTextToFramePadding();
                 ImGui::TextDisabled("词缀属性");
-                ImGui::SameLine();
+                condRow.commitLastItem();
+                condRow.place(fs * 5.8f);
                 if (drawAffixSlotCombo("##asSlot", cond.affixSlot)) dirty = true;
-                ImGui::SameLine();
+                condRow.place(textWidth("包含"));
+                ImGui::AlignTextToFramePadding();
                 ImGui::TextDisabled("包含");
-                ImGui::SameLine();
+                condRow.commitLastItem();
                 const StatSpec* spec = findStat(cond.statId);
-                const std::string btnLbl = std::string(spec ? spec->label :
-                                                       (cond.statLabel.empty() ? "选择属性" : cond.statLabel)) +
-                                           "##pickAs";
+                const std::string statName = spec ? spec->label :
+                                             (cond.statLabel.empty() ? "选择属性" : cond.statLabel);
+                const std::string btnLbl = statName + "##pickAs";
+                condRow.place(buttonWidth(btnLbl.c_str()));
                 if (styledButton(btnLbl.c_str())) {
                     st.statSearch[0] = '\0';
                     st.statCategoryIdx = st.cachedStatHints.empty() ? 1 : 0;
                     ImGui::OpenPopup("词缀属性选择器");
                 }
+                condRow.commitLastItem();
                 if (drawStatPickerPopup("词缀属性选择器", st, cond.statId, cond.statLabel, true, popupOpen)) {
                     dirty = true;
                 }
-                ImGui::SameLine();
+                condRow.place(buttonWidth("删"));
                 if (ImGui::SmallButton("删")) removeCondIdx = static_cast<int>(i);
-                ImGui::TextDisabled("判断掉落词缀自身是否带有该属性（如需数值门槛，可再加一条“装备属性”条件）");
+                condRow.commitLastItem();
+                drawWrappedDisabled("判断掉落词缀自身是否带有该属性（如需数值门槛，可再加一条“装备属性”条件）");
             }
         }
         ImGui::EndChild();
@@ -1087,7 +1301,6 @@ void openFilterWithItem(const FilterLinkRequest& req) {
         auto* prof = cfg.activeProfile();
         if (!prof) return;
         PrecisionRule r;
-        r.id = cfg.nextRuleId++;
         r.enabled = true;
         r.baseFamily = family;
         r.baseName = dispName;
@@ -1123,13 +1336,35 @@ void openFilterWithItem(const FilterLinkRequest& req) {
             addAffix(req.prefixRecord, AffixSlot::Prefix);
             addAffix(req.suffixRecord, AffixSlot::Suffix);
             addAffix(req.ascendantRecord, AffixSlot::Ascendant);
+            addAffix(req.ascendantRecord2, AffixSlot::Ascendant);
         }
 
+        // 若已存在目标底材与条件完全相同的精准规则，直接定位到该规则避免重复堆积
+        for (const auto& existing : prof->precisionRules) {
+            if (existing.primaryBaseRecord != r.primaryBaseRecord || existing.allTiers != r.allTiers) continue;
+            if (existing.conditions.size() != r.conditions.size()) continue;
+            bool same = true;
+            for (size_t ci = 0; ci < r.conditions.size(); ++ci) {
+                const auto& a = existing.conditions[ci];
+                const auto& b = r.conditions[ci];
+                if (a.kind != b.kind || a.affixSlot != b.affixSlot || a.affixPaths != b.affixPaths) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) {
+                createdId = existing.id;
+                return;
+            }
+        }
+
+        r.id = cfg.nextRuleId++;
         createdId = r.id;
         prof->precisionRules.push_back(std::move(r));
     });
 
     auto& st = ui();
+    st.ruleSearch[0] = '\0';
     st.selectedIsPrecision = true;
     st.selectedRuleId = createdId;
     st.cachedFamily.clear();
@@ -1156,76 +1391,120 @@ std::string drawFilterPanel(float footerHeight, bool hardcore, uint64_t /*dataVe
                             bool& popupOpen) {
     auto& st = ui();
     std::string jumpCodexPath;
+    const float fs = ImGui::GetFontSize();
+    const float fh = ImGui::GetFrameHeight();
 
-    // 自动确保图鉴已启动加载，使套装/词缀/装备联动可用
+    // 自动确保图鉴后台加载已启动（索引刷新由 codex_service 工作线程异步推送，避免渲染线程同步扫库卡帧）
     const auto cState = codex::state();
     if (cState.status == codex::Status::Idle && !platform::gameRoot().empty()) {
         codex::openCatalog(platform::gameRoot(), storeDir());
-    } else if (cState.status == codex::Status::Ready && cState.epoch != codexIndexEpoch()) {
-        refreshCodexIndexIfNeeded(codexDbPath(), cState.epoch);
     }
 
-    FilterConfig cfg = configSnapshot();
+    // 定期落盘此前防抖暂存的配置修改
+    flushPendingSave(false);
+
+    // 若配置读取/保存出现异常（坏配置已备份 / 文件被占用只读保护 / 写盘失败），在顶栏明确提示
+    const auto pstat = persistenceStatus();
+    if (pstat.loadStatus == ConfigLoadStatus::IoErrorBlocked ||
+        pstat.loadStatus == ConfigLoadStatus::ParseErrorBackedUp ||
+        pstat.saveFailed) {
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, panelStyle::color(panelStyle::card));
+        ImGui::PushStyleColor(ImGuiCol_Border, panelStyle::color(panelStyle::danger));
+        if (ImGui::BeginChild("##filterPersistWarn", ImVec2(0, 0),
+                              ImGuiChildFlags_Border | ImGuiChildFlags_AutoResizeY)) {
+            const std::string& msg = !pstat.loadNotice.empty() ? pstat.loadNotice : pstat.saveNotice;
+            ImGui::PushStyleColor(ImGuiCol_Text, panelStyle::color(panelStyle::danger));
+            ImGui::TextWrapped("%s", msg.c_str());
+            ImGui::PopStyleColor();
+            if (pstat.loadStatus == ConfigLoadStatus::IoErrorBlocked) {
+                if (styledButton("重试读取配置")) retryLoadConfig();
+                ImGui::SameLine();
+                if (styledButton("放弃旧文件并允许覆盖保存")) allowOverwriteAfterIoError();
+            } else if (pstat.loadStatus == ConfigLoadStatus::ParseErrorBackedUp) {
+                if (styledButton("我知道了")) allowOverwriteAfterIoError();
+            } else if (pstat.saveFailed) {
+                if (styledButton("重试保存")) flushPendingSave(true);
+            }
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor(2);
+    }
+
+    uint64_t snapVer = 0;
+    FilterConfig cfg = configSnapshot(&snapVer);
     cfg.ensureValid();
     bool dirty = false;
+    bool flushNow = false;
     bool openBasePicker = false;
 
-    // ---- 顶栏：总开关 + 多方案切换与管理 + 全局兜底 + 掉落诊断
+    // ---- 顶栏：总开关 + 多方案切换与管理 + 全局兜底 + 掉落日志（严格单行排布，窄窗下自动压缩下拉框宽度）
     {
+        const auto& style = ImGui::GetStyle();
+        const float availW = ImGui::GetContentRegionAvail().x;
+        const float tightGap = std::max(4.0f, style.ItemInnerSpacing.x);
+        const float itemGap = style.ItemSpacing.x;
+        const bool hooksReady = filter_rt::hooksActive();
+        auto* prof = cfg.activeProfile();
+
+        float fixedW = checkboxWidth("启用装备过滤") +
+                       textWidth("方案") + tightGap +
+                       buttonWidth("方案管理") +
+                       buttonWidth("掉落日志") +
+                       itemGap * 4.0f;
+        if (!hooksReady) fixedW += textWidth("(过滤钩子未就绪)") + itemGap;
+        if (prof) fixedW += textWidth("未命中时") + tightGap + itemGap;
+
+        const float remForCombos = std::max(0.0f, availW - fixedW);
+        float profComboW = fs * 8.5f;
+        float fbComboW = fs * 6.8f;
+        if (prof) {
+            const float wantTotal = profComboW + fbComboW;
+            if (remForCombos < wantTotal) {
+                const float scale = std::clamp(remForCombos / std::max(1.0f, wantTotal), 0.45f, 1.0f);
+                profComboW = std::max(fs * 4.2f, profComboW * scale);
+                fbComboW = std::max(fs * 4.2f, fbComboW * scale);
+            }
+        } else if (remForCombos < profComboW) {
+            profComboW = std::max(fs * 4.2f, remForCombos);
+        }
+
         bool en = cfg.enabled;
         if (ImGui::Checkbox("启用装备过滤", &en)) {
             cfg.enabled = en;
             dirty = true;
+            flushNow = true;
         }
-        if (!filter_rt::hooksActive()) {
+        if (!hooksReady) {
             ImGui::SameLine();
+            ImGui::AlignTextToFramePadding();
             ImGui::TextColored(panelStyle::color(panelStyle::danger), "(过滤钩子未就绪)");
         }
         ImGui::SameLine();
-        auto* prof = cfg.activeProfile();
-        ImGui::SetNextItemWidth(160.0f);
-        if (ImGui::BeginCombo("方案##prof", prof ? prof->name.c_str() : "默认方案")) {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("方案");
+        ImGui::SameLine(0.0f, tightGap);
+        ImGui::SetNextItemWidth(profComboW);
+        if (ImGui::BeginCombo("##prof", prof ? prof->name.c_str() : "默认方案")) {
             for (const auto& p : cfg.profiles) {
                 if (ImGui::Selectable((p.name + "##" + p.id).c_str(), p.id == cfg.activeProfileId)) {
                     cfg.activeProfileId = p.id;
                     st.selectedRuleId = 0;
                     dirty = true;
+                    flushNow = true;
                 }
             }
             ImGui::EndCombo();
         }
         ImGui::SameLine();
         if (styledButton("方案管理")) ImGui::OpenPopup("方案管理弹窗");
-        if (ImGui::BeginPopup("方案管理弹窗")) {
-            popupOpen = true;
-            if (ImGui::MenuItem("新建空白方案")) {
-                std::snprintf(st.profileNameBuf, sizeof(st.profileNameBuf), "方案 %zu", cfg.profiles.size() + 1);
-                st.openNewProfile = true;
-            }
-            if (ImGui::MenuItem("复制当前方案") && prof) {
-                FilterProfile copy = *prof;
-                copy.id = "profile_" + std::to_string(GetTickCount64());
-                copy.name = prof->name + " (副本)";
-                cfg.profiles.push_back(std::move(copy));
-                cfg.activeProfileId = cfg.profiles.back().id;
-                dirty = true;
-            }
-            if (ImGui::MenuItem("重命名当前方案") && prof) {
-                std::snprintf(st.profileNameBuf, sizeof(st.profileNameBuf), "%s", prof->name.c_str());
-                st.openRenameProfile = true;
-            }
-            if (ImGui::MenuItem("删除当前方案", nullptr, false, cfg.profiles.size() > 1)) {
-                st.openDeleteProfileConfirm = true;
-            }
-            ImGui::EndPopup();
-        }
 
+        prof = cfg.activeProfile();
         if (prof) {
             ImGui::SameLine();
             ImGui::AlignTextToFramePadding();
             ImGui::TextDisabled("未命中时");
-            ImGui::SameLine();
-            ImGui::SetNextItemWidth(116.0f);
+            ImGui::SameLine(0.0f, tightGap);
+            ImGui::SetNextItemWidth(fbComboW);
             if (ImGui::BeginCombo("##fallback", visibilityLabel(prof->fallback))) {
                 constexpr VisibilityAction kFbs[] = {
                     VisibilityAction::Vanilla, VisibilityAction::Show, VisibilityAction::Hide};
@@ -1233,6 +1512,7 @@ std::string drawFilterPanel(float footerHeight, bool hardcore, uint64_t /*dataVe
                     if (ImGui::Selectable(visibilityLabel(fb), prof->fallback == fb)) {
                         prof->fallback = fb;
                         dirty = true;
+                        flushNow = true;
                     }
                 }
                 ImGui::EndCombo();
@@ -1240,22 +1520,51 @@ std::string drawFilterPanel(float footerHeight, bool hardcore, uint64_t /*dataVe
         }
         ImGui::SameLine();
         if (styledButton("掉落日志", st.showDropLog)) st.showDropLog = !st.showDropLog;
+
+        if (ImGui::BeginPopup("方案管理弹窗")) {
+            popupOpen = true;
+            prof = cfg.activeProfile();
+            if (ImGui::MenuItem("新建空白方案")) {
+                std::snprintf(st.profileNameBuf, sizeof(st.profileNameBuf), "方案 %zu", cfg.profiles.size() + 1);
+                st.openNewProfile = true;
+            }
+            if (ImGui::MenuItem("复制当前方案") && prof) {
+                FilterProfile copy = *prof;
+                copy.id = makeUniqueProfileId(cfg);
+                copy.name = prof->name + " (副本)";
+                cfg.profiles.push_back(std::move(copy));
+                cfg.activeProfileId = cfg.profiles.back().id;
+                prof = cfg.activeProfile();
+                dirty = true;
+                flushNow = true;
+            }
+            if (ImGui::MenuItem("重命名当前方案") && prof) {
+                copyUtf8Truncated(st.profileNameBuf, sizeof(st.profileNameBuf), prof->name);
+                st.openRenameProfile = true;
+            }
+            if (ImGui::MenuItem("删除当前方案", nullptr, false, cfg.profiles.size() > 1)) {
+                st.openDeleteProfileConfirm = true;
+            }
+            ImGui::EndPopup();
+        }
     }
 
     // 方案管理子弹窗
     if (st.openNewProfile) { ImGui::OpenPopup("新建方案"); st.openNewProfile = false; }
     if (ImGui::BeginPopupModal("新建方案", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         popupOpen = true;
+        ImGui::SetNextItemWidth(fs * 14.0f);
         ImGui::InputText("方案名称", st.profileNameBuf, sizeof(st.profileNameBuf));
         if (styledButton("确定") && st.profileNameBuf[0] != '\0') {
             FilterProfile np;
-            np.id = "profile_" + std::to_string(GetTickCount64());
+            np.id = makeUniqueProfileId(cfg);
             np.name = st.profileNameBuf;
             np.fallback = VisibilityAction::Vanilla;
             cfg.profiles.push_back(std::move(np));
             cfg.activeProfileId = cfg.profiles.back().id;
             st.selectedRuleId = 0;
             dirty = true;
+            flushNow = true;
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
@@ -1266,10 +1575,12 @@ std::string drawFilterPanel(float footerHeight, bool hardcore, uint64_t /*dataVe
     if (st.openRenameProfile) { ImGui::OpenPopup("重命名方案"); st.openRenameProfile = false; }
     if (ImGui::BeginPopupModal("重命名方案", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         popupOpen = true;
+        ImGui::SetNextItemWidth(fs * 14.0f);
         ImGui::InputText("新名称", st.profileNameBuf, sizeof(st.profileNameBuf));
         if (styledButton("保存") && st.profileNameBuf[0] != '\0') {
             if (auto* p = cfg.activeProfile()) p->name = st.profileNameBuf;
             dirty = true;
+            flushNow = true;
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
@@ -1278,17 +1589,26 @@ std::string drawFilterPanel(float footerHeight, bool hardcore, uint64_t /*dataVe
     }
 
     if (st.openDeleteProfileConfirm) { ImGui::OpenPopup("删除方案确认"); st.openDeleteProfileConfirm = false; }
+    prepareConfirmModal("删除方案确认", fs);
     if (ImGui::BeginPopupModal("删除方案确认", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         popupOpen = true;
         const auto* p = cfg.activeProfile();
-        ImGui::Text("确认删除方案「%s」及其中的全部规则？", p ? p->name.c_str() : "");
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::max(340.0f, fs * 20.0f));
+        ImGui::TextWrapped("确认删除方案「%s」及其中的全部规则？", p ? p->name.c_str() : "");
+        ImGui::PopTextWrapPos();
+        ImGui::Spacing();
         if (styledButton("确认删除") && cfg.profiles.size() > 1) {
-            cfg.profiles.erase(std::remove_if(cfg.profiles.begin(), cfg.profiles.end(),
-                                              [&](const FilterProfile& x) { return x.id == cfg.activeProfileId; }),
-                               cfg.profiles.end());
+            for (auto it = cfg.profiles.begin(); it != cfg.profiles.end(); ++it) {
+                if (it->id == cfg.activeProfileId) {
+                    cfg.profiles.erase(it);
+                    break;
+                }
+            }
+            cfg.ensureValid();
             cfg.activeProfileId = cfg.profiles.front().id;
             st.selectedRuleId = 0;
             dirty = true;
+            flushNow = true;
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
@@ -1299,28 +1619,83 @@ std::string drawFilterPanel(float footerHeight, bool hardcore, uint64_t /*dataVe
     auto* prof = cfg.activeProfile();
     if (!prof) return {};
 
-    // 最近掉落诊断折叠栏
+    // 删除单条规则二次确认弹窗
+    if (st.openDeleteRuleConfirm) { ImGui::OpenPopup("删除规则确认"); st.openDeleteRuleConfirm = false; }
+    prepareConfirmModal("删除规则确认", fs);
+    if (ImGui::BeginPopupModal("删除规则确认", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        popupOpen = true;
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::max(340.0f, fs * 20.0f));
+        ImGui::TextWrapped("确认删除%s规则「%s」？删除后无法撤销。",
+                           st.pendingDeleteIsPrecision ? "精准" : "通用",
+                           st.pendingDeleteRuleTitle.c_str());
+        ImGui::PopTextWrapPos();
+        ImGui::Spacing();
+        if (styledButton("确认删除##rule")) {
+            const uint64_t delId = st.pendingDeleteRuleId;
+            if (st.pendingDeleteIsPrecision) {
+                prof->precisionRules.erase(
+                    std::remove_if(prof->precisionRules.begin(), prof->precisionRules.end(),
+                                   [delId](const PrecisionRule& x) { return x.id == delId; }),
+                    prof->precisionRules.end());
+            } else {
+                prof->generalRules.erase(
+                    std::remove_if(prof->generalRules.begin(), prof->generalRules.end(),
+                                   [delId](const GeneralRule& x) { return x.id == delId; }),
+                    prof->generalRules.end());
+            }
+            if (st.selectedRuleId == delId) st.selectedRuleId = 0;
+            dirty = true;
+            flushNow = true;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (styledButton("取消##rule")) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 最近掉落诊断折叠栏（按当前模式普通/专家隔离，并反查当前方案列表位置序号）
     if (st.showDropLog) {
-        if (beginCard("掉落诊断日志", ImVec2(0, 128.0f))) {
+        if (beginCard("掉落诊断日志", ImVec2(0, std::max(160.0f, fh * 5.2f)))) {
             ImGui::TextColored(panelStyle::color(panelStyle::goldHot), "最近掉落评估记录（当前模式：%s）",
                                hardcore ? "专家 HC" : "普通");
             ImGui::SameLine();
-            if (ImGui::SmallButton("清空")) clearDropEvals();
+            if (ImGui::SmallButton("清空")) clearDropEvals(hardcore);
             ImGui::Separator();
-            const auto logs = recentDropEvals();
+            const auto logs = recentDropEvals(hardcore);
             if (logs.empty()) {
-                ImGui::TextDisabled("暂无掉落记录（开启装备过滤并在世界中掉落装备后显示）");
+                drawWrappedDisabled("暂无掉落记录（开启装备过滤并在世界中掉落装备后显示）");
             } else {
+                auto findRulePos = [&](bool isPre, uint64_t rid) -> int {
+                    if (isPre) {
+                        for (size_t i = 0; i < prof->precisionRules.size(); ++i) {
+                            if (prof->precisionRules[i].id == rid) return static_cast<int>(i + 1);
+                        }
+                    } else {
+                        for (size_t i = 0; i < prof->generalRules.size(); ++i) {
+                            if (prof->generalRules[i].id == rid) return static_cast<int>(i + 1);
+                        }
+                    }
+                    return -1;
+                };
                 for (const auto& e : logs) {
                     const std::string act = summarizeAction(e.action);
+                    std::string itemDesc = e.displayName;
+                    if (!e.affixSummary.empty()) itemDesc += " [" + e.affixSummary + "]";
                     if (e.matched) {
-                        ImGui::Text("%s (Lv%d) -> [%s#%llu] %s",
-                                    e.displayName.c_str(), e.reqLevel,
-                                    e.fromPrecision ? "精准" : "通用",
-                                    static_cast<unsigned long long>(e.ruleId), act.c_str());
+                        const int pos = findRulePos(e.fromPrecision, e.ruleId);
+                        char ruleTag[48];
+                        if (pos > 0) {
+                            std::snprintf(ruleTag, sizeof(ruleTag), "%s#%d", e.fromPrecision ? "精准" : "通用", pos);
+                        } else {
+                            std::snprintf(ruleTag, sizeof(ruleTag), "%s(旧规则)", e.fromPrecision ? "精准" : "通用");
+                        }
+                        ImGui::TextWrapped("%s (Lv%d) -> [%s] %s",
+                                           itemDesc.c_str(), e.reqLevel, ruleTag, act.c_str());
                     } else {
-                        ImGui::TextDisabled("%s (Lv%d) -> 未命中，走兜底：%s",
-                                            e.displayName.c_str(), e.reqLevel, act.c_str());
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+                        ImGui::TextWrapped("%s (Lv%d) -> 未命中，走兜底：%s",
+                                           itemDesc.c_str(), e.reqLevel, act.c_str());
+                        ImGui::PopStyleColor();
                     }
                 }
             }
@@ -1330,11 +1705,12 @@ std::string drawFilterPanel(float footerHeight, bool hardcore, uint64_t /*dataVe
 
     const ImVec2 avail = ImGui::GetContentRegionAvail();
     const float usableH = std::max(1.0f, avail.y - footerHeight - ImGui::GetStyle().ItemSpacing.y);
-    const float leftW = std::clamp(avail.x * 0.40f, 260.0f, 520.0f);
+    const float leftW = std::clamp(avail.x * 0.40f, std::min(avail.x * 0.45f, 260.0f), 520.0f);
+    const bool ruleFiltered = (st.ruleSearch[0] != '\0');
 
     // ---- 左栏：精准规则 + 通用规则列表（均支持手动调整执行顺序与单条启用/停用）
     if (beginCard("过滤规则列表", ImVec2(leftW, usableH))) {
-        ImGui::TextDisabled("精准优先、通用其次；组内自上而下匹配，命中首条即停");
+        drawWrappedDisabled("精准优先、通用其次；组内自上而下匹配，命中首条即停");
         ImGui::SetNextItemWidth(-1.0f);
         ImGui::InputTextWithHint("##ruleSearch", "按装备/备注/摘要筛选规则", st.ruleSearch, sizeof(st.ruleSearch));
         ImGui::Separator();
@@ -1349,14 +1725,14 @@ std::string drawFilterPanel(float footerHeight, bool hardcore, uint64_t /*dataVe
             openBasePicker = true;
         }
         if (prof->precisionRules.empty()) {
-            ImGui::TextDisabled("  暂无精准规则（可在「图鉴」或「仓库」详情页一键添加）");
+            drawWrappedDisabled("  暂无精准规则（可在「图鉴」或「仓库」详情页一键添加）");
         }
-        int swapPreA = -1, swapPreB = -1, delPreIdx = -1;
+        int swapPreA = -1, swapPreB = -1;
         for (size_t i = 0; i < prof->precisionRules.size(); ++i) {
             auto& r = prof->precisionRules[i];
             const std::string liveName = localizedEntryName(r.primaryBaseRecord, r.baseName);
             const std::string summary = summarizePrecisionRule(r);
-            if (st.ruleSearch[0] != '\0') {
+            if (ruleFiltered) {
                 const std::string hay = codex::searchText(liveName + " " + r.name + " " + summary) + "\n" +
                                         r.primaryBaseRecord;
                 if (!matchSearch(hay, st.ruleSearch)) continue;
@@ -1368,13 +1744,19 @@ std::string drawFilterPanel(float footerHeight, bool hardcore, uint64_t /*dataVe
                 dirty = true;
             }
             ImGui::SameLine();
-            ImGui::BeginDisabled(i == 0);
+            ImGui::BeginDisabled(ruleFiltered || i == 0);
             if (ImGui::SmallButton("上")) { swapPreA = static_cast<int>(i); swapPreB = static_cast<int>(i - 1); }
             ImGui::EndDisabled();
+            if (ruleFiltered && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                ImGui::SetTooltip("清空搜索关键词后再调整执行顺序");
+            }
             ImGui::SameLine();
-            ImGui::BeginDisabled(i + 1 >= prof->precisionRules.size());
+            ImGui::BeginDisabled(ruleFiltered || i + 1 >= prof->precisionRules.size());
             if (ImGui::SmallButton("下")) { swapPreA = static_cast<int>(i); swapPreB = static_cast<int>(i + 1); }
             ImGui::EndDisabled();
+            if (ruleFiltered && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                ImGui::SetTooltip("清空搜索关键词后再调整执行顺序");
+            }
             ImGui::SameLine();
             const bool isSel = st.selectedIsPrecision && st.selectedRuleId == r.id;
             std::string title = "#" + std::to_string(i + 1) + " " +
@@ -1388,17 +1770,14 @@ std::string drawFilterPanel(float footerHeight, bool hardcore, uint64_t /*dataVe
                 st.selectedRuleId = r.id;
             }
             if (!r.enabled) ImGui::PopStyleColor();
-            ImGui::TextDisabled("      %s", summary.c_str());
+            drawWrappedDisabled(("      " + summary).c_str());
             ImGui::PopID();
         }
         if (swapPreA >= 0 && swapPreB >= 0) {
             std::swap(prof->precisionRules[static_cast<size_t>(swapPreA)],
                       prof->precisionRules[static_cast<size_t>(swapPreB)]);
             dirty = true;
-        }
-        if (delPreIdx >= 0) {
-            prof->precisionRules.erase(prof->precisionRules.begin() + delPreIdx);
-            dirty = true;
+            flushNow = true;
         }
 
         ImGui::Spacing();
@@ -1413,18 +1792,20 @@ std::string drawFilterPanel(float footerHeight, bool hardcore, uint64_t /*dataVe
             g.enabled = true;
             g.action.visibility = VisibilityAction::Show;
             prof->generalRules.push_back(std::move(g));
+            st.ruleSearch[0] = '\0';
             st.selectedIsPrecision = false;
             st.selectedRuleId = prof->generalRules.back().id;
             dirty = true;
+            flushNow = true;
         }
         if (prof->generalRules.empty()) {
-            ImGui::TextDisabled("  暂无通用规则（未命中任何规则时将沿用上方兜底选项）");
+            drawWrappedDisabled("  暂无通用规则（未命中任何规则时将沿用上方兜底选项）");
         }
         int swapGenA = -1, swapGenB = -1;
         for (size_t i = 0; i < prof->generalRules.size(); ++i) {
             auto& r = prof->generalRules[i];
             const std::string summary = summarizeGeneralRule(r);
-            if (st.ruleSearch[0] != '\0') {
+            if (ruleFiltered) {
                 const std::string hay = codex::searchText(r.name + " " + summary);
                 if (!matchSearch(hay, st.ruleSearch)) continue;
             }
@@ -1435,13 +1816,19 @@ std::string drawFilterPanel(float footerHeight, bool hardcore, uint64_t /*dataVe
                 dirty = true;
             }
             ImGui::SameLine();
-            ImGui::BeginDisabled(i == 0);
+            ImGui::BeginDisabled(ruleFiltered || i == 0);
             if (ImGui::SmallButton("上")) { swapGenA = static_cast<int>(i); swapGenB = static_cast<int>(i - 1); }
             ImGui::EndDisabled();
+            if (ruleFiltered && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                ImGui::SetTooltip("清空搜索关键词后再调整执行顺序");
+            }
             ImGui::SameLine();
-            ImGui::BeginDisabled(i + 1 >= prof->generalRules.size());
+            ImGui::BeginDisabled(ruleFiltered || i + 1 >= prof->generalRules.size());
             if (ImGui::SmallButton("下")) { swapGenA = static_cast<int>(i); swapGenB = static_cast<int>(i + 1); }
             ImGui::EndDisabled();
+            if (ruleFiltered && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                ImGui::SetTooltip("清空搜索关键词后再调整执行顺序");
+            }
             ImGui::SameLine();
             const bool isSel = !st.selectedIsPrecision && st.selectedRuleId == r.id;
             std::string title = "#" + std::to_string(i + 1) + " " + (r.name.empty() ? summary : r.name);
@@ -1451,13 +1838,14 @@ std::string drawFilterPanel(float footerHeight, bool hardcore, uint64_t /*dataVe
                 st.selectedRuleId = r.id;
             }
             if (!r.enabled) ImGui::PopStyleColor();
-            if (!r.name.empty()) ImGui::TextDisabled("      %s", summary.c_str());
+            if (!r.name.empty()) drawWrappedDisabled(("      " + summary).c_str());
             ImGui::PopID();
         }
         if (swapGenA >= 0 && swapGenB >= 0) {
             std::swap(prof->generalRules[static_cast<size_t>(swapGenA)],
                       prof->generalRules[static_cast<size_t>(swapGenB)]);
             dirty = true;
+            flushNow = true;
         }
         ImGui::EndChild();
     }
@@ -1466,17 +1854,22 @@ std::string drawFilterPanel(float footerHeight, bool hardcore, uint64_t /*dataVe
     ImGui::SameLine();
 
     // ---- 右栏：规则详情编辑器
-    PrecisionRule* activePre = nullptr;
-    GeneralRule* activeGen = nullptr;
-    if (st.selectedIsPrecision) {
+    auto resolveActivePre = [&]() -> PrecisionRule* {
+        if (!st.selectedIsPrecision) return nullptr;
         for (auto& r : prof->precisionRules) {
-            if (r.id == st.selectedRuleId) { activePre = &r; break; }
+            if (r.id == st.selectedRuleId) return &r;
         }
-    } else {
+        return nullptr;
+    };
+    auto resolveActiveGen = [&]() -> GeneralRule* {
+        if (st.selectedIsPrecision) return nullptr;
         for (auto& r : prof->generalRules) {
-            if (r.id == st.selectedRuleId) { activeGen = &r; break; }
+            if (r.id == st.selectedRuleId) return &r;
         }
-    }
+        return nullptr;
+    };
+    PrecisionRule* activePre = resolveActivePre();
+    GeneralRule* activeGen = resolveActiveGen();
     // 自动选中第一条有效规则，避免空白
     if (!activePre && !activeGen) {
         if (!prof->precisionRules.empty()) {
@@ -1492,30 +1885,31 @@ std::string drawFilterPanel(float footerHeight, bool hardcore, uint64_t /*dataVe
 
     if (beginCard("过滤规则编辑", ImVec2(0, usableH))) {
         if (!activePre && !activeGen) {
-            ImGui::TextDisabled("请在左侧点击「+ 添加精准规则」或「+ 添加通用规则」。");
+            drawWrappedDisabled("请在左侧点击「+ 添加精准规则」或「+ 添加通用规则」。");
             ImGui::Spacing();
-            ImGui::TextDisabled("小提示：在「图鉴」或「仓库」查看任意装备时，也可一键创建精准过滤规则。");
+            drawWrappedDisabled("小提示：在「图鉴」或「仓库」查看任意装备时，也可一键创建精准过滤规则。");
         } else if (activePre) {
+            bool copyThis = false;
             ImGui::PushID(static_cast<int>(activePre->id));
             ImGui::TextColored(panelStyle::color(panelStyle::goldHot), "精准规则编辑");
             ImGui::SameLine();
             if (ImGui::Checkbox("启用##edPreEn", &activePre->enabled)) dirty = true;
             ImGui::SameLine();
-            if (styledButton("复制规则##pre")) {
-                PrecisionRule copy = *activePre;
-                copy.id = cfg.nextRuleId++;
-                prof->precisionRules.push_back(std::move(copy));
-                st.selectedRuleId = prof->precisionRules.back().id;
-                dirty = true;
-            }
+            if (styledButton("复制规则##pre")) copyThis = true;
             ImGui::SameLine();
-            bool deleteThis = false;
             ImGui::PushStyleColor(ImGuiCol_Text, panelStyle::color(panelStyle::danger));
-            if (ImGui::Button("删除规则##pre")) deleteThis = true;
+            if (ImGui::Button("删除规则##pre")) {
+                st.openDeleteRuleConfirm = true;
+                st.pendingDeleteIsPrecision = true;
+                st.pendingDeleteRuleId = activePre->id;
+                st.pendingDeleteRuleTitle = !activePre->name.empty()
+                                                ? activePre->name
+                                                : localizedEntryName(activePre->primaryBaseRecord, activePre->baseName);
+            }
             ImGui::PopStyleColor();
 
             char nameBuf[128]{};
-            std::snprintf(nameBuf, sizeof(nameBuf), "%s", activePre->name.c_str());
+            copyUtf8Truncated(nameBuf, sizeof(nameBuf), activePre->name);
             ImGui::SetNextItemWidth(-1.0f);
             if (ImGui::InputTextWithHint("##preName", "规则备注（可选，例如：高OA双抗毕业裤）", nameBuf, sizeof(nameBuf))) {
                 activePre->name = nameBuf;
@@ -1527,40 +1921,42 @@ std::string drawFilterPanel(float footerHeight, bool hardcore, uint64_t /*dataVe
             drawPrecisionRuleEditor(*activePre, st, hardcore, dirty, popupOpen, jumpCodexPath, openBasePicker);
             ImGui::Spacing();
             ImGui::Separator();
-            ImGui::TextDisabled("摘要：%s", summarizePrecisionRule(*activePre).c_str());
+            drawWrappedDisabled(("摘要：" + summarizePrecisionRule(*activePre)).c_str());
             ImGui::EndChild();
             ImGui::PopID();
 
-            if (deleteThis) {
-                const uint64_t delId = activePre->id;
-                prof->precisionRules.erase(
-                    std::remove_if(prof->precisionRules.begin(), prof->precisionRules.end(),
-                                   [delId](const PrecisionRule& x) { return x.id == delId; }),
-                    prof->precisionRules.end());
-                st.selectedRuleId = 0;
+            // 延后到 PopID() 后执行 push_back，避免 vector 扩容使 activePre 在同帧内悬空 UAF
+            if (copyThis) {
+                PrecisionRule copy = *activePre;
+                copy.id = cfg.nextRuleId++;
+                prof->precisionRules.push_back(std::move(copy));
+                st.selectedRuleId = prof->precisionRules.back().id;
+                activePre = &prof->precisionRules.back();
                 dirty = true;
+                flushNow = true;
             }
         } else if (activeGen) {
+            bool copyThis = false;
             ImGui::PushID(static_cast<int>(activeGen->id));
             ImGui::TextColored(panelStyle::color(panelStyle::goldHot), "通用规则编辑");
             ImGui::SameLine();
             if (ImGui::Checkbox("启用##edGenEn", &activeGen->enabled)) dirty = true;
             ImGui::SameLine();
-            if (styledButton("复制规则##gen")) {
-                GeneralRule copy = *activeGen;
-                copy.id = cfg.nextRuleId++;
-                prof->generalRules.push_back(std::move(copy));
-                st.selectedRuleId = prof->generalRules.back().id;
-                dirty = true;
-            }
+            if (styledButton("复制规则##gen")) copyThis = true;
             ImGui::SameLine();
-            bool deleteThis = false;
             ImGui::PushStyleColor(ImGuiCol_Text, panelStyle::color(panelStyle::danger));
-            if (ImGui::Button("删除规则##gen")) deleteThis = true;
+            if (ImGui::Button("删除规则##gen")) {
+                st.openDeleteRuleConfirm = true;
+                st.pendingDeleteIsPrecision = false;
+                st.pendingDeleteRuleId = activeGen->id;
+                st.pendingDeleteRuleTitle = !activeGen->name.empty()
+                                                ? activeGen->name
+                                                : summarizeGeneralRule(*activeGen);
+            }
             ImGui::PopStyleColor();
 
             char nameBuf[128]{};
-            std::snprintf(nameBuf, sizeof(nameBuf), "%s", activeGen->name.c_str());
+            copyUtf8Truncated(nameBuf, sizeof(nameBuf), activeGen->name);
             ImGui::SetNextItemWidth(-1.0f);
             if (ImGui::InputTextWithHint("##genName", "规则备注（可选，例如：隐藏低级白黄装）", nameBuf, sizeof(nameBuf))) {
                 activeGen->name = nameBuf;
@@ -1572,40 +1968,54 @@ std::string drawFilterPanel(float footerHeight, bool hardcore, uint64_t /*dataVe
             drawGeneralRuleEditor(*activeGen, st, hardcore, dirty, popupOpen);
             ImGui::Spacing();
             ImGui::Separator();
-            ImGui::TextDisabled("摘要：%s", summarizeGeneralRule(*activeGen).c_str());
+            drawWrappedDisabled(("摘要：" + summarizeGeneralRule(*activeGen)).c_str());
             ImGui::EndChild();
             ImGui::PopID();
 
-            if (deleteThis) {
-                const uint64_t delId = activeGen->id;
-                prof->generalRules.erase(
-                    std::remove_if(prof->generalRules.begin(), prof->generalRules.end(),
-                                   [delId](const GeneralRule& x) { return x.id == delId; }),
-                    prof->generalRules.end());
-                st.selectedRuleId = 0;
+            if (copyThis) {
+                GeneralRule copy = *activeGen;
+                copy.id = cfg.nextRuleId++;
+                prof->generalRules.push_back(std::move(copy));
+                st.selectedRuleId = prof->generalRules.back().id;
+                activeGen = &prof->generalRules.back();
                 dirty = true;
+                flushNow = true;
             }
         }
     }
     ImGui::EndChild();
 
-    // ---- 装备选择器弹窗（联动图鉴，支持名称/拼音搜索）
+    // ---- 装备选择器弹窗（联动图鉴，支持名称/拼音搜索、180ms 防抖与按需悬停预览）
     if (openBasePicker) {
         st.basePickerSearch[0] = '\0';
-        st.lastBaseQuery = "\x01";  // 强制首次刷新
+        st.lastBaseQuery = "\x01";  // 强制首次立即刷新
+        st.pendingBaseQuery.clear();
+        st.baseQueryEditedAt = 0;
         ImGui::OpenPopup("选择目标装备");
     }
-    ImGui::SetNextWindowSize(ImVec2(500, 460), ImGuiCond_Appearing);
+    const ImVec2 disp = ImGui::GetIO().DisplaySize;
+    ImGui::SetNextWindowSize(ImVec2(std::min(disp.x * 0.78f, fs * 28.0f),
+                                    std::min(disp.y * 0.78f, fs * 22.0f)),
+                             ImGuiCond_Appearing);
     if (ImGui::BeginPopupModal("选择目标装备", nullptr)) {
         popupOpen = true;
-        ImGui::SetNextItemWidth(-80.0f);
-        ImGui::InputTextWithHint("##bpSearch", "输入装备名称 / 拼音 / DBR 路径（如 亚历山大 / ylsd）",
-                                 st.basePickerSearch, sizeof(st.basePickerSearch));
+        const float closeW = ImGui::CalcTextSize("关闭").x + ImGui::GetStyle().FramePadding.x * 2.0f +
+                             ImGui::GetStyle().ItemSpacing.x;
+        ImGui::SetNextItemWidth(std::max(120.0f, ImGui::GetContentRegionAvail().x - closeW));
+        if (ImGui::InputTextWithHint("##bpSearch", "输入装备名称 / 拼音 / DBR 路径（如 亚历山大 / ylsd）",
+                                     st.basePickerSearch, sizeof(st.basePickerSearch))) {
+            st.pendingBaseQuery = st.basePickerSearch;
+            st.baseQueryEditedAt = GetTickCount64();
+        }
         ImGui::SameLine();
         if (styledButton("关闭")) ImGui::CloseCurrentPopup();
 
         const uint64_t ep = codexIndexEpoch();
-        if (st.lastBaseQuery != st.basePickerSearch || st.lastBaseEpoch != ep) {
+        const uint64_t nowMs = GetTickCount64();
+        const bool forceFirst = (st.lastBaseQuery == "\x01" || st.lastBaseEpoch != ep);
+        const bool debouncedReady = (st.lastBaseQuery != st.basePickerSearch &&
+                                     (st.baseQueryEditedAt == 0 || nowMs - st.baseQueryEditedAt >= 180));
+        if (forceFirst || debouncedReady) {
             st.lastBaseQuery = st.basePickerSearch;
             st.lastBaseEpoch = ep;
             st.baseResults = searchBaseItems(codexDbPath(), st.basePickerSearch, 100);
@@ -1613,55 +2023,68 @@ std::string drawFilterPanel(float footerHeight, bool hardcore, uint64_t /*dataVe
         ImGui::Separator();
         ImGui::BeginChild("##bpList", ImVec2(0, 0));
         if (st.baseResults.empty()) {
-            ImGui::TextDisabled("未找到匹配装备（若首次使用，请稍候图鉴索引建立完成）。");
+            drawWrappedDisabled("未找到匹配装备（若首次使用，请稍候图鉴索引建立完成）。");
         }
-        for (const auto& item : st.baseResults) {
-            ImGui::PushID(item.path.c_str());
-            drawSmallIcon(item.path, item.icon, 26.0f, true, getCachedPreview(st, item.path));
-            ImGui::SameLine();
-            ImGui::PushStyleColor(ImGuiCol_Text, gradeTint(item.grade));
-            std::string label = item.style.empty() ? item.name : (item.style + " " + item.name);
-            std::string meta = item.slot + " · Lv" + std::to_string(item.minLevel);
-            if (item.maxLevel > item.minLevel) meta += "–" + std::to_string(item.maxLevel);
-            if (item.tiers > 1) meta += " (" + std::to_string(item.tiers) + "档)";
-            if (ImGui::Selectable((label + "   " + meta + "##pick").c_str(), false, 0, ImVec2(0, 26.0f))) {
-                if (st.basePickerForReplace && activePre) {
-                    activePre->baseFamily = item.family;
-                    activePre->baseName = label;
-                    activePre->primaryBaseRecord = item.path;
-                    activePre->allTiers = false;
-                    activePre->targetBaseRecords = {item.path};
-                    st.cachedFamily.clear();
-                    st.cachedBasesKey.clear();
-                    dirty = true;
-                } else {
-                    PrecisionRule nr;
-                    nr.id = cfg.nextRuleId++;
-                    nr.enabled = true;
-                    nr.baseFamily = item.family;
-                    nr.baseName = label;
-                    nr.primaryBaseRecord = item.path;
-                    nr.allTiers = false;
-                    nr.targetBaseRecords = {item.path};
-                    nr.action.visibility = VisibilityAction::Show;
-                    prof->precisionRules.push_back(std::move(nr));
-                    st.selectedIsPrecision = true;
-                    st.selectedRuleId = prof->precisionRules.back().id;
-                    st.cachedFamily.clear();
-                    st.cachedBasesKey.clear();
-                    dirty = true;
+        const float rowH = std::max(fh, fs + 10.0f);
+        ImGuiListClipper clipper;
+        clipper.Begin(static_cast<int>(st.baseResults.size()), rowH + ImGui::GetStyle().ItemSpacing.y);
+        while (clipper.Step()) {
+            for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+                const auto& item = st.baseResults[static_cast<size_t>(row)];
+                ImGui::PushID(item.path.c_str());
+                // 仅在真正悬停图标时惰性查询图鉴详情，避免打开弹窗瞬间同步查库 100 次
+                drawSmallIcon(item.path, item.icon, rowH, true,
+                              [&st, p = item.path]() { return getCachedPreview(st, p); });
+                ImGui::SameLine();
+                ImGui::PushStyleColor(ImGuiCol_Text, gradeTint(item.grade));
+                std::string label = item.style.empty() ? item.name : (item.style + " " + item.name);
+                std::string meta = item.slot + " · Lv" + std::to_string(item.minLevel);
+                if (item.maxLevel > item.minLevel) meta += "–" + std::to_string(item.maxLevel);
+                if (item.tiers > 1) meta += " (" + std::to_string(item.tiers) + "档)";
+                if (ImGui::Selectable((label + "   " + meta + "##pick").c_str(), false, 0, ImVec2(0, rowH))) {
+                    PrecisionRule* targetPre = st.basePickerForReplace ? resolveActivePre() : nullptr;
+                    if (targetPre) {
+                        targetPre->baseFamily = item.family;
+                        targetPre->baseName = label;
+                        targetPre->primaryBaseRecord = item.path;
+                        targetPre->allTiers = false;
+                        targetPre->targetBaseRecords = {item.path};
+                        st.cachedFamily.clear();
+                        st.cachedBasesKey.clear();
+                        dirty = true;
+                        flushNow = true;
+                    } else {
+                        PrecisionRule nr;
+                        nr.id = cfg.nextRuleId++;
+                        nr.enabled = true;
+                        nr.baseFamily = item.family;
+                        nr.baseName = label;
+                        nr.primaryBaseRecord = item.path;
+                        nr.allTiers = false;
+                        nr.targetBaseRecords = {item.path};
+                        nr.action.visibility = VisibilityAction::Show;
+                        prof->precisionRules.push_back(std::move(nr));
+                        st.ruleSearch[0] = '\0';
+                        st.selectedIsPrecision = true;
+                        st.selectedRuleId = prof->precisionRules.back().id;
+                        st.cachedFamily.clear();
+                        st.cachedBasesKey.clear();
+                        dirty = true;
+                        flushNow = true;
+                    }
+                    ImGui::CloseCurrentPopup();
                 }
-                ImGui::CloseCurrentPopup();
+                ImGui::PopStyleColor();
+                ImGui::PopID();
             }
-            ImGui::PopStyleColor();
-            ImGui::PopID();
         }
         ImGui::EndChild();
         ImGui::EndPopup();
     }
 
     if (dirty) {
-        updateConfig([&](FilterConfig& dst) { dst = cfg; });
+        updateConfigMemory([&](FilterConfig& dst) { dst = cfg; }, snapVer);
+        if (flushNow) flushPendingSave(true);
     }
     return jumpCodexPath;
 }

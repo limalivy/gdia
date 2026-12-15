@@ -36,6 +36,10 @@ typedef void (*UnpauseGameTimeFn)();
 typedef bool (*IsGameTimePausedFn)();
 typedef void (*SoundUpdateFn)(void* self, int a, const void* frustum);
 typedef void (*SoundPauseFn)(void* self);
+typedef void* (*LocMgrInstanceFn)();
+typedef const void* (*LocMgrGetLanguageFn)(const void* locMgr);
+// MSVC x64 按值返回非平凡 std::string：RDX 为隐式 sret 输出指针，RAX 返回 outStdString。
+typedef void* (*LocMgrGetPathFn)(const void* locMgr, void* outStdString);
 typedef BOOL(WINAPI* PeekMessageAFn)(LPMSG, HWND, UINT, UINT, UINT);
 typedef SHORT(WINAPI* GetAsyncKeyStateFn)(int);
 
@@ -122,6 +126,11 @@ struct Api {
     void* soundUpdate = nullptr;   // 成员函数，只取地址不解引用
     SoundPauseFn soundPause = nullptr;
     SoundPauseFn soundUnPause = nullptr;
+
+    // ---- Engine.dll：实时本地化语言状态（可选，缺失时回退到 options.txt）
+    LocMgrInstanceFn locManagerInstance = nullptr;
+    LocMgrGetLanguageFn locGetLanguage = nullptr;
+    LocMgrGetPathFn locGetLocalizationPath = nullptr;
 
     // ---- 输入
     PeekMessageAFn peekMessageA = nullptr;

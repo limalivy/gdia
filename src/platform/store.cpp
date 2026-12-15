@@ -4233,8 +4233,13 @@ sqlite3* ensureQueryConnLocked() {
     sqlite3_create_function(db, "gdib_pinyin_match", 2, SQLITE_UTF8 | SQLITE_DETERMINISTIC, nullptr,
                             [](sqlite3_context* ctx, int, sqlite3_value** values) {
                                 const auto* name = reinterpret_cast<const char*>(sqlite3_value_text(values[0]));
+                                const int nameLen = sqlite3_value_bytes(values[0]);
                                 const auto* token = reinterpret_cast<const char*>(sqlite3_value_text(values[1]));
-                                sqlite3_result_int(ctx, name && token && py::matches(name, token));
+                                const int tokenLen = sqlite3_value_bytes(values[1]);
+                                const bool hit = name && token && nameLen > 0 && tokenLen > 0 &&
+                                                 py::matches(std::string_view(name, static_cast<size_t>(nameLen)),
+                                                             std::string_view(token, static_cast<size_t>(tokenLen)));
+                                sqlite3_result_int(ctx, hit ? 1 : 0);
                             }, nullptr, nullptr);
     {
         std::lock_guard<std::mutex> handleLock(g_queryHandleMu);

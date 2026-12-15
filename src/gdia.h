@@ -98,16 +98,17 @@ long refreshDone();     // 本次已重建件数
 long refreshTotal();    // 本次总件数
 long refreshFailed();   // 上一次重建失败的件数
 void requestRefresh();  // 面板点击 → 游戏线程分帧执行
-bool codexNativeAvailable();
 
-// 面板挡住鼠标：渲染线程每帧更新，游戏线程的 GetAsyncKeyState 钩子读它
+// 面板挡住鼠标/键盘：渲染线程每帧更新，游戏线程的 GetAsyncKeyState / PeekMessageA 钩子读它
 extern volatile long g_panelBlockInput;
+extern volatile long g_panelBlockKeyboard;
 extern volatile long g_wantPause;   // 面板打开 → 请求暂停游戏时间
 extern volatile long g_worldAlive;  // 角色是否已进入世界（选人/主菜单为 0）
 extern volatile long g_hardcore;    // 当前角色是否专家模式（HC）：1=专家 0=普通
 extern volatile long g_panelVisible;   // 面板当前是否可见（渲染线程写）
 extern volatile long g_stashOpen;      // **共享**仓库是否打开（个人仓库不影响，不拦）
-extern volatile long g_requestClosePanel;  // 队列钩子截到 ESC → 请求收起面板
+extern volatile long g_requestClosePanel;  // 直接请求收起面板（降级路径/分层 ESC 兜底）
+extern volatile long g_requestEscape;      // 队列/窗口过程截到 ESC → 由 UI 按层消费（组合态/弹窗/主面板）
 extern RECT g_panelRect;   // 客户区坐标
 
 extern volatile long g_captured;

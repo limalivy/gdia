@@ -341,6 +341,7 @@ static void drawFrame(IDXGISwapChain* sc) {
         }
     } else {
         g_panelBlockInput = 0;
+        g_panelBlockKeyboard = 0;
     }
 
 
@@ -360,8 +361,24 @@ static void drawFrame(IDXGISwapChain* sc) {
     }
     if (g_visible) {
         toast::cancel();  // 面板打开过就不再提示
+        const bool wasIme = ime::active() || imeComposing();
+        const bool hadPopupBefore = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
         drawPanel(&g_visible);
+        const bool hadPopupAfter = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
+        // 分层 ESC 消费：1) 输入法组合态 → 2) 弹窗/下拉菜单/确认框 → 3) 收起主面板
+        if (InterlockedExchange(&g_requestEscape, 0) != 0) {
+            if (wasIme) {
+                ime::reset(g_hwnd);
+            } else if (!hadPopupBefore && !hadPopupAfter) {
+                InterlockedExchange(&g_requestClosePanel, 1);
+            }
+        }
+        // 键盘拦截与鼠标位置解耦：输入框/弹窗/IME 活跃期间即使鼠标移出面板，按键仍不穿透给游戏
+        const ImGuiIO& io = ImGui::GetIO();
+        g_panelBlockKeyboard = (io.WantCaptureKeyboard || io.WantTextInput || ime::active() || hadPopupAfter) ? 1 : 0;
     } else {
+        InterlockedExchange(&g_requestEscape, 0);
+        g_panelBlockKeyboard = 0;
         toast::drawIfDue((long)g_exclusiveFs);
     }
     ImGui::Render();

@@ -166,7 +166,8 @@ if ($Test) {
         (Join-Path $root 'src\core\text.cpp'),
         (Join-Path $root 'src\core\query.cpp'),
         (Join-Path $root 'src\platform\filter_service.cpp'),
-        (Join-Path $root 'src\platform\codex_store.cpp')
+        (Join-Path $root 'src\platform\codex_store.cpp'),
+        (Join-Path $root 'src\platform\paths.cpp')
     ) + $pinyinSources
     & $Compiler @flags -static -static-libgcc -static-libstdc++ -o $filterTestExe @filterTestSources $sqliteObj
     if ($LASTEXITCODE -ne 0) { throw "装备过滤测试编译失败" }

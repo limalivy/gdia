@@ -118,7 +118,15 @@ std::string toUtf8(const std::wstring& w) {
 }
 
 DWORD WINAPI loaderThread(LPVOID param) {
-    if (!gdia::platform::isX64GameProcess()) return 0;
+    if (!gdia::platform::isX64GameProcess()) {
+        wchar_t exe[MAX_PATH * 2] = {};
+        const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH * 2);
+        char msg[1024];
+        std::snprintf(msg, sizeof(msg), "[proxy] host is not x64\\Grim Dawn.exe, skip GDIB (pid=%lu exe=%s)",
+                      GetCurrentProcessId(), n > 0 ? toUtf8(std::wstring(exe, n)).c_str() : "?");
+        logLine(msg);
+        return 0;
+    }
     const HMODULE self = (HMODULE)param;
     char buf[1024];
     std::snprintf(buf, sizeof(buf), "[proxy:%s] attached pid=%lu", kGdibProxySignature, GetCurrentProcessId());

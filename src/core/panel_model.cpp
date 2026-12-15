@@ -21,7 +21,8 @@ auto groupFields(const ItemRecord& r) {
 
 struct GroupHash {
     size_t operator()(const ItemRecord* item) const {
-        size_t value = item->stackSize > 0;
+        // stackSize == 0 与 stackSize == 1 语义等价（均为单件），仅区分真正堆叠(>1)物品
+        size_t value = (item->stackSize > 1) ? 1u : 0u;
         auto mix = [&](const auto& field) {
             value ^= std::hash<std::decay_t<decltype(field)>>{}(field) + 0x9e3779b9 +
                      (value << 6) + (value >> 2);
@@ -33,7 +34,7 @@ struct GroupHash {
 
 struct GroupEqual {
     bool operator()(const ItemRecord* a, const ItemRecord* b) const {
-        return (a->stackSize > 0) == (b->stackSize > 0) && groupFields(*a) == groupFields(*b);
+        return (a->stackSize > 1) == (b->stackSize > 1) && groupFields(*a) == groupFields(*b);
     }
 };
 
@@ -172,7 +173,7 @@ std::vector<Row> computeImpl(const Container& items, const std::vector<std::stri
 GroupedRows groupMatches(const ItemList& items, const std::vector<uint32_t>& ids,
                          uint32_t pinnedId, bool sortByCount) {
     GroupedRows out;
-    struct Group { uint32_t id; uint64_t count; };
+    struct Group { uint32_t id; uint64_t memberCount; uint64_t totalUnits; };
     std::vector<Group> groups;
     std::unordered_map<const ItemRecord*, size_t, GroupHash, GroupEqual> index;
     groups.reserve(ids.size());
@@ -181,29 +182,51 @@ GroupedRows groupMatches(const ItemList& items, const std::vector<uint32_t>& ids
                                     [](const ItemPtr& r, uint32_t key) { return r->id < key; });
         if (found == items.end() || (*found)->id != id) continue;
         const ItemRecord& r = **found;
-        const uint32_t count = std::max(1u, r.stackSize);
+        const uint32_t units = std::max(1u, r.stackSize);
         if (id == pinnedId || r.returnState != ReturnState::Available || r.baseRecord.empty()) {
-            groups.push_back({id, count});
+            groups.push_back({id, 1, units});
             continue;
         }
         const auto [slot, inserted] = index.emplace(&r, groups.size());
         if (inserted) {
-            groups.push_back({id, count});
+            groups.push_back({id, 1, units});
         } else {
             auto& group = groups[slot->second];
             auto& members = out.members[group.id];
             if (members.empty()) members.push_back(group.id);
             members.push_back(id);
-            group.count += count;
+            ++group.memberCount;
+            group.totalUnits += units;
         }
     }
     if (sortByCount) {
+        // 优先按组内装备件数（与 UI 的 xN 徽章口径一致）降序，件数相同时再按堆叠总量降序
         std::stable_sort(groups.begin(), groups.end(), [](const Group& a, const Group& b) {
-            return a.count > b.count;
+            if (a.memberCount != b.memberCount) return a.memberCount > b.memberCount;
+            return a.totalUnits > b.totalUnits;
         });
     }
     out.ids.reserve(groups.size());
     for (const auto& group : groups) out.ids.push_back(group.id);
+    return out;
+}
+
+GroupedRows ungroupedMatches(const ItemList& items, const std::vector<uint32_t>& ids,
+                             bool sortByCount) {
+    GroupedRows out;
+    if (!sortByCount) {
+        out.ids = ids;
+        return out;
+    }
+    const GroupedRows grouped = groupMatches(items, ids, 0, true);
+    out.ids.reserve(ids.size());
+    for (uint32_t repId : grouped.ids) {
+        if (const auto it = grouped.members.find(repId); it != grouped.members.end()) {
+            out.ids.insert(out.ids.end(), it->second.begin(), it->second.end());
+        } else {
+            out.ids.push_back(repId);
+        }
+    }
     return out;
 }
 
@@ -219,7 +242,8 @@ void buildTypes(const ItemList& items, bool hardcore, std::vector<std::string>& 
 
 std::string itemLabel(const ItemRecord& item, bool pinned) {
     std::string label = pinned ? "[已固定] " : "";
-    if (item.returnState != ReturnState::Available) label += "[已取回] ";
+    if (item.returnState == ReturnState::Queued) label += "[待入仓] ";
+    else if (item.returnState == ReturnState::Returned) label += "[已取回] ";
     char level[24];
     snprintf(level, sizeof(level), "Lv%-3u ", item.level);
     return label + level + text::displayName(item);

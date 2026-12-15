@@ -1,10 +1,13 @@
 #include "game/filter_runtime.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <deque>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "core/filter_model.h"
 #include "core/library.h"
@@ -12,17 +15,36 @@
 #include "game/replica.h"
 #include "game/symbols.h"
 #include "gdia.h"
-#include "platform/codex_store.h"
 #include "platform/filter_service.h"
 
 namespace gdia::filter_rt {
 namespace {
 
 std::atomic<bool> g_hooksActive{false};
+std::atomic<bool> g_loggedWrongThread{false};
 
-// 避免钩子内调原函数二次重入
+// 避免钩子内调原函数二次重入（统一走 RAII 守卫，杜绝漏复位）
 thread_local bool t_inHookOverride = false;
 thread_local bool t_inEvaluate = false;
+
+struct ScopedBool {
+    bool& flag;
+    bool prev;
+    explicit ScopedBool(bool& f) : flag(f), prev(f) { flag = true; }
+    ~ScopedBool() { flag = prev; }
+    ScopedBool(const ScopedBool&) = delete;
+    ScopedBool& operator=(const ScopedBool&) = delete;
+};
+
+bool isGameUpdateThread() {
+    const LONG tid = InterlockedCompareExchange(&g_updateTid, 0, 0);
+    if (tid != 0 && static_cast<DWORD>(tid) == GetCurrentThreadId()) return true;
+    if (tid != 0 && !g_loggedWrongThread.exchange(true, std::memory_order_relaxed)) {
+        logf("[filter] WARN 过滤钩子在非更新线程被触发 (cur=%lu update=%ld)，已自动透传原版",
+             static_cast<unsigned long>(GetCurrentThreadId()), static_cast<long>(tid));
+    }
+    return false;
+}
 
 // ---- Grim Dawn v1.3.1.2 (x64) 实证结构布局与偏移（随游戏版本更新时仅需核对此处与桥接表）
 struct alignas(16) CharAttrAccumBuf { uint8_t raw[0x340]; };
@@ -158,13 +180,16 @@ struct ScopedItemClassOverride {
             *pPre = br.gameClassRare;
             *pSuf = br.gameClassRare;
             *pBase = br.gameClassMagical;
+            *pEff = br.gameClassRare;
         } else if (targetCls == br.gameClassMiDoubleRare) {
             *pPre = br.gameClassRare;
             *pSuf = br.gameClassRare;
             *pBase = br.gameClassRare;
+            *pEff = br.gameClassRare;
         } else {
             *pPre = 0;
             *pSuf = 0;
+            *pBase = targetCls;
             *pEff = targetCls;
         }
     }
@@ -197,21 +222,68 @@ void destroyBeamOnItem(void* item) {
     *beamSlot = nullptr;
 }
 
-// 仅游戏主线程访问的缓存与光柱样式表
+struct ObjKey {
+    uint32_t objId = 0;
+    uintptr_t ptr = 0;
+    bool operator==(const ObjKey& o) const { return objId == o.objId && ptr == o.ptr; }
+};
+
+struct ObjKeyHash {
+    size_t operator()(const ObjKey& k) const noexcept {
+        size_t h = std::hash<uint32_t>{}(k.objId);
+        h ^= std::hash<uintptr_t>{}(k.ptr) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+struct StashPrecomputeTask {
+    std::string baseRecord;
+    bool hardcore = false;
+    uint64_t libVer = 0;
+    uint64_t filterVer = 0;
+    size_t nextItemIdx = 0;
+    std::vector<std::shared_ptr<const ItemRecord>> items;
+    std::vector<const filter::StatSpec*> specs;
+    std::vector<filter::StashStatBounds> partial;
+};
+
+// 仅游戏主线程访问的缓存与光柱样式表（受 isGameUpdateThread() 严格保护）
 struct RuntimeCache {
+    uint64_t worldSessionEpoch = 0;
+    long lastWorldAlive = 0;
+    void* lastPlayer = nullptr;
     uint64_t filterVer = 0;
     uint64_t libVer = 0;
+    uint64_t boundsGen = 0;
     bool hardcore = false;
-    std::unordered_map<uint32_t, filter::FilterDecision> evalByObj;
-    std::unordered_map<uint32_t, filter::BeamStyle> appliedBeam;
-    // 当前模式下 (canonicalBase|statId) -> 仓库同底材装备最小/最大属性值（随 libVer/hardcore 自动失效）
+    std::unordered_map<ObjKey, filter::FilterDecision, ObjKeyHash> evalByObj;
+    std::unordered_map<ObjKey, filter::BeamStyle, ObjKeyHash> appliedBeam;
+    std::unordered_map<ObjKey, uint64_t, ObjKeyHash> loggedSigByObj;
+    // 当前模式下 (canonicalBase|statId) -> 仓库同底材装备最小/最大属性值（随 libVer/hardcore/session 自动失效）
     std::unordered_map<std::string, filter::StashStatBounds> stashBoundsByBaseStat;
-    // 已物化单件库存 (itemRecordId|statId) -> 实测属性值（库存条目本身不可变，避免增删单件时全量重物化）
+    // 已物化单件库存 (itemRecordId|statId) -> 实测属性值（按世界会话与模式清理）
     std::unordered_map<std::string, float> stashItemStat;
+    // 待在帧初 filter_rt::tick() 分片物化的底材任务队列（热路径 Hook 绝不调用 CreateItem / DestroyPendingObjects）
+    std::deque<StashPrecomputeTask> pendingTasks;
+    std::unordered_set<std::string> queuedBases;
+
+    void resetWorldSession() {
+        ++worldSessionEpoch;
+        evalByObj.clear();
+        appliedBeam.clear();
+        loggedSigByObj.clear();
+        stashBoundsByBaseStat.clear();
+        stashItemStat.clear();
+        pendingTasks.clear();
+        queuedBases.clear();
+    }
 
     void validateEpoch(uint64_t fver, uint64_t lver, bool hc) {
         if (libVer != lver || hardcore != hc) {
             stashBoundsByBaseStat.clear();
+            pendingTasks.clear();
+            queuedBases.clear();
+            if (hardcore != hc) stashItemStat.clear();
         }
         if (filterVer != fver || libVer != lver || hardcore != hc) {
             filterVer = fver;
@@ -219,14 +291,39 @@ struct RuntimeCache {
             hardcore = hc;
             evalByObj.clear();
         }
-        if (evalByObj.size() > 4096) evalByObj.clear();
-        if (appliedBeam.size() > 4096) appliedBeam.clear();
+        if (evalByObj.size() > 4096) {
+            // 仅淘汰部分条目，避免整表清空引起地上物品反复重评
+            size_t toDrop = evalByObj.size() / 2;
+            for (auto it = evalByObj.begin(); it != evalByObj.end() && toDrop > 0; --toDrop) {
+                it = evalByObj.erase(it);
+            }
+        }
+        if (loggedSigByObj.size() > 4096) {
+            size_t toDrop = loggedSigByObj.size() / 2;
+            for (auto it = loggedSigByObj.begin(); it != loggedSigByObj.end() && toDrop > 0; --toDrop) {
+                it = loggedSigByObj.erase(it);
+            }
+        }
+        if (appliedBeam.size() > 8192) {
+            size_t toDrop = appliedBeam.size() / 4;
+            for (auto it = appliedBeam.begin(); it != appliedBeam.end() && toDrop > 0; --toDrop) {
+                it = appliedBeam.erase(it);
+            }
+        }
         if (stashBoundsByBaseStat.size() > 2048) stashBoundsByBaseStat.clear();
         if (stashItemStat.size() > 16384) stashItemStat.clear();
     }
+
+    void eraseObject(uint32_t objId, const void* item) {
+        if (objId == 0) return;
+        const ObjKey key{objId, reinterpret_cast<uintptr_t>(item)};
+        evalByObj.erase(key);
+        appliedBeam.erase(key);
+        loggedSigByObj.erase(key);
+    }
 };
 
-// 遵循「谁托管、谁回收」原则的临时 Item* RAII 句柄（仅交给 ObjectManager::DestroyObjectEx）
+// 遵循「谁托管、谁回收」原则的临时 Item* RAII 句柄（仅交给 ObjectManager::DestroyObjectEx，绝不在析构中同步排空全局待删队列）
 struct ScopedTempItem {
     void* ptr = nullptr;
     explicit ScopedTempItem(void* p) : ptr(p) {}
@@ -236,9 +333,6 @@ struct ScopedTempItem {
         if (a.getObjectManager && a.destroyObjectEx) {
             if (void* om = a.getObjectManager()) {
                 a.destroyObjectEx(om, ptr, nullptr, 0);
-                if (a.getNumDeletedObjects && a.destroyPendingObjects && a.getNumDeletedObjects(om) >= 128) {
-                    a.destroyPendingObjects(om, 64);
-                }
             }
         }
         ptr = nullptr;
@@ -250,6 +344,30 @@ struct ScopedTempItem {
 RuntimeCache& cache() {
     static RuntimeCache c;
     return c;
+}
+
+uint64_t decisionLogSignature(const filter::FilterDecision& d) {
+    uint64_t sig = d.matched ? 1ULL : 0ULL;
+    sig |= (d.fromPrecision ? 2ULL : 0ULL);
+    sig |= (static_cast<uint64_t>(d.action.visibility) << 4);
+    sig |= (static_cast<uint64_t>(d.action.beam) << 8);
+    sig |= (static_cast<uint64_t>(d.action.minimap) << 12);
+    sig |= (static_cast<uint64_t>(d.action.sound) << 16);
+    sig ^= (d.matchedRuleId * 0x9e3779b97f4a7c15ULL);
+    return sig;
+}
+
+// 构造不含镶嵌物/附魔的“裸装副本”，避免仓库成品装的镶嵌/附魔加成抬高极值把极品地面裸装误判落选
+void buildBareItemReplica(const ItemRecord& rec, Replica& out) {
+    ItemRecord bare = rec;
+    bare.materiaRecord.clear();
+    bare.relicBonus.clear();
+    bare.relicSeed = 0;
+    bare.var1 = 0;
+    bare.enchantmentRecord.clear();
+    bare.enchantmentLevel = 0;
+    bare.enchantmentSeed = 0;
+    buildItemReplica(bare, out);
 }
 
 bool isElementalCombat(uint8_t c) { return c == 5 || c == 6 || c == 8; }
@@ -275,8 +393,15 @@ bool matchRaceCode(const std::string& raceStr, uint8_t raceId) {
 // 实时只读装备检查器（所有 Accumulator 与 Replica 均按需惰性构造，并在析构时安全释放）
 class GameItemInspector final : public filter::IItemView {
 public:
-    GameItemInspector(const void* item, void* player, bool hardcore)
-        : item_(item), player_(player), hardcore_(hardcore) {
+    GameItemInspector(const void* item, void* player, bool hardcore,
+                      const filter::CompiledProfile* compiled = nullptr,
+                      uint64_t filterVer = 0, uint64_t libVer = 0)
+        : item_(item),
+          player_(player),
+          hardcore_(hardcore),
+          compiled_(compiled),
+          filterVer_(filterVer),
+          libVer_(libVer) {
         isShield_ = game::isWeaponShield(item_);
     }
 
@@ -348,7 +473,11 @@ public:
 
     filter::StashStatBounds stashStatBounds(const filter::StatSpec& spec) override {
         ensureReplica();
-        if (base_.empty() || !spec.id) return {};
+        filter::StashStatBounds out{};
+        if (base_.empty() || !spec.id) {
+            out.status = filter::StashStatStatus::Unavailable;
+            return out;
+        }
 
         auto& c = cache();
         const std::string cacheKey = base_ + "|" + spec.id;
@@ -357,52 +486,68 @@ public:
 
         // 严格按当前模式（普通/专家独立）获取同底材仓库装备列表
         const auto items = filter_svc::stashItemsSameBase(base_, hardcore_);
-        filter::StashStatBounds bounds{};
         if (items.empty()) {
-            c.stashBoundsByBaseStat.emplace(cacheKey, bounds);
-            return bounds;
+            out.status = filter::StashStatStatus::Empty;
+            out.count = 0;
+            c.stashBoundsByBaseStat.emplace(cacheKey, out);
+            return out;
         }
 
         const auto& a = game::api();
         if (!a.createItem || !a.getObjectManager || !a.destroyObjectEx) {
-            return bounds;
+            out.status = filter::StashStatStatus::Unavailable;
+            return out;
         }
 
+        // 先尝试纯内存命中已物化单件缓存；若全部已缓存则立即就绪，否则排入帧初 filter_rt::tick() 分片物化队列
+        bool allCached = true;
+        filter::StashStatBounds bounds{};
+        bounds.status = filter::StashStatStatus::Ready;
         for (const auto& rec : items) {
             if (!rec || rec->baseRecord.empty()) continue;
             const std::string itemKey = std::to_string(rec->id) + "|" + spec.id;
-            float val = 0.0f;
-            bool ok = false;
             auto it = c.stashItemStat.find(itemKey);
-            if (it != c.stashItemStat.end()) {
-                val = it->second;
-                ok = true;
+            if (it == c.stashItemStat.end()) {
+                allCached = false;
+                break;
+            }
+            const float val = it->second;
+            if (bounds.count == 0) {
+                bounds.minVal = val;
+                bounds.maxVal = val;
             } else {
-                Replica rep{};
-                buildItemReplica(*rec, rep);
-                void* raw = a.createItem(&rep);
-                freeReplica(rep);
-                ScopedTempItem temp(raw);
-                if (temp.ptr && game::isItemEquipment(temp.ptr)) {
-                    GameItemInspector storedIns(temp.ptr, player_, hardcore_);
-                    val = storedIns.readStat(spec);
-                    c.stashItemStat.emplace(itemKey, val);
-                    ok = true;
-                }
+                if (val < bounds.minVal) bounds.minVal = val;
+                if (val > bounds.maxVal) bounds.maxVal = val;
             }
-            if (ok) {
-                if (bounds.count == 0) {
-                    bounds.minVal = val;
-                    bounds.maxVal = val;
-                } else {
-                    if (val < bounds.minVal) bounds.minVal = val;
-                    if (val > bounds.maxVal) bounds.maxVal = val;
-                }
-                ++bounds.count;
-            }
+            ++bounds.count;
         }
-        c.stashBoundsByBaseStat.emplace(cacheKey, bounds);
-        return bounds;
+        if (allCached) {
+            if (bounds.count == 0) bounds.status = filter::StashStatStatus::Unavailable;
+            c.stashBoundsByBaseStat.emplace(cacheKey, bounds);
+            return bounds;
+        }
+
+        // 仅登记到帧初分片任务队列，热路径 Hook 绝不调用 CreateItem / DestroyPendingObjects
+        if (c.queuedBases.insert(base_).second) {
+            StashPrecomputeTask task;
+            task.baseRecord = base_;
+            task.hardcore = hardcore_;
+            task.libVer = libVer_;
+            task.filterVer = filterVer_;
+            task.items = items;
+            if (compiled_) {
+                auto sit = compiled_->stashBoundSpecsByBase.find(base_);
+                if (sit != compiled_->stashBoundSpecsByBase.end()) task.specs = sit->second;
+            }
+            if (std::find(task.specs.begin(), task.specs.end(), &spec) == task.specs.end()) {
+                task.specs.push_back(&spec);
+            }
+            task.partial.resize(task.specs.size());
+            c.pendingTasks.push_back(std::move(task));
+        }
+
+        out.status = filter::StashStatStatus::Pending;
+        return out;
     }
 
     float readStat(const filter::StatSpec& spec) override {
@@ -534,14 +679,26 @@ private:
         if (cnt > 64) return;
         static constexpr size_t kPetVtSlot[5] = {0x30, 0x38, 0x50, 0x40, 0x48};
         a.ctorCombatAcc(&petCombatAcc_[slot]);
-        using AddAttrFn = void (*)(const void*, void*, uint32_t, float);
+        // AttributePak 实机 ABI：
+        // slot 0(0x30) GetOffensiveDamageAttributes / slot 3(0x40) GetRetaliationAttributes 为 6 参
+        //   (this, uint32_t seed, CombatAttributeAccumulator&, uint32_t level, float scale1, float scale2)
+        // slot 1(0x38) / slot 2(0x50) / slot 4(0x48) 为 4 参
+        //   (this, CombatAttributeAccumulator&, uint32_t level, float scale)
+        using AddDmgFn = void (*)(const void*, uint32_t, void*, uint32_t, float, float);
+        using AddModFn = void (*)(const void*, void*, uint32_t, float);
         for (size_t i = 0; i < cnt; ++i) {
             const void* pb = pbs->begin[i];
             if (!pb) continue;
             const void* attrSet = reinterpret_cast<const uint8_t*>(pb) + 0x28;
             void* const* vt = *reinterpret_cast<void* const* const*>(attrSet);
-            auto fn = vt ? reinterpret_cast<AddAttrFn>(vt[kPetVtSlot[slot] / 8]) : nullptr;
-            if (fn) fn(attrSet, &petCombatAcc_[slot], 0, 1.0f);
+            if (!vt) continue;
+            void* fnPtr = vt[kPetVtSlot[slot] / 8];
+            if (!fnPtr) continue;
+            if (slot == 0 || slot == 3) {
+                reinterpret_cast<AddDmgFn>(fnPtr)(attrSet, 0, &petCombatAcc_[slot], 0, 1.0f, 0.0f);
+            } else {
+                reinterpret_cast<AddModFn>(fnPtr)(attrSet, &petCombatAcc_[slot], 0, 1.0f);
+            }
         }
         petCombatAccReady_[slot] = true;
     }
@@ -627,12 +784,12 @@ private:
             }
             case filter::CombatDomain::OffenseMod: {
                 void* acc = getAcc(1);
-                return (acc && a.combatAccGetTotalDamageMod)
+                return (acc && player_ && a.combatAccGetTotalDamageMod)
                            ? a.combatAccGetTotalDamageMod(acc, player_, gType, gDmg) : 0.0f;
             }
             case filter::CombatDomain::OffenseModEffective: {
                 void* acc = getAcc(1);
-                if (!acc || !a.combatAccGetTotalDamageMod) return 0.0f;
+                if (!acc || !player_ || !a.combatAccGetTotalDamageMod) return 0.0f;
                 float sum = a.combatAccGetTotalDamageMod(acc, player_, gType, gDmg);
                 const int32_t gAbs  = enumBridge().damageTypeToGame(1);
                 const int32_t gElem = enumBridge().combatAttrToGame(58);
@@ -687,12 +844,12 @@ private:
             }
             case filter::CombatDomain::RetalMod: {
                 void* acc = getAcc(4);
-                return (acc && a.combatAccGetTotalDamageMod)
+                return (acc && player_ && a.combatAccGetTotalDamageMod)
                            ? a.combatAccGetTotalDamageMod(acc, player_, gType, gDmg) : 0.0f;
             }
             case filter::CombatDomain::OffenseDurMod: {
                 void* acc = getAcc(1);
-                return (acc && a.combatAccGetTotalDurMod)
+                return (acc && player_ && a.combatAccGetTotalDurMod)
                            ? a.combatAccGetTotalDurMod(acc, player_, gType) : 0.0f;
             }
             case filter::CombatDomain::DefenseDur: {
@@ -737,13 +894,13 @@ private:
                     reinterpret_cast<const uint8_t*>(item_) + kOffItemEquipPetBonuses);
                 if (pbs->begin && pbs->end > pbs->begin && static_cast<size_t>(pbs->end - pbs->begin) <= 64) {
                     a.ctorConvAcc(&petConvAcc_);
-                    using AddConvFn = void (*)(const void*, void*, uint32_t, float);
+                    using AddConvFn = void (*)(const void*, void*, uint32_t);
                     for (void** p = pbs->begin; p < pbs->end; ++p) {
                         if (!*p) continue;
                         const void* attrSet = reinterpret_cast<const uint8_t*>(*p) + 0x28;
                         void* const* vt = *reinterpret_cast<void* const* const*>(attrSet);
                         auto fn = vt ? reinterpret_cast<AddConvFn>(vt[0x58 / 8]) : nullptr;
-                        if (fn) fn(attrSet, &petConvAcc_, 0, 1.0f);
+                        if (fn) fn(attrSet, &petConvAcc_, 0);
                     }
                     petConvAccReady_ = true;
                 }
@@ -786,11 +943,25 @@ private:
         const size_t cnt = static_cast<size_t>(rbs->end - rbs->begin);
         if (cnt > 64) return 0.0f;
         if (raceId == 0) {
-            static constexpr uint8_t kRaces[] = {1, 2, 3, 4, 5, 7, 8, 9, 12};
+            std::unordered_map<std::string, float> byRace;
+            for (size_t i = 0; i < cnt; ++i) {
+                const RacialBonusRaw* rb = rbs->begin[i];
+                if (!rb || !rb->racesBegin || rb->racesEnd <= rb->racesBegin) continue;
+                if (!rb->pctDmgBegin || rb->pctDmgEnd <= rb->pctDmgBegin) continue;
+                const size_t rcnt = static_cast<size_t>(rb->racesEnd - rb->racesBegin);
+                if (rcnt > 32) continue;
+                const float pct = rb->pctDmgBegin[0];
+                std::unordered_set<std::string> seen;
+                for (size_t j = 0; j < rcnt; ++j) {
+                    std::string rname = readMsvcString(rb->racesBegin[j]);
+                    if (!rname.empty() && seen.insert(rname).second) {
+                        byRace[rname] += pct;
+                    }
+                }
+            }
             float best = 0.0f;
-            for (uint8_t r : kRaces) {
-                const float v = readRacialDamage(r);
-                if (v > best) best = v;
+            for (const auto& kv : byRace) {
+                if (kv.second > best) best = kv.second;
             }
             return best;
         }
@@ -823,6 +994,9 @@ private:
     void* player_ = nullptr;
     bool hardcore_ = false;
     bool isShield_ = false;
+    const filter::CompiledProfile* compiled_ = nullptr;
+    uint64_t filterVer_ = 0;
+    uint64_t libVer_ = 0;
 
     bool replicaReady_ = false;
     bool setReady_ = false;
@@ -844,50 +1018,204 @@ private:
     ConvAttrAccumBuf petConvAcc_{};
 };
 
+// 帧初分片物化仓库同底材装备极值，避免在掉落 Hook 中同步 CreateItem / 排空待删队列
+void stepStashPrecompute(void* player, bool hc) {
+    auto& c = cache();
+    if (c.pendingTasks.empty()) return;
+    const auto& a = game::api();
+    if (!a.createItem || !a.getObjectManager || !a.destroyObjectEx) {
+        c.pendingTasks.clear();
+        c.queuedBases.clear();
+        return;
+    }
+
+    constexpr int kMaxItemsPerFrame = 6;
+    int budget = kMaxItemsPerFrame;
+    bool anyCompleted = false;
+
+    while (!c.pendingTasks.empty() && budget > 0) {
+        auto& task = c.pendingTasks.front();
+        if (task.hardcore != hc || task.libVer != c.libVer || task.filterVer != c.filterVer) {
+            c.queuedBases.erase(task.baseRecord);
+            c.pendingTasks.pop_front();
+            continue;
+        }
+        while (task.nextItemIdx < task.items.size() && budget > 0) {
+            const auto& rec = task.items[task.nextItemIdx++];
+            if (!rec || rec->baseRecord.empty()) continue;
+
+            // 先检查是否所有属性均已命中单件缓存
+            bool needCreate = false;
+            for (const auto* spec : task.specs) {
+                if (!spec || !spec->id) continue;
+                if (c.stashItemStat.find(std::to_string(rec->id) + "|" + spec->id) == c.stashItemStat.end()) {
+                    needCreate = true;
+                    break;
+                }
+            }
+
+            if (needCreate) {
+                --budget;
+                Replica rep{};
+                buildBareItemReplica(*rec, rep);
+                void* raw = a.createItem(&rep);
+                freeReplica(rep);
+                ScopedTempItem temp(raw);
+                if (temp.ptr && game::isItemEquipment(temp.ptr)) {
+                    GameItemInspector storedIns(temp.ptr, player, hc);
+                    for (size_t si = 0; si < task.specs.size(); ++si) {
+                        const auto* spec = task.specs[si];
+                        if (!spec || !spec->id) continue;
+                        const std::string itemKey = std::to_string(rec->id) + "|" + spec->id;
+                        float val = 0.0f;
+                        auto it = c.stashItemStat.find(itemKey);
+                        if (it != c.stashItemStat.end()) {
+                            val = it->second;
+                        } else {
+                            val = storedIns.readStat(*spec);
+                            c.stashItemStat.emplace(itemKey, val);
+                        }
+                        auto& b = task.partial[si];
+                        if (b.count == 0) {
+                            b.minVal = val;
+                            b.maxVal = val;
+                        } else {
+                            if (val < b.minVal) b.minVal = val;
+                            if (val > b.maxVal) b.maxVal = val;
+                        }
+                        ++b.count;
+                    }
+                }
+            } else {
+                for (size_t si = 0; si < task.specs.size(); ++si) {
+                    const auto* spec = task.specs[si];
+                    if (!spec || !spec->id) continue;
+                    const float val = c.stashItemStat[std::to_string(rec->id) + "|" + spec->id];
+                    auto& b = task.partial[si];
+                    if (b.count == 0) {
+                        b.minVal = val;
+                        b.maxVal = val;
+                    } else {
+                        if (val < b.minVal) b.minVal = val;
+                        if (val > b.maxVal) b.maxVal = val;
+                    }
+                    ++b.count;
+                }
+            }
+        }
+
+        if (task.nextItemIdx >= task.items.size()) {
+            for (size_t si = 0; si < task.specs.size(); ++si) {
+                const auto* spec = task.specs[si];
+                if (!spec || !spec->id) continue;
+                auto b = task.partial[si];
+                b.status = (b.count > 0) ? filter::StashStatStatus::Ready
+                                         : filter::StashStatStatus::Unavailable;
+                c.stashBoundsByBaseStat[task.baseRecord + "|" + spec->id] = b;
+            }
+            c.queuedBases.erase(task.baseRecord);
+            c.pendingTasks.pop_front();
+            anyCompleted = true;
+        }
+    }
+
+    // 帧初安全排空 ObjectManager 待删队列（与 stepCodexPreview 同阶段，脱离所有掉落 Hook 回调栈）
+    if (a.getObjectManager && a.getNumDeletedObjects && a.destroyPendingObjects) {
+        if (void* om = a.getObjectManager()) {
+            if (a.getNumDeletedObjects(om) >= 64) {
+                a.destroyPendingObjects(om, 64);
+            }
+        }
+    }
+    if (anyCompleted) {
+        ++c.boundsGen;
+        c.evalByObj.clear();
+    }
+}
+
+std::string buildAffixLogSummary(GameItemInspector& ins) {
+    std::string out;
+    auto appendOne = [&](std::string_view p) {
+        if (p.empty()) return;
+        std::string nm = filter_svc::localizedEntryName(p, "");
+        if (nm.empty()) {
+            const size_t sl = p.find_last_of('/');
+            nm = (sl == std::string_view::npos) ? std::string(p) : std::string(p.substr(sl + 1));
+        }
+        if (!out.empty()) out += " + ";
+        out += nm;
+    };
+    appendOne(ins.prefixRecord());
+    appendOne(ins.suffixRecord());
+    appendOne(ins.ascendant1());
+    appendOne(ins.ascendant2());
+    return out;
+}
+
 bool evaluateGroundItem(const void* item, filter::FilterDecision& out) {
-    if (!item || !filter_svc::isEnabled() || t_inEvaluate) return false;
+    if (!item || !hooksActive() || t_inEvaluate) return false;
+    // 原子获取联合快照（enabled / filterVersion / syncedLibVersion / compiled / affixIndex），防止快照撕裂与版本锚定错位
+    const auto snap = filter_svc::runtimeSnapshot();
+    if (!snap.enabled || !snap.compiled || !snap.compiled->enabled) return false;
+
     // 严格只过滤装备（GAME::ItemEquipment），药水/蓝图/镶嵌物/任务品/遗物全部交回原版
     if (!game::isItemEquipment(item)) return false;
-
-    auto prof = filter_svc::compiledProfile();
-    if (!prof || !prof->enabled) return false;
 
     const auto& a = game::api();
     void* player = (g_engine && a.getMainPlayer) ? a.getMainPlayer(g_engine) : nullptr;
     const bool hc = (player && a.isHardcore) ? a.isHardcore(player) : (g_hardcore != 0);
 
-    const uint64_t fver = filter_svc::filterVersion();
-    const uint64_t lver = lib::version();
     auto& c = cache();
-    c.validateEpoch(fver, lver, hc);
+    c.validateEpoch(snap.filterVersion, snap.syncedLibVersion, hc);
 
     const uint32_t objId = a.getObjectId ? a.getObjectId(item) : 0;
+    const ObjKey key{objId, reinterpret_cast<uintptr_t>(item)};
     if (objId != 0) {
-        auto it = c.evalByObj.find(objId);
+        auto it = c.evalByObj.find(key);
         if (it != c.evalByObj.end()) {
             out = it->second;
             return true;
         }
     }
 
-    t_inEvaluate = true;
-    auto affixIdx = filter_svc::affixStatIndex();
-    GameItemInspector inspector(item, player, hc);
-    out = filter::evaluate(*prof, inspector, affixIdx.get());
+    ScopedBool evalGuard(t_inEvaluate);
+    GameItemInspector inspector(item, player, hc, snap.compiled.get(), snap.filterVersion, snap.syncedLibVersion);
+    out = filter::evaluate(*snap.compiled, inspector, snap.affixIndex.get());
 
-    filter_svc::DropEvalRecord rec;
-    rec.objectId = objId;
-    rec.basePath = std::string(inspector.baseRecord());
-    rec.displayName = filter_svc::localizedEntryName(rec.basePath, rec.basePath);
-    rec.reqLevel = inspector.reqLevel();
-    rec.matched = out.matched;
-    rec.fromPrecision = out.fromPrecision;
-    rec.ruleId = out.matchedRuleId;
-    rec.action = out.action;
-    t_inEvaluate = false;
+    // 若命中尚未在帧初完成物化的仓库极值条件，不写入 evalByObj，待下一帧分片完成后自动重评
+    if (objId != 0 && !out.deferred) {
+        c.evalByObj[key] = out;
+    }
 
-    if (objId != 0) c.evalByObj[objId] = out;
-    filter_svc::recordDropEval(rec);
+    if (!out.deferred) {
+        const uint64_t sig = decisionLogSignature(out);
+        bool shouldLog = true;
+        if (objId != 0) {
+            auto lit = c.loggedSigByObj.find(key);
+            if (lit != c.loggedSigByObj.end() && lit->second == sig) {
+                shouldLog = false;
+            } else {
+                c.loggedSigByObj[key] = sig;
+            }
+        }
+        if (shouldLog) {
+            filter_svc::DropEvalRecord rec;
+            rec.objectId = objId;
+            rec.hardcore = hc;
+            rec.basePath = std::string(inspector.baseRecord());
+            std::string fallbackName;
+            const size_t sl = rec.basePath.find_last_of('/');
+            fallbackName = (sl == std::string::npos) ? rec.basePath : rec.basePath.substr(sl + 1);
+            rec.displayName = filter_svc::localizedEntryName(rec.basePath, fallbackName);
+            rec.affixSummary = buildAffixLogSummary(inspector);
+            rec.reqLevel = inspector.reqLevel();
+            rec.matched = out.matched;
+            rec.fromPrecision = out.fromPrecision;
+            rec.ruleId = out.matchedRuleId;
+            rec.action = out.action;
+            filter_svc::recordDropEval(rec);
+        }
+    }
     return true;
 }
 
@@ -896,23 +1224,33 @@ bool evaluateGroundItem(const void* item, filter::FilterDecision& out) {
 void setHooksActive(bool active) { g_hooksActive.store(active, std::memory_order_release); }
 bool hooksActive() { return g_hooksActive.load(std::memory_order_acquire); }
 
-void tick(void* /*engine*/) {
-    // 1) 同步普通/专家隔离的仓库库存计数（仅在 lib::version() 变更时重建一次）
+void tick(void* engine) {
+    // 1) 同步普通/专家与 MOD 隔离的仓库库存计数（仅在 lib::version() 变更时重建一次）
     filter_svc::syncStashCounts();
 
-    // 2) 当图鉴索引就绪或重建时刷新词缀属性倒排索引与当前语言本地化名称
-    const auto st = codex::state();
-    if (st.status == codex::Status::Ready && st.epoch != 0 && st.epoch != filter_svc::codexIndexEpoch()) {
-        const std::string dir = storeDir();
-        if (!dir.empty()) {
-            filter_svc::refreshCodexIndexIfNeeded(dir + "\\codex.db", st.epoch);
-        }
+    // 2) 检测世界会话与角色切换，清空过期的对象决策与光柱跟踪缓存
+    const auto& a = game::api();
+    void* player = (engine && a.getMainPlayer) ? a.getMainPlayer(engine) : nullptr;
+    const bool hc = (player && a.isHardcore) ? a.isHardcore(player) : (g_hardcore != 0);
+    auto& c = cache();
+    const long alive = g_worldAlive;
+    if (alive != c.lastWorldAlive || (player != nullptr && c.lastPlayer != nullptr && player != c.lastPlayer)) {
+        c.resetWorldSession();
     }
+    c.lastWorldAlive = alive;
+    c.lastPlayer = player;
+
+    // 3) 帧初分片物化仓库同底材极值并安全排空待删队列（脱离所有掉落 Hook 回调栈）
+    const auto snap = filter_svc::runtimeSnapshot();
+    c.validateEpoch(snap.filterVersion, snap.syncedLibVersion, hc);
+    stepStashPrecompute(player, hc);
 }
 
 bool onPassLootFilter(const void* item, int ignoreMode, PassLootFilterFn orig) {
-    // ignoreMode != 0（例如按住 Alt 显示全部）沿用原版逻辑
-    if (ignoreMode != 0 || !item) return orig(item, ignoreMode);
+    // ignoreMode != 0（例如按住 Alt 显示全部）、钩子未就绪、非主线程或过滤关闭时直接透传原版
+    if (ignoreMode != 0 || !item || !hooksActive() || !isGameUpdateThread() || !filter_svc::isEnabled()) {
+        return orig(item, ignoreMode);
+    }
 
     // 遵循原版保护：破损物品永不显示
     const auto& a = game::api();
@@ -929,24 +1267,32 @@ bool onPassLootFilter(const void* item, int ignoreMode, PassLootFilterFn orig) {
 }
 
 void onCreateBeamLoop(void* item, ItemVoidFn orig) {
-    if (!item || t_inHookOverride) {
+    if (!item || t_inHookOverride || !hooksActive() || !isGameUpdateThread()) {
         orig(item);
         return;
     }
-    filter::FilterDecision dec;
-    if (!evaluateGroundItem(item, dec)) {
-        orig(item);
-        return;
-    }
-
     const auto& a = game::api();
     const uint32_t oid = a.getObjectId ? a.getObjectId(item) : 0;
+    const ObjKey key{oid, reinterpret_cast<uintptr_t>(item)};
     auto& c = cache();
+
+    filter::FilterDecision dec;
+    if (!evaluateGroundItem(item, dec)) {
+        if (oid != 0) {
+            auto it = c.appliedBeam.find(key);
+            if (it != c.appliedBeam.end()) {
+                destroyBeamOnItem(item);
+                c.appliedBeam.erase(it);
+            }
+        }
+        orig(item);
+        return;
+    }
 
     if (dec.action.visibility == filter::VisibilityAction::Hide || dec.action.beam == filter::BeamStyle::None) {
         destroyBeamOnItem(item);
         *reinterpret_cast<uint8_t*>(reinterpret_cast<uint8_t*>(item) + kOffItemBeamRequested) = 0;
-        if (oid != 0) c.appliedBeam[oid] = filter::BeamStyle::None;
+        if (oid != 0) c.appliedBeam[key] = filter::BeamStyle::None;
         return;
     }
 
@@ -954,21 +1300,29 @@ void onCreateBeamLoop(void* item, ItemVoidFn orig) {
         const int32_t targetCls = enumBridge().beamStyleToGameClass(dec.action.beam);
         if (targetCls >= 0) {
             destroyBeamOnItem(item);
-            t_inHookOverride = true;
+            ScopedBool hookGuard(t_inHookOverride);
             {
                 ScopedItemClassOverride guard(item, targetCls);
                 orig(item);
             }
-            t_inHookOverride = false;
-            if (oid != 0) c.appliedBeam[oid] = dec.action.beam;
+            if (oid != 0) c.appliedBeam[key] = dec.action.beam;
             return;
+        }
+    }
+
+    // Keep 分支：清理此前挂载的自定义光柱，再交给原版生成
+    if (oid != 0) {
+        auto it = c.appliedBeam.find(key);
+        if (it != c.appliedBeam.end()) {
+            destroyBeamOnItem(item);
+            c.appliedBeam.erase(it);
         }
     }
     orig(item);
 }
 
 void onCreateBeamEnd(void* item, ItemVoidFn orig) {
-    if (!item || t_inHookOverride) {
+    if (!item || t_inHookOverride || !hooksActive() || !isGameUpdateThread()) {
         orig(item);
         return;
     }
@@ -983,12 +1337,9 @@ void onCreateBeamEnd(void* item, ItemVoidFn orig) {
     if (dec.action.beam != filter::BeamStyle::Keep) {
         const int32_t targetCls = enumBridge().beamStyleToGameClass(dec.action.beam);
         if (targetCls >= 0) {
-            t_inHookOverride = true;
-            {
-                ScopedItemClassOverride guard(item, targetCls);
-                orig(item);
-            }
-            t_inHookOverride = false;
+            ScopedBool hookGuard(t_inHookOverride);
+            ScopedItemClassOverride guard(item, targetCls);
+            orig(item);
             return;
         }
     }
@@ -996,26 +1347,26 @@ void onCreateBeamEnd(void* item, ItemVoidFn orig) {
 }
 
 void onToggleLootBeam(void* item, bool show, ToggleLootBeamFn orig) {
-    if (!item || t_inHookOverride) {
+    if (!item || t_inHookOverride || !hooksActive() || !isGameUpdateThread()) {
         orig(item, show);
         return;
     }
     const auto& a = game::api();
     const uint32_t oid = a.getObjectId ? a.getObjectId(item) : 0;
+    const ObjKey key{oid, reinterpret_cast<uintptr_t>(item)};
     auto& c = cache();
 
     filter::FilterDecision dec;
     if (!evaluateGroundItem(item, dec)) {
-        // 过滤总开关被关闭时，若之前替该物品替换过光柱，则恢复为原版光柱
-        if (oid != 0) {
-            auto it = c.appliedBeam.find(oid);
+        // 过滤总开关被关闭时，仅在需要显示光柱（show == true）时恢复原版光柱
+        if (show && oid != 0) {
+            auto it = c.appliedBeam.find(key);
             if (it != c.appliedBeam.end()) {
                 destroyBeamOnItem(item);
                 c.appliedBeam.erase(it);
                 if (a.createBeamLoop) {
-                    t_inHookOverride = true;
+                    ScopedBool hookGuard(t_inHookOverride);
                     a.createBeamLoop(item);
-                    t_inHookOverride = false;
                 }
             }
         }
@@ -1025,49 +1376,54 @@ void onToggleLootBeam(void* item, bool show, ToggleLootBeamFn orig) {
 
     if (dec.action.visibility == filter::VisibilityAction::Hide || dec.action.beam == filter::BeamStyle::None) {
         destroyBeamOnItem(item);
-        if (oid != 0) c.appliedBeam[oid] = filter::BeamStyle::None;
+        *reinterpret_cast<uint8_t*>(reinterpret_cast<uint8_t*>(item) + kOffItemBeamRequested) = 0;
+        if (oid != 0) c.appliedBeam[key] = filter::BeamStyle::None;
+        return;
+    }
+
+    // 引擎请求隐藏光柱（show == false）时绝不新建/重建光柱粒子，直接交给原版关闭可见性
+    if (!show) {
+        orig(item, false);
         return;
     }
 
     auto* beamSlot = reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(item) + kOffItemBeamLoop);
     if (dec.action.beam != filter::BeamStyle::Keep) {
-        auto it = (oid != 0) ? c.appliedBeam.find(oid) : c.appliedBeam.end();
+        auto it = (oid != 0) ? c.appliedBeam.find(key) : c.appliedBeam.end();
         const bool sameApplied = (it != c.appliedBeam.end() && it->second == dec.action.beam && *beamSlot != nullptr);
         if (!sameApplied) {
             const int32_t targetCls = enumBridge().beamStyleToGameClass(dec.action.beam);
             if (targetCls >= 0 && a.createBeamLoop) {
                 destroyBeamOnItem(item);
-                t_inHookOverride = true;
+                ScopedBool hookGuard(t_inHookOverride);
                 {
                     ScopedItemClassOverride guard(item, targetCls);
                     a.createBeamLoop(item);
                 }
-                t_inHookOverride = false;
-                if (oid != 0) c.appliedBeam[oid] = dec.action.beam;
+                if (oid != 0) c.appliedBeam[key] = dec.action.beam;
             }
         }
-        orig(item, show);
+        orig(item, true);
         return;
     }
 
-    // 规则切回 Keep 时，若之前挂载过自定义光柱，则恢复原版光柱
+    // 规则切回 Keep 且 show == true：若之前挂载过自定义光柱或抑制过原版光柱，则恢复原版光柱
     if (oid != 0) {
-        auto it = c.appliedBeam.find(oid);
+        auto it = c.appliedBeam.find(key);
         if (it != c.appliedBeam.end()) {
             destroyBeamOnItem(item);
             c.appliedBeam.erase(it);
             if (a.createBeamLoop) {
-                t_inHookOverride = true;
+                ScopedBool hookGuard(t_inHookOverride);
                 a.createBeamLoop(item);
-                t_inHookOverride = false;
             }
         }
     }
-    orig(item, show);
+    orig(item, true);
 }
 
 void onAppendDetailMapData(void* item, void* outMinimapVec, AppendDetailMapFn orig) {
-    if (!item || t_inHookOverride) {
+    if (!item || t_inHookOverride || !hooksActive() || !isGameUpdateThread()) {
         orig(item, outMinimapVec);
         return;
     }
@@ -1088,16 +1444,13 @@ void onAppendDetailMapData(void* item, void* outMinimapVec, AppendDetailMapFn or
         orig(item, outMinimapVec);
         return;
     }
-    t_inHookOverride = true;
-    {
-        ScopedItemClassOverride guard(item, targetCls);
-        orig(item, outMinimapVec);
-    }
-    t_inHookOverride = false;
+    ScopedBool hookGuard(t_inHookOverride);
+    ScopedItemClassOverride guard(item, targetCls);
+    orig(item, outMinimapVec);
 }
 
 void onPlayDropSound(void* item, ItemVoidFn orig) {
-    if (!item || t_inHookOverride) {
+    if (!item || t_inHookOverride || !hooksActive() || !isGameUpdateThread()) {
         orig(item);
         return;
     }
@@ -1111,13 +1464,10 @@ void onPlayDropSound(void* item, ItemVoidFn orig) {
 }
 
 void onPickup(void* item, void* character, OnPickupFn orig) {
-    const auto& a = game::api();
-    if (item && a.getObjectId) {
-        const uint32_t oid = a.getObjectId(item);
-        if (oid != 0) {
-            auto& c = cache();
-            c.evalByObj.erase(oid);
-            c.appliedBeam.erase(oid);
+    if (item && hooksActive() && isGameUpdateThread()) {
+        const auto& a = game::api();
+        if (a.getObjectId) {
+            cache().eraseObject(a.getObjectId(item), item);
         }
     }
     orig(item, character);

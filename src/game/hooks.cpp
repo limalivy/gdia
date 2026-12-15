@@ -122,11 +122,20 @@ static void hkOnPickup(void* item, void* character) { filter_rt::onPickup(item, 
 // 游戏通过轮询 GetAsyncKeyState 读鼠标按键（exe 和 Game.dll 都导入），
 // 所以在窗口过程里吞消息不够，必须把轮询结果也改成"没按"。
 static GetAsyncKeyStateFn o_getAsyncKeyState = nullptr;
+// 游戏的消息泵（Engine.dll 导入 PeekMessageA）直接从队列取消息，不走窗口过程。
+// 所以在队列层过滤：面板上的鼠标消息从队列里吃掉，再手动喂给 ImGui。
+static PeekMessageAFn o_peekMessageA = nullptr;
 
 static SHORT WINAPI hkGetAsyncKeyState(int vk) {
-    // 面板开着时 ESC 也不让游戏看到（否则它会自己切暂停/弹菜单）
+    // 面板开着时 ESC 不让游戏看到（否则它会自己切暂停/弹菜单）。
+    // 仅在真正按下上升沿且未接管 PeekMessageA 时作为兜底触发分层 ESC，避免背景轮询误关面板。
     if (g_panelVisible && vk == VK_ESCAPE) {
-        g_requestClosePanel = 1;
+        static bool prevEscDown = false;
+        const bool down = o_getAsyncKeyState ? ((o_getAsyncKeyState(vk) & 0x8000) != 0) : false;
+        if (down && !prevEscDown && !o_peekMessageA) {
+            InterlockedExchange(&g_requestEscape, 1);
+        }
+        prevEscDown = down;
         return 0;
     }
     if (g_panelBlockInput) {
@@ -144,10 +153,6 @@ static SHORT WINAPI hkGetAsyncKeyState(int vk) {
     return o_getAsyncKeyState(vk);
 }
 
-// 游戏的消息泵（Engine.dll 导入 PeekMessageA）直接从队列取消息，不走窗口过程。
-// 所以在队列层过滤：面板上的鼠标消息从队列里吃掉，再手动喂给 ImGui。
-static PeekMessageAFn o_peekMessageA = nullptr;
-
 static bool isMouseMessage(UINT m) { return m >= WM_MOUSEFIRST && m <= WM_MOUSELAST; }
 
 // 输入法正在组合（拼音阶段）。组合期间不要再代翻译，否则拼音按键会被额外转成拉丁字符，
@@ -164,36 +169,42 @@ static BOOL WINAPI hkPeekMessageA(LPMSG msg, HWND hwnd, UINT min, UINT max, UINT
         const BOOL got = o_peekMessageA(msg, hwnd, min, max, remove);
         if (!got) return got;
         if (!msg) return got;
+        if (!(remove & PM_REMOVE)) return got;
 
-        if (!g_panelBlockInput || !(remove & PM_REMOVE)) return got;
-        // 面板开着时截获 ESC：请求收起面板，且不让游戏看到（避免弹出游戏菜单）
+        // 跟踪 IME 组合态（不吞消息，留给 wndProc 里的 ime::handleMessage 读取候选词）
+        if (g_panelVisible) {
+            if (msg->message == WM_IME_STARTCOMPOSITION) g_imeComposeUntil = GetTickCount64() + 10000;
+            else if (msg->message == WM_IME_ENDCOMPOSITION) g_imeComposeUntil = 0;
+        }
+
+        // 面板开着时截获 ESC（窗口模式下即使鼠标在面板外也不让游戏弹菜单），交给 UI 按层消费
         if (g_panelVisible &&
             (msg->message == WM_KEYDOWN || msg->message == WM_SYSKEYDOWN || msg->message == WM_KEYUP ||
              msg->message == WM_SYSKEYUP) &&
             msg->wParam == VK_ESCAPE) {
-            g_requestClosePanel = 1;
+            const bool isDown = (msg->message == WM_KEYDOWN || msg->message == WM_SYSKEYDOWN);
+            const bool isRepeat = (msg->lParam & 0x40000000) != 0;
+            overlay::feedMessage(msg->hwnd, msg->message, msg->wParam, msg->lParam);
+            if (isDown && !isRepeat) {
+                InterlockedExchange(&g_requestEscape, 1);
+            }
             continue;
         }
-        // 面板开着时，键盘消息也走这里喂给 ImGui（窗口过程可能已被游戏换回，靠它收不到键盘），
-        // 并且吞掉，避免在面板里打字触发游戏热键。
 
-
-        if (g_panelVisible &&
+        // 键盘拦截与鼠标拦截解耦：窗口模式下只要面板聚焦输入框/弹窗或鼠标在面板内，就吃掉键盘消息不漏给游戏
+        const bool blockKeyboard = g_panelVisible && (g_panelBlockInput || g_panelBlockKeyboard);
+        if (blockKeyboard &&
             (msg->message == WM_CHAR || msg->message == WM_IME_CHAR /*0x0286*/ ||
              msg->message == WM_KEYDOWN || msg->message == WM_KEYUP || msg->message == WM_SYSKEYDOWN ||
              msg->message == WM_SYSKEYUP)) {
             // 游戏的消息泵不做 TranslateMessage，WM_KEYDOWN 不会变成 WM_CHAR，
             // 面板里就打不出字。这里自己补一次翻译，产生的 WM_CHAR 会在下一轮被我们捞到。
-            if (msg->message == WM_IME_STARTCOMPOSITION) g_imeComposeUntil = GetTickCount64() + 10000;
-            if (msg->message == WM_IME_ENDCOMPOSITION) g_imeComposeUntil = 0;
-            // 始终翻译：输入法提交的字符要靠它变成 WM_CHAR（跳过会导致中文完全打不出来）
             if (msg->message == WM_KEYDOWN || msg->message == WM_SYSKEYDOWN) TranslateMessage(msg);
-            if (msg->message == WM_IME_CHAR)
-                overlay::feedMessage(msg->hwnd, WM_CHAR, msg->wParam, msg->lParam);
+            // feedMessage 内部对 WM_CHAR 与 WM_IME_CHAR 走同一字符通道，禁止重复投递
             overlay::feedMessage(msg->hwnd, msg->message, msg->wParam, msg->lParam);
             continue;
         }
-        if (!isMouseMessage(msg->message)) return got;
+        if (!g_panelBlockInput || !isMouseMessage(msg->message)) return got;
 
         // 面板区域的鼠标消息：喂给 ImGui，然后继续取（等于丢弃）
         overlay::feedMessage(msg->hwnd, msg->message, msg->wParam, msg->lParam);
@@ -335,13 +346,15 @@ bool installHooks() {
     };
     const bool filterReady = game::lootFilterSymbolsReady();
     if (!filterReady) logf("装备过滤钩子不可用：原版过滤接口不完整（已自动降级）");
-    game::HookSpec optionalHooks[13] = {
+    game::HookSpec optionalHooks[6] = {
         {"UnpauseGameTime", (void*)a.unpauseGameTime, (void*)hkUnpauseGameTime, (void**)&o_unpauseGameTime},
         {"SoundManager::Update", a.soundUpdate, (void*)hkSoundUpdate, (void**)&o_soundUpdate},
         {"SoundManager::UnPause", (void*)a.soundUnPause, (void*)hkSoundUnPause, (void**)&o_soundUnPause},
         {"SetTransferOpen", (void*)a.setTransferOpen, (void*)hkSetTransferOpen, (void**)&o_setTransferOpen},
         {"PeekMessageA", (void*)a.peekMessageA, (void*)hkPeekMessageA, (void**)&o_peekMessageA},
         {"GetAsyncKeyState", (void*)a.getAsyncKeyState, (void*)hkGetAsyncKeyState, (void**)&o_getAsyncKeyState},
+    };
+    game::HookSpec filterHooks[7] = {
         {"Item::PassLootFilter", filterReady ? (void*)a.passLootFilter : nullptr, (void*)hkPassLootFilter, (void**)&o_passLootFilter},
         {"Item::CreateBeamLoop", filterReady ? (void*)a.createBeamLoop : nullptr, (void*)hkCreateBeamLoop, (void**)&o_createBeamLoop},
         {"Item::CreateBeamEnd", filterReady ? (void*)a.createBeamEnd : nullptr, (void*)hkCreateBeamEnd, (void**)&o_createBeamEnd},
@@ -374,7 +387,9 @@ bool installHooks() {
     };
 
     const game::HookInstallReport r =
-        game::runHookInstallPlan(ops, requiredHooks, 3, optionalHooks, 13, pickupHooks, pickupReady ? 3 : 0);
+        game::runHookInstallPlan(ops, requiredHooks, 3, optionalHooks, 6,
+                                 pickupHooks, pickupReady ? 3 : 0,
+                                 filterHooks, filterReady ? 7 : 0);
 
     if (!r.initialized) {
         logf("FATAL MinHook 初始化失败");
@@ -392,13 +407,12 @@ bool installHooks() {
              r.batchEnableStatus);
     }
 
-    const bool filterHooksOk = filterReady && optionalHooks[6].enabled && optionalHooks[7].enabled &&
-                               optionalHooks[9].enabled && optionalHooks[10].enabled;
+    const bool filterHooksOk = r.atomicGroup2Enabled;
     filter_rt::setHooksActive(filterHooksOk);
     if (filterHooksOk) {
-        logf("装备过滤钩子已就绪（PassLootFilter/Beam/Minimap/Sound/Pickup）");
+        logf("装备过滤钩子已就绪（7/7 原子启用：PassLootFilter/Beam/Minimap/Sound/Pickup）");
     } else if (filterReady) {
-        logf("WARN 装备过滤钩子未完整启用，过滤功能已降级");
+        logf("WARN 装备过滤钩子原子组启用失败并已撤销，过滤功能已降级");
     }
 
     if (optionalHooks[0].enabled) logf("已挂钩 UnpauseGameTime（面板打开期间禁止恢复世界时间）");

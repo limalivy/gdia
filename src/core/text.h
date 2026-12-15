@@ -51,7 +51,7 @@ private:
 std::string stripColorCodes(const std::string& s);
 
 // 大小写不敏感的 contains（空串恒真）
-bool containsCI(const std::string& hay, std::string_view needle);
+bool containsCI(std::string_view hay, std::string_view needle);
 
 }  // namespace text
 }  // namespace gdia

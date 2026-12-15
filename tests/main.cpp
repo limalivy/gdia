@@ -10,6 +10,7 @@
 #include "core/compare.h"
 #include "core/library.h"
 #include "core/panel_model.h"
+#include "core/pinyin.h"
 #include "core/query.h"
 #include "core/session.h"
 #include "core/store_port.h"
@@ -364,7 +365,7 @@ void testLibraryNotifications() {
     CHECK(gdia::lib::version() > before);   // 点击后，UI 快照必须立即失效
     const auto queuedSnapshot = gdia::lib::snapshot(nullptr);
     CHECK(queuedSnapshot->size() == 1 && queuedSnapshot->front()->returnState == gdia::ReturnState::Queued);
-    CHECK(gdia::panel::itemLabel(*queuedSnapshot->front()).find("[已取回] ") == 0);
+    CHECK(gdia::panel::itemLabel(*queuedSnapshot->front()).find("[待入仓] ") == 0);
     CHECK(availableSnapshot->front()->returnState == gdia::ReturnState::Available);   // 旧快照仍不可变
     CHECK(availableSnapshot->front().get() != queuedSnapshot->front().get());         // 变更条目写时复制，互不污染
     CHECK(!gdia::lib::enqueueInsert(item.id) && gdia::lib::pendingCount() == 1);
@@ -386,7 +387,7 @@ void testLibraryNotifications() {
     gdia::panel::buildTypes(*queuedSnapshot, false, types);
     gdia::panel::Query q;
     auto rows = gdia::panel::compute(*queuedSnapshot, types, q);
-    CHECK(rows.size() == 1 && rows.front().label.find("[已取回] ") == 0);
+    CHECK(rows.size() == 1 && rows.front().label.find("[待入仓] ") == 0);
     q.hardcore = true;
     CHECK(gdia::panel::compute(*queuedSnapshot, types, q).empty());
     gdia::lib::init("offline");
@@ -519,7 +520,8 @@ void testStatusLabels() {
     CHECK(pinned.find(item.name) != std::string::npos);   // 不再用 300 字节数组截断 UTF-8 名称
     CHECK(gdia::panel::itemLabel(item).find("[已取回] ") == 0);
     item.returnState = gdia::ReturnState::Queued;
-    CHECK(gdia::panel::itemLabel(item, true).find("[已固定] [已取回] ") == 0);
+    CHECK(gdia::panel::itemLabel(item, true).find("[已固定] [待入仓] ") == 0);
+    CHECK(gdia::panel::itemLabel(item).find("[待入仓] ") == 0);
     item.returnState = gdia::ReturnState::Available;
     CHECK(gdia::panel::itemLabel(item, true).find("[已固定] Lv94") == 0);
     CHECK(gdia::panel::itemLabel(item).find('[') == std::string::npos);
@@ -675,6 +677,29 @@ static void testGroupedView() {
     CHECK(gdia::panel::groupMatches(items, {3, 2, 1}, 1, false).members.empty());
     CHECK(gdia::panel::groupMatches(items, {1, 3}, 0, false).members.empty());
 
+    // stackSize 0 与 1 视作非堆叠单件合并；按数量排序优先按 memberCount 降序
+    gdia::ItemRecord zeroStack = first;
+    zeroStack.id = 4;
+    zeroStack.stackSize = 0;
+    gdia::ItemRecord bigStack;
+    bigStack.id = 5;
+    bigStack.baseRecord = "records/items/test_stack.dbr";
+    bigStack.stackSize = 99;
+    gdia::ItemList mixItems = items;
+    mixItems.push_back(std::make_shared<const gdia::ItemRecord>(zeroStack));
+    mixItems.push_back(std::make_shared<const gdia::ItemRecord>(bigStack));
+    const auto gNorm = gdia::panel::groupMatches(mixItems, {5, 4, 2, 1}, 0, true);
+    CHECK(gNorm.members.count(4) == 1 && gNorm.members.at(4).size() == 3);  // id 4(stack=0), 2(stack=1), 1(stack=1) 合并为同组
+    CHECK(!gNorm.ids.empty() && gNorm.ids.front() == 4);  // 3 件单装排在 1 条 99 堆叠前
+
+    // 列表模式不合并同类装备：全部单独显示且 members 为空
+    const auto uPlain = gdia::panel::ungroupedMatches(mixItems, {5, 4, 2, 1}, false);
+    CHECK(uPlain.ids == std::vector<uint32_t>({5, 4, 2, 1}));
+    CHECK(uPlain.members.empty());
+    const auto uByCount = gdia::panel::ungroupedMatches(mixItems, {5, 4, 2, 1}, true);
+    CHECK(uByCount.ids == std::vector<uint32_t>({4, 2, 1, 5}));
+    CHECK(uByCount.members.empty());
+
     const auto rows = gdia::compare::buildRows({&first, &second});
     CHECK(rows.size() == 3);
     if (rows.size() == 3) {
@@ -714,38 +739,87 @@ static void testComparison() {
     const auto summary = gdia::compare::summarize(rows);
     CHECK(rows.size() == 8);
     CHECK(summary.differences == 7 && summary.exclusive == 2 && summary.ranked == 3);
-    CHECK(summary.candidate == 0);
-    CHECK(gdia::compare::summarize(gdia::compare::buildRows({&second, &first})).candidate == 1);
+    // 范围中值 22.5 > 20，施法速度 7 > 4，闪电抗性 -2 > -6（单调大优），故第二件占优
+    CHECK(summary.candidate == 1);
+    CHECK(gdia::compare::summarize(gdia::compare::buildRows({&second, &first})).candidate == 0);
 
     const auto rowOf = [&](const char* label) {
         return std::find_if(rows.begin(), rows.end(), [&](const auto& row) { return row.label == label; });
     };
     const auto damage = rowOf("火焰伤害");
-    const auto speed = rowOf("施法速度");
-    const auto resistance = rowOf("闪电抗性");
-    const auto tied = rowOf("冰冷抗性");
-    const auto same = rowOf("冰冻抗性");
-    CHECK(damage != rows.end() && damage->best == std::vector<uint8_t>({1, 0}));
+    const auto speed = rowOf("施法速度 (%)");
+    const auto resistance = rowOf("闪电抗性 (%)");
+    const auto tied = rowOf("冰冷抗性 (%)");
+    const auto same = rowOf("冰冻抗性 (%)");
+    CHECK(damage != rows.end() && damage->best == std::vector<uint8_t>({0, 1}));
     CHECK(speed != rows.end() && speed->best == std::vector<uint8_t>({0, 1}));
-    CHECK(resistance != rows.end() && resistance->best == std::vector<uint8_t>({1, 0}));
+    CHECK(resistance != rows.end() && resistance->best == std::vector<uint8_t>({0, 1}));
     CHECK(tied != rows.end() && !tied->consistent && tied->best == std::vector<uint8_t>({0, 0}));
     CHECK(same != rows.end() && same->consistent);
     if (damage != rows.end() && speed != rows.end()) {
         const auto index = static_cast<size_t>(damage - rows.begin());
-        CHECK(gdia::compare::sortColumns(rows, index, true) == std::vector<int>({0, 1}));
-        CHECK(gdia::compare::sortColumns(rows, index, false) == std::vector<int>({1, 0}));
-        CHECK(gdia::compare::summarize({*damage, *speed}).candidate == -1);
+        CHECK(gdia::compare::sortColumns(rows, index, true) == std::vector<int>({1, 0}));
+        CHECK(gdia::compare::sortColumns(rows, index, false) == std::vector<int>({0, 1}));
     }
 
+    // 单调性回归：负值与正值混排时，追加更差负值绝不能翻转正值的优胜地位
+    gdia::ItemRecord rNeg1, rPos, rNeg2;
+    rNeg1.lines = {{19, "-6% 闪电抗性"}};
+    rPos.lines = {{19, "+2% 闪电抗性"}};
+    rNeg2.lines = {{19, "-10% 闪电抗性"}};
+    const auto pairRows = gdia::compare::buildRows({&rNeg1, &rPos});
+    const auto trioRows = gdia::compare::buildRows({&rNeg1, &rPos, &rNeg2});
+    CHECK(pairRows.size() == 1 && pairRows[0].best == std::vector<uint8_t>({0, 1}));
+    CHECK(trioRows.size() == 1 && trioRows[0].best == std::vector<uint8_t>({0, 1, 0}));
+
+    // 百分比与平值不混行；千分位逗号、中置浮动区间、DoT 持续时间与排除行
+    CHECK(gdia::compare::alignKey("+10% 攻击能力") != gdia::compare::alignKey("+10 攻击能力"));
     double value = 0;
     CHECK(gdia::compare::alignKey("-8 ~ -3 伤害") == gdia::compare::alignKey("4-8 伤害"));
     CHECK(gdia::compare::alignKey("5%-8% 伤害") == gdia::compare::alignKey("6 - 9% 伤害"));
     CHECK(gdia::compare::alignKey("+3 [冰弹] 技能等级") != gdia::compare::alignKey("+3 [火弹] 技能等级"));
-    CHECK(gdia::compare::rankValue("-8 ~ -3 伤害 [-10--1]", value) && value == -3);
-    CHECK(gdia::compare::rankValue("+3.5% 伤害 [1.5-4.5]", value) && value == 3.5);
-    CHECK(gdia::compare::rankValue("+3.5% 伤害 [1.5%-4.5%]", value) && value == 3.5);
+    CHECK(gdia::compare::rankValue("-8 ~ -3 伤害 [-10--1]", value) && almostEqual(value, -5.5));
+    CHECK(gdia::compare::rankValue("+3.5% 伤害 [1.5-4.5]", value) && almostEqual(value, 3.5));
+    CHECK(gdia::compare::rankValue("+3.5% 伤害 [1.5%-4.5%]", value) && almostEqual(value, 3.5));
+    CHECK(gdia::compare::rankValue("+1,050 生命值", value) && almostEqual(value, 1050.0));
+    CHECK(gdia::compare::rankValue("+15% [10-20] 火焰抗性", value) && almostEqual(value, 15.0));
+    CHECK(gdia::compare::rankValue("300 火焰持续伤害（3 秒）", value) && almostEqual(value, 300.0));
     CHECK(!gdia::compare::rankValue("Required Player Level: 70", value));
+    CHECK(!gdia::compare::rankValue("要求：体格 500", value));
+    CHECK(!gdia::compare::rankValue("保留 50 能量", value));
+    CHECK(!gdia::compare::rankValue("2.5 秒技能冷却", value));
     CHECK(!gdia::compare::rankValue("每 2 秒造成 4 点伤害", value));
+
+    // 小标题行识别（仅看差异时保留分组语义，36=ItemSkillHeading）
+    gdia::ItemRecord h1, h2;
+    h1.lines = {{36, "赐予技能：火球"}, {19, "+10% 火焰伤害"}};
+    h2.lines = {{36, "赐予技能：火球"}, {19, "+15% 火焰伤害"}};
+    const auto hRows = gdia::compare::buildRows({&h1, &h2});
+    CHECK(hRows.size() == 2 && hRows[0].isHeader && !hRows[1].isHeader);
+}
+
+static void testPinyin() {
+    using gdia::py::matches;
+    // 多音字与 ü(v/u) 兼容
+    CHECK(matches("长剑", "changjian"));
+    CHECK(matches("长剑", "cj"));
+    CHECK(matches("长老", "zhanglao"));
+    CHECK(matches("血腥收割者", "xue"));
+    CHECK(matches("血腥收割者", "xie"));
+    CHECK(matches("绿色特绿", "lvse"));
+    CHECK(matches("绿色特绿", "luse"));
+    CHECK(matches("重甲", "zhongjia"));
+    CHECK(matches("重铸", "chongzhu"));
+    // 全拼+首字母混排 & 颜色码内联跳过
+    CHECK(matches("火焰术", "huoys"));
+    CHECK(matches("^l火焰^y之剑", "hyzj"));
+    CHECK(matches("^l火焰^y之剑", "huoyan"));
+    // 禁止跨音节伪命中与纯 ASCII 快速拒绝（纯英文由 containsCI 负责）
+    CHECK(!matches("火焰", "oyan"));
+    CHECK(!matches("Iron Sword", "huo"));
+    CHECK(!matches("Iron Sword", "sword"));
+    CHECK(matches("火焰 Sword", "hy"));
+    CHECK(matches("火焰 Sword", "sword"));
 }
 
 int main() {
@@ -755,6 +829,7 @@ int main() {
     testPanelModel();
     testGroupedView();
     testComparison();
+    testPinyin();
     testEquipmentPropertyFilters();
     testModeSplit();
     testLibraryNotifications();

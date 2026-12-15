@@ -45,19 +45,13 @@ struct Query {
     int tierCompare = 0; // 对照档位起始行，从 1 开始
 };
 
-struct PreviewTask {
-    uint64_t epoch = 0;
-    std::string path, carrier;
-    Kind kind = Kind::Base;
-    unsigned objects() const { return kind == Kind::Base ? 1 : 2; }
-};
-
 struct SourceRow {
     std::string record, label, name;
 };
 
 struct Page {
-    int total = 0, relationTotal = 0, previewed = 0, previewTotal = 0;
+    int pageKind = 0;
+    int total = 0, relationTotal = 0;
     std::vector<Row> rows, tiers, setPieces;
     std::vector<SourceRow> sources;
     std::vector<Property> setProperties;
@@ -65,7 +59,6 @@ struct Page {
     std::vector<std::string> types, applicable;
     Entry detail;
     Row selected;
-    std::vector<TextLine> preview;
     std::vector<std::pair<Row, std::vector<Property>>> tierProperties;
 };
 
@@ -77,14 +70,12 @@ public:
     Database(const Database&) = delete;
     Database& operator=(const Database&) = delete;
     bool open(const std::string& path);
+    void close();
     bool matches(const std::string& stamp) const;
     bool replace(const Catalog& catalog, const std::string& stamp);
-    bool setOwnership(const ItemList& items, bool hardcore);
+    bool setOwnership(const ItemList& items, bool hardcore, const std::string& mod = {});
     bool read(const Query& query, Page& page, const std::string* stamp = nullptr,
               const std::function<bool()>& cancelled = {}) const;
-    bool pending(const std::string& path, size_t limit, std::vector<PreviewTask>& tasks) const;
-    bool writePreviews(const std::string& stamp,
-                       const std::vector<std::pair<std::string, std::vector<TextLine>>>& entries);
 
 private:
     bool readPage(const Query& query, Page& page) const;
@@ -99,24 +90,20 @@ enum class Status { Idle, Loading, Ready, Error };
 
 struct State {
     Status status = Status::Idle;
-    uint64_t seq = 0, epoch = 0, revision = 0;
-    bool bulk = false, outdated = false;
+    uint64_t seq = 0, epoch = 0;
+    bool outdated = false;
     std::shared_ptr<const Page> page;
 };
 
 State state();
 bool catalogStarted();
-void setWorldSource(std::string mod);
-bool sameWorldSource(const std::string& mod);
+void setOnCatalogReady(std::function<void(const std::string& dbPath, uint64_t epoch)> cb);
+void shutdown();
 void openCatalog(const std::string& gameDir, const std::string& cacheDir, bool rebuild = false,
                  const std::string& mod = {});
+// 由游戏主线程写入当前 Engine.dll::LocalizationManager 的语言名与本地化路径快照（线程安全）。
+void setRuntimeLanguage(std::string rawName, std::string locPath);
 std::vector<std::string> installedMods(const std::string& gameDir);
 void requestPage(Query query, uint64_t seq, uint64_t dataVersion, bool hardcore);
-void requestPreview(const std::string& path);
-void enableBulk(bool enabled);
-bool bulkActive();
-bool previewPending();
-bool takePreview(PreviewTask& task, unsigned maxObjects);
-void finishPreview(PreviewTask task, std::vector<TextLine> lines);
 
 }  // namespace gdia::codex

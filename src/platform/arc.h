@@ -34,6 +34,10 @@ bool extract(const std::string& name, std::vector<uint8_t>& out);
 bool scanText(const std::string& path,
               const std::function<void(std::string_view, std::string_view)>& visit);
 
+// 读取社区汉化包 localization/*.zip 内的 .def / .txt 文本（无第三方依赖，支持 Store 与 Deflate）。
+bool scanZipText(const std::string& zipPath,
+                 const std::function<void(std::string_view, std::string_view)>& visit);
+
 // .tex = 12 字节 GD 头 + "DDSR" + 124 字节 DDS 头 + 像素
 bool decodeTex(const std::vector<uint8_t>& tex, TexImage& img);
 

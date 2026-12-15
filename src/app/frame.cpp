@@ -29,6 +29,7 @@ void onGameFrame(void* engine) {
             !getCloudStorage ? GameCloudState::Unknown
                              : (getCloudStorage(engine) ? GameCloudState::Enabled : GameCloudState::Disabled);
         initStore(cloudState);
+        syncRuntimeLanguage();
     }
     if (!g_updateLogged) {
         g_updateLogged = true;
@@ -75,7 +76,9 @@ void onGameFrame(void* engine) {
     }
 
     static int frame = 0;
-    if ((++frame % 1800) == 0)
+    ++frame;
+    if ((frame % 120) == 0) syncRuntimeLanguage();
+    if ((frame % 1800) == 0)
         logf("tick frame=%d sacks=%zu captured=%ld pending=%zu", frame, sackCount(), g_captured,
              pendingInsertCount());
     runAutoRequest();
@@ -84,7 +87,6 @@ void onGameFrame(void* engine) {
     pollDataStamp();
     startRefresh();
     stepRefresh();
-    stepCodexPreview();
     filter_rt::tick(engine);
     runIconProbe();
     processStoreConflictResolution();

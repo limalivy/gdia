@@ -20,9 +20,9 @@ void processStoreConflictResolution();
 void processStoreCheckpoint();
 void startRefresh();
 void stepRefresh();
-void stepCodexPreview();
 void runIconProbe();
 void pollDataStamp();
+void syncRuntimeLanguage();
 
 // 测试开关（autotest.txt / refresh_test.txt）的一次性动作
 void runAutoRequest();

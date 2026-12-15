@@ -94,6 +94,12 @@ static_assert(std::is_same<gdia::SetCraftingDisplayFn, void (*)(void*, bool)>::v
               "SetCraftingDisplayFn 应接收 Item* 与 bool");
 static_assert(std::is_same<gdia::GetModNameFn, const void* (*)(const void*)>::value,
               "GetModNameFn 应接收 const GameInfo* 并返回 const std::string*");
+static_assert(std::is_same<gdia::LocMgrInstanceFn, void* (*)()>::value,
+              "LocMgrInstanceFn 应为 0 参静态函数返回 LocalizationManager*");
+static_assert(std::is_same<gdia::LocMgrGetLanguageFn, const void* (*)(const void*)>::value,
+              "LocMgrGetLanguageFn 应接收 const LocalizationManager* 并返回 const std::string*");
+static_assert(std::is_same<gdia::LocMgrGetPathFn, void* (*)(const void*, void*)>::value,
+              "LocMgrGetPathFn 必须携带 MSVC x64 隐式 sret 指针 (locMgr, outStdString)");
 static_assert(std::is_same<gdia::PassLootFilterFn, bool (*)(const void*, int)>::value,
               "PassLootFilterFn 签名不匹配");
 static_assert(std::is_same<gdia::ToggleLootBeamFn, void (*)(void*, bool)>::value,
@@ -716,6 +722,23 @@ void testHookInstallPlanRecoveryAndRollback() {
     CHECK(rD.requiredOk && !rD.rolledBack && !rD.atomicGroupEnabled);
     CHECK(g_mh.find(ptr(6)) == nullptr && g_mh.find(ptr(7)) == nullptr && g_mh.find(ptr(8)) == nullptr);
     CHECK(g_mh.hooks.size() == 4);
+
+    // 7.5 场景 E：第 2 原子组（战利品过滤 7 钩子）中途启用失败 -> 整组 2 原子回滚，不影响必需组与组 1
+    g_mh = {};
+    g_mh.failEnableTarget = ptr(11);
+    void* origsE[12] = {};
+    HookSpec reqE[2] = {{"AddItem", ptr(1), ptr(101), &origsE[0]},
+                        {"Update", ptr(2), ptr(102), &origsE[1]}};
+    HookSpec optE[1] = {{"Unpause", ptr(3), ptr(103), &origsE[2]}};
+    HookSpec grp1E[2] = {{"ExecPickup", ptr(4), ptr(104), &origsE[3]},
+                         {"GiveItem", ptr(5), ptr(105), &origsE[4]}};
+    HookSpec grp2E[3] = {{"PassFilter", ptr(10), ptr(110), &origsE[5]},
+                         {"BeamLoop", ptr(11), ptr(111), &origsE[6]},
+                         {"PlayDrop", ptr(12), ptr(112), &origsE[7]}};
+    HookInstallReport rE = runHookInstallPlan(ops, reqE, 2, optE, 1, grp1E, 2, grp2E, 3);
+    CHECK(rE.requiredOk && !rE.rolledBack && rE.atomicGroupEnabled && !rE.atomicGroup2Enabled);
+    CHECK(g_mh.find(ptr(10)) == nullptr && g_mh.find(ptr(11)) == nullptr && g_mh.find(ptr(12)) == nullptr);
+    CHECK(g_mh.hooks.size() == 5);
 }
 
 }  // namespace
