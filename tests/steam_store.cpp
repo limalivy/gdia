@@ -304,6 +304,176 @@ bool isGsv2Bytes(const std::vector<uint8_t>& b) {
            memcmp(b.data() + b.size() - 64, kGsv2FooterMagic, 8) == 0 && fv == 2;
 }
 
+void testLongWalAndIagd(const std::string& dir, bool cloud, const std::vector<uint8_t>& packet) {
+    createDir(dir);
+    createDir(dir + "\\import");
+    const auto source = dir + "\\import\\iagd.wal";
+    const auto pending = dir + "\\import\\iagd." + (cloud ? std::to_string(steamAccount) : "local") + ".wal";
+    clearAllSteamCloudKeys();
+    std::vector<gdia::ItemRecord> items;
+    require(openStore(dir, cloud, items) && items.empty(), "准备旧阈值测试库");
+    auto original = item("records/items/test/old.dbr", 42);
+    require(gdia::storeAppend(original) == 1 && gdia::storeAppend(original) == 2 && gdia::storeRemove(2),
+            "生成旧库存的新增和删除帧");
+    const auto path = gdia::walPath();
+    const auto initial = fileBytes(path);
+    const auto add = [](std::vector<uint8_t>& wal, const std::vector<uint8_t>& frame, uint32_t seq, uint32_t id) {
+        const auto off = wal.size();
+        wal.insert(wal.end(), frame.begin(), frame.end());
+        memcpy(wal.data() + off + 8, &seq, 4);
+        memcpy(wal.data() + off + 16, &id, 4);
+        const auto crc = testCrc32(wal.data() + off, 20);
+        memcpy(wal.data() + off + 20, &crc, 4);
+    };
+
+    // 模拟升级前 99 条业务记录，保留已有 WAL 前缀，且最大历史 ID 已删除。
+    auto oldWal = initial;
+    const std::vector<uint8_t> oldAdd(initial.begin() + 64, initial.begin() + findWalRecordOffset(initial, 1));
+    const std::vector<uint8_t> oldRemove(initial.begin() + findWalRecordOffset(initial, 2), initial.end());
+    for (uint32_t id = 3; id <= 97; ++id) add(oldWal, oldAdd, id + 1, id);
+    add(oldWal, oldRemove, 99, 97);
+    gdia::prepareStore(dir + "\\release", gdia::GameCloudState::Disabled);
+    if (cloud) steamWalFile = oldWal;
+    else writeRawFile(path, oldWal);
+
+    // 同一次启动还有 1001 件待导入。先让旧日志合并失败，验证未丢历史且没有提前消费导入包。
+    auto large = packet;
+    const std::vector<uint8_t> imported(packet.begin() + 64, packet.begin() + findWalRecordOffset(packet, 1));
+    const uint32_t count = 1001;
+    for (uint32_t i = 3; i <= count; ++i) add(large, imported, i, i);
+    std::fill(large.begin() + 12, large.begin() + 16, 0);
+    memcpy(large.data() + 48, &count, 4);
+    const auto crc = testCrc32(large.data(), 64);
+    memcpy(large.data() + 12, &crc, 4);
+    writeRawFile(source, large);
+    HANDLE lock = INVALID_HANDLE_VALUE;
+    if (cloud) writeMainFails = true;
+    else {
+        lock = CreateFileA((dir + "\\items.gsv").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        require(lock != INVALID_HANDLE_VALUE, "阻止旧日志合并替换主库");
+    }
+    require(openStore(dir, cloud, items) && items.size() == 95 && gdia::storeWalRecordCount() == 99 &&
+                gdia::storeNeedsCheckpoint() && fileBytes(pending) == large, "合并失败保留旧 WAL 和整批 IAGD");
+    if (cloud) writeMainFails = false;
+    else CloseHandle(lock);
+    require(openStore(dir, cloud, items) && gdia::storeWritable() && items.size() == 1096 &&
+                gdia::storeWalRecordCount() == 0 && fileSize(path) == 64 && !exists(pending),
+            "重启先完整合并旧 WAL，再整批导入并合并超过硬阈值的 IAGD");
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto expected = i == 0 ? 1 : (i < 95 ? i + 2 : i + 3);
+        require(items[i].id == expected && items[i].hardcore == (i >= 95), "保留删除历史并从 ID 98 开始导入");
+    }
+    const auto main = fileBytes(gdia::storePath());
+    writeRawFile(source, large);
+    require(openStore(dir, cloud, items) && items.size() == 1096 && !exists(pending) &&
+                fileBytes(gdia::storePath()) == main && fileSize(path) == 64,
+            "重复投递大批量 IAGD 不重复入库");
+}
+
+void testIagdInbox(const std::string& dir, bool cloud) {
+    const auto checkNotice = [](const char* expected) {
+        const auto& message = gdia::storeImportMessage();
+        require(message.find(expected) != std::string::npos, "显示导入结果或处理建议");
+        for (const char* term : {"IAGD", "GDIB", "WAL", "import", ".wal", " ID ", "MiB"})
+            require(message.find(term) == std::string::npos, "导入提示不显示来源名称或内部格式");
+    };
+    createDir(dir);
+    createDir(dir + "\\import");
+    const auto source = dir + "\\import\\iagd.wal";
+    const auto pending = dir + "\\import\\iagd." + (cloud ? std::to_string(steamAccount) : "local") + ".wal";
+    std::vector<gdia::ItemRecord> items;
+    // 用合成的 IAGD TLV 和两件相同装备构造导入包，包内序号与正式库已有 ID 重叠。
+    const auto fixture = dir + "\\fixture";
+    createDir(fixture);
+    require(openStore(fixture, false, items), "生成 IAGD 测试帧");
+    auto equip = item("records/items/test/iagd.dbr", 17);
+    equip.hardcore = true;
+    equip.unknownExt = {196, 142, 133, 202, 4, 36};
+    equip.unknownExt.resize(42, 7);
+    require(gdia::storeAppend(equip) == 1 && gdia::storeAppend(equip) == 2, "准备两件同指纹装备");
+    auto packet = fileBytes(gdia::walPath());
+    std::fill(packet.begin() + 12, packet.begin() + 64, 0);
+    packet[48] = 2;
+    memcpy(packet.data() + 56, "IAGDIMP1", 8);
+    const auto crc = testCrc32(packet.data(), 64);
+    memcpy(packet.data() + 12, &crc, 4);
+
+    require(openStore(dir, cloud, items) && items.empty(), "准备导入目标");
+    require(gdia::storeImportMessage().empty(), "没有任务时不显示导入提示");
+    auto original = item("records/items/test/original.dbr");
+    require(gdia::storeAppend(original) == 1 && gdia::storeAppend(original) == 2 &&
+                gdia::storeRemove(2), "保留既有新增和删除历史");
+    const auto before = fileBytes(gdia::walPath());
+    writeRawFile(source, packet);
+    require(gdia::storeLoadAll(items) == 1 && exists(source), "会话中重读不消费新文件");
+    if (cloud) {
+        steamStatus = Status::Disabled;
+        require(openStore(dir, true, items) && !gdia::storeWritable() && items.size() == 1 &&
+                    exists(pending), "只读云库保留待导入文件");
+        checkNotice("导入暂缓");
+        steamStatus = Status::Ready;
+        require(openStore(dir, false, items) && items.empty() && exists(pending), "切换本地不误导入");
+        require(gdia::storeImportMessage().empty(), "切换装备库后不残留上一次的提示");
+        ++steamAccount;
+        require(openStore(dir, true, items) && items.size() == 1 && exists(pending), "其他账号不能消费待导入文件");
+        --steamAccount;
+        writeWalFails = true;
+        require(openStore(dir, true, items) && items.size() == 1 && steamWalFile == before &&
+                    exists(pending), "Steam 批次提交失败不发布新增装备");
+        checkNotice("重启游戏后会自动重试");
+        writeWalFails = false;
+    } else {
+        writeRawFile(dir + "\\pickup.pending", {1});
+        require(openStore(dir, false, items) && items.size() == 1 && exists(pending) &&
+                    gdia::storeClearPickup(), "拾取未完成时暂缓导入");
+        checkNotice("未完成的拾取或取回");
+        HANDLE lock = CreateFileA(gdia::walPath().c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        require(lock != INVALID_HANDLE_VALUE && openStore(dir, false, items) && items.size() == 1 &&
+                    fileBytes(gdia::walPath()) == before && exists(pending), "本地原子替换失败时保留整批");
+        CloseHandle(lock);
+    }
+
+    const int writesBefore = walWrites;
+    require(openStore(dir, cloud, items) && items.size() == 3 && items[0].id == 1 &&
+                items[0].baseRecord == original.baseRecord && items[1].id == 3 && items[2].id == 4 &&
+                items[1].hardcore && items[2].unknownExt == equip.unknownExt && !exists(pending) &&
+                !exists(source), "重试由正式库分配新 ID，保留已有装备和专家堆叠");
+    checkNotice(cloud ? "云端装备库导入完成" : "本地装备库导入完成");
+    checkNotice("新增 2 件");
+    require((gdia::storeImportMessage().find("等待 Steam 同步") != std::string::npos) == cloud,
+            "仅云端导入后提醒同步");
+    const auto after = fileBytes(gdia::walPath());
+    require(after.size() > before.size() && std::equal(before.begin(), before.end(), after.begin()) &&
+                (!cloud || (walWrites == writesBefore + 1 && steamWalFile == after)), "一次提交整批新增并保持 WAL 前缀");
+    writeRawFile(pending, packet);
+    require(openStore(dir, cloud, items) && items.size() == 3 && !exists(pending) &&
+                fileBytes(gdia::walPath()) == after, "模拟已提交但未清理，重启只清理重复任务");
+    checkNotice("未重复添加");
+    require(gdia::storeRemove(3) && gdia::storeCheckpointNow(), "删除一件并合并");
+    writeRawFile(source, packet);
+    require(openStore(dir, cloud, items) && items.size() == 3 && items.back().id == 5,
+            "合并后按数量只补缺少的一件");
+    checkNotice("新增 1 件，跳过已有装备 1 件");
+    auto broken = packet;
+    broken.pop_back();
+    writeRawFile(source, broken);
+    require(openStore(dir, cloud, items) && items.size() == 3 && fileBytes(pending) == broken,
+            "截断的导入包整批拒绝");
+    checkNotice("文件损坏或版本不兼容");
+    broken = packet;
+    broken.resize(64);
+    appendV1WalRecord(broken, 1, 2, 1, {});
+    broken[71] = '2';
+    const auto headerCrc = testCrc32(broken.data() + 64, 20);
+    memcpy(broken.data() + 84, &headerCrc, 4);
+    writeRawFile(pending, broken);
+    require(openStore(dir, cloud, items) && items.size() == 3 && items.front().id == 1 &&
+                exists(pending) && gdia::storeWritable(), "导入包不能删除装备，正式库存仍可写");
+    testLongWalAndIagd(dir + "\\long", cloud, packet);
+}
+
 void testStoreChurn(const std::string& root, bool cloud) {
     constexpr size_t emptyGsv2Size = 128;
     constexpr uint32_t cycles = 96;
@@ -427,31 +597,46 @@ void testWalThresholds(const std::string& root, bool cloud) {
     auto gear = item("records/items/gearweapons/swords1h/a12_sword001.dbr", 42);
     gear.prefixRecord = "records/items/lootaffixes/prefix/a001_prefix.dbr";
     gear.suffixRecord = "records/items/lootaffixes/suffix/a001_suffix.dbr";
-    for (uint32_t i = 1; i <= 1000; ++i) {
+    for (uint32_t i = 1; i <= 30; ++i) {
         gear.seed = i;
-        require(gdia::storeAppend(gear) == i, "连续写入 1000 条到 WAL");
+        require(gdia::storeAppend(gear) == i, "连续写入 30 条到 WAL");
+        if (i == 29)
+            require(gdia::storeWalRecordCount() == 29 && !gdia::storeNeedsCheckpoint(),
+                    "29 条时尚未达到软阈值");
     }
-    require(gdia::storeWalRecordCount() == 1000 && gdia::storeNeedsCheckpoint(),
-            "满 1000 条标记待合并（关仓触发）");
+    require(gdia::storeWalRecordCount() == 30 && gdia::storeNeedsCheckpoint(),
+            "满 30 条标记待合并（关仓触发）");
     if (cloud) {
-        require(mainWrites == mainWritesAtStart + 1, "1000 条入库期间未重复写主库");
-        require(steamWalFile.size() < 150u * 1024u, "1000 条紧凑载荷 WAL 体积高度紧凑（< 150 KB）");
+        require(mainWrites == mainWritesAtStart + 1, "30 条入库期间未重复写主库");
+        require(steamWalFile.size() < 5u * 1024u, "30 条紧凑载荷 WAL 小于 5 KiB");
     }
     require(gdia::storeCheckpointIfNeeded() && gdia::storeWalRecordCount() == 0 && !gdia::storeNeedsCheckpoint(),
             "模拟关仓空闲触发合并成功");
-    require(fileSize(gdia::storePath()) < 130u * 1024u, "1000 件双词缀装备 GSV2 主库 < 130 KB（旧版 > 2 MB）");
-    require(openStore(root, cloud, items) && items.size() == 1000 && items[0].seed == 1 && items[999].seed == 1000,
-            "合并后重启完整读回 1000 件");
+    require(fileSize(gdia::storePath()) < 4u * 1024u, "30 件双词缀装备 GSV2 主库小于 4 KiB");
+    require(openStore(root, cloud, items) && items.size() == 30 && items.front().seed == 1 && items.back().seed == 30,
+            "合并后重启完整读回 30 件");
 
-    for (uint32_t i = 1; i <= 1200; ++i) {
+    for (uint32_t i = 1; i <= 50; ++i) {
         gear.seed = 10000 + i;
-        require(gdia::storeAppend(gear) == 1000 + i, "连续写入 1200 条验证硬阈值");
+        require(gdia::storeAppend(gear) == 30 + i, "连续写入 50 条验证硬阈值");
+        if (i == 49)
+            require(gdia::storeWalRecordCount() == 49 && gdia::storeNeedsCheckpoint(),
+                    "49 条时仍待合并，尚未强制合并");
     }
     require(gdia::storeWalRecordCount() == 0 && !gdia::storeNeedsCheckpoint(),
-            "满 1200 条硬阈值自动强制合并");
-    require(openStore(root, cloud, items) && items.size() == 2200 && items[2199].seed == 11200,
-            "硬阈值合并后重启完整读回 2200 件");
-    printf("%s WAL 阈值测试通过：1000 软触发 + 1200 硬触发（共 %zu 件，主库 %zu 字节）\n",
+            "满 50 条硬阈值自动强制合并");
+    require(openStore(root, cloud, items) && items.size() == 80 && items.back().seed == 10050,
+            "硬阈值合并后重启完整读回 80 件");
+    // 保持原有的 2200 件覆盖，验证连续多次强制合并后仍能重放尾部日志。
+    for (uint32_t id = 81; id <= 2200; ++id) {
+        gear.seed = id;
+        require(gdia::storeAppend(gear) == id, "连续强制合并后 ID 仍递增");
+    }
+    require(gdia::storeWalRecordCount() == 20 && !gdia::storeNeedsCheckpoint() &&
+                openStore(root, cloud, items) && items.size() == 2200 && items.back().seed == 2200 &&
+                gdia::storeWalRecordCount() == 20,
+            "多次合并后重启保留 2200 件装备和末尾 20 条 WAL");
+    printf("%s WAL 阈值测试通过：30 软触发 + 50 硬触发（共 %zu 件，主库 %zu 字节）\n",
            cloud ? "Steam" : "本地", items.size(), fileSize(gdia::storePath()));
 }
 
@@ -2746,6 +2931,10 @@ int main(int argc, char** argv) {
     steamStatus = Status::Ready;
 
     quiet = true;
+    clearAllSteamCloudKeys();
+    testIagdInbox(root + "\\iagd-local", false);
+    clearAllSteamCloudKeys();
+    testIagdInbox(root + "\\iagd-steam", true);
     clearAllSteamCloudKeys();
     testStoreChurn(root + "\\churn-local", false);
     clearAllSteamCloudKeys();

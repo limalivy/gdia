@@ -32,6 +32,8 @@
 #include "platform/codex_store.h"
 #include "platform/filter_service.h"
 #include "platform/icons.h"
+#include "platform/panel_prefs.h"
+#include "platform/store_control.h"
 #include "ui/codex_panel.h"
 #include "ui/filter_panel.h"
 #include "ui/ime.h"
@@ -260,7 +262,7 @@ static std::array<int, 8> panelPrefs() {
 
 static void loadPanelPrefs() {
     if (!g_panelPrefsPath.empty() || storeDir().empty()) return;
-    g_panelPrefsPath = storeDir() + "\\panel.ini";
+    g_panelPrefsPath = platform::panelPrefsPath(storeDir());
     char data[160] = {};
     GetPrivateProfileStringA("Panel", "Layout", "", data, sizeof(data), g_panelPrefsPath.c_str());
     std::array<int, 9> prefs{};
@@ -1207,6 +1209,27 @@ static void drawDeleteConfirmation(bool blocked) {
     }
 }
 
+static void drawImportNotice() {
+    // 每次启动只检查一批。关闭只影响面板，不清除任务，也不干预存档保护。
+    static bool dismissed = false;
+    if (dismissed || !storeInitialized()) return;
+    const auto& message = storeImportMessage();
+    if (message.empty()) return;
+
+    if (ImGui::BeginTable("##importNotice", 2, ImGuiTableFlags_NoSavedSettings)) {
+        const float width = ImGui::CalcTextSize("关闭").x + 2 * ImGui::GetStyle().FramePadding.x;
+        ImGui::TableSetupColumn("##message", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("##dismiss", ImGuiTableColumnFlags_WidthFixed, width);
+        ImGui::TableNextColumn();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextWrapped("%s", message.c_str());
+        ImGui::TableNextColumn();
+        if (textButton("关闭##dismissImport", panelStyle::goldHot)) dismissed = true;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("仅关闭本次提示，不会取消导入。");
+        ImGui::EndTable();
+    }
+}
+
 static void drawStoreConflict(bool busy) {
     const StoreConflictView conflict = storeConflictView();
     if (!conflict.active) return;
@@ -1223,18 +1246,18 @@ static void drawStoreConflict(bool busy) {
                                         ImVec2(ImGui::GetFontSize() * 28.0f, ImGui::GetIO().DisplaySize.y * 0.7f));
     if (ImGui::BeginPopup("存档冲突处理")) {
         g_modalOpen = true;
-        ImGui::TextWrapped("主存档（items.gsv）与预写日志（items.wal）不匹配，可能由多端云同步冲突或手工替换文件引起。");
-        ImGui::TextWrapped("已只读载入主存档并保留本机备份；执行恢复前会自动另存 *.conflict 备份。");
-        ImGui::TextWrapped("冲突 WAL 包含：可抢救新增装备 %zu 件，待忽略删除记录 %zu 条。",
+        ImGui::TextWrapped("装备库与最近的改动不一致，可能是多台电脑同步冲突或手动替换存档造成的。");
+        ImGui::TextWrapped("目前只能查看主存档。盒子已保留本机备份，处理冲突前还会备份冲突文件。");
+        ImGui::TextWrapped("最近的改动中有 %zu 件新增装备可以找回，另有 %zu 条删除记录将被忽略。",
                            conflict.addCount, conflict.removeCount);
         ImGui::Separator();
         ImGui::BeginDisabled(busy || conflict.pending);
-        if (ImGui::Button("抢救 WAL 新增装备并恢复使用（推荐）")) {
+        if (ImGui::Button("找回新增装备（推荐）")) {
             requestStoreConflictResolution(true);
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
-        if (ImGui::Button("仅保留主存档，放弃冲突 WAL")) {
+        if (ImGui::Button("仅保留主存档，放弃最近的改动")) {
             requestStoreConflictResolution(false);
             ImGui::CloseCurrentPopup();
         }
@@ -1259,11 +1282,11 @@ static void drawStoreRescue(bool busy) {
                                         ImVec2(ImGui::GetFontSize() * 28.0f, ImGui::GetIO().DisplaySize.y * 0.7f));
     if (ImGui::BeginPopup("存档损坏抢救确认")) {
         g_modalOpen = true;
-        ImGui::TextWrapped("检测到主存档（items.gsv）存在未能自动补齐的损坏，当前以只读模式展示抢救结果。");
+        ImGui::TextWrapped("装备存档部分损坏，无法完全自动恢复。当前只能查看已找回的装备。");
         ImGui::TextWrapped("已抢救完好装备 %zu 件，隔离损坏位置 %d 处%s。",
                            rescue.rescuedCount, rescue.damagedFrames,
-                           rescue.anchorUnverified ? "（文件头尾锚点未通过校验）" : "");
-        ImGui::TextWrapped("确认发布前会自动留存 *.corrupt 诊断副本；确认后将生成新一代主存档并恢复可写。");
+                           rescue.anchorUnverified ? "（无法确认存档是否完整）" : "");
+        ImGui::TextWrapped("确认后，盒子会先备份受损文件，再用已找回的装备生成新存档，恢复正常使用。");
         ImGui::Separator();
         ImGui::BeginDisabled(busy || rescue.pending);
         if (ImGui::Button("确认以此抢救结果发布新主存档")) {
@@ -1291,24 +1314,23 @@ static void drawStoreLegacyGuard(bool busy) {
         ImGui::OpenPopup("旧版盒子云档核对");
     ImGui::EndDisabled();
     if (guard.failed)
-        ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.40f, 1.0f), "重锁失败或旧云档再次变化，请重新核对（见 gdib.log）。");
+        ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.40f, 1.0f), "重锁失败或旧云档再次变化，请重新核对。详情见盒子日志。");
 
     ImGui::SetNextWindowSizeConstraints(ImVec2(ImGui::GetFontSize() * 18.0f, 0),
                                         ImVec2(ImGui::GetFontSize() * 28.0f, ImGui::GetIO().DisplaySize.y * 0.7f));
     if (ImGui::BeginPopup("旧版盒子云档核对")) {
         g_modalOpen = true;
-        ImGui::TextWrapped("当前盒子正式装备库（gdib/items.gsv）完全未受影响。");
-        ImGui::TextWrapped("旧版盒子云存档（gdia/items.gsv）缺少保护墓碑或已被旧版客户端改写。");
+        ImGui::TextWrapped("当前盒子的装备库未受影响。旧版云存档缺少保护标记，或已被旧版盒子改写。");
         ImGui::TextWrapped("请先退出其他电脑上的旧版盒子并将其升级到新版盒子，再执行重锁。");
         if (guard.kind == LegacyGuardKind::LegacyChanged) {
             ImGui::TextWrapped("与当前盒子库对比：旧档多出 %zu 件，缺少 %zu 件。", guard.addedCount, guard.missingCount);
         }
         if (!guard.backupPath.empty()) {
-            ImGui::TextWrapped("已自动保全旧档副本：%s", guard.backupPath.c_str());
+            ImGui::TextWrapped("旧存档已备份，保存位置见盒子日志。");
         }
         ImGui::Separator();
         ImGui::BeginDisabled(busy || guard.pending);
-        if (ImGui::Button("确认已核对，重新写入盒子保护墓碑")) {
+        if (ImGui::Button("确认已核对，恢复旧云档保护")) {
             requestStoreLegacyRelock();
             ImGui::CloseCurrentPopup();
         }
@@ -1320,16 +1342,21 @@ static void drawStoreLegacyGuard(bool busy) {
 }
 
 static void drawGroundPickupOption(bool busy) {
+    static bool saveFailed = false;
     const PickupState state = groundPickupState();
     const bool available = groundPickupAvailable();
-    const bool writable = !storeIssue();
+    const bool writable = storeInitialized() && !storeIssue();
     bool enabled = groundPickupEnabled();
     ImGui::BeginDisabled(!available || !writable || busy || state != PickupState::Ready);
-    if (ImGui::Checkbox("捡起装备时自动存入盒子", &enabled)) setGroundPickupEnabled(enabled);
+    if (ImGui::Checkbox("捡起装备时自动存入盒子", &enabled)) saveFailed = !setGroundPickupEnabled(enabled);
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        ImGui::SetTooltip(available ? "单人游戏中，从地面成功拾取的未绑定装备自动入库。每次启动默认关闭。"
+        ImGui::SetTooltip(available ? "从地面成功拾取的未绑定装备自动入库。"
                                     : "当前游戏的地面拾取接口不可用。");
+    }
+    if (saveFailed) {
+        ImGui::TextColored(panelStyle::color(panelStyle::danger),
+                           "自动入库设置保存失败，本次仍生效。\n下次启动时请检查开关。");
     }
 }
 
@@ -1346,7 +1373,7 @@ static void drawGroundPickupNotice(bool busy) {
         ImGui::TextDisabled("正在清理地面拾取的恢复副本。");
         break;
     case PickupState::Unreadable:
-        ImGui::TextDisabled("地面拾取的恢复文件无法读取。文件已保留，详情见 gdib.log。");
+        ImGui::TextDisabled("地面拾取的恢复文件无法读取。文件已保留，详情见盒子日志。");
         break;
     case PickupState::Review:
         ImGui::BeginDisabled(!writable || busy);
@@ -1358,7 +1385,7 @@ static void drawGroundPickupNotice(bool busy) {
                                         ImVec2(ImGui::GetFontSize() * 28.0f, ImGui::GetIO().DisplaySize.y * 0.7f));
     if (ImGui::BeginPopup("地面拾取待核对")) {
         g_modalOpen = true;
-        ImGui::TextWrapped("请根据 gdib.log 核对对应装备是否仍在原角色的背包或装备栏。");
+        ImGui::TextWrapped("请根据盒子日志核对对应装备是否仍在原角色的背包或装备栏。");
         ImGui::BeginDisabled(state != PickupState::Review || !writable || busy);
         if (ImGui::Button("原件已移除，确认入库")) {
             requestGroundPickupResolution(true);
@@ -1857,11 +1884,12 @@ void drawPanel(bool* visible) {
         drawStoreRescue(busy);
     }
     drawStoreLegacyGuard(busy);
+    drawImportNotice();
     if (deletion == DeleteStatus::Failed)
-        ImGui::TextColored(panelStyle::color(panelStyle::danger), "删除装备失败，详情见 gdib.log。");
+        ImGui::TextColored(panelStyle::color(panelStyle::danger), "删除装备失败，详情见盒子日志。");
     drawGroundPickupNotice(busy);
     if (refreshFailed() > 0)
-        ImGui::TextColored(panelStyle::color(panelStyle::danger), "上次缓存重建有 %ld 件失败，详情见 gdib.log。", refreshFailed());
+        ImGui::TextColored(panelStyle::color(panelStyle::danger), "上次缓存重建有 %ld 件失败，详情见盒子日志。", refreshFailed());
     if (!busy && dataChanged()) {
         ImGui::AlignTextToFramePadding();
         ImGui::TextColored(panelStyle::color(panelStyle::goldHot), "装备描述缓存需要更新。");

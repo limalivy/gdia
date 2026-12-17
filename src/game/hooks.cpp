@@ -425,7 +425,7 @@ bool installHooks() {
     else logf("WARN GetAsyncKeyState 挂钩失败");
 
     g_groundPickupAvailable.store(r.atomicGroupEnabled);
-    if (r.atomicGroupEnabled) logf("地面拾取转存钩子已就绪（默认关闭）");
+    if (r.atomicGroupEnabled) logf("地面拾取转存钩子已就绪");
     else if (pickupReady) logf("地面拾取转存不可用：原子钩子组挂钩失败并已撤销");
 
     logf("必需钩子已启用：AddItem=%d AddItemDrop=%d Update=%d SetTransferOpen=%d",

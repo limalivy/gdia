@@ -16,6 +16,7 @@ std::string prepareStore(const std::string& root, GameCloudState gameCloudState,
                          const std::string& legacyRoot = {});
 bool storeUsesSteam();
 bool storeWritable();
+const std::string& storeImportMessage();   // 本次启动的导入结果，未发现任务时为空
 void requestIconCachePrune();   // 图标删除受阻后，请求按有效装备重试清理
 bool iconCacheWritable();       // 清理受阻时允许显示图标，暂停新建缓存文件
 
@@ -24,7 +25,7 @@ bool storeBeginReturn(uint32_t id);
 void storeFinishReturn();
 uint32_t storeInterruptedReturn();
 
-// WAL（预写日志）：满 1000 条标记待合并，关仓/空闲时合并回主库；满 1200 条强制合并。
+// WAL（预写日志）：满 30 条标记待合并，关仓且空闲时合并回主库。满 50 条强制合并。
 const std::string& walPath();
 size_t storeWalRecordCount();
 bool storeNeedsCheckpoint();

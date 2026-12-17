@@ -30,6 +30,7 @@
 #include "platform/codex_store.h"
 #include "platform/filter_service.h"
 #include "platform/icons.h"
+#include "platform/panel_prefs.h"
 #include "platform/paths.h"
 #include "platform/store_control.h"
 
@@ -338,7 +339,7 @@ void initStore(GameCloudState gameCloudState) {
                  unsupported);
         g_storeIssue.store(g_unsupportedMsg);
     } else if (conflict.active) {
-        g_storeIssue.store("主存档与 WAL 不匹配，当前只读，请点击「处理存档冲突」");
+        g_storeIssue.store("装备库与最近的改动不一致，当前只能查看。请点击「处理存档冲突」");
     } else if (rescue.active) {
         g_storeIssue.store("主存档存在损坏，已只读抢救完好装备并保护原文件，请点击「确认抢救结果」");
     } else if (!storeWritable()) {
@@ -417,6 +418,9 @@ void initStore(GameCloudState gameCloudState) {
     logf("store: %s，已载入 %zu 件（本体 %s / 描述 %s），自动测试=%s", g_storeDir.c_str(),
          loaded.loaded, storePath().c_str(), descStamp.empty() ? "缺失" : "就绪",
          g_forceTest ? "开（忽略仓库打开门槛）" : "关");
+    // 首次拾取可能早于打开面板，初始化时就恢复本机开关。
+    g_groundPickupEnabled.store(platform::loadGroundPickupPref(g_storeDir));
+    logf("地面拾取自动入库设置：%s", groundPickupEnabled() ? "开" : "关");
     logPerfMem("initStore.total", perfMs(PerfClock::now() - totalStarted));
     g_storeInitialized.store(true, std::memory_order_release);
 }
@@ -497,7 +501,12 @@ static bool storeModeUnchanged() {
 }
 
 bool groundPickupEnabled() { return g_groundPickupEnabled.load(); }
-void setGroundPickupEnabled(bool enabled) { g_groundPickupEnabled.store(enabled); }
+bool setGroundPickupEnabled(bool enabled) {
+    g_groundPickupEnabled.store(enabled);
+    if (platform::saveGroundPickupPref(g_storeDir, enabled)) return true;
+    logf("地面拾取自动入库设置保存失败，本次游戏仍为%s", enabled ? "开" : "关");
+    return false;
+}
 PickupState groundPickupState() { return g_pickupState.load(); }
 bool groundPickupRecordLocked(uint32_t id) { return id && id == g_pickupStoredId.load(); }
 void requestGroundPickupResolution(bool restore) { g_pickupResolution.store(restore ? 1 : -1); }

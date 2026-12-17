@@ -84,7 +84,7 @@ void requestDelete(uint32_t id);
 enum class PickupState { Ready, Saving, Review, Unreadable, Cleaning };
 bool groundPickupAvailable();
 bool groundPickupEnabled();
-void setGroundPickupEnabled(bool enabled);
+bool setGroundPickupEnabled(bool enabled);  // 立即生效，返回本机偏好是否保存成功
 PickupState groundPickupState();
 bool groundPickupRecordLocked(uint32_t id);
 void requestGroundPickupResolution(bool restore);

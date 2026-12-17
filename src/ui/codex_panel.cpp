@@ -824,7 +824,7 @@ CodexPanelAction drawCodexPanel(float footerHeight, bool hardcore, uint64_t vers
         return {};
     }
     if (state.status == Status::Error) {
-        ImGui::TextColored(panelStyle::color(panelStyle::danger), "图鉴索引读取失败，详情见 gdib.log");
+        ImGui::TextColored(panelStyle::color(panelStyle::danger), "图鉴索引读取失败，详情见盒子日志。");
         if (button("重试")) openCatalog(platform::gameRoot(), storeDir(), true, v.mod);
         return {};
     }

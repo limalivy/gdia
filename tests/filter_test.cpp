@@ -18,6 +18,7 @@
 #include "platform/codex_store.h"
 #include "platform/filter_service.h"
 #include "platform/log.h"
+#include "platform/panel_prefs.h"
 
 namespace gdia {
 void logf(const char*, ...) {}
@@ -559,12 +560,40 @@ void testJsonRoundTrip() {
     CHECK(edge.profiles[0].id != edge.profiles[1].id);
 }
 
+// 在临时目录模拟重启，验证开关与面板布局可分别更新。
+void testGroundPickupPrefs(const std::string& dir) {
+    using namespace gdia::platform;
+    const auto path = pathToWide(panelPrefsPath(dir));
+    CHECK(!loadGroundPickupPref(dir));
+    CHECK(GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES);
+    const wchar_t* layout = L"v2 1 0 2 350 10 20 900 600";
+    CHECK(WritePrivateProfileStringW(L"Panel", L"Layout", layout, path.c_str()));
+    CHECK(!loadGroundPickupPref(dir));
+    CHECK(saveGroundPickupPref(dir, true));
+    CHECK(loadGroundPickupPref(dir));
+    wchar_t value[80] = {};
+    GetPrivateProfileStringW(L"Panel", L"Layout", L"", value, 80, path.c_str());
+    CHECK(std::wstring(value) == layout);
+    CHECK(WritePrivateProfileStringW(L"Panel", L"Layout", L"v2 0 1 0 300 0 0 800 600", path.c_str()));
+    CHECK(loadGroundPickupPref(dir));
+    CHECK(saveGroundPickupPref(dir, false));
+    CHECK(!loadGroundPickupPref(dir));
+    for (const auto* invalid : {L"", L"2", L"-1", L"10", L"1broken"}) {
+        CHECK(WritePrivateProfileStringW(L"Pickup", L"Enabled", invalid, path.c_str()));
+        CHECK(!loadGroundPickupPref(dir));
+    }
+    CHECK(!saveGroundPickupPref("", true));
+    CHECK(!saveGroundPickupPref(dir + "\\panel.ini", true));
+    CHECK(DeleteFileW(path.c_str()));
+}
+
 // 4) 普通模式与专家（HC）模式仓库库存严格隔离测试 + 磁盘持久化测试
 void testNormalHardcoreIsolationAndPersistence() {
     char tmpBuf[MAX_PATH] = {};
     GetTempPathA(MAX_PATH, tmpBuf);
     const std::string workDir = std::string(tmpBuf) + "gdib-filter-test-" + std::to_string(GetCurrentProcessId());
     CreateDirectoryA(workDir.c_str(), nullptr);
+    testGroundPickupPrefs(workDir);
 
     gdia::lib::init(workDir);
     gdia::filter_svc::init(workDir);

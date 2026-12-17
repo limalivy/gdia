@@ -33,7 +33,9 @@ GDIB 由 x64 `winmm.dll` 代理和 `GDIB.dll` 组成。代理随 Grim Dawn 进�
 
 ### 地面拾取入库
 
-开关每次启动默认关闭。开启后，`CharPickUpConfigCmd::Execute` 标记原版拾取调用范围，`World::RemoveEntity` 记录从世界移除的物品，`ControllerPlayer::GiveItemToPlayer` 记录同一个对象 ID 的交付结果。流程还核对单人会话、当前角色、未达全库上限以及角色确实持有该装备。
+开关保存在本机 `%LOCALAPPDATA%\GDIB\panel.ini` 的 `[Pickup]` 节中。初始化装备库时读取，只有 `Enabled=1` 表示开启，首次使用、缺失或无效时均关闭。切换立即生效并保存，写入失败时保留本次选择并在设置中提示。开关独立于面板布局和过滤方案，本机同一 Windows 用户的角色、本地库和 Steam 云库共用这个设置。
+
+开启后，`CharPickUpConfigCmd::Execute` 标记原版拾取调用范围，`World::RemoveEntity` 记录从世界移除的物品，`ControllerPlayer::GiveItemToPlayer` 记录同一个对象 ID 的交付结果。流程还核对单人会话、当前角色、未达全库上限以及角色确实持有该装备。
 
 移除原件前写入 `pickup.pending` 恢复副本。用已经适配的原版移除命令移除并确认结果，再提交装备库。正式写入受阻时保留副本并重试。重启后如仍待核对，根据 `cloudId` 关联可能已写入的条目，由玩家确认原件归属。角色存档和装备库由各自的流程保存。[拾取恢复副本](docs/store-format.md#6-地面拾取恢复副本)
 

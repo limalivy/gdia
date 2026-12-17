@@ -1,0 +1,28 @@
+#pragma once
+
+#include <windows.h>
+#include <string>
+
+#include "platform/paths.h"
+
+namespace gdia::platform {
+
+inline std::string panelPrefsPath(const std::string& dir) {
+    return dir.empty() ? std::string{} : dir + "\\panel.ini";
+}
+
+// 独立于 Panel/Layout，旧版布局和缺失、无效的开关值均不会开启自动入库。
+inline bool loadGroundPickupPref(const std::string& dir) {
+    const auto path = pathToWide(panelPrefsPath(dir));
+    if (path.empty()) return false;
+    wchar_t value[4] = {};
+    return GetPrivateProfileStringW(L"Pickup", L"Enabled", L"", value, 4, path.c_str()) == 1 &&
+           value[0] == L'1';
+}
+
+inline bool saveGroundPickupPref(const std::string& dir, bool enabled) {
+    const auto path = pathToWide(panelPrefsPath(dir));
+    return !path.empty() && WritePrivateProfileStringW(L"Pickup", L"Enabled", enabled ? L"1" : L"0", path.c_str());
+}
+
+}  // namespace gdia::platform

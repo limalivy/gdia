@@ -17,16 +17,16 @@ GDIB（Grim Dawn Item Box，恐怖黎明装备盒子，原名 GDIA）是《恐�
 
 ## 安装
 
-适用于 **Windows 10/11 上的 Steam 版 Grim Dawn v1.3.1.2（Windows x64，构建 26655545）**。推荐使用安装助手完成安装和更新，工具会识别游戏目录、核对版本与 DLL 指纹，并避免误覆盖第三方文件。[GDIB Helper](https://github.com/limalivy/gdibHelper)
+适用于 **Windows 10/11 上的 Steam 版 Grim Dawn v1.3.1.2（Windows x64，构建 26655545）**。推荐使用安装助手完成安装和更新，工具会识别游戏目录、核对版本与 DLL 指纹，并避免误覆盖第三方文件。[盒子助手](https://github.com/limalivy/gdibHelper)
 
-![GDIB Helper 安装助手界面，展示游戏目录识别、ZIP 拖放区和安装更新按钮](docs/images/gdib-helper.png)
+![盒子助手界面，展示游戏目录识别、ZIP 拖放区和安装更新按钮](docs/images/gdib-helper.png)
 
 ### 使用安装助手安装和更新（推荐）
 
-1. **下载安装助手**。前往 [GDIB Helper Releases](https://github.com/limalivy/gdibHelper/releases)，展开最新版本的 **Assets（资产）** 下载 `GDIBHelper-v*-windows-x64.zip`，解压后得到 `GDIBHelper.exe`。
+1. **下载安装助手**。前往 [盒子助手发布页](https://github.com/limalivy/gdibHelper/releases)，展开最新版本的 **Assets（资产）** 下载 `盒子助手-v*-windows-x64.zip`，解压后得到 `盒子助手.exe`。
 2. **下载盒子压缩包**。前往 [GDIB Releases](https://github.com/limalivy/gdia/releases)，下载与你游戏版本一致的 `GDIB-v*.zip`（**无需解压**；也支持直接导入 GitHub Actions 下载的产物 ZIP）。
-3. **退出游戏并打开安装助手**。先退出 Grim Dawn，运行 `GDIBHelper.exe`。窗口会自动查找 Steam 中的 Grim Dawn 安装目录并显示当前游戏版本；如果未能自动识别，点「选择目录...」手动指定包含 `x64` 子目录的游戏安装目录。
-4. **拖入 ZIP 并安装 / 更新**。把下载好的 `GDIB-v*.zip` 拖入窗口（或点击「选择 ZIP...」选中，也可以直接拖到 `GDIBHelper.exe` 图标上）。确认窗口显示的适配版本与当前游戏一致，点击「安装 / 更新」。
+3. **退出游戏并打开安装助手**。先退出 Grim Dawn，运行 `盒子助手.exe`。窗口会自动查找 Steam 中的 Grim Dawn 安装目录并显示当前游戏版本。如果未能自动识别，点「选择目录...」手动指定包含 `x64` 子目录的游戏安装目录。
+4. **拖入 ZIP 并安装 / 更新**。把下载好的 `GDIB-v*.zip` 拖入窗口（或点击「选择 ZIP...」选中，也可以直接拖到 `盒子助手.exe` 图标上）。确认窗口显示的适配版本与当前游戏一致，点击「安装 / 更新」。
 5. **完成 Steam 启动设置**。安装或更新成功后，窗口会弹出 Steam 设置图解。按图将启动选项设为「玩 Grim Dawn」（Windows x64），点击「我已完成设置」后即可关闭安装助手。
 
 > [!NOTE]
@@ -50,7 +50,7 @@ Windows 隐藏文件扩展名时，这两个文件会显示为 `winmm` 和 `GDIB
 > [!IMPORTANT]
 > 多台电脑共用 Steam 云存档的玩家，请先**退出所有电脑上的游戏与旧版 GDIA**，等待 Steam 云同步完成，并确认不存在未核对的在途取回，再先在其中一台电脑上升级为 GDIB。
 
-- 推荐使用 **[GDIB Helper](https://github.com/limalivy/gdibHelper)** 直接拖入新版 `GDIB-v*.zip` 完成升级安装；工具会保留旧版安装目录与装备数据，并在检测到 GDIB 后阻止意外降级回 GDIA。
+- 推荐使用 **[盒子助手](https://github.com/limalivy/gdibHelper)** 直接拖入新版 `GDIB-v*.zip` 完成升级安装。工具会保留旧版安装目录与装备数据，并在检测到新版盒子后阻止意外降级回 GDIA。
 - GDIB 使用独立目录（`%LOCALAPPDATA%\GDIB\`）与独立 Steam 云文件（`gdib/items.gsv`、`gdib/items.wal`），**旧版 `GDIA.dll` 无法直接覆写 GDIB 正式存档**。
 - 首次启动 GDIB 时，DLL 会自动只读迁移旧版 GDIA 的本地或 Steam 装备库到 GDIB（并在新目录留存原始 `.v1.bak` 备份，绝不改动 `%LOCALAPPDATA%\GDIA\` 原文件），同时为旧 Steam 云键 `gdia/items.gsv` 写入 128 字节保护墓碑，阻止其他尚未升级的电脑冷启动旧版 GDIA 继续写入旧库。
 - **请勿手动把旧版 `%LOCALAPPDATA%\GDIA\` 中的存档、缓存或 `steam\` 目录复制到 `%LOCALAPPDATA%\GDIB\`**。只需通过安装助手安装新版 `GDIB-v*.zip`（或手动放入 `GDIB.dll` 与 `x64\winmm.dll`），再启动游戏让 GDIB 自动完成迁移即可；手动复制旧档会导致 GDIB 误判云端主存档丢失并触发只读保护。
@@ -62,7 +62,7 @@ Windows 隐藏文件扩展名时，这两个文件会显示为 `winmm` 和 `GDIB
 
 ### 更新与卸载
 
-**更新**时，先退出游戏，从 [GDIB Releases](https://github.com/limalivy/gdia/releases) 下载新版 `GDIB-v*.zip`，打开 `GDIBHelper.exe` 拖入压缩包并点击「安装 / 更新」即可（装备数据会完整保留）。若安装助手本身有新版，可在 [GDIB Helper Releases](https://github.com/limalivy/gdibHelper/releases) 获取。
+**更新**时，先退出游戏，从 [GDIB Releases](https://github.com/limalivy/gdia/releases) 下载新版 `GDIB-v*.zip`，打开 `盒子助手.exe` 拖入压缩包并点击「安装 / 更新」即可（装备数据会完整保留）。若安装助手本身有新版，可在 [盒子助手发布页](https://github.com/limalivy/gdibHelper/releases) 获取。
 
 **卸载**时，先退出游戏，删除下表中的两个 DLL，保留 `GDIB` 文件夹及里面的装备数据。
 
@@ -76,7 +76,7 @@ Windows 隐藏文件扩展名时，这两个文件会显示为 `winmm` 和 `GDIB
 ### 存入装备
 
 - **共享仓库收货**。把装备拖到共享仓库的**最后一页**，再关闭仓库、按 **F8** 查看库存。
-- **地面拾取收货**。单人游戏中，点顶栏齿轮并勾选「捡起装备时自动存入盒子」。角色从地面成功捡起的装备会直接入库。该开关每次启动默认关闭。从仓库取出、玩家交易和背包放不下的物品沿用原版流程。
+- **地面拾取收货**。单人游戏中，点顶栏齿轮并勾选「捡起装备时自动存入盒子」。角色从地面成功捡起的装备会直接入库。首次使用默认关闭，之后盒子会记住本机上次的选择，重启后无需先按 F8。这个开关不随 Steam 云同步。从仓库取出、玩家交易和背包放不下的物品沿用原版流程。
 
 两种方式都只收未灵魂绑定的装备。灵魂绑定装备、材料、任务物品等留在游戏里。普通与专家模式共用 500,000 件全库上限；达到上限时会暂停自动入库并弹出红色提醒，原件留在游戏中，取回或删除部分装备后即可继续存入。
 
@@ -96,6 +96,16 @@ Windows 隐藏文件扩展名时，这两个文件会显示为 `winmm` 和 `GDIB
 
 要备份装备，先退出游戏。按 **Win + R**，输入 `%LOCALAPPDATA%` 并回车，将里面的 **`GDIB`** 文件夹复制到备份位置。更改游戏内云存档设置后，重启游戏再继续存取。
 
+### 导入装备存档
+
+1. 在新版盒子助手中点击存档迁移按钮，选择自动找到的数据库，或手动选择 `userdata.db` 或 `.ias` 导出文件。助手会生成待导入文件，保留原存档。
+2. 在这台电脑上用目标账号启动或重启游戏。导入 Steam 云库时保持游戏和 Steam 的云存档都开启。导入本地库时关闭游戏内云存档。
+3. 盒子启动时会检查待导入文件，只补入当前装备库缺少的装备。按 **F8** 打开仓库查看导入结果，必要时点击「刷新缓存」。使用云端装备库时，请等 Steam 同步完成再换电脑。
+
+点击导入提示右侧的「关闭」只会隐藏本次提示。已经导入的装备会保留，尚未完成的任务也不会取消。若导入暂缓，请根据提示处理后重启游戏，盒子会自动重试。
+
+一次只处理一批。任务首次确定目标后绑定本地库或对应 Steam 账号。若要取消任务、替换损坏的导入文件或处理自动清理失败，请先退出游戏，再打开上方备份说明中的盒子文件夹，将 `import` 子文件夹内的待导入文件移到其他位置。重新提交同一份存档可能补回已取回或删除的装备。
+
 ## 常见问题
 
 | 遇到的情况 | 先检查这里 |
@@ -113,4 +123,4 @@ Windows 隐藏文件扩展名时，这两个文件会显示为 `winmm` 和 `GDIB
 
 ## 致谢
 
-感谢 marius00 和项目贡献者开放 Grim Dawn Item Assistant 源码。GDIB 的共享仓库收货与回填流程、装备副本字段和 ARC 资源解析参考了他们的实现。[Grim Dawn Item Assistant（iagd）](https://github.com/marius00/iagd)
+感谢 marius00 和项目贡献者开放 [Grim Dawn Item Assistant](https://github.com/marius00/iagd) 源码。盒子的共享仓库收货与回填流程、装备副本字段和 ARC 资源解析参考了他们的实现。

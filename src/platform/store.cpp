@@ -1,6 +1,7 @@
 // 装备存储实现：items.gsv（GSV2 双端锚定 + 自同步紧凑装备帧）+ items.wal（WAL v2 变长帧）+ items.desc.db（SQLite 描述缓存）。
 // 首次加载 v1 定长主存档时自动单向升级至 v2；检测到更高版本号（v3+）时只读保护并提示升级工具。
 // 规范见 docs/store-format.md，改格式前先读那一份。
+#include "core/library.h"
 #include "core/query.h"
 #include "core/pinyin.h"
 #include "core/store_port.h"
@@ -59,8 +60,8 @@ const char kWalV2RecordMagic[8] = {'G', 'D', 'I', 'A', 'W', 'R', '0', '2'};
 const uint32_t kWalV2Version = 2;
 const size_t kWalHeaderSize = 64;
 const size_t kWalRecordHeaderSize = 28;
-const size_t kWalSoftThreshold = 1000;
-const size_t kWalHardThreshold = 1200;
+const size_t kWalSoftThreshold = 30;
+const size_t kWalHardThreshold = 50;
 
 // V1 遗留常量（仅用于只读升级到 v2，绝无写回 v1 主档路径）
 const char kV1Magic[8] = {'G', 'D', 'I', 'A', 'S', 'V', '0', '1'};
@@ -332,6 +333,9 @@ bool g_walMismatch = false;
 uint32_t g_unsupportedVersion = 0;
 uint64_t g_steamAccount = 0;
 std::string g_root;
+GameCloudState g_importMode = GameCloudState::Unknown;
+bool g_checkImport = false;
+std::string g_importMessage;
 std::string g_legacyRoot;      // 只读旧版 GDIA 根目录（绝不向此目录写入或删除）
 std::string g_storeDir;
 std::string g_legacyStoreDir;  // 只读旧版 GDIA 当前模式目录（本地=g_legacyRoot，Steam=g_legacyRoot\steam\<id>）
@@ -2343,11 +2347,9 @@ bool resetWalToEmpty(bool inSteamBatch) {
     return g_walFileInitialized;
 }
 
-bool appendWalRecordV2(WalOp op, uint32_t itemId, const std::vector<uint8_t>& payload, const char* action) {
-    if (g_walSeq == (std::numeric_limits<uint32_t>::max)()) {
-        logf("WAL 序号已达 32 位上限，拒绝回绕写入（%s）", action);
-        return false;
-    }
+// 普通操作提交一帧，启动导入一次提交整批新增。两者共享首次云提交、旧键保护和镜像更新。
+bool commitWalFrames(const std::vector<uint8_t>& frame, uint32_t count, WalOp op,
+                     uint32_t itemId, const char* action, bool importBatch) {
     const auto started = PerfClock::now();
     if (g_steamMode) {
         if (!g_steamLoaded) return false;
@@ -2362,12 +2364,6 @@ bool appendWalRecordV2(WalOp op, uint32_t itemId, const std::vector<uint8_t>& pa
             backupSteamSnapshot();
             g_steamMainCommitted = true;
         }
-        const auto frame = encodeWalRecordRaw(kWalV2RecordMagic, g_walSeq + 1, op, itemId, payload, kMaxPayloadLen);
-        if (frame.empty()) {
-            if (firstCommit) steam_cloud::endBatch();
-            return false;
-        }
-
         const size_t oldSize = g_walBytes.size();
         const bool needHeader = !g_walFileInitialized || g_walBytes.size() < kWalHeaderSize;
         if (needHeader) {
@@ -2417,11 +2413,11 @@ bool appendWalRecordV2(WalOp op, uint32_t itemId, const std::vector<uint8_t>& pa
             backupWalSnapshot();
         const auto backedUp = PerfClock::now();
         g_walFileInitialized = true;
-        ++g_walSeq;
+        g_walSeq += count;
         if (op != kWalOpCheckpoint) {
             logf("STEAM WAL %s已提交：wal=%zu 字节 条数=%zu seq=%u id=%u（等待 Steam 同步） "
                  "准备=%.3fms Steam写入=%.3fms 本机备份(%s)=%.3fms",
-                 action, g_walBytes.size(), g_walRecordCount + 1, g_walSeq, itemId,
+                 action, g_walBytes.size(), g_walRecordCount + count, g_walSeq, itemId,
                  perfMs(prepared - started), perfMs(written - prepared),
                  incremental ? "增量" : "全量", perfMs(backedUp - written));
         }
@@ -2429,18 +2425,24 @@ bool appendWalRecordV2(WalOp op, uint32_t itemId, const std::vector<uint8_t>& pa
     }
 
     if (g_file == INVALID_HANDLE_VALUE) return false;
-    const auto frame = encodeWalRecordRaw(kWalV2RecordMagic, g_walSeq + 1, op, itemId, payload, kMaxPayloadLen);
-    if (frame.empty()) return false;
-    if (!g_walFileInitialized) {
-        closeLocalWalFile();
-        auto initial = makeEmptyWalV2Bytes(g_vaultId, g_generation, g_snapshotId, g_contentHash,
-                                           g_mainItemCount, g_mainBaseNextId);
+    if (importBatch || !g_walFileInitialized) {
+        std::vector<uint8_t> initial;
+        if (g_walFileInitialized) {
+            // 保留已验证 WAL 的全部操作，防止崩溃留下半批新增。
+            if (!readDiskBytes(g_walFilePath, initial) || initial.size() < kWalHeaderSize ||
+                initial.size() + frame.size() + kWalRecordHeaderSize + sizeof(WalCheckpointV2) >
+                    steam_cloud::kMaxBytes) return false;
+        } else {
+            initial = makeEmptyWalV2Bytes(g_vaultId, g_generation, g_snapshotId, g_contentHash,
+                                          g_mainItemCount, g_mainBaseNextId);
+        }
         initial.insert(initial.end(), frame.begin(), frame.end());
+        closeLocalWalFile();
         if (!writeDiskBytes(g_walFilePath, initial.data(), static_cast<DWORD>(initial.size()))) return false;
         g_walFile = openLocalWalFile(OPEN_EXISTING);
-        if (g_walFile == INVALID_HANDLE_VALUE) return false;
+        // 已原子落盘，句柄打不开时下次追加会重试打开，不能再覆盖已提交的批次。
         g_walFileInitialized = true;
-        ++g_walSeq;
+        g_walSeq += count;
         return true;
     }
     if (g_walFile == INVALID_HANDLE_VALUE) {
@@ -2462,6 +2464,15 @@ bool appendWalRecordV2(WalOp op, uint32_t itemId, const std::vector<uint8_t>& pa
     }
     ++g_walSeq;
     return true;
+}
+
+bool appendWalRecordV2(WalOp op, uint32_t itemId, const std::vector<uint8_t>& payload, const char* action) {
+    if (g_walSeq == (std::numeric_limits<uint32_t>::max)()) {
+        logf("WAL 序号已达 32 位上限，拒绝回绕写入（%s）", action);
+        return false;
+    }
+    const auto frame = encodeWalRecordRaw(kWalV2RecordMagic, g_walSeq + 1, op, itemId, payload, kMaxPayloadLen);
+    return !frame.empty() && commitWalFrames(frame, 1, op, itemId, action, false);
 }
 
 bool checkpointStore(bool force) {
@@ -3716,12 +3727,12 @@ bool openSteamStore(const std::string& dir) {
 
     std::vector<uint8_t> snapshot, walSnapshot, metaRaw;
     if (!steam_cloud::readFile(steam_cloud::kMainFile, snapshot)) {
-        g_blockReason = "无法读取 Steam 云端装备库 gdib/items.gsv";
+        g_blockReason = "无法读取云端装备库，请检查 Steam 同步状态";
         logf("STEAM 读取装备库失败，本次暂停装备操作");
         return false;
     }
     if (!steam_cloud::readFile(steam_cloud::kWalFile, walSnapshot)) {
-        g_blockReason = "无法读取 Steam 云端 WAL 日志 gdib/items.wal";
+        g_blockReason = "无法读取云端装备库最近的改动，请检查 Steam 同步状态";
         logf("STEAM 读取 WAL 日志失败，本次暂停装备操作");
         return false;
     }
@@ -3806,7 +3817,7 @@ bool openSteamStore(const std::string& dir) {
     // 3) gdib/items.gsv 缺失时：检查保护护栏 → 云端旧 GDIA 迁移 → 旧账号镜像保护 → 本地库认领迁移
     if (snapshot.empty()) {
         if (!walSnapshot.empty()) {
-            g_blockReason = "Steam 云端存在 WAL 日志但缺少主装备库 gdib/items.gsv，已暂停操作";
+            g_blockReason = "云端只找到最近的改动，缺少完整装备库。已暂停操作，请检查 Steam 同步状态";
             logf("STEAM 存在 WAL 日志但缺少主装备库，本次暂停装备操作");
             return false;
         }
@@ -3819,13 +3830,13 @@ bool openSteamStore(const std::string& dir) {
         // 3a) 探测旧云键 gdia/items.gsv 与 gdia/items.wal
         std::vector<uint8_t> legacyCloudMain, legacyCloudWal;
         if (!steam_cloud::readFile(steam_cloud::kLegacyMainFile, legacyCloudMain)) {
-            g_blockReason = "无法读取旧版 Steam 云存档 gdia/items.gsv，暂停迁移";
+            g_blockReason = "无法读取旧版盒子的云存档，已暂停迁移";
             logf("STEAM 读取旧云键 gdia/items.gsv 失败，本次暂停装备操作");
             return false;
         }
         const bool legacyWalReadOk = steam_cloud::readFile(steam_cloud::kLegacyWalFile, legacyCloudWal);
         if (isGdibTombstone(legacyCloudMain)) {
-            g_blockReason = "检测到旧云档迁移墓碑但新主档 gdib/items.gsv 尚未同步到达，请等待 Steam 同步完成并重试";
+            g_blockReason = "旧版云存档已迁移，新装备库尚未同步到本机。请等待 Steam 同步完成后重试";
             logf("STEAM %s", g_blockReason.c_str());
             return false;
         }
@@ -4755,6 +4766,10 @@ std::string prepareStore(const std::string& root, GameCloudState gameCloudState,
     if (g_storeLock != INVALID_HANDLE_VALUE) CloseHandle(g_storeLock);
     g_storeLock = INVALID_HANDLE_VALUE;
     g_root = root;
+    g_importMode = gameCloudState;
+    g_steamAccount = 0;
+    g_checkImport = true;
+    g_importMessage.clear();
     g_legacyRoot = legacyRoot;
     g_storeDir = root;
     g_legacyStoreDir = legacyRoot;
@@ -5016,7 +5031,7 @@ bool storeInit(const std::string& dir) {
     std::vector<uint8_t> existingMain, existingWal;
     bool mainMissing = false, walMissing = false;
     if (!readDiskBytesAllowEmpty(g_storeFile, existingMain, mainMissing)) {
-        g_blockReason = "无法读取本地装备库 items.gsv";
+        g_blockReason = "无法读取本地装备库，请检查存档是否可用";
         logf("STORE 无法读取 %s（err=%lu），本次只用内存", g_storeFile.c_str(), GetLastError());
         CloseHandle(g_storeLock);
         g_storeLock = INVALID_HANDLE_VALUE;
@@ -5067,7 +5082,7 @@ bool storeInit(const std::string& dir) {
 
     if (mainMissing) {
         if (!walMissing && !existingWal.empty()) {
-            g_blockReason = "本地目录存在 WAL 但缺少主存档 items.gsv，已暂停写入以防丢失增量记录";
+            g_blockReason = "本机只找到最近的改动，缺少完整装备库。为保护装备，已暂停写入";
             logf("STORE %s", g_blockReason.c_str());
             return false;
         }
@@ -5098,7 +5113,7 @@ bool storeInit(const std::string& dir) {
     return true;
 }
 
-int storeLoadAll(std::vector<ItemRecord>& out) {
+static int loadStoreRecords(std::vector<ItemRecord>& out) {
     const auto loadStarted = PerfClock::now();
     out.clear();
     g_mainPayloads.clear();
@@ -5617,6 +5632,189 @@ int storeLoadAll(std::vector<ItemRecord>& out) {
     }
     return static_cast<int>(out.size());
 }
+
+namespace {
+
+// Helper 使用与旧版直接迁移相同的 IAGD TLV。逐件抵扣，保留同一堆叠的实际数量。
+std::string iagdIdentity(const ItemRecord& r) {
+    CompactRd rd{r.unknownExt.data(), r.unknownExt.size()};
+    while (rd.left) {
+        const auto tag = rd.varU32();
+        const auto len = rd.varU32();
+        if (!rd.ok || len > rd.left) return {};
+        if (tag == 0x49414744 && len == 36) return std::string(reinterpret_cast<const char*>(rd.p), 32);
+        rd.p += len;
+        rd.left -= len;
+    }
+    return {};
+}
+
+const char* importIagd(const std::vector<uint8_t>& bytes, std::vector<ItemRecord>& out, size_t& skipped) {
+    constexpr auto invalid = "导入失败。文件损坏或版本不兼容，请退出游戏，按使用说明移走导入文件后重新生成。";
+    if (bytes.size() < kWalHeaderSize) return invalid;
+    WalHeaderV2 h{};
+    memcpy(&h, bytes.data(), sizeof(h));
+    const auto saved = h.headerCrc;
+    h.headerCrc = 0;
+    if (memcmp(h.magic, kWalV2HeaderMagic, 8) || h.version != kWalV2Version ||
+        memcmp(h.reserved, "IAGDIMP1", 8) || h.baseVaultId || h.baseGeneration || h.baseSnapshotId ||
+        h.baseContentHash || h.baseNextId || !h.baseItemCount || h.baseItemCount > lib::kMaxItems ||
+        crc32(reinterpret_cast<const uint8_t*>(&h), sizeof(h)) != saved) return invalid;
+
+    std::unordered_map<std::string, size_t> existing;
+    for (const auto& item : out) {
+        auto key = iagdIdentity(item);
+        if (!key.empty()) ++existing[std::move(key)];
+    }
+    size_t mainSize = 2 * kGsv2AnchorSize;
+    for (const auto& slot : g_mainPayloads.slots)
+        if (!g_walRemoved.count(slot.id) && !g_walItems.count(slot.id)) mainSize += kFrameOverhead + slot.length;
+    for (const auto& entry : g_walItems) mainSize += kFrameOverhead + entry.second.size();
+
+    // 整批校验，不使用正式 WAL 的容错抢救路径。包内 ID 只用于检查顺序，绝不用于寻址。
+    std::vector<ParsedWalRecord> adds;
+    std::vector<uint8_t> frames;
+    size_t pos = kWalHeaderSize;
+    for (uint32_t i = 1; i <= h.baseItemCount; ++i) {
+        WalRecordHeader hdr{};
+        if (!validWalRecordHeaderAt(bytes, pos, true, hdr) || hdr.seq != i || hdr.itemId != i ||
+            hdr.op != kWalOpAdd) return invalid;
+        pos += kWalRecordHeaderSize;
+        const auto* p = bytes.data() + pos;
+        pos += hdr.payloadLen;
+        ParsedWalRecord rec;
+        if (pos > bytes.size() || crc32(p, hdr.payloadLen) != hdr.payloadCrc ||
+            !decodeCompactPayload(p, hdr.payloadLen, i, rec.item) || rec.item.stackSize != 1) return invalid;
+        const auto key = iagdIdentity(rec.item);
+        if (key.empty()) return invalid;
+        auto it = existing.find(key);
+        if (it != existing.end() && it->second) {
+            --it->second;
+            ++skipped;
+            continue;
+        }
+        if (out.size() + adds.size() >= lib::kMaxItems) return "导入暂缓。导入后将超过 50 万件上限，请腾出空间后重启游戏。";
+        const auto limit = (std::numeric_limits<uint32_t>::max)();
+        if (g_nextId + adds.size() >= limit || g_walSeq + adds.size() + 1 >= limit)
+            return "导入失败。当前装备库无法再添加装备。已保留导入文件，请联系维护者。";
+        const auto offset = static_cast<uint32_t>(adds.size());
+        rec.item.id = g_nextId + offset;
+        rec.payload.assign(p, p + hdr.payloadLen);
+        mainSize += kFrameOverhead + rec.payload.size();
+        const auto frame = encodeWalRecordRaw(kWalV2RecordMagic, g_walSeq + offset + 1, kWalOpAdd,
+                                               rec.item.id, rec.payload, kMaxPayloadLen);
+        if (frame.empty()) return invalid;
+        frames.insert(frames.end(), frame.begin(), frame.end());
+        adds.push_back(std::move(rec));
+    }
+    if (pos != bytes.size()) return invalid;
+    if (adds.empty()) return nullptr;
+    const size_t walSize = g_steamMode && g_walFileInitialized ? g_walBytes.size() : kWalHeaderSize;
+    if (mainSize > steam_cloud::kMaxBytes ||
+        walSize + frames.size() + kWalRecordHeaderSize + sizeof(WalCheckpointV2) > steam_cloud::kMaxBytes)
+        return "导入失败。导入后存档会过大，请减少本次导入的装备数量。";
+
+    const auto count = static_cast<uint32_t>(adds.size());
+    if (!commitWalFrames(frames, count, kWalOpAdd, g_nextId, "IAGD 导入", true))
+        return "导入失败。未能保存装备，已保留导入文件，重启游戏后会自动重试。";
+    g_nextId += count;
+    g_walRecordCount += count;
+    out.reserve(out.size() + count);
+    for (auto& rec : adds) {
+        g_walItems.emplace(rec.item.id, std::move(rec.payload));
+        out.push_back(std::move(rec.item));
+    }
+    if (g_walRecordCount >= kWalSoftThreshold) {
+        g_walNeedsCheckpoint = true;
+        checkpointStore(true);
+    }
+    return nullptr;
+}
+
+void checkIagdImport(std::vector<ItemRecord>& out) {
+    const auto dir = g_root + "\\import";
+    const DWORD attrs = GetFileAttributesA(dir.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY) ||
+        (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return;
+    const auto source = dir + "\\iagd.wal";
+    const bool cloud = g_importMode == GameCloudState::Enabled;
+    if (g_importMode == GameCloudState::Unknown || (cloud && !g_steamAccount)) {
+        if (GetFileAttributesA(source.c_str()) != INVALID_FILE_ATTRIBUTES)
+            g_importMessage = "导入暂缓。无法确定要导入的装备库，请确认当前账号和存档设置后重启游戏。";
+        return;
+    }
+
+    // 在同一目录原子认领，重试不跨本地/云库或 Steam 账号。Steam 临时回退本地时不投递。
+    const auto pending = dir + "\\iagd." + (cloud ? std::to_string(g_steamAccount) : "local") + ".wal";
+    if (GetFileAttributesA(pending.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        if (!MoveFileExA(source.c_str(), pending.c_str(), MOVEFILE_WRITE_THROUGH)) {
+            if (!missingFile(GetLastError()))
+                g_importMessage = "导入失败。无法接收导入文件，请检查文件是否被占用或受写入限制，然后重启游戏。";
+            return;
+        }
+    }
+    if (cloud != g_steamMode || !storeWritable() || !g_layoutVerified || g_legacyGuard.active ||
+        g_walNeedsCheckpoint || g_walDamaged || g_damaged || (cloud && !steam_cloud::enabled())) {
+        g_importMessage = "导入暂缓。当前装备库还不能接收装备，请检查存档状态后重启游戏。";
+        return;
+    }
+    for (const auto& path : {g_pickupFile, g_storeDir + "\\return.pending"}) {
+        if (GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES || !missingFile(GetLastError())) {
+            g_importMessage = "导入暂缓。请先处理上次未完成的拾取或取回，再重启游戏。";
+            return;
+        }
+    }
+
+    // 独占读并预先取得删除权限，提交后只清理已验证的同一个文件。
+    HANDLE file = CreateFileA(pending.c_str(), GENERIC_READ | DELETE, 0, nullptr, OPEN_EXISTING,
+                              FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        g_importMessage = "导入失败。无法打开导入文件，请关闭占用文件的程序并检查文件权限，然后重启游戏。";
+        return;
+    }
+    BY_HANDLE_FILE_INFORMATION info{};
+    DWORD got = 0;
+    std::vector<uint8_t> bytes;
+    if (GetFileInformationByHandle(file, &info) && info.nNumberOfLinks == 1 &&
+        !(info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_READONLY)) &&
+        !info.nFileSizeHigh && info.nFileSizeLow <= steam_cloud::kMaxBytes) {
+        bytes.resize(info.nFileSizeLow);
+    }
+    const auto before = out.size();
+    size_t skipped = 0;
+    if (bytes.empty() || !ReadFile(file, bytes.data(), info.nFileSizeLow, &got, nullptr) || got != bytes.size()) {
+        g_importMessage = "导入失败。无法读取导入文件，原文件已保留。请检查文件是否完整、可读写。";
+    } else if (const char* error = importIagd(bytes, out, skipped)) {
+        g_importMessage = error;
+    } else {
+        FILE_DISPOSITION_INFO done{TRUE};
+        const size_t added = out.size() - before;
+        g_importMessage = cloud ? "云端装备库导入完成。" : "本地装备库导入完成。";
+        if (added == 0) {
+            g_importMessage += "这批装备共 " + std::to_string(skipped) + " 件，库中都已存在，未重复添加。";
+        } else {
+            g_importMessage += "新增 " + std::to_string(added) + " 件，跳过已有装备 " + std::to_string(skipped) + " 件。";
+            if (cloud) g_importMessage += "请等待 Steam 同步完成。";
+        }
+        if (!SetFileInformationByHandle(file, FileDispositionInfo, &done, sizeof(done)))
+            g_importMessage += "导入文件未能自动清理，请退出游戏后按盒子使用说明移走该文件。";
+    }
+    CloseHandle(file);
+}
+
+}  // namespace
+
+int storeLoadAll(std::vector<ItemRecord>& out) {
+    loadStoreRecords(out);
+    if (g_checkImport) {
+        g_checkImport = false;
+        checkIagdImport(out);
+        if (!g_importMessage.empty()) logf("STORE %s", g_importMessage.c_str());
+    }
+    return static_cast<int>(out.size());
+}
+
+const std::string& storeImportMessage() { return g_importMessage; }
 
 uint32_t storeAppend(ItemRecord& r) {
     if (!storeWritable() || g_nextId == (std::numeric_limits<uint32_t>::max)()) return 0;
