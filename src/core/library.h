@@ -45,6 +45,8 @@ std::vector<ItemRecord> all();
 bool add(ItemRecord& r, const std::string& stamp);
 // 将存储层已落盘的抢救装备并入内存库存并补写描述缓存（不再写 items.gsv/wal）
 void addRescued(const std::vector<ItemRecord>& items, const std::string& stamp);
+// 冲突裁决或历史备份恢复后，整体原子替换内存库存并重填描述骨架
+void replaceAll(std::vector<ItemRecord> items, std::string& descStampOut);
 bool remove(uint32_t id);
 // 游戏 AddItem 成功后确认已交付，禁止重复排队；随后 remove 成功则移除列表条目。
 bool markReturned(uint32_t id);

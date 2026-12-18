@@ -16,6 +16,7 @@ size_t sackCount();
 void processInserts();
 void processDelete();
 void processGroundPickupRecovery();
+void processCloudModeSync();
 void processStoreConflictResolution();
 void processStoreCheckpoint();
 void startRefresh();

@@ -35,6 +35,7 @@ Status connect(uint64_t&) { return Status::Unavailable; }
 bool enabled() { return false; }
 bool readFile(const char*, std::vector<uint8_t>&) { return false; }
 bool writeFile(const char*, const std::vector<uint8_t>&) { return false; }
+int64_t fileTimestamp(const char*) { return 0; }
 bool beginBatch() { return true; }
 bool endBatch() { return true; }
 }  // namespace steam_cloud

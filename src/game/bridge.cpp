@@ -26,6 +26,7 @@
 #include "game/replica.h"
 #include "game/symbols.h"
 #include "gdia.h"
+#include "platform/arc.h"
 #include "platform/arz.h"
 #include "platform/codex_store.h"
 #include "platform/filter_service.h"
@@ -59,15 +60,77 @@ static std::atomic<bool> g_rescueFailed{false};
 static std::mutex g_legacyGuardMu;
 static StoreLegacyGuardView g_legacyGuardView;
 static std::atomic<bool> g_legacyRelockPending{false};
+static std::mutex g_unifiedMu;
+static UnifiedConflictUiState g_unifiedUiState;
+static std::vector<StoreHistoryEntry> g_historyCache;
+static bool g_unifiedActionRequested = false;
+static StoreConflictAction g_unifiedRequestedAction = StoreConflictAction::AdoptA;
+static std::string g_unifiedRequestedHistoryId;
+static bool g_historyRefreshRequested = false;
+static bool g_historyCompareRequested = false;
+static std::string g_historyCompareId;
+static std::mutex g_noticeMu;
+static std::string g_switchNotice;
+static bool g_conflictToastShown = false;
 static std::atomic<uint32_t> g_deleteRequest{0};
 static std::atomic<bool> g_deleteFailed{false};
-static GameCloudState g_gameCloudAtStart = GameCloudState::Unknown;
+static GameCloudState g_activeCloudMode = GameCloudState::Unknown;
+static bool g_cloudModePaused = false;
 static std::atomic<bool> g_groundPickupEnabled{false};
 static std::atomic<PickupState> g_pickupState{PickupState::Ready};
 static std::atomic<uint32_t> g_pickupStoredId{0};
 static std::atomic<int> g_pickupResolution{0};
 static ItemRecord g_pickupRecord;
 static uint64_t g_pickupRetryMs = 0;
+static uint64_t g_pickupVaultId = 0;
+static GameCloudState g_pickupCloudMode = GameCloudState::Unknown;
+
+static uint64_t itemContentSignature(const ItemRecord& r) {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](const void* data, size_t len) {
+        const auto* p = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < len; ++i) {
+            h ^= p[i];
+            h *= 1099511628211ULL;
+        }
+    };
+    auto mixStr = [&](const std::string& s) {
+        const uint32_t n = static_cast<uint32_t>(s.size());
+        mix(&n, sizeof(n));
+        if (!s.empty()) mix(s.data(), s.size());
+    };
+    const uint8_t hc = r.hardcore ? 1u : 0u;
+    mix(&hc, sizeof(hc));
+    mix(&r.seed, sizeof(r.seed));
+    mix(&r.relicSeed, sizeof(r.relicSeed));
+    mix(&r.enchantmentSeed, sizeof(r.enchantmentSeed));
+    mix(&r.enchantmentLevel, sizeof(r.enchantmentLevel));
+    mix(&r.var1, sizeof(r.var1));
+    mix(&r.seedRerolls, sizeof(r.seedRerolls));
+    mix(&r.affixRerolls, sizeof(r.affixRerolls));
+    mixStr(r.baseRecord);
+    mixStr(r.prefixRecord);
+    mixStr(r.suffixRecord);
+    mixStr(r.modifierRecord);
+    mixStr(r.materiaRecord);
+    mixStr(r.relicBonus);
+    mixStr(r.enchantmentRecord);
+    mixStr(r.transmuteRecord);
+    mixStr(r.ascendant1);
+    mixStr(r.ascendant2);
+    mixStr(r.mod);
+    return h ? h : 1ULL;
+}
+
+static void resetPickupRecoveryMemory() {
+    g_pickupState.store(PickupState::Ready);
+    g_pickupStoredId.store(0);
+    g_pickupResolution.store(0);
+    g_pickupRecord = {};
+    g_pickupRetryMs = 0;
+    g_pickupVaultId = 0;
+    g_pickupCloudMode = GameCloudState::Unknown;
+}
 
 // 测试开关（%LOCALAPPDATA%\GDIB 下的标记文件），initStore 时读取
 static bool g_forceTest = false;            // autotest.txt：忽略"仓库打开"门槛
@@ -78,6 +141,9 @@ static bool g_autoRequested = false;
 static uint64_t g_startMs = 0;
 
 }  // namespace
+
+static void discardPendingItem(const char* reason);
+static void clearPendingCloudRemoval(const char* reason);
 
 // 符号 / 预检（实现都在 game/symbols.cpp；gdia.h 保留这两个名字给 app 层）
 bool resolveSymbols() { return game::resolveSymbols(); }
@@ -237,8 +303,11 @@ void pollDataStamp() {
 static void ensureDir(const std::string& dir) { CreateDirectoryA(dir.c_str(), nullptr); }
 
 static void loadPickupRecovery() {
+    resetPickupRecoveryMemory();
     const PickupFile file = storeReadPickup(g_pickupRecord);
     if (file == PickupFile::Missing) return;
+    g_pickupVaultId = storeVaultId();
+    g_pickupCloudMode = g_activeCloudMode;
     if (file == PickupFile::Unreadable) {
         g_pickupState.store(PickupState::Unreadable);
         logf("地面拾取待核对文件无法读取，已保留 pickup.pending");
@@ -267,10 +336,136 @@ static void syncLegacyGuardView(bool failed = false) {
     g_legacyGuardView.backupPath = info.backupPath;
 }
 
+static std::string resolvePreviewDisplayName(const StoreItemPreview& item) {
+    if (item.baseRecord.empty()) return item.displayName;
+    std::string base = filter_svc::localizedEntryName(item.baseRecord, "");
+    std::string pre = item.prefixRecord.empty() ? std::string() : filter_svc::localizedEntryName(item.prefixRecord, "");
+    std::string suf = item.suffixRecord.empty() ? std::string() : filter_svc::localizedEntryName(item.suffixRecord, "");
+    if (!base.empty()) {
+        std::string out;
+        if (!pre.empty()) out += pre + " ";
+        out += base;
+        if (!suf.empty()) out += " " + suf;
+        return out;
+    }
+    return item.displayName;
+}
+
+static void enrichPreviewList(std::vector<StoreItemPreview>& list) {
+    for (auto& p : list) {
+        const std::string loc = resolvePreviewDisplayName(p);
+        if (!loc.empty()) p.displayName = loc;
+    }
+}
+
+static void enrichConflictReportNames(StoreConflictReport& report) {
+    enrichPreviewList(report.sideA.lastItems);
+    enrichPreviewList(report.sideB.lastItems);
+    enrichPreviewList(report.diff.onlyInAPreview);
+    enrichPreviewList(report.diff.onlyInBPreview);
+    enrichPreviewList(report.diff.sameIdDiffPreview);
+    if (report.pendingReturn.active && !report.pendingReturn.baseRecord.empty()) {
+        StoreItemPreview tmp{};
+        tmp.baseRecord = report.pendingReturn.baseRecord;
+        tmp.displayName = report.pendingReturn.displayName;
+        const std::string loc = resolvePreviewDisplayName(tmp);
+        if (!loc.empty()) report.pendingReturn.displayName = loc;
+    }
+}
+
+static void refreshStoreIssueFromState() {
+    if (g_cloudModePaused) {
+        g_storeIssue.store("云存档设置已变更，返回主菜单后将自动切换装备库", std::memory_order_release);
+        return;
+    }
+    if (const uint32_t unsupported = storeUnsupportedVersion()) {
+        snprintf(g_unsupportedMsg, sizeof(g_unsupportedMsg),
+                 "检测到更新版本的装备存档（v%u），当前盒子仅支持到 v2，请升级盒子后再使用（已保护现有存档）",
+                 unsupported);
+        g_storeIssue.store(g_unsupportedMsg, std::memory_order_release);
+        return;
+    }
+    const StoreConflictReport report = storeConflictReport();
+    if (report.active && report.blocking) {
+        switch (report.kind) {
+        case StoreConflictKind::WalNewerThanMain:
+            g_storeIssue.store("检测到更新代数日志但主存档未同步到位，已只读保护。请点击「处理存档冲突」",
+                               std::memory_order_release);
+            return;
+        case StoreConflictKind::CloudWalMissing:
+            g_storeIssue.store("云端缺少未合并的改动日志，已保留本机备份并只读保护。请点击「处理存档冲突」",
+                               std::memory_order_release);
+            return;
+        case StoreConflictKind::CloudMainMissing:
+            g_storeIssue.store("Steam 云端主存档缺失，已保留本机备份。请点击「处理存档冲突」",
+                               std::memory_order_release);
+            return;
+        case StoreConflictKind::PendingReturnUnresolved:
+            g_storeIssue.store("存在未核对完成的取回记录，当前只读。请点击「处理存档冲突」核对结案",
+                               std::memory_order_release);
+            return;
+        case StoreConflictKind::DamagedRescue:
+            g_storeIssue.store("装备存档存在损坏或序号断档，已只读抢救并保护原文件。请点击「处理存档冲突」",
+                               std::memory_order_release);
+            return;
+        case StoreConflictKind::WalMismatch:
+        default:
+            g_storeIssue.store("装备库与最近的改动不一致，当前只能查看。请点击「处理存档冲突」",
+                               std::memory_order_release);
+            return;
+        }
+    }
+    if (!storeWritable()) {
+        const char* reason = storeBlockReason();
+        g_storeIssue.store(reason ? reason : (storeUsesSteam() ? "Steam 装备库暂不可写，请检查日志" : "本地装备库暂不可写"),
+                           std::memory_order_release);
+        return;
+    }
+    g_storeIssue.store(nullptr, std::memory_order_release);
+}
+
+static void syncUnifiedConflictState(bool failed = false, const std::string& failReason = {}) {
+    StoreConflictReport rep = storeConflictReport();
+    if (rep.active) enrichConflictReportNames(rep);
+    {
+        std::lock_guard<std::mutex> lk(g_unifiedMu);
+        g_unifiedUiState.report = std::move(rep);
+        g_unifiedUiState.pending = false;
+        g_unifiedUiState.failed = failed;
+        g_unifiedUiState.failReason = failReason;
+        g_unifiedUiState.activeHistoryId.clear();
+    }
+    const WalConflictInfo conflict = storeWalConflict();
+    g_conflictActive.store(conflict.active, std::memory_order_release);
+    g_conflictAddCount.store(conflict.addCount, std::memory_order_relaxed);
+    g_conflictRemoveCount.store(conflict.removeCount, std::memory_order_relaxed);
+    g_conflictResolution.store(0, std::memory_order_relaxed);
+    g_conflictFailed.store(false, std::memory_order_relaxed);
+
+    const StoreRescueInfo rescue = storeRescueInfo();
+    g_rescueActive.store(rescue.active, std::memory_order_release);
+    g_rescueCount.store(rescue.rescuedCount, std::memory_order_relaxed);
+    g_rescueDamaged.store(rescue.damagedFrames, std::memory_order_relaxed);
+    g_rescueAnchorUnverified.store(rescue.anchorUnverified, std::memory_order_relaxed);
+    g_rescuePending.store(false, std::memory_order_relaxed);
+    g_rescueFailed.store(false, std::memory_order_relaxed);
+    refreshStoreIssueFromState();
+}
+
+static uint64_t wallClockTimeMs() {
+    FILETIME ft{};
+    GetSystemTimeAsFileTime(&ft);
+    const uint64_t ticks = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+    constexpr uint64_t kEpochDiff100ns = 116444736000000000ULL;
+    return ticks > kEpochDiff100ns ? (ticks - kEpochDiff100ns) / 10000ULL : 0ULL;
+}
+
 void initStore(GameCloudState gameCloudState) {
     const auto totalStarted = PerfClock::now();
     logPerfMem("initStore.begin", 0.0);
-    g_gameCloudAtStart = gameCloudState;
+    g_activeCloudMode = gameCloudState;
+    g_cloudModePaused = false;
+    g_conflictToastShown = false;
     const char* local = getenv("LOCALAPPDATA");
     if (!local) {
         logf("FATAL 取不到 LOCALAPPDATA");
@@ -314,44 +509,17 @@ void initStore(GameCloudState gameCloudState) {
     }
     const std::string& descStamp = loaded.descStamp;
     if (const uint32_t id = storeInterruptedReturn()) lib::markReturned(id);
+    resetPickupRecoveryMemory();
     if (loaded.storeOk) loadPickupRecovery();
-    const WalConflictInfo conflict = storeWalConflict();
-    g_conflictActive.store(conflict.active, std::memory_order_release);
-    g_conflictAddCount.store(conflict.addCount, std::memory_order_relaxed);
-    g_conflictRemoveCount.store(conflict.removeCount, std::memory_order_relaxed);
-    g_conflictResolution.store(0, std::memory_order_relaxed);
-    g_conflictFailed.store(false, std::memory_order_relaxed);
-
-    const StoreRescueInfo rescue = storeRescueInfo();
-    g_rescueActive.store(rescue.active, std::memory_order_release);
-    g_rescueCount.store(rescue.rescuedCount, std::memory_order_relaxed);
-    g_rescueDamaged.store(rescue.damagedFrames, std::memory_order_relaxed);
-    g_rescueAnchorUnverified.store(rescue.anchorUnverified, std::memory_order_relaxed);
-    g_rescuePending.store(false, std::memory_order_relaxed);
-    g_rescueFailed.store(false, std::memory_order_relaxed);
-
     g_legacyRelockPending.store(false, std::memory_order_relaxed);
     syncLegacyGuardView(false);
-
-    if (const uint32_t unsupported = storeUnsupportedVersion()) {
-        snprintf(g_unsupportedMsg, sizeof(g_unsupportedMsg),
-                 "检测到更新版本的装备存档（v%u），当前盒子仅支持到 v2，请升级盒子后再使用（已保护现有存档）",
-                 unsupported);
-        g_storeIssue.store(g_unsupportedMsg);
-    } else if (conflict.active) {
-        g_storeIssue.store("装备库与最近的改动不一致，当前只能查看。请点击「处理存档冲突」");
-    } else if (rescue.active) {
-        g_storeIssue.store("主存档存在损坏，已只读抢救完好装备并保护原文件，请点击「确认抢救结果」");
-    } else if (!storeWritable()) {
-        const char* reason = storeBlockReason();
-        g_storeIssue.store(reason ? reason : (storeUsesSteam() ? "Steam 装备库暂不可写，请检查日志" : "本地装备库暂不可写"));
-    }
+    syncUnifiedConflictState(false);
 
     // store_test.txt：自检 items.gsv 的追加 / 读回 / 删除（一次性，跑完自动删标记）
     if (!storeUsesSteam() &&
         GetFileAttributesA((g_storeDir + "\\store_test.txt").c_str()) != INVALID_FILE_ATTRIBUTES) {
         ItemRecord probe;
-        probe.timeMs = GetTickCount64();
+        probe.timeMs = wallClockTimeMs();
         probe.level = 84;
         probe.baseRecord = "records/items/selftest/base.dbr";
         probe.prefixRecord = "records/items/lootaffixes/prefix/selftest_a.dbr";
@@ -480,24 +648,192 @@ void requestStoreLegacyRelock() {
     g_legacyRelockPending.compare_exchange_strong(idle, true);
 }
 
+UnifiedConflictUiState unifiedConflictUiState() {
+    std::lock_guard<std::mutex> lk(g_unifiedMu);
+    return g_unifiedUiState;
+}
+
+void requestUnifiedConflictAction(StoreConflictAction action) {
+    std::lock_guard<std::mutex> lk(g_unifiedMu);
+    if (!g_unifiedUiState.report.active || g_unifiedUiState.pending) return;
+    g_unifiedUiState.pending = true;
+    g_unifiedUiState.failed = false;
+    g_unifiedUiState.failReason.clear();
+    g_unifiedActionRequested = true;
+    g_unifiedRequestedAction = action;
+    g_unifiedRequestedHistoryId = g_unifiedUiState.activeHistoryId;
+}
+
+void dismissVersionSwitchNotice() {
+    storeDismissVersionNotice();
+    std::lock_guard<std::mutex> lk(g_unifiedMu);
+    if (g_unifiedUiState.activeHistoryId.empty() && !g_unifiedUiState.report.blocking) {
+        g_unifiedUiState = {};
+    }
+}
+
+void requestHistoryRefresh() {
+    std::lock_guard<std::mutex> lk(g_unifiedMu);
+    g_historyRefreshRequested = true;
+}
+
+std::vector<StoreHistoryEntry> cachedHistoryEntries() {
+    std::lock_guard<std::mutex> lk(g_unifiedMu);
+    return g_historyCache;
+}
+
+void requestHistoryCompare(const std::string& historyId) {
+    std::lock_guard<std::mutex> lk(g_unifiedMu);
+    if (g_unifiedUiState.pending) return;
+    g_historyCompareRequested = true;
+    g_historyCompareId = historyId;
+}
+
+void clearHistoryCompare() {
+    std::lock_guard<std::mutex> lk(g_unifiedMu);
+    if (!g_unifiedUiState.activeHistoryId.empty()) {
+        StoreConflictReport rep = storeConflictReport();
+        if (rep.active) enrichConflictReportNames(rep);
+        g_unifiedUiState.report = std::move(rep);
+        g_unifiedUiState.activeHistoryId.clear();
+        g_unifiedUiState.failed = false;
+        g_unifiedUiState.failReason.clear();
+    }
+}
+
+void requestHistoryApply(const std::string& historyId, StoreConflictAction action) {
+    std::lock_guard<std::mutex> lk(g_unifiedMu);
+    if (g_unifiedUiState.pending) return;
+    g_unifiedUiState.pending = true;
+    g_unifiedUiState.failed = false;
+    g_unifiedUiState.failReason.clear();
+    g_unifiedActionRequested = true;
+    g_unifiedRequestedAction = action;
+    g_unifiedRequestedHistoryId = historyId;
+}
+
+std::string storeModeLabel() {
+    if (!storeInitialized()) return "初始化中";
+    if (g_activeCloudMode == GameCloudState::Unknown) return "未知模式（只读）";
+    if (storeUsesSteam()) return storeWritable() ? "Steam 云库" : "Steam 云库（只读）";
+    if (g_activeCloudMode == GameCloudState::Enabled) return "本地库（Steam 云未开启）";
+    return "本地库";
+}
+
+std::string storeSwitchNotice() {
+    std::lock_guard<std::mutex> lk(g_noticeMu);
+    return g_switchNotice;
+}
+
+void dismissStoreSwitchNotice() {
+    std::lock_guard<std::mutex> lk(g_noticeMu);
+    g_switchNotice.clear();
+}
+
 static bool storeModeUnchanged() {
     if (!storeInitialized()) return false;
-    if (g_gameCloudAtStart == GameCloudState::Unknown) return false;
-    static bool changed = false;
-    if (changed) return false;
+    if (g_activeCloudMode == GameCloudState::Unknown) return false;
     const auto getCloudStorage = game::api().getCloudStorage;
-    if (!getCloudStorage) {
-        changed = true;
-        logf("STEAM 游戏云存档开关接口不可用，已暂停装备操作");
-        g_storeIssue.store("无法读取云存档开关，已暂停装备操作");
+    if (!getCloudStorage || !g_engine) {
+        g_cloudModePaused = true;
+        g_storeIssue.store("无法读取云存档开关，已暂停装备操作", std::memory_order_release);
         return false;
     }
     const GameCloudState cur = getCloudStorage(g_engine) ? GameCloudState::Enabled : GameCloudState::Disabled;
-    if (cur == g_gameCloudAtStart) return true;
-    changed = true;
-    logf("STEAM 游戏内云存档开关已变更，重启游戏后切换装备库");
-    g_storeIssue.store("云存档设置已变更，重启游戏后切换装备库");
+    if (cur == g_activeCloudMode) {
+        if (g_cloudModePaused) {
+            g_cloudModePaused = false;
+            logf("STEAM 游戏内云存档开关已恢复原值，解除暂停");
+            refreshStoreIssueFromState();
+        }
+        return true;
+    }
+    if (!g_cloudModePaused) {
+        g_cloudModePaused = true;
+        logf("STEAM 游戏内云存档开关已变更（%s → %s），%s",
+             g_activeCloudMode == GameCloudState::Enabled ? "开" : "关",
+             cur == GameCloudState::Enabled ? "开" : "关",
+             g_worldAlive ? "退回主菜单后将自动切换装备库" : "准备在主菜单自动切换装备库");
+        refreshStoreIssueFromState();
+    }
     return false;
+}
+
+void processCloudModeSync() {
+    if (!storeInitialized() || !g_engine || !game::api().getCloudStorage) return;
+    if (g_activeCloudMode == GameCloudState::Unknown) return;
+
+    // 首次进入角色世界时，若有阻塞型存档冲突，弹醒目提示提醒玩家按 F8 处理
+    if (g_worldAlive != 0 && !g_conflictToastShown) {
+        bool blocking = false;
+        std::string title;
+        {
+            std::lock_guard<std::mutex> lk(g_unifiedMu);
+            blocking = g_unifiedUiState.report.active && g_unifiedUiState.report.blocking;
+            title = g_unifiedUiState.report.title;
+        }
+        if (blocking) {
+            g_conflictToastShown = true;
+            overlay::showAlertToast(title.empty() ? "检测到装备存档冲突" : title.c_str(),
+                                    "请按 F8 打开盒子面板核对存档信息并选择处理方式", 6000);
+        }
+    }
+
+    const GameCloudState cur =
+        game::api().getCloudStorage(g_engine) ? GameCloudState::Enabled : GameCloudState::Disabled;
+    if (cur == g_activeCloudMode) {
+        if (g_cloudModePaused) {
+            g_cloudModePaused = false;
+            logf("STEAM 游戏内云存档开关已恢复原值，装备库恢复可写");
+            refreshStoreIssueFromState();
+        }
+        return;
+    }
+
+    if (g_worldAlive != 0) {
+        if (!g_cloudModePaused) {
+            g_cloudModePaused = true;
+            logf("STEAM 世界内检测到云存档开关变更，暂停新写入；返回主菜单后自动切换装备库");
+            refreshStoreIssueFromState();
+        }
+        return;
+    }
+
+    // 主菜单（g_worldAlive == 0）：等待所有在途操作清空后，与游戏同步自动热切换装备库
+    bool busyAction = false;
+    {
+        std::lock_guard<std::mutex> lk(g_unifiedMu);
+        busyAction = g_unifiedUiState.pending || g_unifiedActionRequested;
+    }
+    const PickupState pState = g_pickupState.load();
+    const bool pickupInFlight = (pState == PickupState::Saving || pState == PickupState::Cleaning);
+    if (refreshBusy() || pendingInsertCount() > 0 || g_deleteRequest.load() != 0 || busyAction || pickupInFlight)
+        return;
+
+    logf("STEAM 主菜单检测到游戏云存档开关切换（%s → %s），开始自动热切换装备库",
+         g_activeCloudMode == GameCloudState::Enabled ? "开" : "关",
+         cur == GameCloudState::Enabled ? "开" : "关");
+    // P0-01 / P1-03 / P1-08：切库前释放未交付临时对象并清空原库内存重试与拾取状态；
+    // 原库磁盘上的 return.pending / pickup.pending 完整保留在原目录，切回或重启后按原库结案。
+    discardPendingItem("切换装备库");
+    clearPendingCloudRemoval("切换装备库（原库 return.pending 已保留）");
+    resetPickupRecoveryMemory();
+    if (storeWritable() && storeNeedsCheckpoint()) {
+        storeCheckpointIfNeeded();
+    }
+    storeShutdown();
+    g_storeInitialized.store(false, std::memory_order_release);
+    initStore(cur);
+
+    const std::string modeText = storeModeLabel();
+    char notice[160] = {};
+    snprintf(notice, sizeof(notice), "已随游戏设置自动切换至 %s（共 %zu 件）",
+             modeText.c_str(), lib::count());
+    {
+        std::lock_guard<std::mutex> lk(g_noticeMu);
+        g_switchNotice = notice;
+    }
+    overlay::showAlertToast("装备库已随游戏切换", notice, 4500);
 }
 
 bool groundPickupEnabled() { return g_groundPickupEnabled.load(); }
@@ -633,13 +969,47 @@ static bool inD3D11(const void* p) {
     return d3d11 && h == d3d11;
 }
 
+static bool isReadableMemory(const void* addr, size_t len) {
+    if (!addr || len == 0) return false;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(addr);
+    if (base < 0x10000) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(addr, &mbi, sizeof(mbi)) != sizeof(mbi)) return false;
+    if (mbi.State != MEM_COMMIT) return false;
+    const DWORD prot = mbi.Protect;
+    if ((prot & (PAGE_NOACCESS | PAGE_GUARD)) != 0) return false;
+    const DWORD low = prot & 0xFFu;
+    const bool readable = (low == PAGE_READONLY || low == PAGE_READWRITE || low == PAGE_WRITECOPY ||
+                           low == PAGE_EXECUTE_READ || low == PAGE_EXECUTE_READWRITE ||
+                           low == PAGE_EXECUTE_WRITECOPY);
+    if (!readable) return false;
+    const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+    return base <= regionEnd && (regionEnd - base) >= len;
+}
+
+static bool isExecutableMemory(const void* addr) {
+    if (!addr || reinterpret_cast<uintptr_t>(addr) < 0x10000) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(addr, &mbi, sizeof(mbi)) != sizeof(mbi)) return false;
+    if (mbi.State != MEM_COMMIT) return false;
+    const DWORD prot = mbi.Protect;
+    if ((prot & (PAGE_NOACCESS | PAGE_GUARD)) != 0) return false;
+    const DWORD low = prot & 0xFFu;
+    return low == PAGE_EXECUTE || low == PAGE_EXECUTE_READ || low == PAGE_EXECUTE_READWRITE ||
+           low == PAGE_EXECUTE_WRITECOPY;
+}
+
 static void* findSRV(const void* renderTexture) {
-    if (!renderTexture) return nullptr;
+    if (!isReadableMemory(renderTexture, 0x100)) return nullptr;
     for (int off = 0; off < 0x100; off += 8) {
         void* p = *(void* const*)((const uint8_t*)renderTexture + off);
-        if (!p || (uintptr_t)p < 0x10000) continue;
+        const uintptr_t pv = reinterpret_cast<uintptr_t>(p);
+        if (pv < 0x10000 || (pv & (alignof(void*) - 1)) != 0) continue;
+        if (!isReadableMemory(p, sizeof(void*))) continue;
         void* vt = *(void**)p;
-        if (!inD3D11(vt)) continue;
+        if (!inD3D11(vt) || !isReadableMemory(vt, sizeof(void*))) continue;
+        void* qi = *(void**)vt;
+        if (!inD3D11(qi) || !isExecutableMemory(qi)) continue;
         ID3D11ShaderResourceView* srv = nullptr;
         if (SUCCEEDED(((IUnknown*)p)->QueryInterface(IID_ID3D11ShaderResourceView, (void**)&srv)) && srv) {
             logf("icon: 找到 SRV @ RenderTexture+0x%X", off);
@@ -684,7 +1054,9 @@ static void grabIcon(void* item, uint32_t itemId, const char* materiaRecord) {
     logf("icon: GetBitmapName=\"%s\"", texName[0] ? texName : "(空)");
 
     void* srv = nullptr;
-    if (game::api().gtGetTexture) {
+    // P1-02：ARC 已能直接定位高清贴图时完全跳过裸 RenderTexture 内存扫描（原版/DLC 物品零探测）
+    const bool resolvedInArc = texName[0] != '\0' && arc::isOpen() && !arc::resolve(texName).empty();
+    if (!resolvedInArc && game::api().gtGetTexture) {
         const int slot = game::bitmapSlot(item);
         if (slot >= 0) {
             typedef void* (*BitmapFn)(void*);
@@ -734,7 +1106,7 @@ static bool readCaptureRecord(void* item, ItemRecord& r) {
     game::api().getReplica(item, &rep);
 
     r.itemId = rep.id;   // 只用于日志，不再持久化
-    r.timeMs = GetTickCount64();
+    r.timeMs = wallClockTimeMs();
     r.level = game::api().getItemLevel ? game::api().getItemLevel(item) : 0;
     r.baseRecord = readMsvcString(rep.baseRecord);
     r.prefixRecord = readMsvcString(rep.prefixRecord);
@@ -883,6 +1255,8 @@ void tryCaptureGroundPickup(void* player, void* item, uint32_t itemId) {
         return;
     }
     g_pickupRecord = std::move(record);
+    g_pickupVaultId = storeVaultId();
+    g_pickupCloudMode = g_activeCloudMode;
     logf("地面拾取恢复副本已保存 itemId=%u mode=%s name=%s base=%s seed=%u", itemId,
          g_pickupRecord.hardcore ? "专家" : "普通", g_pickupRecord.name.c_str(),
          g_pickupRecord.baseRecord.c_str(), g_pickupRecord.seed);
@@ -908,6 +1282,12 @@ void processGroundPickupRecovery() {
     const PickupState state = groundPickupState();
     if (state == PickupState::Ready || state == PickupState::Unreadable) return;
     if (!storeModeUnchanged() || !storeWritable() || refreshBusy()) return;
+    // P1-08：防止切库后旧内存状态误操作新库
+    if (g_pickupCloudMode != g_activeCloudMode || g_pickupVaultId != storeVaultId()) {
+        logf("地面拾取恢复检测到当前库身份已变更，已丢弃内存旧状态并保留原库 pickup.pending");
+        resetPickupRecoveryMemory();
+        return;
+    }
     if (state == PickupState::Review) {
         if (currentMode() < 0) return;
         const int resolution = g_pickupResolution.exchange(0);
@@ -969,6 +1349,108 @@ void processDelete() {
 
 void processStoreConflictResolution() {
     if (!storeInitialized() || refreshBusy()) return;
+
+    // P0-02：非阻塞 VersionSwitched 提示期间若活跃库已变动（存取或启动导入），自动刷新 UI 报告快照
+    {
+        static uint64_t lastSyncedVer = 0;
+        const uint64_t curVer = lib::version();
+        bool needLiveSync = false;
+        if (curVer != lastSyncedVer) {
+            std::lock_guard<std::mutex> lk(g_unifiedMu);
+            needLiveSync = g_unifiedUiState.report.active && !g_unifiedUiState.report.blocking &&
+                           g_unifiedUiState.report.kind == StoreConflictKind::VersionSwitched &&
+                           g_unifiedUiState.activeHistoryId.empty() && !g_unifiedUiState.pending;
+        }
+        if (needLiveSync) {
+            lastSyncedVer = curVer;
+            syncUnifiedConflictState(false);
+        }
+    }
+
+    // 1) 历史备份列表刷新与只读对比请求（均在游戏线程安全读取磁盘与本地化名称）
+    {
+        bool needList = false;
+        bool needCompare = false;
+        std::string compareId;
+        {
+            std::lock_guard<std::mutex> lk(g_unifiedMu);
+            needList = g_historyRefreshRequested;
+            g_historyRefreshRequested = false;
+            needCompare = g_historyCompareRequested;
+            g_historyCompareRequested = false;
+            compareId = g_historyCompareId;
+        }
+        if (needList) {
+            auto entries = storeListHistory();
+            for (auto& e : entries) enrichPreviewList(e.summary.lastItems);
+            std::lock_guard<std::mutex> lk(g_unifiedMu);
+            g_historyCache = std::move(entries);
+        }
+        if (needCompare && !compareId.empty()) {
+            StoreConflictReport rep;
+            if (storeBuildHistoryCompare(compareId, rep)) {
+                enrichConflictReportNames(rep);
+                std::lock_guard<std::mutex> lk(g_unifiedMu);
+                g_unifiedUiState.report = std::move(rep);
+                g_unifiedUiState.activeHistoryId = compareId;
+                g_unifiedUiState.failed = false;
+                g_unifiedUiState.failReason.clear();
+            }
+        }
+    }
+
+    // 2) 统一冲突裁决 / 历史备份恢复执行
+    {
+        bool runAction = false;
+        StoreConflictAction action = StoreConflictAction::AdoptA;
+        std::string histId;
+        {
+            std::lock_guard<std::mutex> lk(g_unifiedMu);
+            if (g_unifiedActionRequested) {
+                runAction = true;
+                g_unifiedActionRequested = false;
+                action = g_unifiedRequestedAction;
+                histId = g_unifiedRequestedHistoryId;
+            }
+        }
+        if (runAction) {
+            if (!storeModeUnchanged()) {
+                syncUnifiedConflictState(true, "云存档设置已变更，请先返回主菜单完成切换后再操作。");
+                return;
+            }
+            std::vector<ItemRecord> newItems;
+            const bool ok = histId.empty()
+                                ? storeResolveConflict(action, newItems)
+                                : storeApplyHistoryAction(histId, action, newItems);
+            if (!ok) {
+                // P1-05：若主档已提交但 WAL 重置失败，同步刷新新的阻塞报告并替换内存视图（如已切主档）
+                syncUnifiedConflictState(true, "操作失败，请检查日志、Steam 云状态或先结案待核对取回。");
+                return;
+            }
+            // P1-03：整库替换前必须回收未交付的满仓缓存临时对象，防止同号新记录误复用旧 Item*
+            discardPendingItem("装备库已替换");
+            clearPendingCloudRemoval("装备库已替换");
+            std::string descStamp;
+            lib::replaceAll(std::move(newItems), descStamp);
+            if (g_dataStampCurrent.empty() && !platform::gameRoot().empty())
+                g_dataStampCurrent = platform::buildDataStamp();
+            g_dataChanged = (lib::count() > 0 && (descStamp.empty() || descStamp != g_dataStampCurrent)) ? 1 : 0;
+            filter_svc::syncStashCounts();
+            auto entries = storeListHistory();
+            for (auto& e : entries) enrichPreviewList(e.summary.lastItems);
+            {
+                std::lock_guard<std::mutex> lk(g_unifiedMu);
+                g_historyCache = std::move(entries);
+            }
+            syncUnifiedConflictState(false);
+            overlay::showAlertToast("存档处理已完成",
+                                    g_dataChanged ? "已切换/更新装备库，如需完整属性可点击「刷新缓存」"
+                                                  : "装备库已恢复正常可写状态",
+                                    4000);
+            return;
+        }
+    }
+
     if (g_legacyRelockPending.load(std::memory_order_acquire)) {
         const bool ok = storeModeUnchanged() && storeRelockLegacyTombstone();
         g_legacyRelockPending.store(false, std::memory_order_release);
@@ -1065,12 +1547,30 @@ static bool g_fullToastShown = false;         // 满页提示是否已弹出（�
 static uint64_t g_fullToastSackSig = 0;       // 上次满页提示时目标页的布局指纹
 static size_t g_fullToastPendingCount = 0;    // 上次满页提示时的剩余队列件数
 static uint32_t g_fullToastFrontId = 0;       // 上次满页提示时的队首装备 ID
-static uint32_t g_pendingCloudRemoval = 0;  // 已交付游戏，重试时只提交 Steam 清块
+struct PendingCloudRemoval {
+    uint32_t id = 0;
+    uint64_t vaultId = 0;
+    GameCloudState mode = GameCloudState::Unknown;
+    uint64_t contentSig = 0;
+    void clear() { id = 0; vaultId = 0; mode = GameCloudState::Unknown; contentSig = 0; }
+    explicit operator bool() const { return id != 0; }
+};
+static PendingCloudRemoval g_pendingCloudRemoval;  // 已交付游戏，重试时只提交原库 Steam 清块
 // 取回失败时保留已经 CreateItem 出来的临时对象，下次重试直接复用；
-// 若队列变更或丢弃该请求，通过 ObjectManager::DestroyObjectEx 交还引擎回收（谁托管、谁回收）。
+// 若队列变更、装备内容/库身份变更或丢弃该请求，通过 ObjectManager::DestroyObjectEx 交还引擎回收（谁托管、谁回收）。
 static void* g_pendingItem = nullptr;
 static uint32_t g_pendingItemId = 0;
+static uint64_t g_pendingItemVaultId = 0;
+static uint64_t g_pendingItemContentSig = 0;
 static uint64_t g_lastInsertFailLogMs = 0;
+
+static void clearPendingCloudRemoval(const char* reason) {
+    if (g_pendingCloudRemoval) {
+        logf("STEAM 暂停内存取回补交 id=%u（%s）", g_pendingCloudRemoval.id, reason);
+    }
+    g_pendingCloudRemoval.clear();
+    g_cloudRemovalRetryAtMs = 0;
+}
 
 static void discardPendingItem(const char* reason) {
     if (g_pendingItem) {
@@ -1080,6 +1580,8 @@ static void discardPendingItem(const char* reason) {
     }
     g_pendingItem = nullptr;
     g_pendingItemId = 0;
+    g_pendingItemVaultId = 0;
+    g_pendingItemContentSig = 0;
 }
 
 static void buildReplica(const ItemRecord& r, Replica& rep) { buildItemReplica(r, rep); }
@@ -1087,13 +1589,26 @@ static void buildReplica(const ItemRecord& r, Replica& rep) { buildItemReplica(r
 void processInserts() {
     if (!g_engine || !storeModeUnchanged()) return;
     if (g_pendingCloudRemoval) {
+        // P0-01：补交前严格核对原库模式、vaultId 与装备内容校验值，绝不误删异库同号装备
+        if (g_pendingCloudRemoval.mode != g_activeCloudMode ||
+            g_pendingCloudRemoval.vaultId != storeVaultId()) {
+            clearPendingCloudRemoval("当前库身份或模式已变更，禁止跨库误删");
+            return;
+        }
+        ItemRecord curItem;
+        if (!lib::read(g_pendingCloudRemoval.id, curItem) ||
+            itemContentSignature(curItem) != g_pendingCloudRemoval.contentSig) {
+            clearPendingCloudRemoval("目标装备已不存在或内容已变化");
+            return;
+        }
         const uint64_t now = GetTickCount64();
         if (now < g_cloudRemovalRetryAtMs) return;
         g_cloudRemovalRetryAtMs = now + 5000;
-        if (lib::remove(g_pendingCloudRemoval)) {
-            icons::onRemoved(g_pendingCloudRemoval);
-            logf("STEAM 已补交取回 id=%u", g_pendingCloudRemoval);
-            g_pendingCloudRemoval = 0;
+        const uint32_t pendingId = g_pendingCloudRemoval.id;
+        if (lib::remove(pendingId)) {
+            icons::onRemoved(pendingId);
+            logf("STEAM 已补交取回 id=%u", pendingId);
+            g_pendingCloudRemoval.clear();
             g_cloudRemovalRetryAtMs = 0;
             storeFinishReturn();
             g_storeIssue.store(storeWritable() ? nullptr : "Steam 取回记录暂未清理，请重启游戏");
@@ -1160,6 +1675,13 @@ void processInserts() {
             discardPendingItem("记录已取回或不存在");
             continue;
         }
+        const uint64_t itemSig = itemContentSignature(r);
+        const uint64_t curVaultId = storeVaultId();
+        if (g_pendingItem &&
+            (g_pendingItemId != id || g_pendingItemVaultId != curVaultId || g_pendingItemContentSig != itemSig)) {
+            discardPendingItem("同号装备内容或库身份已变更");
+        }
+        g_pendingItemId = id;
 
         // 跨模式回填 = 把专家装备塞进普通仓库（反之亦然），绝对不允许。
         // 队列可能是在另一个角色下排的（排队后换人），这里以当前角色为准再核一次。
@@ -1198,6 +1720,9 @@ void processInserts() {
                 break;
             }
             g_pendingItem = item;
+            g_pendingItemId = id;
+            g_pendingItemVaultId = curVaultId;
+            g_pendingItemContentSig = itemSig;
         }
 
         float pos[4] = {0, 0, 0, 0};
@@ -1268,13 +1793,18 @@ void processInserts() {
         // 已经交给游戏，清掉缓存（对象归游戏所有）
         g_pendingItem = nullptr;
         g_pendingItemId = 0;
+        g_pendingItemVaultId = 0;
+        g_pendingItemContentSig = 0;
 
         lib::markReturned(id);
         InterlockedIncrement(&g_returned);
         if (!lib::remove(id)) {   // 本地清块失败仍保留已取回状态，避免再次排队造出第二件
             logf("INSERT 警告 id=%u：items.gsv 清块失败，记录与图标保留", id);
             if (storeUsesSteam()) {
-                g_pendingCloudRemoval = id;
+                g_pendingCloudRemoval.id = id;
+                g_pendingCloudRemoval.vaultId = curVaultId;
+                g_pendingCloudRemoval.mode = g_activeCloudMode;
+                g_pendingCloudRemoval.contentSig = itemSig;
                 g_cloudRemovalRetryAtMs = now + 5000;
                 g_storeIssue.store("装备已交给共享仓库，等待 Steam 确认取回");
                 logf("STEAM 取回待提交 id=%u，已交给游戏，只重试清块", id);

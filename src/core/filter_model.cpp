@@ -538,8 +538,10 @@ bool evalPrecisionRule(const PrecisionRule& rule, IItemView& item, const AffixSt
                     return false;
                 }
                 if (b.status == StashStatStatus::Unavailable) return false;
+                float actualF = 0.0f;
+                if (!item.tryReadStat(*spec, actualF)) return false;
                 if (b.count == 0) continue;  // 当前模式仓库确实无同底材装备：视为破纪录满足
-                const double actual = static_cast<double>(item.readStat(*spec));
+                const double actual = static_cast<double>(actualF);
                 if (!(actual > static_cast<double>(b.maxVal) + kEqEpsilon)) return false;
             } else if (c.op == CompareOp::LtStashMin) {
                 const StashStatBounds b = item.stashStatBounds(*spec);
@@ -549,10 +551,14 @@ bool evalPrecisionRule(const PrecisionRule& rule, IItemView& item, const AffixSt
                 }
                 if (b.status == StashStatStatus::Unavailable) return false;
                 if (b.count == 0) return false;  // 当前模式仓库无同底材装备：绝不视为低于最小值
-                const double actual = static_cast<double>(item.readStat(*spec));
+                float actualF = 0.0f;
+                if (!item.tryReadStat(*spec, actualF)) return false;
+                const double actual = static_cast<double>(actualF);
                 if (!(actual < static_cast<double>(b.minVal) - kEqEpsilon)) return false;
             } else {
-                const double actual = static_cast<double>(item.readStat(*spec));
+                float actualF = 0.0f;
+                if (!item.tryReadStat(*spec, actualF)) return false;
+                const double actual = static_cast<double>(actualF);
                 if (!evalCompare(actual, c.op, c.value)) return false;
             }
         }

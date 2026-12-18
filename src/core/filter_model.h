@@ -313,6 +313,12 @@ public:
     // 惰性读取整件装备最终合并后的结构化属性值
     virtual float readStat(const StatSpec& spec) = 0;
 
+    // P2-02：可区分“接口缺失/不可读（返回 false）”与“真实零值（返回 true, out=0）”的属性读取接口
+    virtual bool tryReadStat(const StatSpec& spec, float& out) {
+        out = readStat(spec);
+        return true;
+    }
+
     // 惰性读取当前模式仓库中同底材（baseRecord）全部装备在该属性上的最小/最大值（普通/专家严格隔离）
     virtual StashStatBounds stashStatBounds(const StatSpec& spec) {
         (void)spec;

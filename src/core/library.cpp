@@ -226,6 +226,23 @@ void addRescued(const std::vector<ItemRecord>& items, const std::string& stamp) 
     bumpLocked();
 }
 
+void replaceAll(std::vector<ItemRecord> items, std::string& descStampOut) {
+    std::sort(items.begin(), items.end(),
+              [](const ItemRecord& a, const ItemRecord& b) { return a.id < b.id; });
+    descFill(items, descStampOut);
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_pending.clear();
+    g_published.reset();
+    g_records.clear();
+    g_records.reserve(items.size());
+    for (auto& item : items) {
+        item.returnState = ReturnState::Available;
+        g_records.push_back(std::make_shared<const ItemRecord>(std::move(item)));
+    }
+    g_count.store(g_records.size(), std::memory_order_release);
+    bumpLocked();
+}
+
 bool remove(uint32_t id) {
     if (!storeRemove(id)) return false;   // 清块失败时保留内存记录和描述缓存
     descDelete(id);

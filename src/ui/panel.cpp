@@ -1230,74 +1230,316 @@ static void drawImportNotice() {
     }
 }
 
-static void drawStoreConflict(bool busy) {
-    const StoreConflictView conflict = storeConflictView();
-    if (!conflict.active) return;
+static bool g_openUnifiedConflictPopup = false;
+static bool g_openHistoryPopup = false;
+static bool g_confirmMergeStep = false;
 
-    ImGui::SameLine(0.0f, 16.0f);
-    ImGui::BeginDisabled(busy || conflict.pending);
-    if (ImGui::Button(conflict.pending ? "正在处理冲突..." : "处理存档冲突"))
-        ImGui::OpenPopup("存档冲突处理");
-    ImGui::EndDisabled();
-    if (conflict.failed)
-        ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.40f, 1.0f), "处理存档冲突失败，请检查日志或云存档状态。");
+static std::string formatUnixMsLocal(uint64_t unixMs, bool isFileFallback = false) {
+    if (unixMs < 1577836800000ULL) return "未知";
+    constexpr uint64_t kEpochDiff100ns = 116444736000000000ULL;
+    const uint64_t ticks = unixMs * 10000ULL + kEpochDiff100ns;
+    FILETIME utc{}, loc{};
+    utc.dwLowDateTime = static_cast<DWORD>(ticks & 0xFFFFFFFFu);
+    utc.dwHighDateTime = static_cast<DWORD>(ticks >> 32);
+    SYSTEMTIME st{};
+    if (!FileTimeToLocalFileTime(&utc, &loc) || !FileTimeToSystemTime(&loc, &st)) return "未知";
+    char buf[64] = {};
+    snprintf(buf, sizeof(buf), "%04u-%02u-%02u %02u:%02u:%02u%s",
+             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+             isFileFallback ? "（文件时间）" : "");
+    return buf;
+}
 
-    ImGui::SetNextWindowSizeConstraints(ImVec2(ImGui::GetFontSize() * 18.0f, 0),
-                                        ImVec2(ImGui::GetFontSize() * 28.0f, ImGui::GetIO().DisplaySize.y * 0.7f));
-    if (ImGui::BeginPopup("存档冲突处理")) {
-        g_modalOpen = true;
-        ImGui::TextWrapped("装备库与最近的改动不一致，可能是多台电脑同步冲突或手动替换存档造成的。");
-        ImGui::TextWrapped("目前只能查看主存档。盒子已保留本机备份，处理冲突前还会备份冲突文件。");
-        ImGui::TextWrapped("最近的改动中有 %zu 件新增装备可以找回，另有 %zu 条删除记录将被忽略。",
-                           conflict.addCount, conflict.removeCount);
-        ImGui::Separator();
-        ImGui::BeginDisabled(busy || conflict.pending);
-        if (ImGui::Button("找回新增装备（推荐）")) {
-            requestStoreConflictResolution(true);
-            ImGui::CloseCurrentPopup();
+static void drawVaultSummaryCard(const char* childId, const StoreVaultSummary& v, float width) {
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.11f, 0.11f, 0.13f, 0.92f));
+    ImGui::BeginChild(childId, ImVec2(width, ImGui::GetFontSize() * 11.8f), true);
+    ImGui::TextColored(panelStyle::color(panelStyle::goldHot), "%s", v.label.c_str());
+    if (!v.valid) {
+        ImGui::TextColored(panelStyle::color(panelStyle::danger), "状态：%s", v.status.c_str());
+        if (v.fileTimeMs >= 1577836800000ULL)
+            ImGui::TextDisabled("文件时间：%s", formatUnixMsLocal(v.fileTimeMs, true).c_str());
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+        return;
+    }
+    ImGui::TextWrapped("状态：%s", v.status.c_str());
+    ImGui::Text("装备数：%zu 件（普通 %zu / 专家 %zu）", v.totalCount, v.normalCount, v.hardcoreCount);
+    const bool hasItemTime = v.lastItemTimeMs >= 1577836800000ULL;
+    const uint64_t showTime = hasItemTime ? v.lastItemTimeMs : v.fileTimeMs;
+    ImGui::Text("最后存入：%s", formatUnixMsLocal(showTime, !hasItemTime).c_str());
+    ImGui::Separator();
+    if (v.lastItems.empty()) {
+        ImGui::TextDisabled("暂无装备记录");
+    } else {
+        ImGui::TextDisabled("最后存入的装备：");
+        for (size_t i = 0; i < v.lastItems.size(); ++i) {
+            const auto& item = v.lastItems[i];
+            const char* modeTag = item.hardcore ? "[专家]" : "[普通]";
+            if (item.timeMs >= 1577836800000ULL) {
+                ImGui::TextWrapped("%zu. %s %s (#%u · %s)", i + 1, modeTag, item.displayName.c_str(),
+                                   item.id, formatUnixMsLocal(item.timeMs).c_str());
+            } else {
+                ImGui::TextWrapped("%zu. %s %s (#%u)", i + 1, modeTag, item.displayName.c_str(), item.id);
+            }
         }
-        ImGui::SameLine();
-        if (ImGui::Button("仅保留主存档，放弃最近的改动")) {
-            requestStoreConflictResolution(false);
-            ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
+}
+
+static void drawDiffPreviewList(const char* title, const std::vector<StoreItemPreview>& items, size_t total) {
+    if (total == 0) return;
+    char hdr[96] = {};
+    snprintf(hdr, sizeof(hdr), "%s（共 %zu 件%s）", title, total,
+             total > items.size() ? "，仅显示前 50 件" : "");
+    if (ImGui::TreeNode(hdr)) {
+        for (const auto& item : items) {
+            const char* modeTag = item.hardcore ? "[专家]" : "[普通]";
+            if (item.timeMs >= 1577836800000ULL) {
+                ImGui::BulletText("%s %s (#%u · %s)", modeTag, item.displayName.c_str(),
+                                  item.id, formatUnixMsLocal(item.timeMs).c_str());
+            } else {
+                ImGui::BulletText("%s %s (#%u)", modeTag, item.displayName.c_str(), item.id);
+            }
+        }
+        ImGui::TreePop();
+    }
+}
+
+static void drawUnifiedStoreConflict(bool busy) {
+    const UnifiedConflictUiState ui = unifiedConflictUiState();
+    const StoreConflictReport& rep = ui.report;
+
+    if (rep.active && rep.blocking) {
+        ImGui::BeginDisabled(busy || ui.pending);
+        if (ImGui::Button(ui.pending ? "正在处理..." : "处理存档冲突")) {
+            g_confirmMergeStep = false;
+            g_openUnifiedConflictPopup = true;
         }
         ImGui::EndDisabled();
+        if (ui.failed && !ui.failReason.empty()) {
+            ImGui::SameLine();
+            ImGui::TextColored(panelStyle::color(panelStyle::danger), "%s", ui.failReason.c_str());
+        }
+    } else if (rep.active && !rep.blocking && ui.activeHistoryId.empty()) {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(panelStyle::color(panelStyle::goldHot),
+                           "已按 Steam 当前存档加载（%zu 件），本机上次备份（%zu 件）已自动留存。",
+                           rep.sideA.totalCount, rep.sideB.totalCount);
+        ImGui::SameLine();
+        ImGui::BeginDisabled(busy || ui.pending);
+        if (ImGui::Button("对比 / 切换存档")) {
+            g_confirmMergeStep = false;
+            g_openUnifiedConflictPopup = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("知道了")) dismissVersionSwitchNotice();
+        ImGui::EndDisabled();
+    }
+
+    if (g_openUnifiedConflictPopup && rep.active) {
+        g_openUnifiedConflictPopup = false;
+        ImGui::OpenPopup("存档冲突与版本对比");
+    }
+
+    const ImVec2 screen = ImGui::GetIO().DisplaySize;
+    ImGui::SetNextWindowSizeConstraints(ImVec2(std::min(screen.x * 0.88f, ImGui::GetFontSize() * 34.0f), 0),
+                                        ImVec2(std::min(screen.x * 0.92f, ImGui::GetFontSize() * 48.0f), screen.y * 0.82f));
+    if (ImGui::BeginPopup("存档冲突与版本对比")) {
+        g_modalOpen = true;
+        ImGui::TextColored(panelStyle::color(rep.blocking ? panelStyle::danger : panelStyle::goldHot),
+                           "%s", rep.title.empty() ? "存档冲突与版本对比" : rep.title.c_str());
+        if (!rep.summary.empty()) ImGui::TextWrapped("%s", rep.summary.c_str());
+        if (!rep.riskHint.empty()) {
+            ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.32f, 1.0f), "%s", rep.riskHint.c_str());
+        }
+        if (!rep.historyArchiveId.empty()) {
+            ImGui::TextDisabled("关联历史备份：%s（可在「设置 → 存档历史备份」随时查看或反悔）",
+                                rep.historyArchiveId.c_str());
+        }
+        ImGui::Separator();
+
+        // 存档 A / 存档 B 并排卡片
+        const float availW = ImGui::GetContentRegionAvail().x;
+        const float gap = ImGui::GetStyle().ItemSpacing.x;
+        if (rep.sideB.valid) {
+            const float halfW = std::max(180.0f, (availW - gap) * 0.5f);
+            drawVaultSummaryCard("##vaultA", rep.sideA, halfW);
+            ImGui::SameLine();
+            drawVaultSummaryCard("##vaultB", rep.sideB, halfW);
+        } else {
+            drawVaultSummaryCard("##vaultAOnly", rep.sideA, availW);
+        }
+
+        // 差异摘要与可展开清单
+        if (rep.sideA.valid && rep.sideB.valid) {
+            ImGui::Spacing();
+            ImGui::Text("版本差异：仅存档 A 有 %zu 件 · 仅存档 B 有 %zu 件 · 同号异物 %zu 件",
+                        rep.diff.onlyInACount, rep.diff.onlyInBCount, rep.diff.sameIdDiffCount);
+            if (rep.diff.removedInACount > 0 || rep.diff.removedInBCount > 0) {
+                ImGui::TextDisabled("旧编号缺失提示：A 比 B 少 %zu 个旧 ID，B 比 A 少 %zu 个旧 ID（可能已取回或删除）",
+                                    rep.diff.removedInACount, rep.diff.removedInBCount);
+            }
+            if (rep.diff.onlyInACount > 0 || rep.diff.onlyInBCount > 0 || rep.diff.sameIdDiffCount > 0) {
+                if (ImGui::CollapsingHeader("展开查看差异装备清单")) {
+                    ImGui::BeginChild("##diffList", ImVec2(0, ImGui::GetFontSize() * 8.5f), true);
+                    drawDiffPreviewList("仅存档 A 有的装备", rep.diff.onlyInAPreview, rep.diff.onlyInACount);
+                    drawDiffPreviewList("仅存档 B 有的装备", rep.diff.onlyInBPreview, rep.diff.onlyInBCount);
+                    drawDiffPreviewList("同编号但装备不同（B 侧内容）", rep.diff.sameIdDiffPreview, rep.diff.sameIdDiffCount);
+                    ImGui::EndChild();
+                }
+            }
+        }
+
+        // 未决取回核对卡片
+        if (rep.pendingReturn.active) {
+            ImGui::Spacing();
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.20f, 0.12f, 0.10f, 0.92f));
+            ImGui::BeginChild("##pendingRet", ImVec2(0, ImGui::GetFontSize() * 5.8f), true);
+            ImGui::TextColored(panelStyle::color(panelStyle::danger),
+                               "待核对取回装备：%s %s (#%u)",
+                               rep.pendingReturn.hardcore ? "[专家]" : "[普通]",
+                               rep.pendingReturn.displayName.c_str(), rep.pendingReturn.itemId);
+            ImGui::TextWrapped("请先在游戏内检查角色背包、装备栏与共享仓库倒数第二页，确认该装备是否已回到游戏：%s",
+                               rep.pendingReturn.timeMs >= 1577836800000ULL
+                                   ? formatUnixMsLocal(rep.pendingReturn.timeMs).c_str()
+                                   : "上次会话");
+            ImGui::BeginDisabled(busy || ui.pending);
+            if (ImGui::Button("游戏里已有此装备 → 从盒子移除")) {
+                requestUnifiedConflictAction(StoreConflictAction::ResolvePendingRemove);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("游戏里没有此装备 → 保留在盒子中")) {
+                requestUnifiedConflictAction(StoreConflictAction::ResolvePendingKeep);
+            }
+            ImGui::EndDisabled();
+            ImGui::EndChild();
+            ImGui::PopStyleColor();
+        } else if (rep.pendingReturn.stagedDecision != 0) {
+            ImGui::Spacing();
+            ImGui::TextColored(panelStyle::color(panelStyle::goldHot),
+                               "已登记未决取回核对结果（#%u：%s），将在下方确认存档处理时一并落实。",
+                               rep.pendingReturn.itemId,
+                               rep.pendingReturn.stagedDecision < 0 ? "从盒子移除" : "保留在盒子中");
+        }
+
+        if (ui.failed && !ui.failReason.empty()) {
+            ImGui::TextColored(panelStyle::color(panelStyle::danger), "%s", ui.failReason.c_str());
+        }
+
+        ImGui::Separator();
+        const bool lockActions = busy || ui.pending || rep.pendingReturn.active;
+        ImGui::BeginDisabled(lockActions);
+        if (rep.canWaitForSync) {
+            if (ImGui::Button("暂不修改，退出等待 Steam 同步（推荐）")) {
+                g_confirmMergeStep = false;
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+        }
+        if (rep.canAdoptA) {
+            const char* labelA = (!rep.blocking && rep.kind == StoreConflictKind::VersionSwitched)
+                                     ? "继续使用存档 A"
+                                     : "采用存档 A";
+            if (ImGui::Button(labelA)) {
+                g_confirmMergeStep = false;
+                requestUnifiedConflictAction(StoreConflictAction::AdoptA);
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+        }
+        if (rep.canAdoptB) {
+            const char* labelB = (rep.kind == StoreConflictKind::CloudWalMissing ||
+                                  rep.kind == StoreConflictKind::CloudMainMissing)
+                                     ? "用存档 B 恢复（补回备份）"
+                                     : "切换为存档 B";
+            if (ImGui::Button(labelB)) {
+                g_confirmMergeStep = false;
+                requestUnifiedConflictAction(StoreConflictAction::AdoptB);
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+        }
+        if (rep.canMergeUniqueAdds) {
+            if (!g_confirmMergeStep) {
+                if (ImGui::Button("合并 B 中独有新增...")) g_confirmMergeStep = true;
+            } else {
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.55f, 0.32f, 0.10f, 1.0f));
+                if (ImGui::Button("确认合并独有新增（已核对清单）")) {
+                    g_confirmMergeStep = false;
+                    requestUnifiedConflictAction(StoreConflictAction::MergeUniqueAdds);
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::PopStyleColor();
+            }
+            ImGui::SameLine();
+        }
+        ImGui::EndDisabled();
+        if (ImGui::Button("关闭")) {
+            g_confirmMergeStep = false;
+            clearHistoryCompare();
+            ImGui::CloseCurrentPopup();
+        }
+        if (g_confirmMergeStep) {
+            ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.32f, 1.0f),
+                               "合并会以存档 A 为基线，只把存档 B 独有的新增追加进来（不会复活 A 已删除的旧装备）；"
+                               "若其中有装备已在另一台电脑取回游戏，可能产生重复，请先展开核对清单。");
+        }
         ImGui::EndPopup();
     }
 }
 
-static void drawStoreRescue(bool busy) {
-    const StoreRescueView rescue = storeRescueView();
-    if (!rescue.active) return;
-
-    ImGui::SameLine(0.0f, 16.0f);
-    ImGui::BeginDisabled(busy || rescue.pending);
-    if (ImGui::Button(rescue.pending ? "正在发布抢救结果..." : "确认抢救结果"))
-        ImGui::OpenPopup("存档损坏抢救确认");
-    ImGui::EndDisabled();
-    if (rescue.failed)
-        ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.40f, 1.0f), "发布抢救结果失败，请检查日志或云存档状态。");
-
-    ImGui::SetNextWindowSizeConstraints(ImVec2(ImGui::GetFontSize() * 18.0f, 0),
-                                        ImVec2(ImGui::GetFontSize() * 28.0f, ImGui::GetIO().DisplaySize.y * 0.7f));
-    if (ImGui::BeginPopup("存档损坏抢救确认")) {
-        g_modalOpen = true;
-        ImGui::TextWrapped("装备存档部分损坏，无法完全自动恢复。当前只能查看已找回的装备。");
-        ImGui::TextWrapped("已抢救完好装备 %zu 件，隔离损坏位置 %d 处%s。",
-                           rescue.rescuedCount, rescue.damagedFrames,
-                           rescue.anchorUnverified ? "（无法确认存档是否完整）" : "");
-        ImGui::TextWrapped("确认后，盒子会先备份受损文件，再用已找回的装备生成新存档，恢复正常使用。");
-        ImGui::Separator();
-        ImGui::BeginDisabled(busy || rescue.pending);
-        if (ImGui::Button("确认以此抢救结果发布新主存档")) {
-            requestStoreRescueConfirm();
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("取消（继续保持只读）")) ImGui::CloseCurrentPopup();
-        ImGui::EndDisabled();
-        ImGui::EndPopup();
+static void drawHistoryRestorePopup(bool busy) {
+    if (g_openHistoryPopup) {
+        g_openHistoryPopup = false;
+        ImGui::OpenPopup("存档历史备份");
     }
+    const ImVec2 screen = ImGui::GetIO().DisplaySize;
+    ImGui::SetNextWindowSizeConstraints(ImVec2(std::min(screen.x * 0.78f, ImGui::GetFontSize() * 28.0f), 0),
+                                        ImVec2(std::min(screen.x * 0.85f, ImGui::GetFontSize() * 40.0f), screen.y * 0.72f));
+    if (!ImGui::BeginPopup("存档历史备份")) return;
+    g_modalOpen = true;
+    ImGui::TextColored(panelStyle::color(panelStyle::goldHot), "本机滚动历史备份（最多保留最近 10 份）");
+    ImGui::TextDisabled("当前存储：%s", storeModeLabel().c_str());
+    ImGui::SameLine();
+    if (ImGui::SmallButton("刷新列表")) requestHistoryRefresh();
+    ImGui::Separator();
+
+    const auto entries = cachedHistoryEntries();
+    if (entries.empty()) {
+        ImGui::TextDisabled("暂无历史备份。每次 Steam 版本切换或冲突处理前都会自动在此留存完整备份。");
+    } else {
+        ImGui::BeginChild("##historyList", ImVec2(0, ImGui::GetFontSize() * 14.0f), true);
+        for (size_t i = 0; i < entries.size(); ++i) {
+            const auto& e = entries[i];
+            ImGui::PushID(static_cast<int>(i));
+            ImGui::TextColored(panelStyle::color(panelStyle::goldHot), "%s  |  %s",
+                               formatUnixMsLocal(e.archivedTimeMs, true).c_str(), e.reason.c_str());
+            ImGui::Text("装备数：%zu 件（普通 %zu / 专家 %zu） · gen=%llu",
+                        e.summary.totalCount, e.summary.normalCount, e.summary.hardcoreCount,
+                        static_cast<unsigned long long>(e.summary.generation));
+            if (!e.summary.lastItems.empty()) {
+                const auto& top = e.summary.lastItems.front();
+                ImGui::TextDisabled("最后存入：%s %s (#%u)",
+                                    top.hardcore ? "[专家]" : "[普通]",
+                                    top.displayName.c_str(), top.id);
+            }
+            ImGui::BeginDisabled(busy);
+            if (ImGui::SmallButton("对比 / 恢复此备份")) {
+                requestHistoryCompare(e.id);
+                g_confirmMergeStep = false;
+                g_openUnifiedConflictPopup = true;
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndDisabled();
+            if (i + 1 < entries.size()) ImGui::Separator();
+            ImGui::PopID();
+        }
+        ImGui::EndChild();
+    }
+    ImGui::Separator();
+    if (ImGui::Button("关闭")) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
 }
 
 static void drawStoreLegacyGuard(bool busy) {
@@ -1553,12 +1795,18 @@ static void drawSettings(bool busy, size_t total, size_t limit) {
     if (!ImGui::BeginPopup("设置##toolbar")) return;
     g_modalOpen = true;
     ImGui::Text("总库存 %zu / %zu 件", total, limit);
+    ImGui::TextDisabled("存储模式：%s", storeModeLabel().c_str());
     if (g_returned > 0) ImGui::TextDisabled("本次取回 %ld 件", g_returned);
     ImGui::Separator();
     drawGroundPickupOption(busy);
     ImGui::BeginDisabled(busy);
     if (ImGui::Button("刷新缓存")) {
         requestRefresh();
+        ImGui::CloseCurrentPopup();
+    }
+    if (ImGui::Button("存档历史备份...")) {
+        requestHistoryRefresh();
+        g_openHistoryPopup = true;
         ImGui::CloseCurrentPopup();
     }
     ImGui::EndDisabled();
@@ -1880,8 +2128,17 @@ void drawPanel(bool* visible) {
         ImGui::PushTextWrapPos();
         ImGui::TextColored(panelStyle::color(panelStyle::danger), "%s", issue);
         ImGui::PopTextWrapPos();
-        drawStoreConflict(busy);
-        drawStoreRescue(busy);
+    }
+    drawUnifiedStoreConflict(busy);
+    drawHistoryRestorePopup(busy);
+    {
+        const std::string sw = storeSwitchNotice();
+        if (!sw.empty()) {
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextColored(ImVec4(0.42f, 0.82f, 0.56f, 1.0f), "%s", sw.c_str());
+            ImGui::SameLine();
+            if (ImGui::SmallButton("知道了##switch")) dismissStoreSwitchNotice();
+        }
     }
     drawStoreLegacyGuard(busy);
     drawImportNotice();

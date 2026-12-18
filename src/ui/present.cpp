@@ -246,12 +246,6 @@ static void loadIconsOnce() {
     }
 }
 
-// 取一件物品的稀有度（名称行的 textClass），没有就用普通白
-
-static int g_selected = -1;   // 当前选中的物品 id（未固定那一栏显示它）
-static int g_pinned = -1;     // 被固定（对比参照）的物品 id；<=0 表示没有固定
-static int g_pinnedSide = -1; // 固定件所在栏：0=左 1=右
-
 // ---------------------------------------------------------------- 每帧
 static void drawFrame(IDXGISwapChain* sc) {
     const auto frameStarted = PerfClock::now();

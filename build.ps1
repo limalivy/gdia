@@ -165,6 +165,7 @@ if ($Test) {
         (Join-Path $root 'src\core\library.cpp'),
         (Join-Path $root 'src\core\text.cpp'),
         (Join-Path $root 'src\core\query.cpp'),
+        (Join-Path $root 'src\game\filter_runtime.cpp'),
         (Join-Path $root 'src\platform\filter_service.cpp'),
         (Join-Path $root 'src\platform\codex_store.cpp'),
         (Join-Path $root 'src\platform\paths.cpp')

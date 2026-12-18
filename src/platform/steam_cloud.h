@@ -21,6 +21,8 @@ bool enabled();
 // 文件确实不存在时成功并返回空内容，其他读失败返回 false。
 bool readFile(const char* name, std::vector<uint8_t>& bytes);
 bool writeFile(const char* name, const std::vector<uint8_t>& bytes);
+// 返回 Steam Remote Storage 中该文件的 Unix 秒时间戳；接口缺失或文件不存在返回 0。
+int64_t fileTimestamp(const char* name);
 bool beginBatch();
 bool endBatch();
 

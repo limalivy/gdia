@@ -155,15 +155,21 @@ const GameEnumBridge& enumBridge() {
     return b;
 }
 
+struct ScopedItemClassOverride;
+thread_local ScopedItemClassOverride* t_activeClassOverride = nullptr;
+
 // RAII 临时切换物品 4 个品质字段，复用游戏原生光柱与小地图查表逻辑，析构时无条件恢复
 struct ScopedItemClassOverride {
+    const void* item_ = nullptr;
     int32_t* pEff = nullptr;
     int32_t* pBase = nullptr;
     int32_t* pPre = nullptr;
     int32_t* pSuf = nullptr;
     int32_t savedEff = 0, savedBase = 0, savedPre = 0, savedSuf = 0;
+    int32_t overEff = 0, overBase = 0, overPre = 0, overSuf = 0;
+    ScopedItemClassOverride* prev_ = nullptr;
 
-    ScopedItemClassOverride(void* item, int32_t targetCls) {
+    ScopedItemClassOverride(void* item, int32_t targetCls) : item_(item) {
         auto* raw = reinterpret_cast<uint8_t*>(item);
         pEff  = reinterpret_cast<int32_t*>(raw + kOffItemClassEffective);
         pBase = reinterpret_cast<int32_t*>(raw + kOffItemClassBase);
@@ -177,28 +183,63 @@ struct ScopedItemClassOverride {
 
         const auto& br = enumBridge();
         if (targetCls == br.gameClassDoubleRare) {
-            *pPre = br.gameClassRare;
-            *pSuf = br.gameClassRare;
-            *pBase = br.gameClassMagical;
-            *pEff = br.gameClassRare;
+            overPre = br.gameClassRare;
+            overSuf = br.gameClassRare;
+            overBase = br.gameClassMagical;
+            overEff = br.gameClassRare;
         } else if (targetCls == br.gameClassMiDoubleRare) {
-            *pPre = br.gameClassRare;
-            *pSuf = br.gameClassRare;
-            *pBase = br.gameClassRare;
-            *pEff = br.gameClassRare;
+            overPre = br.gameClassRare;
+            overSuf = br.gameClassRare;
+            overBase = br.gameClassRare;
+            overEff = br.gameClassRare;
         } else {
-            *pPre = 0;
-            *pSuf = 0;
-            *pBase = targetCls;
-            *pEff = targetCls;
+            overPre = 0;
+            overSuf = 0;
+            overBase = targetCls;
+            overEff = targetCls;
         }
+        *pPre = overPre;
+        *pSuf = overSuf;
+        *pBase = overBase;
+        *pEff = overEff;
+
+        prev_ = t_activeClassOverride;
+        t_activeClassOverride = this;
     }
 
     ~ScopedItemClassOverride() {
+        t_activeClassOverride = prev_;
         *pEff  = savedEff;
         *pBase = savedBase;
         *pPre  = savedPre;
         *pSuf  = savedSuf;
+    }
+};
+
+// P2-01：小地图等 Hook 临时改写品质后重入 Item::PassLootFilter 时，临时还原真实品质再求值/透传原版
+struct ScopedRestoreOriginalItemClass {
+    ScopedItemClassOverride* ov_ = nullptr;
+
+    explicit ScopedRestoreOriginalItemClass(const void* item) {
+        if (!item) return;
+        for (auto* cur = t_activeClassOverride; cur; cur = cur->prev_) {
+            if (cur->item_ == item) {
+                ov_ = cur;
+                *ov_->pEff  = ov_->savedEff;
+                *ov_->pBase = ov_->savedBase;
+                *ov_->pPre  = ov_->savedPre;
+                *ov_->pSuf  = ov_->savedSuf;
+                break;
+            }
+        }
+    }
+
+    ~ScopedRestoreOriginalItemClass() {
+        if (!ov_) return;
+        *ov_->pEff  = ov_->overEff;
+        *ov_->pBase = ov_->overBase;
+        *ov_->pPre  = ov_->overPre;
+        *ov_->pSuf  = ov_->overSuf;
     }
 };
 
@@ -357,6 +398,39 @@ uint64_t decisionLogSignature(const filter::FilterDecision& d) {
     return sig;
 }
 
+// P1-09：单件库存属性缓存键绑定装备裸装内容摘要，避免历史恢复/冲突切库后同号不同件命中旧属性值
+std::string stashItemStatCacheKey(const ItemRecord& rec, const char* statId) {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](const void* data, size_t len) {
+        const auto* p = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < len; ++i) {
+            h ^= p[i];
+            h *= 1099511628211ULL;
+        }
+    };
+    auto mixStr = [&](const std::string& s) {
+        const uint32_t n = static_cast<uint32_t>(s.size());
+        mix(&n, sizeof(n));
+        if (!s.empty()) mix(s.data(), s.size());
+    };
+    const uint8_t hc = rec.hardcore ? 1u : 0u;
+    mix(&hc, sizeof(hc));
+    mix(&rec.seed, sizeof(rec.seed));
+    mix(&rec.seedRerolls, sizeof(rec.seedRerolls));
+    mix(&rec.affixRerolls, sizeof(rec.affixRerolls));
+    mixStr(rec.baseRecord);
+    mixStr(rec.prefixRecord);
+    mixStr(rec.suffixRecord);
+    mixStr(rec.modifierRecord);
+    mixStr(rec.ascendant1);
+    mixStr(rec.ascendant2);
+    char buf[64] = {};
+    snprintf(buf, sizeof(buf), "%u|%016llx|", rec.id, static_cast<unsigned long long>(h));
+    std::string out(buf);
+    if (statId) out += statId;
+    return out;
+}
+
 // 构造不含镶嵌物/附魔的“裸装副本”，避免仓库成品装的镶嵌/附魔加成抬高极值把极品地面裸装误判落选
 void buildBareItemReplica(const ItemRecord& rec, Replica& out) {
     ItemRecord bare = rec;
@@ -505,7 +579,7 @@ public:
         bounds.status = filter::StashStatStatus::Ready;
         for (const auto& rec : items) {
             if (!rec || rec->baseRecord.empty()) continue;
-            const std::string itemKey = std::to_string(rec->id) + "|" + spec.id;
+            const std::string itemKey = stashItemStatCacheKey(*rec, spec.id);
             auto it = c.stashItemStat.find(itemKey);
             if (it == c.stashItemStat.end()) {
                 allCached = false;
@@ -551,27 +625,35 @@ public:
     }
 
     float readStat(const filter::StatSpec& spec) override {
+        float val = 0.0f;
+        return tryReadStat(spec, val) ? val : 0.0f;
+    }
+
+    bool tryReadStat(const filter::StatSpec& spec, float& out) override {
+        out = 0.0f;
         switch (spec.binding) {
             case filter::StatBinding::Char:
-                return readCharStat(false, spec.a, spec.b);
+                return tryReadCharStat(false, spec.a, spec.b, out);
             case filter::StatBinding::PetChar:
-                return readCharStat(true, spec.a, spec.b);
+                return tryReadCharStat(true, spec.a, spec.b, out);
             case filter::StatBinding::Combat:
-                return readCombatStat(false, static_cast<filter::CombatDomain>(spec.a), spec.b, spec.c);
+                return tryReadCombatStat(false, static_cast<filter::CombatDomain>(spec.a), spec.b, spec.c, out);
             case filter::StatBinding::PetCombat:
-                return readCombatStat(true, static_cast<filter::CombatDomain>(spec.a), spec.b, spec.c);
+                return tryReadCombatStat(true, static_cast<filter::CombatDomain>(spec.a), spec.b, spec.c, out);
             case filter::StatBinding::Skill:
-                return readSkillStat(spec.a, spec.b != 0);
+                return tryReadSkillStat(spec.a, spec.b != 0, out);
             case filter::StatBinding::Shield:
-                return readShieldStat(spec.a);
+                return tryReadShieldStat(spec.a, out);
             case filter::StatBinding::Conversion:
-                return readConversion(spec.a != 0, spec.b, spec.c);
+                return tryReadConversion(spec.a != 0, spec.b, spec.c, out);
             case filter::StatBinding::RacialDmg:
-                return readRacialDamage(spec.a);
+                out = readRacialDamage(spec.a);
+                return true;
             case filter::StatBinding::AllSkills:
-                return static_cast<float>(readAllSkillAugment());
+                out = static_cast<float>(readAllSkillAugment());
+                return true;
         }
-        return 0.0f;
+        return false;
     }
 
 private:
@@ -600,25 +682,28 @@ private:
         if (ms) set_ = filter::canonicalPath(readMsvcString(*ms));
     }
 
-    void ensureCharAcc() {
-        if (charAccReady_) return;
+    bool ensureCharAcc() {
+        if (charAccReady_) return true;
         const auto& a = game::api();
-        if (!a.ctorCharAcc || !a.getCharAttributes) return;
+        if (!a.ctorCharAcc || !a.dtorCharAcc || !a.getCharAttributes) return false;
         a.ctorCharAcc(&charAcc_);
         a.getCharAttributes(item_, &charAcc_);
         charAccReady_ = true;
+        return true;
     }
 
-    void ensurePetCharAcc() {
-        if (petCharAccReady_) return;
+    // 返回值：true=接口齐全（无宠物加成时 *hasBonusesOut=false 表示真实 0 值）；false=关键符号缺失
+    bool ensurePetCharAcc(bool& hasBonusesOut) {
+        hasBonusesOut = petCharAccReady_;
+        if (petCharAccReady_) return true;
         const auto& a = game::api();
-        if (!a.ctorCharAcc) return;
+        if (!a.ctorCharAcc || !a.dtorCharAcc) return false;
         struct RawVec { void** begin; void** end; void** cap; };
         const auto* pbs = reinterpret_cast<const RawVec*>(
             reinterpret_cast<const uint8_t*>(item_) + kOffItemEquipPetBonuses);
-        if (!pbs->begin || pbs->end <= pbs->begin) return;
+        if (!pbs->begin || pbs->end <= pbs->begin) return true;
         const size_t cnt = static_cast<size_t>(pbs->end - pbs->begin);
-        if (cnt > 64) return;
+        if (cnt > 64) return false;
         a.ctorCharAcc(&petCharAcc_);
         using AddAttrFn = void (*)(const void*, void*, uint32_t, float);
         for (size_t i = 0; i < cnt; ++i) {
@@ -630,53 +715,76 @@ private:
             if (fn) fn(attrSet, &petCharAcc_, 0, 1.0f);
         }
         petCharAccReady_ = true;
+        hasBonusesOut = true;
+        return true;
     }
 
-    float readCharStat(bool isPet, uint8_t attrType, uint8_t mode) {
+    bool tryReadCharStat(bool isPet, uint8_t attrType, uint8_t mode, float& out) {
+        out = 0.0f;
+        const int32_t gAttr = enumBridge().charAttrToGame(attrType);
+        if (gAttr < 0) return false;
+        const auto& a = game::api();
+        const bool hasGetter = (mode == 0 && a.charAccGetValue) ||
+                               (mode == 1 && a.charAccGetModifier) ||
+                               (mode == 2 && a.charAccGetMultiplier);
+        if (!hasGetter) return false;
+
         void* acc = nullptr;
         if (isPet) {
-            ensurePetCharAcc();
-            acc = petCharAccReady_ ? &petCharAcc_ : nullptr;
+            bool hasBonuses = false;
+            if (!ensurePetCharAcc(hasBonuses)) return false;
+            if (!hasBonuses) return true;  // 接口完整且装备无宠物加成 -> 真实零值
+            acc = &petCharAcc_;
         } else {
-            ensureCharAcc();
-            acc = charAccReady_ ? &charAcc_ : nullptr;
+            if (!ensureCharAcc()) return false;
+            acc = &charAcc_;
         }
-        if (!acc) return 0.0f;
-        const int32_t gAttr = enumBridge().charAttrToGame(attrType);
-        if (gAttr < 0) return 0.0f;
-        const auto& a = game::api();
-        if (mode == 0 && a.charAccGetValue) return a.charAccGetValue(acc, gAttr);
-        if (mode == 1 && a.charAccGetModifier) return a.charAccGetModifier(acc, gAttr);
-        if (mode == 2 && a.charAccGetMultiplier) return a.charAccGetMultiplier(acc, gAttr);
-        return 0.0f;
+        if (mode == 0) { out = a.charAccGetValue(acc, gAttr); return true; }
+        if (mode == 1) { out = a.charAccGetModifier(acc, gAttr); return true; }
+        if (mode == 2) { out = a.charAccGetMultiplier(acc, gAttr); return true; }
+        return false;
     }
 
-    void ensureCombatAcc(int slot) {
-        if (slot < 0 || slot >= 5 || combatAccReady_[slot]) return;
+    bool ensureCombatAcc(int slot) {
+        if (slot < 0 || slot >= 5) return false;
+        if (combatAccReady_[slot]) return true;
         const auto& a = game::api();
-        if (!a.ctorCombatAcc) return;
+        if (!a.ctorCombatAcc || !a.dtorCombatAcc) return false;
+        const bool hasFiller =
+            (slot == 0 && a.getOffensiveDamageAttributes) ||
+            (slot == 1 && a.getOffensiveModifierAttributes) ||
+            (slot == 2 && a.getDefenseAttributes) ||
+            (slot == 3 && a.getRetaliationAttributes) ||
+            (slot == 4 && a.getRetaliationModifierAttributes);
+        if (!hasFiller) return false;
         a.ctorCombatAcc(&combatAcc_[slot]);
         switch (slot) {
-            case 0: if (a.getOffensiveDamageAttributes) a.getOffensiveDamageAttributes(item_, &combatAcc_[0], 1.0f); break;
-            case 1: if (a.getOffensiveModifierAttributes) a.getOffensiveModifierAttributes(item_, &combatAcc_[1]); break;
-            case 2: if (a.getDefenseAttributes) a.getDefenseAttributes(item_, &combatAcc_[2]); break;
-            case 3: if (a.getRetaliationAttributes) a.getRetaliationAttributes(item_, &combatAcc_[3], 1.0f); break;
-            case 4: if (a.getRetaliationModifierAttributes) a.getRetaliationModifierAttributes(item_, &combatAcc_[4]); break;
+            case 0: a.getOffensiveDamageAttributes(item_, &combatAcc_[0], 1.0f); break;
+            case 1: a.getOffensiveModifierAttributes(item_, &combatAcc_[1]); break;
+            case 2: a.getDefenseAttributes(item_, &combatAcc_[2]); break;
+            case 3: a.getRetaliationAttributes(item_, &combatAcc_[3], 1.0f); break;
+            case 4: a.getRetaliationModifierAttributes(item_, &combatAcc_[4]); break;
             default: break;
         }
         combatAccReady_[slot] = true;
+        return true;
     }
 
-    void ensurePetCombatAcc(int slot) {
-        if (slot < 0 || slot >= 5 || petCombatAccReady_[slot]) return;
+    bool ensurePetCombatAcc(int slot, bool& hasBonusesOut) {
+        hasBonusesOut = false;
+        if (slot < 0 || slot >= 5) return false;
+        if (petCombatAccReady_[slot]) {
+            hasBonusesOut = true;
+            return true;
+        }
         const auto& a = game::api();
-        if (!a.ctorCombatAcc) return;
+        if (!a.ctorCombatAcc || !a.dtorCombatAcc) return false;
         struct RawVec { void** begin; void** end; void** cap; };
         const auto* pbs = reinterpret_cast<const RawVec*>(
             reinterpret_cast<const uint8_t*>(item_) + kOffItemEquipPetBonuses);
-        if (!pbs->begin || pbs->end <= pbs->begin) return;
+        if (!pbs->begin || pbs->end <= pbs->begin) return true;
         const size_t cnt = static_cast<size_t>(pbs->end - pbs->begin);
-        if (cnt > 64) return;
+        if (cnt > 64) return false;
         static constexpr size_t kPetVtSlot[5] = {0x30, 0x38, 0x50, 0x40, 0x48};
         a.ctorCombatAcc(&petCombatAcc_[slot]);
         // AttributePak 实机 ABI：
@@ -701,17 +809,20 @@ private:
             }
         }
         petCombatAccReady_[slot] = true;
+        hasBonusesOut = true;
+        return true;
     }
 
-    static float readDefenseCap(const void* combatAcc, uint8_t combatType) {
+    static bool tryReadDefenseCap(const void* combatAcc, uint8_t combatType, float& out) {
+        out = 0.0f;
         const auto& a = game::api();
         const int32_t gType = enumBridge().combatAttrToGame(combatType);
-        if (!combatAcc || gType < 0 || !a.combatAccGetDefenseModVec || !a.vtableDefenseCap) return 0.0f;
+        if (!combatAcc || gType < 0 || !a.combatAccGetDefenseModVec || !a.vtableDefenseCap) return false;
         struct RawVec { void** begin; void** end; void** cap; };
         const auto* vec = reinterpret_cast<const RawVec*>(a.combatAccGetDefenseModVec(combatAcc));
-        if (!vec || !vec->begin || vec->end <= vec->begin) return 0.0f;
+        if (!vec || !vec->begin || vec->end <= vec->begin) return true;
         const size_t count = static_cast<size_t>(vec->end - vec->begin);
-        if (count > 256) return 0.0f;
+        if (count > 256) return false;
         using GetTypeFn = int32_t (*)(const void*);
         using GetMinMaxFn = void (*)(void*, float*, float*);
         float total = 0.0f;
@@ -728,18 +839,20 @@ private:
                 total += mn;
             }
         }
-        return total;
+        out = total;
+        return true;
     }
 
-    static float readDefenseDur(const void* combatAcc, uint8_t combatType) {
+    static bool tryReadDefenseDur(const void* combatAcc, uint8_t combatType, float& out) {
+        out = 0.0f;
         const auto& a = game::api();
         const int32_t gType = enumBridge().combatAttrToGame(combatType);
-        if (!combatAcc || gType < 0 || !a.combatAccGetDefenseVec) return 0.0f;
+        if (!combatAcc || gType < 0 || !a.combatAccGetDefenseVec) return false;
         struct RawVec { void** begin; void** end; void** cap; };
         const auto* vec = reinterpret_cast<const RawVec*>(a.combatAccGetDefenseVec(combatAcc));
-        if (!vec || !vec->begin || vec->end <= vec->begin) return 0.0f;
+        if (!vec || !vec->begin || vec->end <= vec->begin) return true;
         const size_t count = static_cast<size_t>(vec->end - vec->begin);
-        if (count > 256) return 0.0f;
+        if (count > 256) return false;
         using GetTypeFn = int32_t (*)(const void*);
         using GetDefFn = void (*)(const void*, float*, float*);
         float total = 0.0f;
@@ -756,40 +869,56 @@ private:
                 total += durOut;
             }
         }
-        return total;
+        out = total;
+        return true;
     }
 
-    float readCombatStat(bool isPet, filter::CombatDomain domain, uint8_t combatType, uint8_t dmgType) {
+    bool tryReadCombatStat(bool isPet, filter::CombatDomain domain, uint8_t combatType, uint8_t dmgType, float& out) {
+        out = 0.0f;
         const auto& a = game::api();
         const int32_t gType = enumBridge().combatAttrToGame(combatType);
         const int32_t gDmg  = enumBridge().damageTypeToGame(dmgType);
-        if (gType < 0 || gDmg < 0) return 0.0f;
-        auto getAcc = [&](int slot) -> void* {
+        if (gType < 0 || gDmg < 0) return false;
+
+        // 先按域检查所需读取接口，再惰性构造 Accumulator，避免缺接口时误将未知值视作 0
+        auto acquireAcc = [&](int slot, void*& accOut) -> bool {
+            accOut = nullptr;
             if (isPet) {
-                ensurePetCombatAcc(slot);
-                return petCombatAccReady_[slot] ? &petCombatAcc_[slot] : nullptr;
+                bool hasBonuses = false;
+                if (!ensurePetCombatAcc(slot, hasBonuses)) return false;
+                if (hasBonuses) accOut = &petCombatAcc_[slot];
+                return true;
             }
-            ensureCombatAcc(slot);
-            return combatAccReady_[slot] ? &combatAcc_[slot] : nullptr;
+            if (!ensureCombatAcc(slot)) return false;
+            accOut = &combatAcc_[slot];
+            return true;
         };
 
         switch (domain) {
             case filter::CombatDomain::OffenseMin:
             case filter::CombatDomain::OffenseMax: {
-                void* acc = getAcc(0);
-                if (!acc || !a.combatAccGetMinMaxDamage) return 0.0f;
+                if (!a.combatAccGetMinMaxDamage) return false;
+                void* acc = nullptr;
+                if (!acquireAcc(0, acc)) return false;
+                if (!acc) return true;
                 float mn = 0.0f, mx = 0.0f;
                 a.combatAccGetMinMaxDamage(acc, &mn, &mx, gType, 1.0f, gDmg);
-                return domain == filter::CombatDomain::OffenseMin ? mn : mx;
+                out = (domain == filter::CombatDomain::OffenseMin) ? mn : mx;
+                return true;
             }
             case filter::CombatDomain::OffenseMod: {
-                void* acc = getAcc(1);
-                return (acc && player_ && a.combatAccGetTotalDamageMod)
-                           ? a.combatAccGetTotalDamageMod(acc, player_, gType, gDmg) : 0.0f;
+                if (!player_ || !a.combatAccGetTotalDamageMod) return false;
+                void* acc = nullptr;
+                if (!acquireAcc(1, acc)) return false;
+                if (!acc) return true;
+                out = a.combatAccGetTotalDamageMod(acc, player_, gType, gDmg);
+                return true;
             }
             case filter::CombatDomain::OffenseModEffective: {
-                void* acc = getAcc(1);
-                if (!acc || !player_ || !a.combatAccGetTotalDamageMod) return 0.0f;
+                if (!player_ || !a.combatAccGetTotalDamageMod) return false;
+                void* acc = nullptr;
+                if (!acquireAcc(1, acc)) return false;
+                if (!acc) return true;
                 float sum = a.combatAccGetTotalDamageMod(acc, player_, gType, gDmg);
                 const int32_t gAbs  = enumBridge().damageTypeToGame(1);
                 const int32_t gElem = enumBridge().combatAttrToGame(58);
@@ -800,15 +929,22 @@ private:
                 if (combatType != 60 && combatType != 59) {
                     sum += a.combatAccGetTotalDamageMod(acc, player_, gAll, gAbs);
                 }
-                return sum;
+                out = sum;
+                return true;
             }
             case filter::CombatDomain::Defense: {
-                void* acc = getAcc(2);
-                return (acc && a.combatAccGetTotalDefense) ? a.combatAccGetTotalDefense(acc, gType) : 0.0f;
+                if (!a.combatAccGetTotalDefense) return false;
+                void* acc = nullptr;
+                if (!acquireAcc(2, acc)) return false;
+                if (!acc) return true;
+                out = a.combatAccGetTotalDefense(acc, gType);
+                return true;
             }
             case filter::CombatDomain::DefenseEffective: {
-                void* acc = getAcc(2);
-                if (!acc || !a.combatAccGetTotalDefense) return 0.0f;
+                if (!a.combatAccGetTotalDefense) return false;
+                void* acc = nullptr;
+                if (!acquireAcc(2, acc)) return false;
+                if (!acc) return true;
                 float sum = a.combatAccGetTotalDefense(acc, gType);
                 if (combatType != 58 && isElementalCombat(combatType)) {
                     sum += a.combatAccGetTotalDefense(acc, enumBridge().combatAttrToGame(58));
@@ -816,112 +952,158 @@ private:
                 if (combatType != 60 && isStandardResCombat(combatType)) {
                     sum += a.combatAccGetTotalDefense(acc, enumBridge().combatAttrToGame(60));
                 }
-                return sum;
+                out = sum;
+                return true;
             }
             case filter::CombatDomain::DefenseMod: {
-                void* acc = getAcc(2);
-                return (acc && a.combatAccGetTotalDefenseMod) ? a.combatAccGetTotalDefenseMod(acc, gType) : 0.0f;
+                if (!a.combatAccGetTotalDefenseMod) return false;
+                void* acc = nullptr;
+                if (!acquireAcc(2, acc)) return false;
+                if (!acc) return true;
+                out = a.combatAccGetTotalDefenseMod(acc, gType);
+                return true;
             }
             case filter::CombatDomain::DefenseCap: {
-                void* acc = getAcc(2);
-                return acc ? readDefenseCap(acc, combatType) : 0.0f;
+                if (!a.combatAccGetDefenseModVec || !a.vtableDefenseCap) return false;
+                void* acc = nullptr;
+                if (!acquireAcc(2, acc)) return false;
+                if (!acc) return true;
+                return tryReadDefenseCap(acc, combatType, out);
             }
             case filter::CombatDomain::DefenseCapEffective: {
-                void* acc = getAcc(2);
-                if (!acc) return 0.0f;
-                float sum = readDefenseCap(acc, combatType);
+                if (!a.combatAccGetDefenseModVec || !a.vtableDefenseCap) return false;
+                void* acc = nullptr;
+                if (!acquireAcc(2, acc)) return false;
+                if (!acc) return true;
+                float sum = 0.0f;
+                if (!tryReadDefenseCap(acc, combatType, sum)) return false;
                 if (combatType != 64 && isStandardResCombat(combatType)) {
-                    sum += readDefenseCap(acc, 64);
+                    float extra = 0.0f;
+                    if (!tryReadDefenseCap(acc, 64, extra)) return false;
+                    sum += extra;
                 }
-                return sum;
+                out = sum;
+                return true;
             }
             case filter::CombatDomain::RetalMin: {
-                void* acc = getAcc(3);
-                if (!acc || !a.combatAccGetMinMaxDamage) return 0.0f;
+                if (!a.combatAccGetMinMaxDamage) return false;
+                void* acc = nullptr;
+                if (!acquireAcc(3, acc)) return false;
+                if (!acc) return true;
                 float mn = 0.0f, mx = 0.0f;
                 a.combatAccGetMinMaxDamage(acc, &mn, &mx, gType, 1.0f, gDmg);
-                return mn;
+                out = mn;
+                return true;
             }
             case filter::CombatDomain::RetalMod: {
-                void* acc = getAcc(4);
-                return (acc && player_ && a.combatAccGetTotalDamageMod)
-                           ? a.combatAccGetTotalDamageMod(acc, player_, gType, gDmg) : 0.0f;
+                if (!player_ || !a.combatAccGetTotalDamageMod) return false;
+                void* acc = nullptr;
+                if (!acquireAcc(4, acc)) return false;
+                if (!acc) return true;
+                out = a.combatAccGetTotalDamageMod(acc, player_, gType, gDmg);
+                return true;
             }
             case filter::CombatDomain::OffenseDurMod: {
-                void* acc = getAcc(1);
-                return (acc && player_ && a.combatAccGetTotalDurMod)
-                           ? a.combatAccGetTotalDurMod(acc, player_, gType) : 0.0f;
+                if (!player_ || !a.combatAccGetTotalDurMod) return false;
+                void* acc = nullptr;
+                if (!acquireAcc(1, acc)) return false;
+                if (!acc) return true;
+                out = a.combatAccGetTotalDurMod(acc, player_, gType);
+                return true;
             }
             case filter::CombatDomain::DefenseDur: {
-                void* acc = getAcc(2);
-                return acc ? readDefenseDur(acc, combatType) : 0.0f;
+                if (!a.combatAccGetDefenseVec) return false;
+                void* acc = nullptr;
+                if (!acquireAcc(2, acc)) return false;
+                if (!acc) return true;
+                return tryReadDefenseDur(acc, combatType, out);
             }
         }
-        return 0.0f;
+        return false;
     }
 
-    float readSkillStat(uint8_t skillType, bool isMod) {
+    bool tryReadSkillStat(uint8_t skillType, bool isMod, float& out) {
+        out = 0.0f;
         const auto& a = game::api();
+        const int32_t gSkill = enumBridge().skillAttrToGame(skillType);
+        if (gSkill < 0 || !a.skillAccGetValue) return false;
         if (!skillAccReady_) {
-            if (!a.ctorSkillAcc || !a.getSkillAttributes) return 0.0f;
+            if (!a.ctorSkillAcc || !a.dtorSkillAcc || !a.getSkillAttributes) return false;
             a.ctorSkillAcc(&skillAcc_);
             a.getSkillAttributes(item_, &skillAcc_);
             skillAccReady_ = true;
         }
-        const int32_t gSkill = enumBridge().skillAttrToGame(skillType);
-        return (gSkill >= 0 && a.skillAccGetValue) ? a.skillAccGetValue(&skillAcc_, gSkill, isMod) : 0.0f;
+        out = a.skillAccGetValue(&skillAcc_, gSkill, isMod);
+        return true;
     }
 
-    float readShieldStat(uint8_t field) {
-        if (!isShield_) return 0.0f;
+    bool tryReadShieldStat(uint8_t field, float& out) {
+        out = 0.0f;
         const auto& a = game::api();
+        if (!isShield_) return true;  // 非盾牌装备的盾牌属性为真实 0 值
         switch (field) {
-            case 0: return a.getShieldBlockChance ? a.getShieldBlockChance(item_) : 0.0f;
-            case 1: return a.getShieldDefense ? a.getShieldDefense(item_) : 0.0f;
-            case 2: return a.getShieldAbsorption ? a.getShieldAbsorption(item_) : 0.0f;
-            case 3: return a.getShieldRecoveryTime ? static_cast<float>(a.getShieldRecoveryTime(item_)) : 0.0f;
-            default: return 0.0f;
+            case 0:
+                if (!a.getShieldBlockChance) return false;
+                out = a.getShieldBlockChance(item_);
+                return true;
+            case 1:
+                if (!a.getShieldDefense) return false;
+                out = a.getShieldDefense(item_);
+                return true;
+            case 2:
+                if (!a.getShieldAbsorption) return false;
+                out = a.getShieldAbsorption(item_);
+                return true;
+            case 3:
+                if (!a.getShieldRecoveryTime) return false;
+                out = static_cast<float>(a.getShieldRecoveryTime(item_));
+                return true;
+            default:
+                return false;
         }
     }
 
-    float readConversion(bool isPet, uint8_t fromType, uint8_t toType) {
+    bool tryReadConversion(bool isPet, uint8_t fromType, uint8_t toType, float& out) {
+        out = 0.0f;
         void* acc = nullptr;
         const auto& a = game::api();
+        const int32_t gFrom = enumBridge().combatAttrToGame(fromType);
+        const int32_t gTo   = enumBridge().combatAttrToGame(toType);
+        if (gFrom < 0 || gTo < 0) return false;
         if (isPet) {
-            if (!petConvAccReady_ && a.ctorConvAcc) {
+            if (!a.ctorConvAcc || !a.dtorConvAcc) return false;
+            if (!petConvAccReady_) {
                 struct RawVec { void** begin; void** end; void** cap; };
                 const auto* pbs = reinterpret_cast<const RawVec*>(
                     reinterpret_cast<const uint8_t*>(item_) + kOffItemEquipPetBonuses);
-                if (pbs->begin && pbs->end > pbs->begin && static_cast<size_t>(pbs->end - pbs->begin) <= 64) {
-                    a.ctorConvAcc(&petConvAcc_);
-                    using AddConvFn = void (*)(const void*, void*, uint32_t);
-                    for (void** p = pbs->begin; p < pbs->end; ++p) {
-                        if (!*p) continue;
-                        const void* attrSet = reinterpret_cast<const uint8_t*>(*p) + 0x28;
-                        void* const* vt = *reinterpret_cast<void* const* const*>(attrSet);
-                        auto fn = vt ? reinterpret_cast<AddConvFn>(vt[0x58 / 8]) : nullptr;
-                        if (fn) fn(attrSet, &petConvAcc_, 0);
-                    }
-                    petConvAccReady_ = true;
+                if (!pbs->begin || pbs->end <= pbs->begin) return true;
+                if (static_cast<size_t>(pbs->end - pbs->begin) > 64) return false;
+                a.ctorConvAcc(&petConvAcc_);
+                using AddConvFn = void (*)(const void*, void*, uint32_t);
+                for (void** p = pbs->begin; p < pbs->end; ++p) {
+                    if (!*p) continue;
+                    const void* attrSet = reinterpret_cast<const uint8_t*>(*p) + 0x28;
+                    void* const* vt = *reinterpret_cast<void* const* const*>(attrSet);
+                    auto fn = vt ? reinterpret_cast<AddConvFn>(vt[0x58 / 8]) : nullptr;
+                    if (fn) fn(attrSet, &petConvAcc_, 0);
                 }
+                petConvAccReady_ = true;
             }
-            acc = petConvAccReady_ ? &petConvAcc_ : nullptr;
+            acc = &petConvAcc_;
         } else {
-            if (!convAccReady_ && a.ctorConvAcc && a.getConversionAttributes) {
+            if (!convAccReady_) {
+                if (!a.ctorConvAcc || !a.dtorConvAcc || !a.getConversionAttributes) return false;
                 a.ctorConvAcc(&convAcc_);
                 a.getConversionAttributes(item_, &convAcc_);
                 convAccReady_ = true;
             }
-            acc = convAccReady_ ? &convAcc_ : nullptr;
+            acc = &convAcc_;
         }
-        if (!acc) return 0.0f;
-        const int32_t gFrom = enumBridge().combatAttrToGame(fromType);
-        const int32_t gTo   = enumBridge().combatAttrToGame(toType);
         struct ConvVec { ConversionData** begin; ConversionData** end; ConversionData** cap; };
         const auto* vec = reinterpret_cast<const ConvVec*>(acc);
-        if (!vec->begin || vec->end <= vec->begin) return 0.0f;
+        if (!vec->begin || vec->end <= vec->begin) return true;
         const size_t cnt = static_cast<size_t>(vec->end - vec->begin);
-        if (cnt > 64) return 0.0f;
+        if (cnt > 64) return false;
         float sum = 0.0f;
         for (size_t i = 0; i < cnt; ++i) {
             const ConversionData* d = vec->begin[i];
@@ -932,7 +1114,8 @@ private:
                 if (d->begin[j].toType == gTo) sum += d->begin[j].percentage;
             }
         }
-        return sum;
+        out = sum;
+        return true;
     }
 
     float readRacialDamage(uint8_t raceId) {
@@ -1048,7 +1231,7 @@ void stepStashPrecompute(void* player, bool hc) {
             bool needCreate = false;
             for (const auto* spec : task.specs) {
                 if (!spec || !spec->id) continue;
-                if (c.stashItemStat.find(std::to_string(rec->id) + "|" + spec->id) == c.stashItemStat.end()) {
+                if (c.stashItemStat.find(stashItemStatCacheKey(*rec, spec->id)) == c.stashItemStat.end()) {
                     needCreate = true;
                     break;
                 }
@@ -1066,15 +1249,17 @@ void stepStashPrecompute(void* player, bool hc) {
                     for (size_t si = 0; si < task.specs.size(); ++si) {
                         const auto* spec = task.specs[si];
                         if (!spec || !spec->id) continue;
-                        const std::string itemKey = std::to_string(rec->id) + "|" + spec->id;
+                        const std::string itemKey = stashItemStatCacheKey(*rec, spec->id);
                         float val = 0.0f;
+                        bool readable = true;
                         auto it = c.stashItemStat.find(itemKey);
                         if (it != c.stashItemStat.end()) {
                             val = it->second;
                         } else {
-                            val = storedIns.readStat(*spec);
-                            c.stashItemStat.emplace(itemKey, val);
+                            readable = storedIns.tryReadStat(*spec, val);
+                            if (readable) c.stashItemStat.emplace(itemKey, val);
                         }
+                        if (!readable) continue;
                         auto& b = task.partial[si];
                         if (b.count == 0) {
                             b.minVal = val;
@@ -1090,7 +1275,7 @@ void stepStashPrecompute(void* player, bool hc) {
                 for (size_t si = 0; si < task.specs.size(); ++si) {
                     const auto* spec = task.specs[si];
                     if (!spec || !spec->id) continue;
-                    const float val = c.stashItemStat[std::to_string(rec->id) + "|" + spec->id];
+                    const float val = c.stashItemStat[stashItemStatCacheKey(*rec, spec->id)];
                     auto& b = task.partial[si];
                     if (b.count == 0) {
                         b.minVal = val;
@@ -1247,6 +1432,9 @@ void tick(void* engine) {
 }
 
 bool onPassLootFilter(const void* item, int ignoreMode, PassLootFilterFn orig) {
+    // P2-01：若由小地图/光柱 Hook 临时改写品质后重入，先恢复真实品质再执行破损校验、过滤与原版透传
+    ScopedRestoreOriginalItemClass restoreClassGuard(item);
+
     // ignoreMode != 0（例如按住 Alt 显示全部）、钩子未就绪、非主线程或过滤关闭时直接透传原版
     if (ignoreMode != 0 || !item || !hooksActive() || !isGameUpdateThread() || !filter_svc::isEnabled()) {
         return orig(item, ignoreMode);
@@ -1456,7 +1644,9 @@ void onPlayDropSound(void* item, ItemVoidFn orig) {
     }
     filter::FilterDecision dec;
     if (evaluateGroundItem(item, dec)) {
-        if (dec.action.visibility == filter::VisibilityAction::Hide || dec.action.sound == filter::SoundStyle::None) {
+        // P2-03：精准规则仍在等待仓库极值预计算（dec.deferred）时不按临时兜底吞掉一次性掉落音效
+        if (!dec.deferred &&
+            (dec.action.visibility == filter::VisibilityAction::Hide || dec.action.sound == filter::SoundStyle::None)) {
             return;
         }
     }

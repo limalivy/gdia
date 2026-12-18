@@ -65,6 +65,25 @@ struct StoreRescueView {
 StoreRescueView storeRescueView();
 void requestStoreRescueConfirm();
 
+struct UnifiedConflictUiState {
+    StoreConflictReport report;
+    bool pending = false;
+    bool failed = false;
+    std::string failReason;
+    std::string activeHistoryId;   // 非空表示当前弹窗在对比指定历史备份
+};
+UnifiedConflictUiState unifiedConflictUiState();
+void requestUnifiedConflictAction(StoreConflictAction action);
+void dismissVersionSwitchNotice();
+void requestHistoryRefresh();
+std::vector<StoreHistoryEntry> cachedHistoryEntries();
+void requestHistoryCompare(const std::string& historyId);
+void clearHistoryCompare();
+void requestHistoryApply(const std::string& historyId, StoreConflictAction action);
+std::string storeModeLabel();
+std::string storeSwitchNotice();
+void dismissStoreSwitchNotice();
+
 struct StoreLegacyGuardView {
     bool active = false;
     bool pending = false;

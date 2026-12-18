@@ -15,6 +15,11 @@
 #include "core/filter_model.h"
 #include "core/library.h"
 #include "core/store_port.h"
+#include "game/api.h"
+#include "game/filter_runtime.h"
+#include "game/replica.h"
+#include "game/symbols.h"
+#include "gdia.h"
 #include "platform/codex_store.h"
 #include "platform/filter_service.h"
 #include "platform/log.h"
@@ -46,6 +51,17 @@ bool descLoadLines(uint32_t, std::vector<TextLine>&) { return true; }
 void descInterruptQuery() {}
 void descCloseQueryConn() {}
 const std::string& descPath() { static const std::string p = "mem"; return p; }
+
+// 为 filter_runtime.cpp 提供最小全局变量与游戏判定桩
+void* g_engine = nullptr;
+volatile long g_worldAlive = 1;
+volatile long g_hardcore = 0;
+volatile long g_updateTid = 0;
+
+namespace game {
+bool isItemEquipment(const void* item) { return item != nullptr; }
+bool isWeaponShield(const void*) { return false; }
+}  // namespace game
 }  // namespace gdia
 
 namespace {
@@ -847,6 +863,313 @@ void testNormalHardcoreIsolationAndPersistence() {
     RemoveDirectoryA(workDir.c_str());
 }
 
+// 6) 2026-12-18 审查回归：P1-09 单件库存缓存同号替换、P2-01 小地图重入品质隔离、P2-02 缺接口降级、P2-03 冷缓存音效保护
+namespace rt_mock {
+
+struct FakeGameItem {
+    uint8_t raw[0x1500]{};
+    uint32_t objId = 100;
+    std::string baseRecord;
+    uint32_t seed = 0;
+    float hpVal = 0.0f;
+    bool destroyed = false;
+
+    int32_t& effClass() { return *reinterpret_cast<int32_t*>(raw + 0x878); }
+    int32_t& baseClass() { return *reinterpret_cast<int32_t*>(raw + 0x87C); }
+    int32_t& preClass() { return *reinterpret_cast<int32_t*>(raw + 0x880); }
+    int32_t& sufClass() { return *reinterpret_cast<int32_t*>(raw + 0x884); }
+};
+
+int g_fakePlayer = 1;
+int g_fakeEngine = 1;
+int g_fakeOm = 1;
+int g_ctorCalls = 0;
+int g_dtorCalls = 0;
+int g_soundCalls = 0;
+int g_nestedPassResult = -1;
+int g_minimapObservedClass = -1;
+std::vector<FakeGameItem*> g_createdTempItems;
+
+void* getMainPlayer(const void*) { return &g_fakePlayer; }
+bool isHardcore(const void*) { return false; }
+uint32_t getObjectId(const void* item) { return static_cast<const FakeGameItem*>(item)->objId; }
+int32_t getItemClass(const void* item, bool) {
+    return *reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(item) + 0x878);
+}
+int32_t getDropClass(const void* item) {
+    return *reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(item) + 0x87C);
+}
+int32_t getPreClass(const void* item) {
+    return *reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(item) + 0x880);
+}
+int32_t getSufClass(const void* item) {
+    return *reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(item) + 0x884);
+}
+uint32_t getLevelReq(const void*) { return 94; }
+bool hasAsc(const void*) { return false; }
+void getReplica(const void* item, void* outRep) {
+    const auto* fi = static_cast<const FakeGameItem*>(item);
+    auto* rep = static_cast<gdia::Replica*>(outRep);
+    gdia::initReplica(*rep);
+    gdia::writeMsvcString(rep->baseRecord, fi->baseRecord);
+    rep->seed = fi->seed;
+}
+void* createItem(const void* repPtr) {
+    const auto* rep = static_cast<const gdia::Replica*>(repPtr);
+    auto* fi = new FakeGameItem();
+    fi->objId = 9000 + static_cast<uint32_t>(g_createdTempItems.size());
+    fi->baseRecord = gdia::readMsvcString(rep->baseRecord);
+    fi->seed = rep->seed;
+    fi->hpVal = static_cast<float>(rep->seed); // 约定：合成测试里 seed 直接代表该库存装备的 HP 值
+    fi->effClass() = 2;
+    fi->baseClass() = 2;
+    g_createdTempItems.push_back(fi);
+    return fi;
+}
+void* getObjectManager() { return &g_fakeOm; }
+void destroyObjectEx(void*, void* obj, const char*, int) {
+    if (obj) static_cast<FakeGameItem*>(obj)->destroyed = true;
+}
+void* ctorCharAcc(void* acc) {
+    ++g_ctorCalls;
+    *reinterpret_cast<float*>(acc) = 0.0f;
+    return acc;
+}
+void dtorCharAcc(void*) { ++g_dtorCalls; }
+void getCharAttributes(const void* item, void* acc) {
+    *reinterpret_cast<float*>(acc) = static_cast<const FakeGameItem*>(item)->hpVal;
+}
+float charAccGetValue(const void* acc, int32_t) { return *reinterpret_cast<const float*>(acc); }
+
+bool vanillaOnlyLegendary(const void* item, int) {
+    return getItemClass(item, true) == 4;
+}
+void origAppendDetailMap(void* item, void*) {
+    // 模拟 Game.dll Item::AppendDetailMapData 内部先调用 Item::PassLootFilter(item, 0)，再读取当前品质绘制小地图图标
+    g_nestedPassResult = gdia::filter_rt::onPassLootFilter(item, 0, vanillaOnlyLegendary) ? 1 : 0;
+    g_minimapObservedClass = getItemClass(item, true);
+}
+void origPlaySound(void*) { ++g_soundCalls; }
+
+void setupApi() {
+    auto& a = gdia::game::api();
+    a = {};
+    a.getMainPlayer = getMainPlayer;
+    a.isHardcore = isHardcore;
+    a.getObjectId = getObjectId;
+    a.getItemClassification = getItemClass;
+    a.getDropClassification = getDropClass;
+    a.getPrefixClassification = getPreClass;
+    a.getSuffixClassification = getSufClass;
+    a.getLevelRequirement = getLevelReq;
+    a.hasAscendantBonus = hasAsc;
+    a.getReplica = getReplica;
+    a.createItem = createItem;
+    a.getObjectManager = getObjectManager;
+    a.destroyObjectEx = destroyObjectEx;
+    a.ctorCharAcc = ctorCharAcc;
+    a.dtorCharAcc = dtorCharAcc;
+    a.getCharAttributes = getCharAttributes;
+    a.charAccGetValue = charAccGetValue;
+
+    gdia::g_engine = &g_fakeEngine;
+    gdia::g_worldAlive = 1;
+    gdia::g_hardcore = 0;
+    gdia::g_updateTid = static_cast<long>(GetCurrentThreadId());
+    gdia::filter_rt::setHooksActive(true);
+}
+
+void cleanupCreated() {
+    for (auto* p : g_createdTempItems) delete p;
+    g_createdTempItems.clear();
+}
+
+}  // namespace rt_mock
+
+void testRuntimeRegressions20261218() {
+    rt_mock::setupApi();
+    gdia::filter_rt::tick(gdia::g_engine); // 模拟已进入世界后再开始掉落事件
+    char tmpRoot[MAX_PATH] = {};
+    GetTempPathA(MAX_PATH, tmpRoot);
+    const std::string rtWorkDir = std::string(tmpRoot) + "gdib_filter_rt_reg_" + std::to_string(GetCurrentProcessId());
+    CreateDirectoryA(rtWorkDir.c_str(), nullptr);
+    gdia::filter_svc::init(rtWorkDir);
+    auto applyCfg = [](const FilterConfig& cfg) {
+        gdia::filter_svc::updateConfig([&](FilterConfig& dst) { dst = cfg; });
+    };
+    const std::string base = "records/items/gearhead/rt_reg_helm.dbr";
+
+    // P2-01：小地图 Hook 临时改写品质为传奇（4）后重入 PassLootFilter，原版过滤必须看到真实稀有品质（2）
+    {
+        FilterConfig cfg;
+        cfg.enabled = true;
+        cfg.ensureValid();
+        auto* prof = cfg.activeProfile();
+        prof->fallback = VisibilityAction::Vanilla;
+        GeneralRule r;
+        r.id = 1;
+        r.enabled = true;
+        r.qualityMask = QRareNormal | QMonsterMI;
+        r.action.visibility = VisibilityAction::Vanilla;
+        r.action.minimap = MinimapStyle::Legendary;
+        prof->generalRules.push_back(r);
+        applyCfg(cfg);
+
+        rt_mock::FakeGameItem rareItem;
+        rareItem.objId = 201;
+        rareItem.baseRecord = base;
+        rareItem.effClass() = 2; // Rare
+        rareItem.baseClass() = 2;
+        rareItem.preClass() = 0;
+        rareItem.sufClass() = 0;
+
+        const bool direct = gdia::filter_rt::onPassLootFilter(&rareItem, 0, rt_mock::vanillaOnlyLegendary);
+        rt_mock::g_nestedPassResult = -1;
+        rt_mock::g_minimapObservedClass = -1;
+        gdia::filter_rt::onAppendDetailMapData(&rareItem, nullptr, rt_mock::origAppendDetailMap);
+        CHECK(!direct);
+        CHECK(rt_mock::g_nestedPassResult == 0);
+        CHECK(rt_mock::g_minimapObservedClass == 4); // 小地图自身仍按传奇样式渲染
+        CHECK(rareItem.effClass() == 2);             // 退出后完整恢复原品质
+    }
+
+    // P2-02：可选属性接口缺失（dtor 缺失或 getter 缺失）不得把未知值当作 0.0f 命中 <= 100
+    {
+        FilterConfig cfg;
+        cfg.enabled = true;
+        cfg.ensureValid();
+        auto* prof = cfg.activeProfile();
+        prof->fallback = VisibilityAction::Hide;
+        PrecisionRule pr;
+        pr.id = 10;
+        pr.enabled = true;
+        pr.primaryBaseRecord = base;
+        pr.targetBaseRecords = {base};
+        PrecisionCondition c;
+        c.kind = PrecisionCondition::Kind::ItemStat;
+        c.statId = "hp";
+        c.op = CompareOp::Le;
+        c.value = 100.0;
+        pr.conditions.push_back(c);
+        pr.action.visibility = VisibilityAction::Show;
+        prof->precisionRules.push_back(pr);
+        applyCfg(cfg);
+
+        rt_mock::FakeGameItem drop;
+        drop.objId = 202;
+        drop.baseRecord = base;
+        drop.effClass() = 2;
+        drop.baseClass() = 2;
+        drop.hpVal = 50.0f;
+
+        auto& a = gdia::game::api();
+        // 正常齐全：HP=50 <= 100 -> 命中 Show
+        CHECK(gdia::filter_rt::onPassLootFilter(&drop, 0, rt_mock::vanillaOnlyLegendary));
+
+        // 缺失 dtorCharAcc：既不能调用 ctorCharAcc（防泄漏），也不能将未知值视作 0 命中 <= 100
+        rt_mock::g_ctorCalls = 0;
+        a.dtorCharAcc = nullptr;
+        drop.objId = 203;
+        CHECK(!gdia::filter_rt::onPassLootFilter(&drop, 0, rt_mock::vanillaOnlyLegendary));
+        CHECK(rt_mock::g_ctorCalls == 0);
+        a.dtorCharAcc = rt_mock::dtorCharAcc;
+
+        // 缺失 charAccGetValue：不能将未知值视作 0 命中 <= 100
+        a.charAccGetValue = nullptr;
+        drop.objId = 204;
+        CHECK(!gdia::filter_rt::onPassLootFilter(&drop, 0, rt_mock::vanillaOnlyLegendary));
+        a.charAccGetValue = rt_mock::charAccGetValue;
+    }
+
+    // P1-09 + P2-03：库存极值精确过滤（冷缓存不吞首播音效、热缓存精确放行/静音、同号历史替换后不命中旧属性）
+    {
+        FilterConfig cfg;
+        cfg.enabled = true;
+        cfg.ensureValid();
+        auto* prof = cfg.activeProfile();
+        prof->fallback = VisibilityAction::Hide;
+        PrecisionRule pr;
+        pr.id = 20;
+        pr.enabled = true;
+        pr.primaryBaseRecord = base;
+        pr.targetBaseRecords = {base};
+        PrecisionCondition c;
+        c.kind = PrecisionCondition::Kind::ItemStat;
+        c.statId = "hp";
+        c.op = CompareOp::GtStashMax;
+        pr.conditions.push_back(c);
+        pr.action.visibility = VisibilityAction::Show;
+        pr.action.sound = SoundStyle::Keep;
+        prof->precisionRules.push_back(pr);
+        applyCfg(cfg);
+
+        // 初始库存：ID 1，HP=10（seed=10）
+        gdia::ItemRecord st1;
+        st1.id = 1;
+        st1.hardcore = false;
+        st1.baseRecord = base;
+        st1.seed = 10;
+        std::string stamp;
+        gdia::lib::replaceAll({st1}, stamp);
+        gdia::filter_svc::syncStashCounts();
+
+        rt_mock::FakeGameItem drop50;
+        drop50.objId = 301;
+        drop50.baseRecord = base;
+        drop50.effClass() = 2;
+        drop50.baseClass() = 2;
+        drop50.hpVal = 50.0f;
+
+        // P2-03 冷缓存：仓库极值尚在 Pending，首次掉落音效绝不被临时兜底 Hide 吞掉
+        rt_mock::g_soundCalls = 0;
+        gdia::filter_rt::onPlayDropSound(&drop50, rt_mock::origPlaySound);
+        CHECK(rt_mock::g_soundCalls == 1);
+
+        // 帧初物化完成后（热缓存）：50 > 10 -> Show 且播放音效；5 <= 10 -> Hide 且静音
+        gdia::filter_rt::tick(gdia::g_engine);
+        CHECK(gdia::filter_rt::onPassLootFilter(&drop50, 0, rt_mock::vanillaOnlyLegendary));
+        gdia::filter_rt::onPlayDropSound(&drop50, rt_mock::origPlaySound);
+        CHECK(rt_mock::g_soundCalls == 2);
+
+        rt_mock::FakeGameItem drop5 = drop50;
+        drop5.objId = 302;
+        drop5.hpVal = 5.0f;
+        CHECK(!gdia::filter_rt::onPassLootFilter(&drop5, 0, rt_mock::vanillaOnlyLegendary));
+        gdia::filter_rt::onPlayDropSound(&drop5, rt_mock::origPlaySound);
+        CHECK(rt_mock::g_soundCalls == 2); // 热缓存隐藏 -> 不播
+
+        // P1-09：历史恢复将同号 ID 1 替换为 HP=90（seed=90），同会话内不得复用旧缓存值 10
+        gdia::ItemRecord st1New = st1;
+        st1New.seed = 90;
+        gdia::lib::replaceAll({st1New}, stamp);
+        gdia::filter_svc::syncStashCounts();
+        // 触发重算并执行帧初物化
+        (void)gdia::filter_rt::onPassLootFilter(&drop50, 0, rt_mock::vanillaOnlyLegendary);
+        gdia::filter_rt::tick(gdia::g_engine);
+        CHECK(!gdia::filter_rt::onPassLootFilter(&drop50, 0, rt_mock::vanillaOnlyLegendary));
+
+        // 反向替换回 HP=10（seed=10）应立即恢复显示
+        gdia::lib::replaceAll({st1}, stamp);
+        gdia::filter_svc::syncStashCounts();
+        (void)gdia::filter_rt::onPassLootFilter(&drop50, 0, rt_mock::vanillaOnlyLegendary);
+        gdia::filter_rt::tick(gdia::g_engine);
+        CHECK(gdia::filter_rt::onPassLootFilter(&drop50, 0, rt_mock::vanillaOnlyLegendary));
+
+        // P2-03 明确静音规则（热缓存 + SoundStyle::None）必须保持静音
+        cfg.activeProfile()->precisionRules[0].action.sound = SoundStyle::None;
+        applyCfg(cfg);
+        gdia::filter_rt::tick(gdia::g_engine);
+        const int beforeMute = rt_mock::g_soundCalls;
+        gdia::filter_rt::onPlayDropSound(&drop50, rt_mock::origPlaySound);
+        CHECK(rt_mock::g_soundCalls == beforeMute);
+    }
+
+    gdia::filter_rt::setHooksActive(false);
+    rt_mock::cleanupCreated();
+    DeleteFileA((rtWorkDir + "\\filter_rules.json").c_str());
+    RemoveDirectoryA(rtWorkDir.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -855,6 +1178,7 @@ int main() {
     testStashStatBoundsAndLanguageIndependence();
     testJsonRoundTrip();
     testNormalHardcoreIsolationAndPersistence();
+    testRuntimeRegressions20261218();
 
     std::printf("装备过滤离线测试完成：通过 %d 项，失败 %d 项\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

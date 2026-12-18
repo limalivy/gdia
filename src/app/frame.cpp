@@ -89,6 +89,7 @@ void onGameFrame(void* engine) {
     stepRefresh();
     filter_rt::tick(engine);
     runIconProbe();
+    processCloudModeSync();
     processStoreConflictResolution();
     processGroundPickupRecovery();
     processDelete();

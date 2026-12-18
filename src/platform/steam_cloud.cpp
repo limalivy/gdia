@@ -13,6 +13,7 @@ using FileExists = bool (*)(void*, const char*);
 using FileSize = int32_t (*)(void*, const char*);
 using FileRead = int32_t (*)(void*, const char*, void*, int32_t);
 using FileWrite = bool (*)(void*, const char*, const void*, int32_t);
+using FileTimestamp = int64_t (*)(void*, const char*);
 using BatchFn = bool (*)(void*);
 
 void* g_storage = nullptr;
@@ -22,6 +23,7 @@ FileExists g_exists = nullptr;
 FileSize g_size = nullptr;
 FileRead g_read = nullptr;
 FileWrite g_write = nullptr;
+FileTimestamp g_timestamp = nullptr;
 BatchFn g_beginBatch = nullptr;
 BatchFn g_endBatch = nullptr;
 
@@ -48,7 +50,8 @@ Status connect(uint64_t& account) {
     g_size = load<FileSize>(steam, "SteamAPI_ISteamRemoteStorage_GetFileSize");
     g_read = load<FileRead>(steam, "SteamAPI_ISteamRemoteStorage_FileRead");
     g_write = load<FileWrite>(steam, "SteamAPI_ISteamRemoteStorage_FileWrite");
-    // 批处理接口为可选增强（旧 Steamworks 缺失时自动降级为空操作）。
+    // 可选增强接口：缺失时自动降级（时间戳返回 0，批处理为空操作）。
+    g_timestamp = load<FileTimestamp>(steam, "SteamAPI_ISteamRemoteStorage_GetFileTimestamp");
     g_beginBatch = load<BatchFn>(steam, "SteamAPI_ISteamRemoteStorage_BeginFileWriteBatch");
     g_endBatch = load<BatchFn>(steam, "SteamAPI_ISteamRemoteStorage_EndFileWriteBatch");
     if (!getStorage || !getUser || !getUtils || !getSteamId || !getAppId ||
@@ -80,6 +83,13 @@ bool readFile(const char* name, std::vector<uint8_t>& bytes) {
 bool writeFile(const char* name, const std::vector<uint8_t>& bytes) {
     return name && name[0] && !bytes.empty() && bytes.size() <= kMaxBytes && enabled() &&
            g_write(g_storage, name, bytes.data(), static_cast<int32_t>(bytes.size()));
+}
+
+int64_t fileTimestamp(const char* name) {
+    if (!g_storage || !g_exists || !g_timestamp || !name || !name[0]) return 0;
+    if (!g_exists(g_storage, name)) return 0;
+    const int64_t ts = g_timestamp(g_storage, name);
+    return ts > 0 ? ts : 0;
 }
 
 bool beginBatch() { return !g_beginBatch || g_beginBatch(g_storage); }

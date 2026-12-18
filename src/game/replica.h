@@ -96,8 +96,13 @@ struct Replica {   // sizeof == 0x190
     uint32_t owner;
     uint32_t unknownDropData;
     uint32_t stackSize;
-    uint32_t seedRerolls;
-    uint32_t affixRerolls;
+    // 历史兼容说明（不可私自互换偏移或位图映射）：
+    // Game.dll 1.3.1.2 二进制中 Item::GetAffixRerolls 读 +0x17C、Item::GetSeedRerolls 读 +0x180，
+    // 但 IAGD HookDll/Hook/GrimTypes.h 将 +0x17C 命名为 seedRerolls（落库 RerollsUsed）、+0x180 命名为 affixRerolls（落库 AffixRerollsUsed）。
+    // GDIB 既有 GSV1/GSV2 存档与 IAGD->gdibHelper 导入链路均沿用同一物理偏移映射，保持字段原位可确保双边无损往返；
+    // 若未来在 UI/过滤器中直接读取重铸次数语义，请以物理偏移对应的游戏 getter 语义为准。
+    uint32_t seedRerolls;    // 物理偏移 +0x17C（游戏实际对应 GetAffixRerolls；沿用 IAGD 字段名以兼容既有存档与导入）
+    uint32_t affixRerolls;   // 物理偏移 +0x180（游戏实际对应 GetSeedRerolls；沿用 IAGD 字段名以兼容既有存档与导入）
     uint32_t unknownFoa1;
     uint32_t unknownFoa2;
 };
