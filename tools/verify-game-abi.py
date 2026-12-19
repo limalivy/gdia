@@ -242,13 +242,22 @@ def parse_api_h(api_path: str):
     return fields, typedefs
 
 
+def parse_version_spec_h(spec_path: str):
+    src = open(spec_path, encoding="utf-8").read()
+    m_km = re.search(r"(?:inline\s+constexpr|const)\s+KnownModule\s+kKnownModules\[\]\s*=\s*\{(.*?)\n\};", src, re.S)
+    known_mods = {}
+    if m_km:
+        for m in re.finditer(r'\{\s*"([^"]+)"\s*,\s*(\d+)ULL\s*,\s*(0x[0-9A-Fa-f]+)u?\s*\}', m_km.group(1)):
+            known_mods.setdefault(m.group(1), set()).add((int(m.group(2)), int(m.group(3), 16)))
+
+    layout = {}
+    for m in re.finditer(r"static\s+constexpr\s+(?:size_t|int)\s+(\w+)\s*=\s*(0x[0-9A-Fa-f]+|\d+)\s*;", src):
+        layout[m.group(1)] = int(m.group(2), 0)
+    return known_mods, layout
+
+
 def parse_symbols_cpp(sym_path: str):
     src = open(sym_path, encoding="utf-8").read()
-
-    m_km = re.search(r"const KnownModule kKnownModules\[\]\s*=\s*\{(.*?)\n\};", src, re.S)
-    known_mods = {}
-    for m in re.finditer(r'\{\s*"([^"]+)"\s*,\s*(\d+)ULL\s*,\s*(0x[0-9A-Fa-f]+)\s*\}', m_km.group(1)):
-        known_mods.setdefault(m.group(1), set()).add((int(m.group(2)), int(m.group(3), 16)))
 
     m_ks = re.search(r"static const SymDef kSymbols\[\]\s*=\s*\{(.*?)\n\};", src, re.S)
     ksymbols = []
@@ -265,11 +274,6 @@ def parse_symbols_cpp(sym_path: str):
             "module": mod, "name": name, "rva": rva, "required": req, "slot": slot, "data": is_data
         })
 
-    arrays = {}
-    for arr_name in ("kDisplayTextExports", "kBitmapExports", "kBitmapNameExports"):
-        m_arr = re.search(rf"const char\*\s+{arr_name}\[\]\s*=\s*\{{(.*?)\n\}};", src, re.S)
-        arrays[arr_name] = re.findall(r'"([^"]+)"', m_arr.group(1)) if m_arr else []
-
     # 文件作用域槽位函数指针签名（如 GetStaticClassInfoFn）
     local_slots = {}
     using_map = {}
@@ -279,7 +283,7 @@ def parse_symbols_cpp(sym_path: str):
         if m.group(1) in using_map:
             local_slots[m.group(2)] = using_map[m.group(1)]
 
-    return known_mods, ksymbols, arrays, local_slots
+    return ksymbols, local_slots
 
 
 def parse_demangled_sig(mangled: str, dem: str):
@@ -330,11 +334,11 @@ def parse_demangled_sig(mangled: str, dem: str):
     }
 
 
-# 已知按值返回 UDT、需显式核对隐式 sret 约定的接口清单
+# 已知按值返回 UDT、需显式核对隐式 sret 约定的生产接口清单
 KNOWN_SRET_SLOTS = {
-    "api().addItemAtPoint": {
-        "mangled": "?AddItemAndReturnPoint@InventorySack@GAME@@QEAA?AVVec2@2@PEAVItem@2@@Z",
-        "expected_args": ["ptr", "ptr", "ptr"],
+    "api().locGetLocalizationPath": {
+        "mangled": "?GetLocalizationPath@LocalizationManager@GAME@@QEBA?AV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@XZ",
+        "expected_args": ["ptr", "ptr"],
         "expected_ret": "ptr",
     }
 }
@@ -367,10 +371,11 @@ def check_fn_sig_match(label: str, actual_ret_raw: str, actual_args_raw: list, p
 def verify_offline(repo: str, errors: list, warnings: list):
     print("== [1/2] 离线静态契约与 ABI 签名核对 ==")
     ver = json.load(open(os.path.join(repo, "game-version.json"), encoding="utf-8"))
-    known_mods, ksymbols, arrays, local_slots = parse_symbols_cpp(os.path.join(repo, "src/game/symbols.cpp"))
+    known_mods, layout = parse_version_spec_h(os.path.join(repo, "src/game/abi/version_spec.h"))
+    ksymbols, local_slots = parse_symbols_cpp(os.path.join(repo, "src/game/symbols.cpp"))
     api_fields, api_typedefs = parse_api_h(os.path.join(repo, "src/game/api.h"))
 
-    # 1. game-version.json <-> kKnownModules
+    # 1. game-version.json <-> version_spec.h::kKnownModules
     for mod_name in ("Game.dll", "Engine.dll"):
         j = ver["modules"][mod_name]
         if not isinstance(j, dict) or set(j) != {"size", "peTimestamp"}:
@@ -378,8 +383,8 @@ def verify_offline(repo: str, errors: list, warnings: list):
             continue
         expected = {(int(j["size"]), int(j["peTimestamp"], 16))}
         if known_mods.get(mod_name) != expected:
-            errors.append(f"{mod_name} 的 JSON 指纹与 C++ 预检列表不一致")
-    print(f"  [OK] game-version.json ({ver['gameVersion']} build {ver['steamBuildId']}) 与 kKnownModules 一致")
+            errors.append(f"{mod_name} 的 JSON 指纹与 version_spec.h::kKnownModules 不一致")
+    print(f"  [OK] game-version.json ({ver['gameVersion']} build {ver['steamBuildId']}) 与 version_spec.h::kKnownModules 一致（读取 {len(layout)} 项布局常量）")
 
     # 2. kSymbols <-> api.h / symbols.cpp 逐参数 ABI 核对 + 零硬编码 RVA + 显式 sret 核对
     checked_sigs = 0
@@ -471,7 +476,7 @@ def verify_offline(repo: str, errors: list, warnings: list):
     else:
         print("  [OK] x64 winmm.dll 代理转发导出 = 180（无重复）")
 
-    return ver, known_mods, ksymbols, arrays
+    return ver, known_mods, ksymbols, layout
 
 
 def suggest_candidates(pe_img: PEImage, missing_name: str, limit: int = 5):
@@ -507,7 +512,7 @@ def check_steam_build_id(game_x64: str, expected_build: int, errors: list, warni
         print(f"  [OK] Steam appmanifest_219990.acf buildid = {actual_build}")
 
 
-def verify_live_dlls(repo: str, game_x64: str, ver: dict, ksymbols: list, arrays: dict,
+def verify_live_dlls(repo: str, game_x64: str, ver: dict, ksymbols: list, layout: dict,
                      errors: list, warnings: list, strict: bool = False):
     print(f"\n== [2/2] 实机 x64 游戏 DLL 校验（目录：{game_x64}） ==")
     mods = {}
@@ -532,10 +537,10 @@ def verify_live_dlls(repo: str, game_x64: str, ver: dict, ksymbols: list, arrays
                 f"vs 记录=(size={size}, stamp=0x{stamp:08X})"
             )
     if fp_mismatch:
-        print("  [提示] 如正在适配新版本，可将下列指纹同步到 game-version.json 与 symbols.cpp：")
+        print("  [提示] 如正在适配新版本，可将下列指纹同步到 game-version.json 与 src/game/abi/version_spec.h：")
         for mod_name in ("Game.dll", "Engine.dll"):
             img = mods[mod_name]
-            print(f'    {{"{mod_name}", {img.size}ULL, 0x{img.timestamp:08X}}},')
+            print(f'    {{"{mod_name}", {img.size}ULL, 0x{img.timestamp:08X}u}},')
     else:
         print("  [OK] Game.dll / Engine.dll 文件大小与 PE 时间戳完全匹配")
 
@@ -571,42 +576,8 @@ def verify_live_dlls(repo: str, game_x64: str, ver: dict, ksymbols: list, arrays
     if missing_count == 0:
         print(f"  [OK] kSymbols 全部 {sum(1 for s in ksymbols if s['module'] in mods)} 个游戏/引擎导出齐全且节区正确")
 
-    # 3. 3 组虚函数表存在性 + 新增 Item 子类覆盖审计
-    # （排除被 MSVC ICF 折叠的 Item 基类空桩，防止其混入 vtable 探测表误命中更靠前的槽位）
+    # 3. steam_api64.dll 云存档符号核对
     game_img = mods["Game.dll"]
-    item_cls_re = re.compile(r"@(Item\w*|OneShot\w*|QuestItem\w*)@GAME@@")
-    icf_base_stubs = {
-        "kBitmapExports": "?GetBitmap@Item@GAME@@UEBAPEBVGraphicsTexture@2@XZ",
-        "kBitmapNameExports": "?GetBitmapName@Item@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z",
-    }
-    for arr_name, exp_pat, sig_suffix in (
-        ("kDisplayTextExports", r"^\?GetUIDisplayText@",
-         "UEBAXPEBVCharacter@2@AEAV?$vector@UGameTextLine@GAME@@@mem@@_N@Z"),
-        ("kBitmapExports", r"^\?GetBitmap@",
-         "EBAPEBVGraphicsTexture@2@XZ"),
-        ("kBitmapNameExports", r"^\?GetBitmapName@",
-         "UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z"),
-    ):
-        listed = arrays[arr_name]
-        listed_set = set(listed)
-        forbidden_stub = icf_base_stubs.get(arr_name)
-        if forbidden_stub and forbidden_stub in listed_set:
-            errors.append(f"{arr_name} 不应包含易被 MSVC ICF 折叠的基类空桩: {forbidden_stub}")
-        for sym in listed:
-            if sym not in game_img.exports:
-                errors.append(f"{arr_name} 中符号已失效: {sym} ({demangle(sym)})")
-                for cm, cd in suggest_candidates(game_img, sym):
-                    print(f"  [候选] {cm} -> {cd}")
-        unlisted = [
-            n for n in sorted(game_img.exports)
-            if re.match(exp_pat, n) and item_cls_re.search(n) and n.endswith(sig_suffix)
-            and n not in listed_set and n != forbidden_stub
-        ]
-        for u in unlisted:
-            warnings.append(f"发现未登记的物品子类覆写（{arr_name}）: {u} -> {demangle(u)}")
-    print("  [OK] GetUIDisplayText / GetBitmap / GetBitmapName 全部已登记子类导出存在且无漏列物品子类")
-
-    # 4. steam_api64.dll 13 个符号核对
     sc_src = open(os.path.join(repo, "src/platform/steam_cloud.cpp"), encoding="utf-8").read()
     sc_syms = re.findall(r'load<[^>]+>\(steam,\s*"([^"]+)"\)', sc_src)
     steam_img = mods["steam_api64.dll"]
@@ -620,16 +591,12 @@ def verify_live_dlls(repo: str, game_x64: str, ver: dict, ksymbols: list, arrays
     if sc_missing == 0:
         print(f"  [OK] steam_api64.dll 全部 {len(sc_syms)} 个云存档导出齐全")
 
-    # 5. 主虚表逐类校验 + 二进制结构/偏移校验
-    check_vtable_invariants(game_img, arrays, errors)
+    # 4. ItemEquipment 锚定与全物品族主虚表一致校验 + 基于 version_spec.h 的反汇编校验
+    check_vtable_invariants(game_img, layout, errors)
     if HAS_CAPSTONE:
-        check_binary_abi_invariants(game_img, mods["Engine.dll"], errors, warnings, strict=strict)
+        check_binary_abi_invariants(game_img, mods["Engine.dll"], layout, errors, warnings, strict=strict)
     else:
-        msg = (
-            "未安装 Python capstone，无法执行 6 项反汇编级 ABI 偏移检查"
-            "（ItemReplicaInfo 0x188、RemoveInventoryItemConfigCmd 0x18、GetInventory +0x20、"
-            "AddItemAndReturnPoint sret、RTTI parent +0x10、GetTexture 0 参）"
-        )
+        msg = "未安装 Python capstone，无法执行 version_spec.h 偏移与二进制 ABI 反汇编检查"
         if strict:
             errors.append(f"严格模式（--require-game）禁止跳过关键检查：{msg}")
         else:
@@ -646,23 +613,21 @@ VTABLE_CHECKED_CLASSES = (
 )
 
 
-def check_vtable_invariants(game_img: PEImage, arrays: dict, errors: list):
+def check_vtable_invariants(game_img: PEImage, layout: dict, errors: list):
     rep_sym = "?GetItemReplicaInfo@Item@GAME@@UEBAXAEAUItemReplicaInfo@2@@Z"
-    base_bmp_sym = "?GetBitmap@Item@GAME@@UEBAPEBVGraphicsTexture@2@XZ"
-    base_bmp_name_sym = "?GetBitmapName@Item@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z"
+    ie_dt_sym = "?GetUIDisplayText@ItemEquipment@GAME@@UEBAXPEBVCharacter@2@AEAV?$vector@UGameTextLine@GAME@@@mem@@_N@Z"
+    ie_bn_sym = "?GetBitmapName@ItemEquipment@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z"
+    base_bn_sym = "?GetBitmapName@Item@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z"
+    probe_max = int(layout.get("kItemVtableProbeMax", 200))
 
     rep_entry = game_img.exports.get(rep_sym)
     rep_va = (game_img.image_base + rep_entry[0]) if rep_entry is not None else None
-    base_bmp_va = (game_img.image_base + game_img.exports[base_bmp_sym][0]) if base_bmp_sym in game_img.exports else None
-    base_bmp_name_va = (
-        (game_img.image_base + game_img.exports[base_bmp_name_sym][0]) if base_bmp_name_sym in game_img.exports else None
-    )
+    ie_dt_va = (game_img.image_base + game_img.exports[ie_dt_sym][0]) if ie_dt_sym in game_img.exports else None
+    ie_bn_va = (game_img.image_base + game_img.exports[ie_bn_sym][0]) if ie_bn_sym in game_img.exports else None
+    base_bn_va = (game_img.image_base + game_img.exports[base_bn_sym][0]) if base_bn_sym in game_img.exports else None
 
     # 核对是否有任何子类导出了 GetItemReplicaInfo 覆写
-    rep_overrides = [
-        n for n in game_img.exports
-        if "GetItemReplicaInfo@" in n and n != rep_sym
-    ]
+    rep_overrides = [n for n in game_img.exports if "GetItemReplicaInfo@" in n and n != rep_sym]
     if rep_overrides:
         errors.append(f"检测到 Item 子类覆写了 GetItemReplicaInfo（当前直接调用基类实现，需改为虚表分发）: {rep_overrides}")
 
@@ -677,14 +642,64 @@ def check_vtable_invariants(game_img: PEImage, arrays: dict, errors: list):
     if lvl_overrides:
         errors.append(f"检测到更多子类覆写了 GetLevelRequirement（当前直接绑定 ItemEquipment::GetLevelRequirement）: {lvl_overrides}")
 
-    bitmap_set = set(arrays.get("kBitmapExports", ()))
-    bitmap_name_set = set(arrays.get("kBitmapNameExports", ()))
-    display_text_set = set(arrays.get("kDisplayTextExports", ()))
+    # 从 PE 自动收集全部非空 GetUIDisplayText 与非空 GetBitmapName 导出名，供全物品族交叉验证
+    dt_set = {
+        n for n in game_img.exports
+        if n.startswith("?GetUIDisplayText@")
+        and n.endswith("UEBAXPEBVCharacter@2@AEAV?$vector@UGameTextLine@GAME@@@mem@@_N@Z")
+    }
+    bn_set = {
+        n for n in game_img.exports
+        if n.startswith("?GetBitmapName@")
+        and n.endswith("UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z")
+        and n != base_bn_sym
+    }
+
+    # 1) 校验 ItemEquipment 主虚表锚点（与运行时 symbols.cpp::resolveSymbols 逻辑完全一致）
+    ie_vt_sym = "??_7ItemEquipment@GAME@@6BObject@1@@"
+    ie_vt_ent = game_img.exports.get(ie_vt_sym)
+    anchor_dt_slot = None
+    anchor_bn_slot = None
+    if not ie_vt_ent:
+        errors.append(f"主虚表锚点缺失: {ie_vt_sym}")
+    else:
+        ie_off = game_img.rva_to_off(ie_vt_ent[0])
+        if ie_off is None:
+            errors.append(f"主虚表锚点 RVA 无法映射: {ie_vt_sym}")
+        else:
+            ie_slots = min(probe_max, (len(game_img.data) - ie_off) // 8)
+            ie_ptrs = [struct.unpack_from("<Q", game_img.data, ie_off + s * 8)[0] for s in range(ie_slots)]
+            dt_hits = [s for s, p in enumerate(ie_ptrs) if ie_dt_va is not None and p == ie_dt_va]
+            bn_hits = [s for s, p in enumerate(ie_ptrs) if ie_bn_va is not None and p == ie_bn_va]
+            if len(dt_hits) == 1:
+                anchor_dt_slot = dt_hits[0]
+            else:
+                errors.append(f"ItemEquipment 主虚表锚定失败: GetUIDisplayText 在前 {ie_slots} 槽命中 {dt_hits}（疑似缺失或 ICF 碰撞）")
+            if len(bn_hits) == 1:
+                anchor_bn_slot = bn_hits[0]
+            else:
+                errors.append(f"ItemEquipment 主虚表锚定失败: GetBitmapName 在前 {ie_slots} 槽命中 {bn_hits}（疑似缺失或 ICF 碰撞）")
+
+    # 2) 校验 6 个代表类 + PE 中自动发现的全部 Item 族主虚表（通过 Replica 槽或代表类集合）
+    discovered_classes = list(VTABLE_CHECKED_CLASSES)
+    seen_cls = set(discovered_classes)
+    if rep_va is not None:
+        for sym, ent in sorted(game_img.exports.items()):
+            m = re.match(r"^\?\?_7(\w+)@GAME@@6BObject@1@@$", sym)
+            if not m or m.group(1) in seen_cls:
+                continue
+            off = game_img.rva_to_off(ent[0])
+            if off is None:
+                continue
+            n_slots = min(220, (len(game_img.data) - off) // 8)
+            ptrs = [struct.unpack_from("<Q", game_img.data, off + s * 8)[0] for s in range(n_slots)]
+            if rep_va in ptrs:
+                discovered_classes.append(m.group(1))
+                seen_cls.add(m.group(1))
 
     per_class = {}
-    vtable_ptrs = {}
     all_ok = True
-    for cls in VTABLE_CHECKED_CLASSES:
+    for cls in discovered_classes:
         vt_sym = f"??_7{cls}@GAME@@6BObject@1@@"
         entry = game_img.exports.get(vt_sym)
         if not entry:
@@ -699,10 +714,8 @@ def check_vtable_invariants(game_img: PEImage, arrays: dict, errors: list):
 
         max_slots = min(220, (len(game_img.data) - off) // 8)
         ptrs = [struct.unpack_from("<Q", game_img.data, off + s * 8)[0] for s in range(max_slots)]
-        vtable_ptrs[cls] = ptrs
         cls_slots = {}
 
-        # 1) 严格核对 slot[0] 为可执行 RTTI 获取函数（GetRTTIClassInfo / GetStaticClassInfo）
         slot0_ptr = ptrs[0] if ptrs else 0
         slot0_names = game_img.va_to_exports.get(slot0_ptr, [])
         rtti_ok = (
@@ -719,8 +732,7 @@ def check_vtable_invariants(game_img: PEImage, arrays: dict, errors: list):
             )
             all_ok = False
 
-        # 2) 在该类主虚表中收集全部命中槽位（检查唯一性，防止 MSVC ICF 误命中无关槽位）
-        hits = {"bitmap": [], "bitmapName": [], "displayText": [], "replica": []}
+        hits = {"bitmapName": [], "displayText": [], "replica": []}
         for slot, ptr in enumerate(ptrs):
             if ptr == 0 or not game_img.is_exec_va(ptr):
                 continue
@@ -729,16 +741,13 @@ def check_vtable_invariants(game_img: PEImage, arrays: dict, errors: list):
             names = game_img.va_to_exports.get(ptr, ())
             if not names:
                 continue
-            if any(n in bitmap_set for n in names):
-                hits["bitmap"].append(slot)
-            if any(n in bitmap_name_set for n in names):
+            if any(n in bn_set for n in names):
                 hits["bitmapName"].append(slot)
-            if any(n in display_text_set for n in names):
+            if any(n in dt_set for n in names):
                 hits["displayText"].append(slot)
 
-        # Item 基类的 GetBitmap/GetBitmapName 是空桩（已故意从探测表剔除），后续按子类槽号直接核对基类槽位
-        required_for_cls = ("displayText", "replica") if cls == "Item" else ("bitmap", "bitmapName", "displayText", "replica")
-        for method in required_for_cls:
+        # displayText 与 replica 必须全类唯一命中；bitmapName 允许部分无图标子类指向基类空桩
+        for method in ("displayText", "replica"):
             if method == "replica" and rep_va is None:
                 continue
             mslots = hits[method]
@@ -751,46 +760,47 @@ def check_vtable_invariants(game_img: PEImage, arrays: dict, errors: list):
                 errors.append(f"主虚表校验失败: 类 {cls} 方法 {method} 命中多个槽位 {mslots}（疑似 MSVC ICF 碰撞）")
                 all_ok = False
 
+        if len(hits["bitmapName"]) == 1:
+            cls_slots["bitmapName"] = hits["bitmapName"][0]
+        elif len(hits["bitmapName"]) > 1:
+            errors.append(f"主虚表校验失败: 类 {cls} 方法 bitmapName 命中多个槽位 {hits['bitmapName']}（疑似 MSVC ICF 碰撞）")
+            all_ok = False
+        elif anchor_bn_slot is not None:
+            # 非空集合未命中时，该槽必须指向 Item::GetBitmapName 空桩（或代表类之一不可缺项）
+            at_anchor = ptrs[anchor_bn_slot] if anchor_bn_slot < len(ptrs) else 0
+            if cls in VTABLE_CHECKED_CLASSES and cls != "Item":
+                errors.append(f"主虚表校验失败: 代表类 {cls} 缺少非平凡 GetBitmapName 实现")
+                all_ok = False
+            elif base_bn_va is not None and at_anchor != base_bn_va:
+                errors.append(f"主虚表校验失败: 类 {cls} slot[{anchor_bn_slot}] 既非已导出 GetBitmapName 也非基类空桩")
+                all_ok = False
+
         per_class[cls] = cls_slots
 
-    # 3) 跨类槽号一致性核对
     summary_slots = {}
-    for method in ("rtti", "bitmap", "bitmapName", "displayText", "replica"):
+    for method in ("rtti", "bitmapName", "displayText", "replica"):
         if method == "replica" and rep_va is None:
             continue
-        expected_classes = (
-            [c for c in VTABLE_CHECKED_CLASSES if c != "Item"]
-            if method in ("bitmap", "bitmapName")
-            else list(VTABLE_CHECKED_CLASSES)
-        )
-        present = {c: per_class[c][method] for c in expected_classes if c in per_class and method in per_class[c]}
+        present = {c: per_class[c][method] for c in discovered_classes if c in per_class and method in per_class[c]}
         unique_vals = sorted(set(present.values()))
         if len(unique_vals) > 1:
-            detail = ", ".join(f"{c}={s}" for c, s in present.items())
+            detail = ", ".join(f"{c}={s}" for c, s in list(present.items())[:8])
             errors.append(f"主虚表跨类槽位不一致: 方法 {method} 各受检类槽号不同 ({detail})")
             all_ok = False
-        elif len(present) == len(expected_classes) and len(unique_vals) == 1:
+        elif len(unique_vals) == 1:
             summary_slots[method] = unique_vals[0]
 
-    # 4) 校验 Item 基类在共享槽位上确实指向 Item::GetBitmap / Item::GetBitmapName
-    if "Item" in vtable_ptrs:
-        item_ptrs = vtable_ptrs["Item"]
-        if "bitmap" in summary_slots and base_bmp_va is not None:
-            s = summary_slots["bitmap"]
-            if s >= len(item_ptrs) or item_ptrs[s] != base_bmp_va:
-                errors.append(f"主虚表校验失败: 类 Item slot[{s}] 未指向 Item::GetBitmap (期望 0x{base_bmp_va:X})")
-                all_ok = False
-        if "bitmapName" in summary_slots and base_bmp_name_va is not None:
-            s = summary_slots["bitmapName"]
-            if s >= len(item_ptrs) or item_ptrs[s] != base_bmp_name_va:
-                errors.append(f"主虚表校验失败: 类 Item slot[{s}] 未指向 Item::GetBitmapName (期望 0x{base_bmp_name_va:X})")
-                all_ok = False
+    if anchor_dt_slot is not None and "displayText" in summary_slots and anchor_dt_slot != summary_slots["displayText"]:
+        errors.append(f"ItemEquipment 锚点 displayText={anchor_dt_slot} 与全族槽位 {summary_slots['displayText']} 不一致")
+        all_ok = False
+    if anchor_bn_slot is not None and "bitmapName" in summary_slots and anchor_bn_slot != summary_slots["bitmapName"]:
+        errors.append(f"ItemEquipment 锚点 bitmapName={anchor_bn_slot} 与全族槽位 {summary_slots['bitmapName']} 不一致")
+        all_ok = False
 
-    if all_ok and len(summary_slots) == 5:
+    if all_ok and len(summary_slots) == 4:
         print(
-            f"  [OK] 全部 {len(VTABLE_CHECKED_CLASSES)} 个 Item 子类主虚表逐类与跨类槽位均唯一一致："
+            f"  [OK] ItemEquipment 主虚表锚点与全部 {len(discovered_classes)} 个 Item 族主虚表完全一致："
             f"RTTI={summary_slots['rtti']} "
-            f"GetBitmap={summary_slots['bitmap']} "
             f"GetBitmapName={summary_slots['bitmapName']} "
             f"GetUIDisplayText={summary_slots['displayText']} "
             f"GetItemReplicaInfo={summary_slots['replica']}"
@@ -811,9 +821,15 @@ def disasm_list(img: PEImage, rva: int, max_bytes: int = 0x300):
     return insns
 
 
-def check_binary_abi_invariants(game_img: PEImage, eng_img: PEImage, errors: list, warnings: list,
+def check_binary_abi_invariants(game_img: PEImage, eng_img: PEImage, layout: dict, errors: list, warnings: list,
                                 strict: bool = False):
     skipped = []
+
+    def off_hex(key: str, default: int) -> str:
+        return f"0x{int(layout.get(key, default)):x}"
+
+    def off_val(key: str, default: int) -> int:
+        return int(layout.get(key, default))
 
     def report_uncertain(msg: str):
         if strict:
@@ -843,103 +859,84 @@ def check_binary_abi_invariants(game_img: PEImage, eng_img: PEImage, errors: lis
                 if i.mnemonic == "ret":
                     break
             if max_off != 0x188:
-                errors.append(f"ItemReplicaInfo 最高字段偏移变化：实机=0x{max_off:X}，期望=0x188（replica.h 可能已过时！）")
+                errors.append(f"ItemReplicaInfo 最高字段偏移变化：实机=0x{max_off:X}，期望=0x188（msvc_abi.h 可能已过时！）")
             else:
-                print("  [OK] ItemReplicaInfo::operator= 最高偏移 = 0x188（sizeof 0x190 与 replica.h 一致）")
+                print("  [OK] ItemReplicaInfo::operator= 最高偏移 = 0x188（sizeof 0x190 与 msvc_abi.h 一致）")
 
-    # 2. SendRemoveItemFromInventory 分配 0x18 字节
+    # 2. SendRemoveItemFromInventory 分配尺寸（读取 version_spec.h::kRemoveCmdSize）
+    cmd_sz = off_val("kRemoveCmdSize", 0x18)
     sr_sym = "?SendRemoveItemFromInventory@ControllerCharacter@GAME@@QEAAXI@Z"
     sr_entry = game_img.exports.get(sr_sym)
     if sr_entry is None:
-        skipped.append(("RemoveInventoryItemConfigCmd 尺寸 (0x18)", f"Game.dll!{sr_sym}", "地面拾取移除命令"))
+        skipped.append((f"RemoveInventoryItemConfigCmd 尺寸 (0x{cmd_sz:X})", f"Game.dll!{sr_sym}", "地面拾取移除命令"))
     else:
         sr_insns = disasm_list(game_img, sr_entry[0], 0x100)
-        alloc_ok = any(i.mnemonic == "mov" and i.op_str == "ecx, 0x18" for i in sr_insns)
+        alloc_ok = any(i.mnemonic == "mov" and i.op_str.lower() == f"ecx, 0x{cmd_sz:x}" for i in sr_insns)
         if not alloc_ok:
-            errors.append("SendRemoveItemFromInventory 未见到 mov ecx, 0x18（RemoveInventoryItemConfigCmd 尺寸可能变化！）")
+            errors.append(f"SendRemoveItemFromInventory 未见到 mov ecx, 0x{cmd_sz:X}（kRemoveCmdSize 可能变化！）")
         else:
-            print("  [OK] RemoveInventoryItemConfigCmd 分配尺寸 = 0x18")
+            print(f"  [OK] RemoveInventoryItemConfigCmd 分配尺寸 = 0x{cmd_sz:X}（与 version_spec.h 一致）")
 
-    # 3. InventorySack::GetInventory 返回 [rcx + 0x20]
-    gi_sym = "?GetInventory@InventorySack@GAME@@QEBAAEBV?$map@IVRect@GAME@@@mem@@XZ"
-    gi_entry = game_img.exports.get(gi_sym)
-    if gi_entry is None:
-        skipped.append(("InventorySack::GetInventory (+0x20)", f"Game.dll!{gi_sym}", "共享仓库满页布局指纹"))
+    # 3. LocalizationManager::GetLocalizationPath 隐式 sret（入口应使用 RDX 作为输出指针）
+    lp_sym = "?GetLocalizationPath@LocalizationManager@GAME@@QEBA?AV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@XZ"
+    lp_entry = eng_img.exports.get(lp_sym)
+    if lp_entry is None:
+        skipped.append(("LocalizationManager::GetLocalizationPath 隐式 sret", f"Engine.dll!{lp_sym}", "实时语言同步"))
     else:
-        gi_insns = disasm_list(game_img, gi_entry[0], 0x20)
-        if not any(i.mnemonic == "lea" and i.op_str == "rax, [rcx + 0x20]" for i in gi_insns):
-            errors.append("InventorySack::GetInventory 偏移不再是 +0x20，请核对 MsvcSackMap 布局")
+        lp_insns = disasm_list(eng_img, lp_entry[0], 0x60)[:20]
+        uses_rdx = any("rdx" in i.op_str.lower() for i in lp_insns)
+        if not uses_rdx:
+            errors.append("LocalizationManager::GetLocalizationPath 入口未见 RDX(sret) 使用，请核对签名")
         else:
-            print("  [OK] InventorySack::GetInventory 偏移 = +0x20")
+            print("  [OK] LocalizationManager::GetLocalizationPath 确认使用 MSVC x64 隐式 sret（RDX=outStdString）")
 
-    # 4. AddItemAndReturnPoint 隐式 sret：前 15 条指令应出现 R8 (Item*) 访问
-    ap_sym = "?AddItemAndReturnPoint@InventorySack@GAME@@QEAA?AVVec2@2@PEAVItem@2@@Z"
-    ap_entry = game_img.exports.get(ap_sym)
-    if ap_entry is None:
-        skipped.append(("AddItemAndReturnPoint 隐式 sret", f"Game.dll!{ap_sym}", "返回点入仓 ABI"))
-    else:
-        ap_insns = disasm_list(game_img, ap_entry[0], 0x50)[:15]
-        uses_r8_ptr = any("[r8]" in i.op_str or ", r8" in i.op_str for i in ap_insns)
-        if not uses_r8_ptr:
-            errors.append("AddItemAndReturnPoint 未见 R8(Item*) 寄存器访问，sret ABI 可能变化")
-        else:
-            print("  [OK] AddItemAndReturnPoint 确认使用 MSVC x64 隐式 sret（RDX=outVec2, R8=Item*）")
-
-    # 5. RemoveInventoryItemConfigCmd::Execute 仍使用 RTTI_ClassInfo::parent (+0x10)
+    # 4. RTTI_ClassInfo::parent 偏移（读取 version_spec.h::kRttiParent）
+    rtti_off = off_hex("kRttiParent", 0x10)
     re_sym = "?Execute@RemoveInventoryItemConfigCmd@GAME@@UEAAXXZ"
     re_entry = game_img.exports.get(re_sym)
     if re_entry is None:
-        skipped.append(("RTTI_ClassInfo::parent (+0x10)", f"Game.dll!{re_sym}", "装备类型判定 / 地面拾取"))
+        skipped.append((f"RTTI_ClassInfo::parent ({rtti_off})", f"Game.dll!{re_sym}", "装备类型判定 / 地面拾取"))
     else:
         re_insns = disasm_list(game_img, re_entry[0], 0x100)
-        has_parent_10 = any("qword ptr [rax + 0x10]" in i.op_str for i in re_insns)
-        if not has_parent_10:
-            errors.append("RemoveInventoryItemConfigCmd::Execute 未见 RTTI_ClassInfo::parent (+0x10)，请核对 RttiClassInfo")
+        has_parent = any(f"qword ptr [rax + {rtti_off}]" in i.op_str.lower() for i in re_insns)
+        if not has_parent:
+            errors.append(f"RemoveInventoryItemConfigCmd::Execute 未见 RTTI_ClassInfo::parent ({rtti_off})")
         else:
-            print("  [OK] RTTI_ClassInfo::parent 偏移 = +0x10")
+            print(f"  [OK] RTTI_ClassInfo::parent 偏移 = +{rtti_off}（与 version_spec.h 一致）")
 
-    # 6. GraphicsTexture::GetTexture 确实无参数（入口不读 edx/rdx）
-    gt_sym = "?GetTexture@GraphicsTexture@GAME@@QEBAPEBVRenderTexture@2@XZ"
-    gt_entry = eng_img.exports.get(gt_sym)
-    if gt_entry is None:
-        skipped.append(("GraphicsTexture::GetTexture 0 参入口", f"Engine.dll!{gt_sym}", "运行时图标抓取（可降级 ARZ/ARC）"))
-    else:
-        gt_insns = disasm_list(eng_img, gt_entry[0], 0x40)[:8]
-        if any(", edx" in i.op_str or ", rdx" in i.op_str for i in gt_insns):
-            errors.append("GraphicsTexture::GetTexture 入口读取了 RDX/EDX，签名可能已增加参数")
-        else:
-            print("  [OK] GraphicsTexture::GetTexture 入口确认 0 参数（仅使用 RCX=this）")
-
-    # 7. 过滤运行时：Item 品质与光柱字段偏移 (+0x878/+0x87C/+0x880/+0x884/+0xB78/+0xB88)
+    # 5. L1 视觉样式覆盖偏移：Item 4 品质字段与双光柱槽（读取 version_spec.h）
     cls_checks = [
-        ("?GetItemClassification@Item@GAME@@UEBA?AW4ItemClassification@2@_N@Z", ("0x878", "0x87c"), "Item 品质字段 +0x878/+0x87C"),
-        ("?GetPrefixClassification@Item@GAME@@QEBA?AW4ItemClassification@2@XZ", ("0x880",), "Item 前缀品质 +0x880"),
-        ("?GetSuffixClassification@Item@GAME@@QEBA?AW4ItemClassification@2@XZ", ("0x884",), "Item 后缀品质 +0x884"),
-        ("?ToggleLootBeam@Item@GAME@@QEAAX_N@Z", ("0xb78",), "Item 光柱指针 +0xB78"),
-        ("?CreateBeamLoop@Item@GAME@@IEAAXXZ", ("0xb78", "0xb88"), "Item 光柱请求标志 +0xB78/+0xB88"),
+        ("?GetItemClassification@Item@GAME@@UEBA?AW4ItemClassification@2@_N@Z",
+         (off_hex("kItemClassEffective", 0x878), off_hex("kItemClassBase", 0x87C)), "Item 品质字段"),
+        ("?GetPrefixClassification@Item@GAME@@QEBA?AW4ItemClassification@2@XZ",
+         (off_hex("kItemPrefixClass", 0x880),), "Item 前缀品质"),
+        ("?GetSuffixClassification@Item@GAME@@QEBA?AW4ItemClassification@2@XZ",
+         (off_hex("kItemSuffixClass", 0x884),), "Item 后缀品质"),
+        ("?OnPickup@Item@GAME@@UEAAXPEAVCharacter@2@@Z",
+         (off_hex("kItemBeamStart", 0xB70), off_hex("kItemBeamLoop", 0xB78)), "Item 双特效槽"),
     ]
     item_off_ok = True
     for sym, needles, label in cls_checks:
         ent = game_img.exports.get(sym)
         if ent is None:
-            skipped.append((label, f"Game.dll!{sym}", "装备过滤光柱/品质覆写"))
+            skipped.append((label, f"Game.dll!{sym}", "L1 装备过滤样式覆盖"))
             item_off_ok = False
             continue
         insns = disasm_list(game_img, ent[0], 0x260)
         ops = " ".join(i.op_str.lower() for i in insns)
         missing = [n for n in needles if n not in ops]
         if missing:
-            errors.append(f"过滤运行时偏移漂移 [{label}]：{sym} 未匹配偏移 {missing}")
+            errors.append(f"L1 样式覆盖偏移漂移 [{label}]：{sym} 未匹配偏移 {missing}")
             item_off_ok = False
     if item_off_ok:
-        print("  [OK] 过滤运行时 Item 品质/光柱偏移 (+0x878/+0x87C/+0x880/+0x884/+0xB78/+0xB88) 核对一致")
+        print("  [OK] L1 样式覆盖偏移（4 品质字段 + 双特效槽，已取消 +0xB88 写）与 version_spec.h 一致")
 
-    # 8. 过滤运行时：4 个 Accumulator 栈缓冲尺寸 (0x340/0x80/0x60/0x18)
+    # 6. 4 组原生 Accumulator 栈缓冲尺寸（读取 version_spec.h）
     acc_checks = [
-        ("??0CharAttributeAccumulator@GAME@@QEAA@XZ", 0x330, 0x340, "CharAttributeAccumulator"),
-        ("??0CombatAttributeAccumulator@GAME@@QEAA@XZ", 0x78, 0x80, "CombatAttributeAccumulator"),
-        ("??0SkillAttributeAccumulator@GAME@@QEAA@XZ", 0x58, 0x60, "SkillAttributeAccumulator"),
-        ("??0ConversionAttributeAccumulator@GAME@@QEAA@XZ", 0x10, 0x18, "ConversionAttributeAccumulator"),
+        ("??0CharAttributeAccumulator@GAME@@QEAA@XZ", 0x330, off_val("kCharAccSize", 0x340), "CharAttributeAccumulator"),
+        ("??0CombatAttributeAccumulator@GAME@@QEAA@XZ", 0x78, off_val("kCombatAccSize", 0x80), "CombatAttributeAccumulator"),
+        ("??0SkillAttributeAccumulator@GAME@@QEAA@XZ", 0x58, off_val("kSkillAccSize", 0x60), "SkillAttributeAccumulator"),
+        ("??0ConversionAttributeAccumulator@GAME@@QEAA@XZ", 0x10, off_val("kConvAccSize", 0x18), "ConversionAttributeAccumulator"),
     ]
     acc_ok = True
     for sym, min_off, buf_sz, label in acc_checks:
@@ -958,45 +955,79 @@ def check_binary_abi_invariants(game_img: PEImage, eng_img: PEImage, errors: lis
             if i.mnemonic == "ret":
                 break
         if max_w < min_off or max_w >= buf_sz:
-            errors.append(f"{label} 构造写入最高偏移=0x{max_w:X}，与缓冲区 0x{buf_sz:X}（预期 >=0x{min_off:X}）不符")
+            errors.append(f"{label} 构造写入最高偏移=0x{max_w:X}，与 version_spec.h 缓冲区 0x{buf_sz:X} 不符")
             acc_ok = False
     if acc_ok:
-        print("  [OK] 4 个 Accumulator 构造写入范围均匹配 filter_runtime.cpp 栈缓冲区 (0x340/0x80/0x60/0x18)")
+        print("  [OK] 4 组 Accumulator 构造写入范围均与 version_spec.h 一致")
 
-    # 9. 过滤运行时：ItemEquipment 种族/宠物/技能加成偏移 (+0x1388/+0x13A0/+0x1468)
-    ie_checks = [
-        ("?ContributeRacialBonusDamage@ItemEquipment@GAME@@UEBAXAEBV?$vector@V?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@mem@@AEAURacialBonus_Damage@2@M@Z", "0x1388", "ItemEquipment::racialBonuses +0x1388"),
-        ("?HasPetBonus@ItemEquipment@GAME@@UEBA_NXZ", "0x13a0", "ItemEquipment::petBonuses +0x13A0"),
-        ("?HasMastery@ItemEquipment@GAME@@UEBA_NAEAVCharacter@2@_N@Z", "0x1468", "ItemEquipment::skillAugment +0x1468"),
-    ]
-    ie_ok = True
-    for sym, needle, label in ie_checks:
+    # 7. 种族伤害原生聚合函数 + HasRelic / HasEnchantment（已取代直接读 +0x1388/+0x5B0/RacialBonusRaw）
+    rb_sym = "?ContributeRacialBonusDamage@ItemEquipment@GAME@@UEBAXAEBV?$vector@V?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@mem@@AEAURacialBonus_Damage@2@M@Z"
+    hr_sym = "?HasRelic@ItemEquipment@GAME@@QEBA_NXZ"
+    he_sym = "?HasEnchantment@ItemEquipment@GAME@@QEBA_NXZ"
+    rb_ent = game_img.exports.get(rb_sym)
+    if rb_ent is None:
+        skipped.append(("ItemEquipment::ContributeRacialBonusDamage", f"Game.dll!{rb_sym}", "精准规则种族伤害"))
+    else:
+        rb_ops = " ".join(i.op_str.lower() for i in disasm_list(game_img, rb_ent[0], 0x160))
+        if "+ 4]" not in rb_ops:
+            errors.append("ContributeRacialBonusDamage 未匹配到 RacialBonus_Damage::percent (+0x4) 浮点写入")
+        elif hr_sym not in game_img.exports or he_sym not in game_img.exports:
+            errors.append("ItemEquipment::HasRelic 或 HasEnchantment 导出缺失")
+        else:
+            print("  [OK] ItemEquipment::ContributeRacialBonusDamage (+0x4 百分比输出) 与 HasRelic/HasEnchantment 核对一致")
+
+    # 8. 宠物双布尔门控后的正例布局偏移（读取 version_spec.h::kItemEquipPetBonuses / kItemEquipAscendant / kAscendantPetBonus）
+    pet_ok = True
+    pet_off = off_hex("kItemEquipPetBonuses", 0x13A0)
+    asc_off = off_hex("kItemEquipAscendant", 0x1568)
+    asc_pet_off = off_hex("kAscendantPetBonus", 0x5B8)
+    for sym, needle, label in (
+        ("?HasPetBonus@ItemEquipment@GAME@@UEBA_NXZ", pet_off, "ItemEquipment::petBonuses"),
+        ("?HasAscendantBonus@ItemEquipment@GAME@@UEBA_NXZ", asc_off, "ItemEquipment::ascendantBonus"),
+    ):
         ent = game_img.exports.get(sym)
         if ent is None:
-            skipped.append((label, f"Game.dll!{sym}", "精准规则种族/宠物/全技能属性"))
-            ie_ok = False
-            continue
-        insns = disasm_list(game_img, ent[0], 0x80)
-        if not any(needle in i.op_str.lower() for i in insns):
-            errors.append(f"过滤运行时偏移漂移 [{label}]：{sym} 未出现偏移 {needle}")
-            ie_ok = False
-    if ie_ok:
-        print("  [OK] ItemEquipment 种族/宠物/全技能偏移 (+0x1388/+0x13A0/+0x1468) 核对一致")
+            skipped.append((label, f"Game.dll!{sym}", "精准规则宠物门控"))
+            pet_ok = False
+        else:
+            ops = " ".join(i.op_str.lower() for i in disasm_list(game_img, ent[0], 0x80))
+            if needle not in ops:
+                errors.append(f"宠物门控偏移漂移 [{label}]：{sym} 未出现偏移 {needle}")
+                pet_ok = False
+    add_asc_sym = "?AddAscendantBonus@ItemEquipment@GAME@@QEAAXAEBV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@I@Z"
+    add_asc_ent = game_img.exports.get(add_asc_sym)
+    if add_asc_ent is None:
+        skipped.append(("ItemAscendantBonus::petBonus", f"Game.dll!{add_asc_sym}", "飞升宠物属性"))
+        pet_ok = False
+    else:
+        found_asc_pet = False
+        for ins in disasm_list(game_img, add_asc_ent[0], 0x200):
+            if ins.mnemonic == "call" and ins.op_str.startswith("0x"):
+                t_rva = int(ins.op_str, 16) - game_img.image_base
+                t_ops = " ".join(x.op_str.lower() for x in disasm_list(game_img, t_rva, 0x300))
+                if asc_pet_off in t_ops:
+                    found_asc_pet = True
+                    break
+        if not found_asc_pet:
+            errors.append(f"ItemAscendantBonus 偏移漂移：AddAscendantBonus 调用链未匹配 {asc_pet_off}")
+            pet_ok = False
+    if pet_ok:
+        print(f"  [OK] 宠物门控与飞升宠物偏移 ({pet_off}/{asc_off}->{asc_pet_off}) 与 version_spec.h 一致")
 
-    # 10. 过滤运行时：Actor::Detach、AttributePak 与 CombatAttribute* 虚表槽位
+    # 9. AttributePak、CombatAttribute* 虚表槽位 + Engine.dll 具名 Actor::Detach 验证
     vt_checks = [
         (eng_img, "Engine.dll", "??_7Actor@GAME@@6BObject@1@@", 0x3A0, "Detach@Actor@GAME@@"),
-        (game_img, "Game.dll", "??_7AttributePak@GAME@@6B@", 0x20, "GetCharAttributes@AttributePak@GAME@@"),
-        (game_img, "Game.dll", "??_7AttributePak@GAME@@6B@", 0x30, "GetOffensiveDamageAttributes@AttributePak@GAME@@"),
-        (game_img, "Game.dll", "??_7AttributePak@GAME@@6B@", 0x38, "GetOffensiveModifierAttributes@AttributePak@GAME@@"),
-        (game_img, "Game.dll", "??_7AttributePak@GAME@@6B@", 0x40, "GetRetaliationAttributes@AttributePak@GAME@@"),
-        (game_img, "Game.dll", "??_7AttributePak@GAME@@6B@", 0x48, "GetRetaliationModifierAttributes@AttributePak@GAME@@"),
-        (game_img, "Game.dll", "??_7AttributePak@GAME@@6B@", 0x50, "GetDefenseAttributes@AttributePak@GAME@@"),
-        (game_img, "Game.dll", "??_7AttributePak@GAME@@6B@", 0x58, "GetConversionAttributes@AttributePak@GAME@@"),
-        (game_img, "Game.dll", "??_7CombatAttributeDefenseCap@GAME@@6B@", 0x10, "GetType@CombatAttribute@GAME@@"),
-        (game_img, "Game.dll", "??_7CombatAttributeDefenseCap@GAME@@6B@", 0x78, "GetMinMaxValues@CombatAttributeDefenseCap@GAME@@"),
-        (game_img, "Game.dll", "??_7CombatAttributeDurDefense@GAME@@6B@", 0x10, "GetType@CombatAttribute@GAME@@"),
-        (game_img, "Game.dll", "??_7CombatAttributeDurDefense@GAME@@6B@", 0x50, "GetTotalDefense@CombatAttributeDurDefense@GAME@@"),
+        (game_img, "Game.dll", "??_7AttributePak@GAME@@6B@", off_val("kVtAttrPakChar", 0x20), "GetCharAttributes@AttributePak@GAME@@"),
+        (game_img, "Game.dll", "??_7AttributePak@GAME@@6B@", off_val("kVtAttrPakOffDmg", 0x30), "GetOffensiveDamageAttributes@AttributePak@GAME@@"),
+        (game_img, "Game.dll", "??_7AttributePak@GAME@@6B@", off_val("kVtAttrPakOffMod", 0x38), "GetOffensiveModifierAttributes@AttributePak@GAME@@"),
+        (game_img, "Game.dll", "??_7AttributePak@GAME@@6B@", off_val("kVtAttrPakRetDmg", 0x40), "GetRetaliationAttributes@AttributePak@GAME@@"),
+        (game_img, "Game.dll", "??_7AttributePak@GAME@@6B@", off_val("kVtAttrPakRetMod", 0x48), "GetRetaliationModifierAttributes@AttributePak@GAME@@"),
+        (game_img, "Game.dll", "??_7AttributePak@GAME@@6B@", off_val("kVtAttrPakDef", 0x50), "GetDefenseAttributes@AttributePak@GAME@@"),
+        (game_img, "Game.dll", "??_7AttributePak@GAME@@6B@", off_val("kVtAttrPakConv", 0x58), "GetConversionAttributes@AttributePak@GAME@@"),
+        (game_img, "Game.dll", "??_7CombatAttributeDefenseCap@GAME@@6B@", off_val("kVtCombatAttrType", 0x10), "GetType@CombatAttribute@GAME@@"),
+        (game_img, "Game.dll", "??_7CombatAttributeDefenseCap@GAME@@6B@", off_val("kVtCombatAttrMinMax", 0x78), "GetMinMaxValues@CombatAttributeDefenseCap@GAME@@"),
+        (game_img, "Game.dll", "??_7CombatAttributeDurDefense@GAME@@6B@", off_val("kVtCombatAttrType", 0x10), "GetType@CombatAttribute@GAME@@"),
+        (game_img, "Game.dll", "??_7CombatAttributeDurDefense@GAME@@6B@", off_val("kVtCombatAttrDef", 0x50), "GetTotalDefense@CombatAttributeDurDefense@GAME@@"),
     ]
     vt_ok = True
     for img, dll_name, vt_sym, slot_off, expect_substr in vt_checks:
@@ -1016,7 +1047,24 @@ def check_binary_abi_invariants(game_img: PEImage, eng_img: PEImage, errors: lis
             errors.append(f"虚表槽位漂移：{dll_name}!{vt_sym}+0x{slot_off:X} 期望包含 {expect_substr}，实际 ptr=0x{ptr:X}")
             vt_ok = False
     if vt_ok:
-        print("  [OK] Actor::Detach (+0x3A0)、AttributePak 与 CombatAttribute* 全部 12 个虚表槽位核对一致")
+        print("  [OK] Engine Actor::Detach、AttributePak 与 CombatAttribute* 全部 12 个虚表槽位与 version_spec.h 一致")
+
+    # 10. CharAttributeVal::AddToAccumulator 保持 1-based level（level==0 直接返回 0）
+    cav_sym = "?AddToAccumulator@CharAttributeVal@GAME@@UEBAMAEAVCharAttributeAccumulator@2@IM@Z"
+    cav_ent = game_img.exports.get(cav_sym)
+    if cav_ent is None:
+        skipped.append(("CharAttributeVal 1-based level", f"Game.dll!{cav_sym}", "宠物 AttributePak 属性读取"))
+    else:
+        cav_insns = disasm_list(game_img, cav_ent[0], 0x40)[:15]
+        has_zero_guard = any(
+            (i.mnemonic == "test" and "r8d, r8d" in i.op_str.lower())
+            or (i.mnemonic == "cmp" and "r8d, 0" in i.op_str.lower())
+            for i in cav_insns
+        )
+        if not has_zero_guard:
+            report_uncertain("CharAttributeVal::AddToAccumulator 入口未见 r8d==0 守卫，请人工确认 level 是否仍为 1-based")
+        else:
+            print("  [OK] CharAttributeVal::AddToAccumulator 入口确认 1-based level 守卫（r8d==0 短路）")
 
     for check_name, dep_sym, impact in skipped:
         warnings.append(f"跳过反汇编检查 [{check_name}]：依赖导出缺失 ({dep_sym})，受影响能力：{impact}")
@@ -1060,7 +1108,7 @@ def main(argv=None):
         return 2
 
     errors, warnings = [], []
-    ver, _, ksymbols, arrays = verify_offline(args.repo, errors, warnings)
+    ver, _, ksymbols, layout = verify_offline(args.repo, errors, warnings)
 
     if not args.offline:
         game_x64 = None
@@ -1076,7 +1124,7 @@ def main(argv=None):
             game_x64 = auto_find_game_x64()
 
         if game_x64:
-            verify_live_dlls(args.repo, game_x64, ver, ksymbols, arrays, errors, warnings, strict=args.require_game)
+            verify_live_dlls(args.repo, game_x64, ver, ksymbols, layout, errors, warnings, strict=args.require_game)
         elif args.require_game:
             errors.append("未找到本机 Grim Dawn x64 目录（请通过 --game-dir 指定）")
         else:

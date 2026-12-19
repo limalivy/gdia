@@ -13,7 +13,7 @@
 | 位置 | 职责 |
 | --- | --- |
 | `src/app/` | 初始化、共享状态、游戏线程每帧调度 |
-| `src/game/` | 游戏 ABI、导出解析、钩子、装备入库和取回 |
+| `src/game/` | 游戏 ABI 单一事实源（`abi/`）、边界门面（`ports/`）、符号解析、钩子与仓库/过滤编排 |
 | `src/core/` | 库存、只读快照、筛选、会话状态和存储端口 |
 | `src/platform/` | 文件、Steam Cloud、日志、游戏资源和图标 |
 | `src/ui/` | D3D11 画面、ImGui 面板、输入和提示 |
@@ -34,7 +34,7 @@
 .\tools\install_proxy.ps1 -Status
 ```
 
-- `-Test` 运行核心层单测、游戏 ABI/Hook/符号表离线测试（`tests/game_abi_test.cpp` 与 `tools/verify-game-abi.ps1 -Offline`）、GSV2/WAL v2 与 GDIA→GDIB 迁移离线测试、`--edge` 边界套件、SQLite schema v2 查询等价性与后台异步落盘测试，以及基于冻结旧版标签的真实线上 v1 交叉测试。
+- `-Test` 运行编译前架构边界门禁、核心层单测、图鉴索引测试、装备过滤离线与运行时回归测试、游戏 ABI/Hook/符号表离线测试（`tests/game_abi_test.cpp`、`tools/verify-game-abi.ps1 -Offline` 与 `tests/test_verify_game_abi.py` 反例回归）、GSV2/WAL v2 与 GDIA→GDIB 迁移离线测试、`--edge` 边界套件、SQLite schema v2 查询等价性与后台异步落盘测试，以及基于冻结旧版标签的真实线上 v1 交叉测试。
 - GitHub Actions 在 `main`、`codex/**` 推送、指向 `main` 的 PR 及手动触发时校验版本、编译、运行完整离线测试并打包上传 `gdib-package` 产物；其中仅推送到 `main` 时自动发布到 GitHub Releases。发布命名与本地打包见 [开发环境搭建指南](docs/development-setup.md#自动构建与发布)。
 - 安装脚本写入游戏的 `x64\winmm.dll` 与 `%LOCALAPPDATA%\GDIB\GDIB.dll`。找不到 Steam 游戏目录时传入 `-GameDir`。
 - `install_proxy.ps1 -Uninstall` 在核验代理归属后移除 GDIB 的两个 DLL，保留装备数据。
@@ -54,9 +54,9 @@
 
 - 使用 C++17，避免对异常和 C++ RTTI 的依赖。注释、日志、提交信息用中文。产品日志统一走 `gdia::logf`。
 - 优先使用已有的小函数和类型，保持改动范围与任务一致。发现无关死代码时在结果中说明，留待单独处理。
-- `core/` 只依赖可移植类型和存储端口，禁止平台及 UI 头文件。游戏 API 集中在 `game::api()`，符号在 `kSymbols` 登记，业务由 `bridge.cpp` 和 `app/frame.cpp` 编排。
+- `core/` 只依赖可移植类型和存储端口，禁止平台及 UI 头文件。版本指纹/偏移常量/枚举映射/能力位集中在 `src/game/abi/version_spec.h`，游戏 API 集中在 `game::api()`，符号在 `kSymbols` 登记，外部交互封装在 `src/game/ports/`，业务由 `bridge.cpp`、`filter_runtime.cpp` 和 `app/frame.cpp` 编排（严禁绕过 `ports/` 直接访问 `game::api()` 或硬编码偏移）。
 - 优先使用导出修饰名，禁止任何非零硬编码回退 RVA（`kSymbols` 的 `rva` 必须为 `0`）。无导出名且可选的功能须按 `required=false` 降级。新增或修改游戏接口/Hook 前须核对 MSVC x64 ABI：按值返回非平凡类/结构时 `RDX` 为隐式 `sret` 输出指针、显式参数从 `R8` 起；MSVC `std::basic_string` SSO 必须按 `cap < 16` / `cap < 8` 判定而非 `size`；多继承 `Item` 主虚表为 `??_7<Cls>@GAME@@6BObject@1@@`；重建副本须对照 `ItemEquipment::InitializeItem` 与 `WriteProperties`。适配新版本前完整阅读 [符号维护手册](docs/symbols.md)。
-- 每次适配游戏版本，先运行 `.\tools\verify-game-abi.ps1 -RequireGame` 一键扫描指纹漂移、失效符号（含候选替代）、新增物品子类覆写与结构体偏移；再核对显示版本、Steam 构建号及 `Game.dll`/`Engine.dll` 字节数和 PE 时间戳。同一次变更更新 `game-version.json`、`src/game/symbols.cpp` 的 `kKnownModules` 和版本注释，以及 README 的安装兼容版本，运行 `.\tools\check-game-version.ps1` 与 `.\tools\verify-game-abi.ps1 -RequireGame` 双重核对。游戏原始 DLL 只在本机读取，禁止提交或上传到仓库、CI 和发布包。
+- 每次适配游戏版本，先运行 `.\tools\verify-game-abi.ps1 -RequireGame` 一键扫描指纹漂移、失效符号（含候选替代）、全部 `Item` 族主虚表槽位与 `version_spec.h` 结构体偏移；再核对显示版本、Steam 构建号及 `Game.dll`/`Engine.dll` 字节数和 PE 时间戳。同一次变更更新 `game-version.json`、`src/game/abi/version_spec.h` 的 `kKnownModules` 和版本注释，以及 README 的安装兼容版本，运行 `.\tools\check-game-version.ps1` 与 `.\tools\verify-game-abi.ps1 -RequireGame` 双重核对。游戏原始 DLL 只在本机读取，禁止提交或上传到仓库、CI 和发布包。
 - 装备类型和灵魂绑定检查只用于入库。既有库存按记录读取。装备数据与描述、图标缓存分开维护。写盘、压缩和恢复须遵循 [存储不变式](docs/store-format.md#4-不变式改格式时必须守住)。
 - 一个功能一个分支，保持 `main` 可用。用户要求提交时在当前功能分支提交，用一句中文概述变更。
 - 所有代码审查文档统一存放在仓库根目录的 `review/`，目录不存在时先创建。审查笔记、报告及配套验证记录均为开发过程中的本地中间产物，禁止暂存或提交。

@@ -18,7 +18,7 @@
 | MinGW-w64 | 同一发行版的 `g++.exe` 和 `gcc.exe`，目标都是 `x86_64-w64-mingw32`，能够通过本项目构建与测试。已验证 GCC 15.2 |
 | MinHook | 已有可信的 v1.3.3 源码或对应源码压缩包，布局符合下节 |
 | ImGui 和 SQLite | 随仓库提供，使用 `third_party/imgui/` 与 `third_party/sqlite/` |
-| Git 和 Python | Git 用于取得、检查和维护源码。Python 3 用于分析和迁移工具。已有源码时，离线构建和测试直接由 PowerShell 调用 MinGW-w64 |
+| Git 和 Python | Git 用于取得、检查和维护源码。Python 3 用于离线 ABI 契约校验（`verify-game-abi.py` 与反例回归）、分析与迁移工具；实机二进制偏移反汇编校验需可选安装 `capstone` |
 
 先采用用户或本机约定中已指定的路径。再检查当前会话的工具和 `PATH` 中的可执行文件。从当前 PowerShell 会话运行以下探测。
 
@@ -67,7 +67,7 @@ if ($gdiaVersions[0] -ne $gdiaVersions[1]) { throw '请使用同一套 GCC 的 C
 .\build.ps1 -Test -Compiler $gdiaCompiler -Gcc $gdiaGcc
 ```
 
-验收以命令实际成功为准。确认本次生成了 `build/GDIB.dll` 与 `build/winmm.dll`，并且核心层单测、GSV2/WAL v2 及 GDIA→GDIB 迁移（含 `--edge` 边界套件）、SQLite schema v2 查询等价性与异步落盘测试、真实线上 v1 交叉迁移测试全部通过。构建脚本在 `.build/obj/` 保存中间产物（含 `sqlite3_ts1.o`）。
+验收以命令实际成功为准。确认本次生成了 `build/GDIB.dll` 与 `build/winmm.dll`，并且编译前架构边界门禁、核心层单测、图鉴索引测试、装备过滤离线与运行时回归测试、游戏 ABI/Hook/符号表离线测试（含 `verify-game-abi.py --offline` 与反例回归）、GSV2/WAL v2 及 GDIA→GDIB 迁移（含 `--edge` 边界套件）、SQLite schema v2 查询等价性与异步落盘测试、真实线上 v1 交叉迁移测试全部通过。构建脚本在 `.build/obj/` 保存中间产物（含 `sqlite3_ts1.o`）。
 
 | 遇到的情况 | 处理方法 |
 | --- | --- |

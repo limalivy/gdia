@@ -144,6 +144,9 @@ void install();
 // 队列层拦截下来的鼠标消息由这里喂给 ImGui（此时窗口过程收不到）
 void feedMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
+// P1-03：核对 PeekMessageA 取出的消息是否属于游戏主窗口且位于窗口/渲染线程
+bool isGameMessageContext(HWND msgHwnd);
+
 // 游戏内醒目红色警告悬浮提示（面板关闭时画在 swapchain 上，不抢焦点）
 void showAlertToast(const char* title, const char* detail, unsigned long long ms = 4500);
 }  // namespace overlay

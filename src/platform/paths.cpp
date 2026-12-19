@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "platform/log.h"
+#include "platform/win_utf8.h"
 
 namespace gdia {
 namespace platform {
@@ -20,12 +21,7 @@ struct StampFile {
 };
 
 std::string wideToUtf8(const wchar_t* ws) {
-    if (!ws || !*ws) return {};
-    const int n = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
-    if (n <= 1) return {};
-    std::string out(static_cast<size_t>(n - 1), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, ws, -1, &out[0], n - 1, nullptr, nullptr);
-    return out;
+    return win_utf8::toUtf8(ws);
 }
 
 bool dirExistsW(const std::wstring& wpath) {
@@ -130,31 +126,11 @@ std::vector<std::string> numberedDirs(const std::string& root, const char* prefi
 }  // namespace
 
 std::wstring pathToWide(std::string_view path) {
-    if (path.empty()) return {};
-    const int srcLen = static_cast<int>(path.size());
-    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(), srcLen, nullptr, 0);
-    UINT cp = CP_UTF8;
-    DWORD flags = MB_ERR_INVALID_CHARS;
-    if (n <= 0) {
-        cp = CP_ACP;
-        flags = 0;
-        n = MultiByteToWideChar(cp, flags, path.data(), srcLen, nullptr, 0);
-        if (n <= 0) return {};
-    }
-    std::wstring out(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(cp, flags, path.data(), srcLen, &out[0], n);
-    return out;
+    return win_utf8::toWide(path);
 }
 
 std::string pathToUtf8(std::string_view path) {
-    const std::wstring w = pathToWide(path);
-    if (w.empty()) return {};
-    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
-                                      nullptr, 0, nullptr, nullptr);
-    if (n <= 0) return {};
-    std::string out(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), &out[0], n, nullptr, nullptr);
-    return out;
+    return win_utf8::pathToUtf8(path);
 }
 
 const std::string& gameRoot() {

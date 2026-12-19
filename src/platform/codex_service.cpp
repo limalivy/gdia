@@ -19,6 +19,7 @@
 #include "platform/arz.h"
 #include "platform/log.h"
 #include "platform/paths.h"
+#include "platform/win_utf8.h"
 
 namespace gdia::codex {
 namespace {
@@ -109,12 +110,7 @@ LanguagePref currentLanguagePref() {
 }
 
 std::string wideToUtf8(const wchar_t* ws) {
-    if (!ws || !*ws) return {};
-    const int n = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
-    if (n <= 1) return {};
-    std::string out(static_cast<size_t>(n - 1), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, ws, -1, &out[0], n - 1, nullptr, nullptr);
-    return out;
+    return platform::win_utf8::toUtf8(ws);
 }
 
 bool readFileUtf8(const std::string& path, std::string& out) {

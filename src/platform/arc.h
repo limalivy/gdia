@@ -21,11 +21,12 @@ struct TexImage {
 // LZ4 block 解压（.arc 数据块和 .arz 记录体都是这个格式）
 bool lz4Decompress(const uint8_t* src, size_t srcLen, std::vector<uint8_t>& out, size_t outLen);
 
-// 打开本体及资料片的 Items.arc 和 Level Art.arc。
-bool openAll(const std::string& gameDir);
+// 打开本体、资料片及可选活跃 Mod（mods\<modName>\resources\*.arc）的贴图资源包。
+bool openAll(const std::string& gameDir, const std::string& modName = {});
 void close();
 bool isOpen();
 size_t entryCount();
+const std::string& activeMod();
 
 // 按名字取文件原始字节（自动在多个包里找，DLC 覆盖基础包）
 bool extract(const std::string& name, std::vector<uint8_t>& out);

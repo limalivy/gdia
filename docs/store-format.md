@@ -128,7 +128,7 @@ CREATE TABLE item_detail(
 - **分帧重建与后台异步落盘**：点「刷新缓存」时游戏线程按帧预算分帧生成显示文本，完成后由后台线程写入 `items.desc.db.tmp` → 关闭 → `MoveFileEx(..., MOVEFILE_REPLACE_EXISTING)` 原子替换，随后释放常驻内存中的属性行以降低内存占用。
 - **查询与容错**：渲染线程维护独立只读连接并注册 `gdib_stat_match` 标量函数执行筛选、排序和按需详情读取；任何 SQL 错误按空描述处理，刷新即重建。
 
-图标改为渲染线程按规范化贴图路径去重的按需懒加载 LRU 纹理池（上限 512 张），不再按装备 ID 铺开海量 `.icon`/`.ovl`；仅 ARC 中不存在的少数 Mod 自定义贴图落盘在 `icons\custom\` 兜底。
+图标改为渲染线程按规范化贴图路径去重的按需懒加载 LRU 纹理池（上限 512 张），全部通过本体、资料片及当前活跃 Mod（经 `GameInfo::GetModName` 识别）的 ARC + ARZ 离线加载，不再按装备 ID 生成 `.icon`/`.ovl` 磁盘文件，亦不再通过 D3D11 Staging 纹理回读落盘。
 
 ---
 
@@ -157,7 +157,7 @@ CREATE TABLE item_detail(
 - 游戏内关闭 Cloud Saving 时，GDIB 使用本地库（`%LOCALAPPDATA%\GDIB\items.gsv` 与 `items.wal`）。游戏内和 Steam 客户端都开启云存档时，GDIB 读写独立云键 `gdib/items.gsv`、`gdib/items.wal`（及迁移凭据 `gdib/migration.meta`）；旧键 `gdia/items.gsv` 仅用于首次升级只读迁移与写入 128 B `GDIBTOMB` 保护墓碑。
 - 云模式的本机备份与派生缓存按 Steam 账号放在 `%LOCALAPPDATA%\GDIB\steam\<账号ID>`。
 - 备份更新与派生缓存清理严格晚于高版本检查、损坏抢救判定与 WAL 分叉检测。
-- 合并提交主库与清空 WAL 时使用 `BeginFileWriteBatch` / `EndFileWriteBatch`（缺失时自动降级）。
+- 合并提交主库与清空 WAL 时通过 `steam_cloud::WriteBatchGuard` RAII 封装调用 `BeginFileWriteBatch` / `EndFileWriteBatch`（接口缺失或 `Begin` 失败时安全降级，杜绝失配调用）。
 - 取回已交付游戏但 Steam 提交失败时当前会话只重试清除；重启后若命中未确认 `return.pending`，暂停写入等待核对原共享仓库。
 
 ---

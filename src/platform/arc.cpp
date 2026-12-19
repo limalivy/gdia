@@ -2,6 +2,7 @@
 // 支持多包：base resources + 资料片 gdx<数字>\resources（DLC 会覆盖基础包的同名文件）
 #include "platform/arc.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <share.h>
 #include <cstring>
@@ -9,6 +10,7 @@
 #include <unordered_map>
 
 #include "platform/paths.h"
+#include "platform/win_utf8.h"
 
 namespace gdia {
 namespace arc {
@@ -42,6 +44,7 @@ struct Archive {
 };
 
 std::vector<std::unique_ptr<Archive>> g_archives;
+std::string g_activeMod;
 
 uint32_t rd32(const uint8_t* p) {
     uint32_t v;
@@ -148,6 +151,7 @@ std::string insertBitmaps(const std::string& s) {
 }  // namespace
 
 bool isOpen() { return !g_archives.empty(); }
+const std::string& activeMod() { return g_activeMod; }
 
 size_t entryCount() {
     size_t n = 0;
@@ -155,9 +159,12 @@ size_t entryCount() {
     return n;
 }
 
-void close() { g_archives.clear(); }
+void close() {
+    g_archives.clear();
+    g_activeMod.clear();
+}
 
-bool openAll(const std::string& gameDir) {
+bool openAll(const std::string& gameDir, const std::string& modName) {
     close();
     const auto loadResources = [](const std::string& dir) {
         if (auto archive = readArchive(dir + "\\resources\\Items.arc", ""))
@@ -166,12 +173,43 @@ bool openAll(const std::string& gameDir) {
         if (auto archive = readArchive(dir + "\\resources\\Level Art.arc", "level art/"))
             g_archives.push_back(std::move(archive));
     };
-    // 试炼场垫底，本体 -> gdx<数字> 依次覆盖，保证主线资料片优先级最高
+    // 试炼场垫底，本体 -> gdx<数字> -> 活跃 Mod 依次覆盖，保证优先级与游戏一致
     for (const auto& dir : platform::survivalDirs(gameDir))
         loadResources(gameDir + "\\" + dir);
     loadResources(gameDir);
     for (const auto& dir : platform::expansionDirs(gameDir))
         loadResources(gameDir + "\\" + dir);
+    if (platform::win_utf8::isSafePathSegment(modName)) {
+        const std::string modResDir = gameDir + "\\mods\\" + modName + "\\resources";
+        loadResources(gameDir + "\\mods\\" + modName);
+        // 兼容第三方 Mod 把自定义装备图标放在除 Items.arc / Level Art.arc 外的其他资源包
+        const std::wstring wpat = platform::win_utf8::toWide(modResDir + "\\*.arc");
+        if (!wpat.empty()) {
+            std::vector<std::string> extras;
+            WIN32_FIND_DATAW fd{};
+            HANDLE h = FindFirstFileW(wpat.c_str(), &fd);
+            if (h != INVALID_HANDLE_VALUE) {
+                do {
+                    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                    const std::string nm = platform::win_utf8::toUtf8(fd.cFileName);
+                    const std::string low = lowerAll(nm);
+                    if (low == "items.arc" || low == "level art.arc") continue;
+                    if (low.compare(0, 5, "text_") == 0 || low.compare(0, 5, "sound") == 0 ||
+                        low.compare(0, 5, "music") == 0 || low.compare(0, 5, "audio") == 0) {
+                        continue;
+                    }
+                    extras.push_back(nm);
+                } while (FindNextFileW(h, &fd));
+                FindClose(h);
+            }
+            std::sort(extras.begin(), extras.end());
+            for (const auto& nm : extras) {
+                if (auto archive = readArchive(modResDir + "\\" + nm, ""))
+                    g_archives.push_back(std::move(archive));
+            }
+        }
+        g_activeMod = modName;
+    }
     return !g_archives.empty();
 }
 

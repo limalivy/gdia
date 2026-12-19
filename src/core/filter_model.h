@@ -329,7 +329,8 @@ public:
 struct FilterDecision {
     bool matched = false;
     bool fromPrecision = false;
-    bool deferred = false;  // 命中尚未完成分片预计算的仓库极值条件，运行时勿永久钉死缓存
+    bool deferred = false;    // 命中尚未完成分片预计算的仓库极值条件，运行时勿永久钉死缓存
+    bool unresolved = false;  // 命中属性/仓库样本不可用（Unavailable），兜底绝不得误隐藏
     uint64_t matchedRuleId = 0;
     FilterAction action;
 };

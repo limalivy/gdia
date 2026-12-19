@@ -56,6 +56,14 @@ $filterSources = @(
     (Join-Path $root 'src\game\filter_runtime.cpp'),
     (Join-Path $root 'src\ui\filter_panel.cpp')
 )
+$portSources = @(
+    (Join-Path $root 'src\game\ports\object_lifecycle.cpp'),
+    (Join-Path $root 'src\game\ports\world_port.cpp'),
+    (Join-Path $root 'src\game\ports\stash_port.cpp'),
+    (Join-Path $root 'src\game\ports\pickup_port.cpp'),
+    (Join-Path $root 'src\game\ports\item_stats_port.cpp'),
+    (Join-Path $root 'src\game\ports\loot_visual_port.cpp')
+)
 $sources = @(
     (Join-Path $root 'src\app\main.cpp'),
     (Join-Path $root 'src\game\bridge.cpp'),
@@ -87,19 +95,29 @@ $sources = @(
     (Join-Path $imgui 'imgui_widgets.cpp'),
     (Join-Path $imguiBackends 'imgui_impl_dx11.cpp'),
     (Join-Path $imguiBackends 'imgui_impl_win32.cpp')
-) + $pinyinSources + @($compareSource) + $codexSources + $filterSources
+) + $pinyinSources + @($compareSource) + $codexSources + $filterSources + $portSources
 
 $flags = @(
     '-std=c++17', '-O2', '-DNDEBUG', '-Wall', '-Wno-unused-parameter',
     "-I$imgui", "-I$imguiBackends", "-I$root\.build\minhook-1.3.3\include", "-I$root\src", "-I$sqliteDir"
 )
 
-# ---------- 架构门禁：core 层必须与平台/UI 无关
+# ---------- 架构门禁：core 层必须与平台/UI 无关；业务编排层不得直触底层偏移或 game::api()
 $coreFiles = @(Get-ChildItem (Join-Path $root 'src\core') -File -Include *.cpp, *.h -Recurse)
 $leak = $coreFiles | Select-String -Pattern '#\s*include\s*[<"](windows|d3d11|dxgi|imgui|sqlite3|MinHook)'
 if ($leak) {
     $leak | ForEach-Object { Write-Host "core 越层：$($_.Path):$($_.LineNumber) $($_.Line.Trim())" }
     throw 'core 层禁止依赖平台/UI/游戏头'
+}
+$bizFiles = @(
+    (Join-Path $root 'src\game\bridge.cpp'),
+    (Join-Path $root 'src\game\filter_runtime.cpp'),
+    (Join-Path $root 'src\app\frame.cpp')
+)
+$abiLeak = $bizFiles | Select-String -Pattern 'game::api\(\)|kOff[A-Z]|MsvcSackMap|findSRV'
+if ($abiLeak) {
+    $abiLeak | ForEach-Object { Write-Host "业务层越界访问底层 ABI：$($_.Path):$($_.LineNumber) $($_.Line.Trim())" }
+    throw '业务编排层（bridge/filter_runtime/frame）禁止直调 game::api() 或定义裸偏移'
 }
 
 Write-Host "== 编译 GDIB.dll =="
@@ -166,8 +184,15 @@ if ($Test) {
         (Join-Path $root 'src\core\text.cpp'),
         (Join-Path $root 'src\core\query.cpp'),
         (Join-Path $root 'src\game\filter_runtime.cpp'),
+        (Join-Path $root 'src\game\ports\object_lifecycle.cpp'),
+        (Join-Path $root 'src\game\ports\world_port.cpp'),
+        (Join-Path $root 'src\game\ports\pickup_port.cpp'),
+        (Join-Path $root 'src\game\ports\item_stats_port.cpp'),
+        (Join-Path $root 'src\game\ports\loot_visual_port.cpp'),
         (Join-Path $root 'src\platform\filter_service.cpp'),
         (Join-Path $root 'src\platform\codex_store.cpp'),
+        (Join-Path $root 'src\platform\arz.cpp'),
+        (Join-Path $root 'src\platform\arc.cpp'),
         (Join-Path $root 'src\platform\paths.cpp')
     ) + $pinyinSources
     & $Compiler @flags -static -static-libgcc -static-libstdc++ -o $filterTestExe @filterTestSources $sqliteObj

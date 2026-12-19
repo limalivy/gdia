@@ -24,6 +24,7 @@ void stepRefresh();
 void runIconProbe();
 void pollDataStamp();
 void syncRuntimeLanguage();
+void syncActiveModResources();
 
 // 测试开关（autotest.txt / refresh_test.txt）的一次性动作
 void runAutoRequest();

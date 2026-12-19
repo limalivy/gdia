@@ -15,11 +15,14 @@
 #include "core/filter_model.h"
 #include "core/library.h"
 #include "core/store_port.h"
+#include "game/abi/version_spec.h"
 #include "game/api.h"
 #include "game/filter_runtime.h"
+#include "game/ports/loot_visual_port.h"
 #include "game/replica.h"
 #include "game/symbols.h"
 #include "gdia.h"
+#include "platform/arz.h"
 #include "platform/codex_store.h"
 #include "platform/filter_service.h"
 #include "platform/log.h"
@@ -59,8 +62,25 @@ volatile long g_hardcore = 0;
 volatile long g_updateTid = 0;
 
 namespace game {
+namespace {
+uint32_t g_testDisabledCaps = 0;
+bool g_stubIsShield = false;
+}  // namespace
+
+ItemTypeInfo classifyItem(const void* item) {
+    if (!item) return {};
+    return {true, true, false, g_stubIsShield};
+}
 bool isItemEquipment(const void* item) { return item != nullptr; }
-bool isWeaponShield(const void*) { return false; }
+bool isWeaponShield(const void* item) { return item != nullptr && g_stubIsShield; }
+bool hasCapability(uint32_t capMask) {
+    const uint32_t allCaps = 0xFFFFFFFFu & ~g_testDisabledCaps;
+    return (allCaps & capMask) == capMask;
+}
+void setDisabledCapabilitiesForTest(uint32_t mask) { g_testDisabledCaps = mask; }
+bool isSinglePlayer() { return true; }
+bool groundPickupSymbolsReady() { return false; }
+void removeCharacterItem(uint32_t, uint32_t) {}
 }  // namespace game
 }  // namespace gdia
 
@@ -97,6 +117,7 @@ struct MockItem final : public IItemView {
     std::string setRec;
     int stashQty = 0;
     std::unordered_map<std::string, float> stats;
+    std::unordered_map<std::string, bool> statUnavailable;
     std::unordered_map<std::string, StashStatBounds> stashBounds;
     int statReadCalls = 0;
 
@@ -117,6 +138,16 @@ struct MockItem final : public IItemView {
         ++statReadCalls;
         auto it = stats.find(spec.id);
         return it == stats.end() ? 0.0f : it->second;
+    }
+    bool tryReadStat(const StatSpec& spec, float& out) override {
+        ++statReadCalls;
+        if (statUnavailable.count(spec.id)) {
+            out = 0.0f;
+            return false;
+        }
+        auto it = stats.find(spec.id);
+        out = (it == stats.end()) ? 0.0f : it->second;
+        return true;
     }
     StashStatBounds stashStatBounds(const StatSpec& spec) override {
         auto it = stashBounds.find(spec.id);
@@ -430,16 +461,36 @@ void testStashStatBoundsAndLanguageIndependence() {
     dec = evaluate(cp, item, &idx);
     CHECK(dec.matched && dec.matchedRuleId == 402 && dec.action.visibility == VisibilityAction::Hide);
 
-    // 1.5) Pending / Unavailable 状态严格区分于 Empty，不得误判空仓放行
+    // 1.5) Pending / Unavailable 状态严格区分于 Empty，不得误判空仓放行，且禁止被兜底 Hide 误杀
     MockItem pendingItem = item;
     pendingItem.stashBounds["oa"] = {0, 0.0f, 0.0f, StashStatStatus::Pending};
     dec = evaluate(cp, pendingItem, &idx);
-    CHECK(!dec.matched && dec.deferred);
+    CHECK(!dec.matched && dec.deferred && dec.action.visibility == VisibilityAction::Vanilla);
 
     MockItem unavailItem = item;
     unavailItem.stashBounds["oa"] = {0, 0.0f, 0.0f, StashStatStatus::Unavailable};
     dec = evaluate(cp, unavailItem, &idx);
-    CHECK(!dec.matched && !dec.deferred);
+    CHECK(!dec.matched && !dec.deferred && dec.unresolved && dec.action.visibility == VisibilityAction::Vanilla);
+
+    // 1.6) 当全局兜底或低优先级通用规则为 Hide 时，属性不可用（unresolved）必须保护装备退回 Vanilla
+    {
+        FilterConfig guardCfg = reloaded;
+        guardCfg.activeProfile()->fallback = VisibilityAction::Hide;
+        GeneralRule hideAll;
+        hideAll.id = 499;
+        hideAll.qualityMask = QCommon | QMagical | QRareNormal | QMonsterMI | QDoubleRare | QMiDoubleRare | QEpic | QLegendary;
+        hideAll.action.visibility = VisibilityAction::Hide;
+        guardCfg.activeProfile()->generalRules = {hideAll};
+        auto guardCp = compileActiveProfile(guardCfg, &idx);
+
+        MockItem badStat = item;
+        badStat.statUnavailable["oa"] = true;
+        auto gdec = evaluate(guardCp, badStat, &idx);
+        CHECK(!gdec.matched && gdec.unresolved && gdec.action.visibility == VisibilityAction::Vanilla);
+
+        auto udec = evaluate(guardCp, unavailItem, &idx);
+        CHECK(!udec.matched && udec.unresolved && udec.action.visibility == VisibilityAction::Vanilla);
+    }
 
     // 2) 仓库无同装备（count == 0, Empty）：GtStashMax 默认满足；若仅配 LtStashMin，则不满足且短路不读属性
     MockItem emptyStash;
@@ -863,21 +914,189 @@ void testNormalHardcoreIsolationAndPersistence() {
     RemoveDirectoryA(workDir.c_str());
 }
 
-// 6) 2026-12-18 审查回归：P1-09 单件库存缓存同号替换、P2-01 小地图重入品质隔离、P2-02 缺接口降级、P2-03 冷缓存音效保护
+// 合成极简 ARZ v3 写入器（采用合法 LZ4 纯字面量块，无额外压缩依赖），用于离线回归 ARZ 全技能与 Mod 种族标签
+namespace synth_arz {
+
+struct Field {
+    std::string name;
+    uint16_t type = 0;  // 0=int, 1=float, 2=string
+    std::vector<int32_t> ints;
+    std::vector<float> floats;
+    std::vector<std::string> strs;
+};
+
+struct Record {
+    std::string path;
+    std::string type = "ArmorProtective_Head";
+    std::vector<Field> fields;
+};
+
+std::vector<uint8_t> lz4LiteralBlock(const std::vector<uint8_t>& raw) {
+    std::vector<uint8_t> out;
+    const size_t n = raw.size();
+    if (n < 15) {
+        out.push_back(static_cast<uint8_t>(n << 4));
+    } else {
+        out.push_back(0xF0u);
+        size_t rem = n - 15;
+        while (rem >= 255) {
+            out.push_back(255u);
+            rem -= 255;
+        }
+        out.push_back(static_cast<uint8_t>(rem));
+    }
+    out.insert(out.end(), raw.begin(), raw.end());
+    return out;
+}
+
+bool writeArzV3(const std::string& filePath, const std::vector<Record>& records) {
+    std::vector<std::string> strings;
+    std::unordered_map<std::string, uint32_t> strMap;
+    auto intern = [&](const std::string& s) -> uint32_t {
+        auto it = strMap.find(s);
+        if (it != strMap.end()) return it->second;
+        const uint32_t idx = static_cast<uint32_t>(strings.size());
+        strings.push_back(s);
+        strMap.emplace(s, idx);
+        return idx;
+    };
+
+    auto pushU16 = [](std::vector<uint8_t>& b, uint16_t v) {
+        const size_t o = b.size();
+        b.resize(o + 2);
+        std::memcpy(b.data() + o, &v, 2);
+    };
+    auto pushU32 = [](std::vector<uint8_t>& b, uint32_t v) {
+        const size_t o = b.size();
+        b.resize(o + 4);
+        std::memcpy(b.data() + o, &v, 4);
+    };
+
+    std::vector<uint8_t> file(24, 0);
+    struct RecMeta {
+        uint32_t pathIdx;
+        std::string type;
+        uint32_t offset;
+        uint32_t compSize;
+        uint32_t uncompSize;
+    };
+    std::vector<RecMeta> metas;
+    for (const auto& rec : records) {
+        const uint32_t pathIdx = intern(rec.path);
+        std::vector<uint8_t> body;
+        for (const auto& f : rec.fields) {
+            const uint32_t keyIdx = intern(f.name);
+            uint16_t count = 0;
+            if (f.type == 1) count = static_cast<uint16_t>(f.floats.size());
+            else if (f.type == 2) count = static_cast<uint16_t>(f.strs.size());
+            else count = static_cast<uint16_t>(f.ints.size());
+            pushU16(body, f.type);
+            pushU16(body, count);
+            pushU32(body, keyIdx);
+            if (f.type == 1) {
+                for (float fv : f.floats) {
+                    uint32_t bits = 0;
+                    std::memcpy(&bits, &fv, 4);
+                    pushU32(body, bits);
+                }
+            } else if (f.type == 2) {
+                for (const auto& sv : f.strs) pushU32(body, intern(sv));
+            } else {
+                for (int32_t iv : f.ints) pushU32(body, static_cast<uint32_t>(iv));
+            }
+        }
+        const auto comp = lz4LiteralBlock(body);
+        RecMeta m;
+        m.pathIdx = pathIdx;
+        m.type = rec.type;
+        m.offset = static_cast<uint32_t>(file.size() - 24);
+        m.compSize = static_cast<uint32_t>(comp.size());
+        m.uncompSize = static_cast<uint32_t>(body.size());
+        file.insert(file.end(), comp.begin(), comp.end());
+        metas.push_back(std::move(m));
+    }
+
+    const uint32_t recStart = static_cast<uint32_t>(file.size());
+    for (const auto& m : metas) {
+        pushU32(file, m.pathIdx);
+        pushU32(file, static_cast<uint32_t>(m.type.size()));
+        file.insert(file.end(), m.type.begin(), m.type.end());
+        pushU32(file, m.offset);
+        pushU32(file, m.compSize);
+        pushU32(file, m.uncompSize);
+        pushU32(file, 0u);  // ts low
+        pushU32(file, 0u);  // ts high
+    }
+    const uint32_t recSize = static_cast<uint32_t>(file.size()) - recStart;
+
+    const uint32_t strStart = static_cast<uint32_t>(file.size());
+    pushU32(file, static_cast<uint32_t>(strings.size()));
+    for (const auto& s : strings) {
+        pushU32(file, static_cast<uint32_t>(s.size()));
+        file.insert(file.end(), s.begin(), s.end());
+    }
+    const uint32_t strSize = static_cast<uint32_t>(file.size()) - strStart;
+
+    uint16_t u2 = 2, v3 = 3;
+    uint32_t recCount = static_cast<uint32_t>(metas.size());
+    std::memcpy(file.data() + 0, &u2, 2);
+    std::memcpy(file.data() + 2, &v3, 2);
+    std::memcpy(file.data() + 4, &recStart, 4);
+    std::memcpy(file.data() + 8, &recSize, 4);
+    std::memcpy(file.data() + 12, &recCount, 4);
+    std::memcpy(file.data() + 16, &strStart, 4);
+    std::memcpy(file.data() + 20, &strSize, 4);
+
+    std::ofstream ofs(filePath, std::ios::binary | std::ios::trunc);
+    if (!ofs) return false;
+    ofs.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
+    return ofs.good();
+}
+
+}  // namespace synth_arz
+
+// 6) 2026-12-18 / 2026-12-19 运行时架构回归测试
 namespace rt_mock {
 
 struct FakeGameItem {
-    uint8_t raw[0x1500]{};
+    uint8_t raw[0x1600]{};
     uint32_t objId = 100;
     std::string baseRecord;
+    std::string prefixRecord;
+    std::string suffixRecord;
+    std::string asc1Record;
+    std::string asc2Record;
     uint32_t seed = 0;
     float hpVal = 0.0f;
+    bool hasPetFlag = false;
+    bool hasRelicFlag = false;
+    bool hasEnchantFlag = false;
+    std::unordered_map<std::string, float> racialPct;
     bool destroyed = false;
 
     int32_t& effClass() { return *reinterpret_cast<int32_t*>(raw + 0x878); }
     int32_t& baseClass() { return *reinterpret_cast<int32_t*>(raw + 0x87C); }
     int32_t& preClass() { return *reinterpret_cast<int32_t*>(raw + 0x880); }
     int32_t& sufClass() { return *reinterpret_cast<int32_t*>(raw + 0x884); }
+};
+
+struct FakeBeamActor {
+    int detachCalls = 0;
+    bool destroyed = false;
+};
+
+struct FakeAttrPak {
+    void** vtable = nullptr;
+    float oaVal = 0.0f;
+};
+
+struct FakePetBonus {
+    uint8_t pad[0x28]{};
+    FakeAttrPak pak{};
+};
+
+struct FakeAscendantBonus {
+    uint8_t raw[0x6A8]{};
 };
 
 int g_fakePlayer = 1;
@@ -888,16 +1107,46 @@ int g_dtorCalls = 0;
 int g_soundCalls = 0;
 int g_nestedPassResult = -1;
 int g_minimapObservedClass = -1;
+uint32_t g_lastPetAttrLevel = 9999;
+int g_petAttrCalls = 0;
+int g_beamEndOrigCalls = 0;
+int g_toggleBeamFalseCalls = 0;
+int g_toggleBeamTrueCalls = 0;
+int g_destroyBeamCount = 0;
+int g_createItemFailOnCall = -1;
+int g_createItemCalls = 0;
+std::vector<void*> g_destroyedObjs;
 std::vector<FakeGameItem*> g_createdTempItems;
+
+void fakeActorDetach(void*, void* child) {
+    if (child) ++static_cast<FakeBeamActor*>(child)->detachCalls;
+}
+
+void fakeToggleLootBeam(void*, bool show) {
+    if (show) ++g_toggleBeamTrueCalls;
+    else ++g_toggleBeamFalseCalls;
+}
+
+void fakePakGetCharAttributes(const void* pakPtr, void* acc, uint32_t level) {
+    g_lastPetAttrLevel = level;
+    ++g_petAttrCalls;
+    // 与 Game.dll CharAttributeVal::AddToAccumulator 一致：1-based level，传 0 返回 0.0f
+    if (level == 0) return;
+    const auto* pak = static_cast<const FakeAttrPak*>(pakPtr);
+    *reinterpret_cast<float*>(acc) += pak->oaVal;
+}
+
+void* g_fakePakVt[0x60 / sizeof(void*) + 1] = {};
+
+void initFakeVtables() {
+    g_fakePakVt[0x20 / sizeof(void*)] = reinterpret_cast<void*>(&fakePakGetCharAttributes);
+}
 
 void* getMainPlayer(const void*) { return &g_fakePlayer; }
 bool isHardcore(const void*) { return false; }
 uint32_t getObjectId(const void* item) { return static_cast<const FakeGameItem*>(item)->objId; }
-int32_t getItemClass(const void* item, bool) {
-    return *reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(item) + 0x878);
-}
-int32_t getDropClass(const void* item) {
-    return *reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(item) + 0x87C);
+int32_t getItemClass(const void* item, bool inclAffix) {
+    return *reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(item) + (inclAffix ? 0x878 : 0x87C));
 }
 int32_t getPreClass(const void* item) {
     return *reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(item) + 0x880);
@@ -906,15 +1155,47 @@ int32_t getSufClass(const void* item) {
     return *reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(item) + 0x884);
 }
 uint32_t getLevelReq(const void*) { return 94; }
-bool hasAsc(const void*) { return false; }
+bool hasPet(const void* item) {
+    return item && static_cast<const FakeGameItem*>(item)->hasPetFlag;
+}
+bool hasAsc(const void* item) {
+    if (!item) return false;
+    return *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(item) + 0x1568) != nullptr;
+}
+bool hasRelic(const void* item) {
+    return item && static_cast<const FakeGameItem*>(item)->hasRelicFlag;
+}
+bool hasEnchant(const void* item) {
+    return item && static_cast<const FakeGameItem*>(item)->hasEnchantFlag;
+}
+void contributeRacial(const void* item, const void* racesVecPtr, void* outPtr, float scale) {
+    if (!item || !racesVecPtr || !outPtr) return;
+    const auto* fi = static_cast<const FakeGameItem*>(item);
+    const auto* vec = static_cast<const gdia::MsvcVectorView<gdia::MsvcString>*>(racesVecPtr);
+    auto* out = static_cast<gdia::RacialBonusDamageOut*>(outPtr);
+    size_t raceCount = 0;
+    if (!vec->valid(64, raceCount)) return;
+    for (const gdia::MsvcString* p = vec->begin; p != vec->end; ++p) {
+        std::string race;
+        if (!gdia::tryReadMsvcString(*p, race)) continue;
+        auto it = fi->racialPct.find(race);
+        if (it != fi->racialPct.end()) out->percent += it->second * scale;
+    }
+}
 void getReplica(const void* item, void* outRep) {
     const auto* fi = static_cast<const FakeGameItem*>(item);
     auto* rep = static_cast<gdia::Replica*>(outRep);
     gdia::initReplica(*rep);
     gdia::writeMsvcString(rep->baseRecord, fi->baseRecord);
+    gdia::writeMsvcString(rep->prefixRecord, fi->prefixRecord);
+    gdia::writeMsvcString(rep->suffixRecord, fi->suffixRecord);
+    gdia::writeMsvcString(rep->ascendant1, fi->asc1Record);
+    gdia::writeMsvcString(rep->ascendant2, fi->asc2Record);
     rep->seed = fi->seed;
 }
 void* createItem(const void* repPtr) {
+    ++g_createItemCalls;
+    if (g_createItemFailOnCall > 0 && g_createItemCalls == g_createItemFailOnCall) return nullptr;
     const auto* rep = static_cast<const gdia::Replica*>(repPtr);
     auto* fi = new FakeGameItem();
     fi->objId = 9000 + static_cast<uint32_t>(g_createdTempItems.size());
@@ -928,7 +1209,15 @@ void* createItem(const void* repPtr) {
 }
 void* getObjectManager() { return &g_fakeOm; }
 void destroyObjectEx(void*, void* obj, const char*, int) {
-    if (obj) static_cast<FakeGameItem*>(obj)->destroyed = true;
+    if (!obj) return;
+    g_destroyedObjs.push_back(obj);
+    for (auto* p : g_createdTempItems) {
+        if (p == obj) {
+            p->destroyed = true;
+            return;
+        }
+    }
+    ++g_destroyBeamCount;
 }
 void* ctorCharAcc(void* acc) {
     ++g_ctorCalls;
@@ -950,19 +1239,35 @@ void origAppendDetailMap(void* item, void*) {
     g_minimapObservedClass = getItemClass(item, true);
 }
 void origPlaySound(void*) { ++g_soundCalls; }
+void origCreateBeamEnd(void*) { ++g_beamEndOrigCalls; }
+void origOnPickupWithBeamEnd(void* item, void*) {
+    // 模拟 Game.dll Item::OnPickup 内部先调用 Item::CreateBeamEnd
+    gdia::filter_rt::onCreateBeamEnd(item, origCreateBeamEnd);
+}
 
 void setupApi() {
+    initFakeVtables();
+    gdia::game::setDisabledCapabilitiesForTest(0);
+    g_createItemFailOnCall = -1;
+    g_createItemCalls = 0;
+    g_toggleBeamFalseCalls = 0;
+    g_toggleBeamTrueCalls = 0;
     auto& a = gdia::game::api();
     a = {};
     a.getMainPlayer = getMainPlayer;
     a.isHardcore = isHardcore;
     a.getObjectId = getObjectId;
     a.getItemClassification = getItemClass;
-    a.getDropClassification = getDropClass;
     a.getPrefixClassification = getPreClass;
     a.getSuffixClassification = getSufClass;
     a.getLevelRequirement = getLevelReq;
+    a.hasPetBonus = hasPet;
     a.hasAscendantBonus = hasAsc;
+    a.hasRelic = hasRelic;
+    a.hasEnchantment = hasEnchant;
+    a.contributeRacialBonusDamage = contributeRacial;
+    a.actorDetach = fakeActorDetach;
+    a.toggleLootBeam = fakeToggleLootBeam;
     a.getReplica = getReplica;
     a.createItem = createItem;
     a.getObjectManager = getObjectManager;
@@ -1162,6 +1467,316 @@ void testRuntimeRegressions20261218() {
         const int beforeMute = rt_mock::g_soundCalls;
         gdia::filter_rt::onPlayDropSound(&drop50, rt_mock::origPlaySound);
         CHECK(rt_mock::g_soundCalls == beforeMute);
+    }
+
+    // 2026-12-19 架构优化回归：宠物双布尔门控、ARZ全技能与Mod种族聚合、ContributeRacialBonusDamage、
+    // L0/L1样式降级与零+0xB88写入、回填音效屏蔽、完整库存样本门控
+    {
+        // 准备合成 ARZ v3（基础库 + Mod 库），覆盖全技能（底材 + 飞升）与 Mod 自定义种族标签
+        const std::string fakeGameDir = rtWorkDir + "\\fake_game";
+        const std::string baseDbDir = fakeGameDir + "\\database";
+        const std::string modRootDir = fakeGameDir + "\\mods";
+        const std::string modDir = modRootDir + "\\testmod";
+        const std::string modDbDir = modDir + "\\database";
+        CreateDirectoryA(fakeGameDir.c_str(), nullptr);
+        CreateDirectoryA(baseDbDir.c_str(), nullptr);
+        CreateDirectoryA(modRootDir.c_str(), nullptr);
+        CreateDirectoryA(modDir.c_str(), nullptr);
+        CreateDirectoryA(modDbDir.c_str(), nullptr);
+
+        const std::string ascRec = "records/items/ascendant/asc_allskill_test.dbr";
+        const std::string baseArzPath = baseDbDir + "\\database.arz";
+        const std::string modArzPath = modDbDir + "\\testmod.arz";
+        CHECK(synth_arz::writeArzV3(baseArzPath, {
+            {base, "ArmorProtective_Head", {
+                {"augmentAllLevel", 0, {1}, {}, {}},
+                {"racialBonusRace", 2, {}, {}, {"Race012"}},
+            }},
+            {ascRec, "ItemAscendant", {
+                {"augmentAllLevel", 0, {1}, {}, {}},
+            }},
+        }));
+        CHECK(synth_arz::writeArzV3(modArzPath, {
+            {base, "ArmorProtective_Head", {
+                {"augmentAllLevel", 0, {1}, {}, {}},
+                {"racialBonusRace", 2, {}, {}, {"Race012", "ModCustomRace"}},
+            }},
+        }));
+        CHECK(gdia::arz::openAll(fakeGameDir, "testmod"));
+        CHECK(gdia::arz::activeMod() == "testmod");
+
+        // P0-01 + O-10：宠物双布尔门控（HasPetBonus=false && HasAscendantBonus=false -> 零解引用返回 0）
+        FilterConfig cfg;
+        cfg.enabled = true;
+        cfg.ensureValid();
+        auto* prof = cfg.activeProfile();
+        prof->fallback = VisibilityAction::Hide;
+        PrecisionRule pr;
+        pr.id = 30;
+        pr.enabled = true;
+        pr.primaryBaseRecord = base;
+        pr.targetBaseRecords = {base};
+        PrecisionCondition c;
+        c.kind = PrecisionCondition::Kind::ItemStat;
+        c.statId = "pet.oa";
+        c.op = CompareOp::Ge;
+        c.value = 50.0;
+        pr.conditions.push_back(c);
+        pr.action.visibility = VisibilityAction::Show;
+        prof->precisionRules.push_back(pr);
+        applyCfg(cfg);
+
+        // 1) 双布尔皆 false：即使 +0x13A0 填毒指针也绝不解引用
+        rt_mock::FakeGameItem noPetItem;
+        noPetItem.objId = 400;
+        noPetItem.baseRecord = base;
+        noPetItem.effClass() = 2;
+        noPetItem.baseClass() = 2;
+        noPetItem.hasPetFlag = false;
+        *reinterpret_cast<uintptr_t*>(noPetItem.raw + 0x13A0) = 0xDEADBEEF;
+        rt_mock::g_petAttrCalls = 0;
+        CHECK(!gdia::filter_rt::onPassLootFilter(&noPetItem, 0, rt_mock::vanillaOnlyLegendary));
+        CHECK(rt_mock::g_petAttrCalls == 0);
+
+        // 2) HasPetBonus=true：传入 1-based level=1 并命中
+        rt_mock::FakePetBonus petBonus{};
+        petBonus.pak.vtable = rt_mock::g_fakePakVt;
+        petBonus.pak.oaVal = 75.0f;
+        void* petVecArr[1] = {&petBonus};
+
+        rt_mock::FakeGameItem petItem;
+        petItem.objId = 401;
+        petItem.baseRecord = base;
+        petItem.effClass() = 2;
+        petItem.baseClass() = 2;
+        petItem.hasPetFlag = true;
+        void** petVecSlot = reinterpret_cast<void**>(petItem.raw + 0x13A0);
+        petVecSlot[0] = &petVecArr[0];
+        petVecSlot[1] = &petVecArr[1];
+        petVecSlot[2] = &petVecArr[1];
+
+        rt_mock::g_lastPetAttrLevel = 9999;
+        rt_mock::g_petAttrCalls = 0;
+        CHECK(gdia::filter_rt::onPassLootFilter(&petItem, 0, rt_mock::vanillaOnlyLegendary));
+        CHECK(rt_mock::g_petAttrCalls > 0);
+        CHECK(rt_mock::g_lastPetAttrLevel == 1u);
+
+        // 3) 关闭 CapFilterStatsLayout 后宠物读取退回 Unavailable（不得解引用，且触发 unresolved 保护）
+        gdia::game::setDisabledCapabilitiesForTest(gdia::game::abi::CapFilterStatsLayout);
+        rt_mock::g_petAttrCalls = 0;
+        petItem.objId = 4011;
+        // fallback=Hide 但 unresolved 保护使其退回 Vanilla（对于非传奇装备 vanillaOnlyLegendary 返回 false）
+        CHECK(!gdia::filter_rt::onPassLootFilter(&petItem, 0, rt_mock::vanillaOnlyLegendary));
+        CHECK(rt_mock::g_petAttrCalls == 0);
+        gdia::game::setDisabledCapabilitiesForTest(0);
+
+        auto makeStatCond = [](const char* statId, CompareOp op, double val) {
+            PrecisionCondition cond;
+            cond.kind = PrecisionCondition::Kind::ItemStat;
+            cond.statId = statId;
+            cond.op = op;
+            cond.value = val;
+            return cond;
+        };
+
+        // P1-01 + O-08 + O-09：飞升宠物(+0x1568) + ContributeRacialBonusDamage(含 Mod 种族) + ARZ 全技能(+1 底材 +1 飞升 = +2)
+        FilterConfig ascCfg;
+        ascCfg.enabled = true;
+        ascCfg.ensureValid();
+        auto* ascProf = ascCfg.activeProfile();
+        ascProf->fallback = VisibilityAction::Hide;
+        PrecisionRule ascRule;
+        ascRule.id = 31;
+        ascRule.enabled = true;
+        ascRule.primaryBaseRecord = base;
+        ascRule.targetBaseRecords = {base};
+        ascRule.conditions = {
+            makeStatCond("pet.oa", CompareOp::Ge, 100.0),
+            makeStatCond("racial_dmg.beast", CompareOp::Ge, 12.0),
+            makeStatCond("racial_dmg.any", CompareOp::Ge, 20.0),
+            makeStatCond("skills.all", CompareOp::Ge, 2.0),
+        };
+        ascRule.action.visibility = VisibilityAction::Show;
+        ascProf->precisionRules.push_back(ascRule);
+        applyCfg(ascCfg);
+
+        rt_mock::FakePetBonus ascPet{};
+        ascPet.pak.vtable = rt_mock::g_fakePakVt;
+        ascPet.pak.oaVal = 120.0f;
+        rt_mock::FakeAscendantBonus ascBonus{};
+        *reinterpret_cast<void**>(ascBonus.raw + 0x5B8) = &ascPet;
+
+        rt_mock::FakeGameItem ascItem;
+        ascItem.objId = 402;
+        ascItem.baseRecord = base;
+        ascItem.asc1Record = ascRec;
+        ascItem.effClass() = 2;
+        ascItem.baseClass() = 2;
+        ascItem.racialPct["Race012"] = 15.0f;
+        ascItem.racialPct["ModCustomRace"] = 25.0f;  // 仅存在于 Mod ARZ，验证 racial_dmg.any 自动聚合 Mod 种族
+        *reinterpret_cast<void**>(ascItem.raw + 0x1568) = &ascBonus;
+
+        CHECK(gdia::filter_rt::onPassLootFilter(&ascItem, 0, rt_mock::vanillaOnlyLegendary));
+
+        // HasRelic=true 时种族伤害必须降级不可用，不得把镶嵌物带来的伤害算成裸装
+        rt_mock::FakeGameItem relicItem = ascItem;
+        relicItem.objId = 4021;
+        relicItem.hasRelicFlag = true;
+        CHECK(!gdia::filter_rt::onPassLootFilter(&relicItem, 0, rt_mock::vanillaOnlyLegendary));
+
+        // 未知底材（ARZ 中无此记录）查询 skills.all 必须返回 Unavailable，而非 0（防 <= 0 误杀）
+        {
+            FilterConfig missingSkillCfg;
+            missingSkillCfg.enabled = true;
+            missingSkillCfg.ensureValid();
+            PrecisionRule mr;
+            mr.id = 32;
+            mr.enabled = true;
+            mr.primaryBaseRecord = "records/items/gearhead/not_in_arz.dbr";
+            mr.targetBaseRecords = {mr.primaryBaseRecord};
+            mr.conditions.push_back(makeStatCond("skills.all", CompareOp::Le, 0.0));
+            mr.action.visibility = VisibilityAction::Show;
+            missingSkillCfg.activeProfile()->fallback = VisibilityAction::Hide;
+            missingSkillCfg.activeProfile()->precisionRules.push_back(mr);
+            applyCfg(missingSkillCfg);
+
+            rt_mock::FakeGameItem missingRecItem;
+            missingRecItem.objId = 4022;
+            missingRecItem.baseRecord = "records/items/gearhead/not_in_arz.dbr";
+            missingRecItem.effClass() = 2;
+            missingRecItem.baseClass() = 2;
+            CHECK(!gdia::filter_rt::onPassLootFilter(&missingRecItem, 0, rt_mock::vanillaOnlyLegendary));
+            applyCfg(ascCfg);
+            // 恢复 ascCfg 会刷新配置版本号，先热身一次使 ascItem 进入评估缓存
+            CHECK(gdia::filter_rt::onPassLootFilter(&ascItem, 0, rt_mock::vanillaOnlyLegendary));
+        }
+
+        // P2-01：onPickup 先执行 orig（期间 CreateBeamEnd 命中缓存不复活），结束后再擦除缓存
+        rt_mock::g_beamEndOrigCalls = 0;
+        rt_mock::g_petAttrCalls = 0;
+        gdia::filter_rt::onPickup(&ascItem, &rt_mock::g_fakePlayer, rt_mock::origOnPickupWithBeamEnd);
+        CHECK(rt_mock::g_petAttrCalls == 0); // CreateBeamEnd 命中既有缓存，未重复求值
+        // 拾取结束后缓存已被清理：再次调用 PassLootFilter 会重新求值
+        CHECK(gdia::filter_rt::onPassLootFilter(&ascItem, 0, rt_mock::vanillaOnlyLegendary));
+        CHECK(rt_mock::g_petAttrCalls > 0);
+
+        // P2-04 + O-04 + O-07：隐藏装备或关闭光柱时：
+        // 1) 调用 ToggleLootBeam(false) + 具名 Engine.dll!Actor::Detach + DestroyObjectEx 回收 +0xB78/+0xB70
+        // 2) 绝对不修改 Item+0xB88（永久保持哨兵值 0x5A）
+        rt_mock::FakeBeamActor startBeam{0, false};
+        rt_mock::FakeBeamActor loopBeam{0, false};
+        rt_mock::FakeGameItem hideItem;
+        hideItem.objId = 403;
+        hideItem.baseRecord = "records/items/gearhead/unmatched_hide.dbr";
+        hideItem.effClass() = 2;
+        hideItem.baseClass() = 2;
+        hideItem.raw[0xB88] = 0x5Au;
+        *reinterpret_cast<void**>(hideItem.raw + 0xB70) = &startBeam;
+        *reinterpret_cast<void**>(hideItem.raw + 0xB78) = &loopBeam;
+        rt_mock::g_destroyedObjs.clear();
+        rt_mock::g_toggleBeamFalseCalls = 0;
+        gdia::filter_rt::onCreateBeamLoop(&hideItem, [](void*) {});
+        CHECK(hideItem.raw[0xB88] == 0x5Au);  // 严禁写 +0xB88
+        CHECK(startBeam.detachCalls == 1);
+        CHECK(loopBeam.detachCalls == 1);
+        CHECK(*reinterpret_cast<void**>(hideItem.raw + 0xB70) == nullptr);
+        CHECK(*reinterpret_cast<void**>(hideItem.raw + 0xB78) == nullptr);
+        bool destroyedStart = false, destroyedLoop = false;
+        for (void* p : rt_mock::g_destroyedObjs) {
+            if (p == &startBeam) destroyedStart = true;
+            if (p == &loopBeam) destroyedLoop = true;
+        }
+        CHECK(destroyedStart && destroyedLoop);
+        // L0 ToggleLootBeam(true) 被拦截转为原版 ToggleLootBeam(false) 且不写 +0xB88
+        gdia::filter_rt::onToggleLootBeam(&hideItem, true, rt_mock::fakeToggleLootBeam);
+        CHECK(rt_mock::g_toggleBeamFalseCalls == 1);
+        CHECK(hideItem.raw[0xB88] == 0x5Au);
+
+        // O-13：禁用 CapFilterVisualOverride 后，L1 自定义光柱/小地图换色安全退化为 Keep（零写入 0x878..0x884），L0 仍正常
+        {
+            FilterConfig visCfg;
+            visCfg.enabled = true;
+            visCfg.ensureValid();
+            GeneralRule vr;
+            vr.id = 40;
+            vr.enabled = true;
+            vr.qualityMask = QMonsterMI;
+            vr.action = {VisibilityAction::Show, BeamStyle::Legendary, MinimapStyle::Legendary, SoundStyle::None};
+            visCfg.activeProfile()->generalRules.push_back(vr);
+            applyCfg(visCfg);
+
+            gdia::game::setDisabledCapabilitiesForTest(gdia::game::abi::CapFilterVisualOverride);
+            rt_mock::FakeGameItem miItem;
+            miItem.objId = 404;
+            miItem.baseRecord = base;
+            miItem.effClass() = 2;
+            miItem.baseClass() = 2;
+            miItem.raw[0xB88] = 0xA5u;
+            rt_mock::g_minimapObservedClass = -1;
+            gdia::filter_rt::onAppendDetailMapData(&miItem, nullptr, rt_mock::origAppendDetailMap);
+            CHECK(rt_mock::g_minimapObservedClass == 2);  // 未改写 0x878..0x884
+            CHECK(miItem.raw[0xB88] == 0xA5u);
+            // L0 显示与静音仍然生效
+            CHECK(gdia::filter_rt::onPassLootFilter(&miItem, 0, rt_mock::vanillaOnlyLegendary));
+            const int beforeMute = rt_mock::g_soundCalls;
+            gdia::filter_rt::onPlayDropSound(&miItem, rt_mock::origPlaySound);
+            CHECK(rt_mock::g_soundCalls == beforeMute);
+            // G06：回填音效屏蔽（ScopedSuppressDropSoundFilter）放行原版音效而不走过滤拦截
+            {
+                gdia::game::ports::ScopedSuppressDropSoundFilter suppress;
+                gdia::filter_rt::onPlayDropSound(&miItem, rt_mock::origPlaySound);
+            }
+            CHECK(rt_mock::g_soundCalls == beforeMute + 1);
+            gdia::game::setDisabledCapabilitiesForTest(0);
+        }
+
+        // O-11：完整库存样本门控——同底材 2 件库存中有 1 件 CreateItem 失败时，必须标 Unavailable（不得只按剩余 1 件下判断）
+        {
+            FilterConfig stCfg;
+            stCfg.enabled = true;
+            stCfg.ensureValid();
+            stCfg.activeProfile()->fallback = VisibilityAction::Hide;
+            PrecisionRule sr;
+            sr.id = 50;
+            sr.enabled = true;
+            sr.primaryBaseRecord = base;
+            sr.targetBaseRecords = {base};
+            sr.conditions.push_back(makeStatCond("hp", CompareOp::GtStashMax, 0.0));
+            sr.action.visibility = VisibilityAction::Show;
+            stCfg.activeProfile()->precisionRules.push_back(sr);
+            applyCfg(stCfg);
+
+            gdia::ItemRecord rA, rB;
+            rA.id = 10; rA.hardcore = false; rA.mod = ""; rA.baseRecord = base; rA.seed = 10;
+            rB.id = 11; rB.hardcore = false; rB.mod = ""; rB.baseRecord = base; rB.seed = 999;
+            std::string stamp;
+            gdia::lib::replaceAll({rA, rB}, stamp);
+            gdia::filter_svc::syncStashCounts();
+
+            // 模拟第 2 件 CreateItem 失败（如果错误把 max 当成 10，drop50 就会被误判 Show！）
+            rt_mock::g_createItemCalls = 0;
+            rt_mock::g_createItemFailOnCall = 2;
+            rt_mock::FakeGameItem drop50;
+            drop50.objId = 405;
+            drop50.baseRecord = base;
+            drop50.effClass() = 2;
+            drop50.baseClass() = 2;
+            drop50.hpVal = 50.0f;
+            (void)gdia::filter_rt::onPassLootFilter(&drop50, 0, rt_mock::vanillaOnlyLegendary);
+            gdia::filter_rt::tick(gdia::g_engine);
+            CHECK(!gdia::filter_rt::onPassLootFilter(&drop50, 0, rt_mock::vanillaOnlyLegendary));
+            rt_mock::g_createItemFailOnCall = -1;
+        }
+
+        // 清理临时 ARZ 文件
+        gdia::arz::close();
+        DeleteFileA(modArzPath.c_str());
+        DeleteFileA(baseArzPath.c_str());
+        RemoveDirectoryA(modDbDir.c_str());
+        RemoveDirectoryA(modDir.c_str());
+        RemoveDirectoryA(modRootDir.c_str());
+        RemoveDirectoryA(baseDbDir.c_str());
+        RemoveDirectoryA(fakeGameDir.c_str());
     }
 
     gdia::filter_rt::setHooksActive(false);

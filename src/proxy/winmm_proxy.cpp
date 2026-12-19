@@ -11,6 +11,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -26,7 +27,7 @@ using GenericFn = UINT_PTR(WINAPI*)(UINT_PTR, UINT_PTR, UINT_PTR, UINT_PTR, UINT
                                     UINT_PTR, UINT_PTR);
 
 LONG g_selfState = 0;
-HMODULE g_real = nullptr;
+std::atomic<HMODULE> g_real{nullptr};
 LONG g_realState = 0;
 
 void logLine(const char* text) {
@@ -46,28 +47,28 @@ void logLine(const char* text) {
     CloseHandle(h);
 }
 
-// 真 winmm 从 System32 按绝对路径加载（同名 DLL 从不同目录可以共存，实测两个 handle 不同）
+// 真 winmm 从 System32 按绝对路径加载（同名 DLL 从不同目录可以共存，实测两个 handle 不同）。
+// 注意：转发函数可能在任意线程（含其他 DLL 初始化期间）被首次调用，此处禁止写文件日志。
 HMODULE realWinmm() {
-    if (g_real) return g_real;
+    if (HMODULE cached = g_real.load(std::memory_order_acquire)) return cached;
     if (InterlockedCompareExchange(&g_realState, 1, 0) == 0) {
+        HMODULE loaded = nullptr;
         wchar_t dir[MAX_PATH] = {};
         const UINT n = GetSystemDirectoryW(dir, MAX_PATH);
         if (n > 0 && n < MAX_PATH) {
             std::wstring path(dir, n);
             path += L"\\winmm.dll";
-            g_real = LoadLibraryW(path.c_str());
+            loaded = LoadLibraryW(path.c_str());
         }
-        char buf[128];
-        std::snprintf(buf, sizeof(buf), "[proxy] real winmm=%p", (void*)g_real);
-        logLine(buf);
+        g_real.store(loaded, std::memory_order_release);
         InterlockedExchange(&g_realState, 2);
-        return g_real;
+        return loaded;
     }
     for (int i = 0; i < 3000; ++i) {
         if (InterlockedCompareExchange(&g_realState, 2, 2) != 1) break;
         Sleep(1);
     }
-    return g_real;
+    return g_real.load(std::memory_order_acquire);
 }
 
 GenericFn realProc(const char* name) {
@@ -158,14 +159,18 @@ DWORD WINAPI loaderThread(LPVOID param) {
 
 }  // namespace
 
-// 参数名用 a..h，避免与任何头文件里的同名形参打架
+// 参数名用 a..h，避免与任何头文件里的同名形参打架；原子发布避免多线程首次解析数据竞争
 #define FORWARD(name)                                                                              \
     extern "C" __declspec(dllexport) UINT_PTR WINAPI name(UINT_PTR a, UINT_PTR b, UINT_PTR c,      \
                                                           UINT_PTR d, UINT_PTR e, UINT_PTR f,      \
                                                           UINT_PTR g, UINT_PTR h) {                \
-        static GenericFn fn = nullptr;                                                             \
-        if (!fn) fn = realProc(#name);                                                             \
-        return fn ? fn(a, b, c, d, e, f, g, h) : 0;                                                \
+        static std::atomic<GenericFn> fn{nullptr};                                                 \
+        GenericFn resolved = fn.load(std::memory_order_acquire);                                   \
+        if (!resolved) {                                                                           \
+            resolved = realProc(#name);                                                            \
+            if (resolved) fn.store(resolved, std::memory_order_release);                           \
+        }                                                                                          \
+        return resolved ? resolved(a, b, c, d, e, f, g, h) : 0;                                    \
     }
 
 #include "winmm_exports.inc"

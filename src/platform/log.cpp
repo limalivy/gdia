@@ -15,11 +15,12 @@ CRITICAL_SECTION g_logLock;
 
 void logInit() {
     InitializeCriticalSection(&g_logLock);
-    char tmp[MAX_PATH] = {};
-    if (!GetTempPathA(MAX_PATH, tmp)) return;
-    char path[MAX_PATH] = {};
-    snprintf(path, sizeof(path), "%sgdib.log", tmp);
-    g_log = fopen(path, "w");
+    wchar_t tmp[MAX_PATH] = {};
+    const DWORD n = GetTempPathW(MAX_PATH, tmp);
+    if (n == 0 || n >= MAX_PATH) return;
+    std::wstring path(tmp, n);
+    path += L"gdib.log";
+    g_log = _wfopen(path.c_str(), L"w");
 }
 
 void logf(const char* fmt, ...) {

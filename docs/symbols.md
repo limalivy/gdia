@@ -7,7 +7,7 @@
 
 ## 0. 为什么需要这份文档
 
-GDIB 优先用 **Game.dll / Engine.dll 的导出修饰名**（MSVC mangled name）定位接口。[game-version.json](../game-version.json) 记录当前适配版本，`src/game/symbols.cpp` 的 `kKnownModules` 和 `kSymbols` 用于运行时预检。
+GDIB 优先用 **Game.dll / Engine.dll 的导出修饰名**（MSVC mangled name）定位接口。[game-version.json](../game-version.json) 记录当前适配版本，`src/game/abi/version_spec.h` 是版本指纹（`kKnownModules`）、结构体/偏移常量（`GameLayout`）、枚举映射（`GameEnumBridge`）与能力位图（`Capability`）的单一事实源（SSOT），`src/game/symbols.cpp` 集中登记 96 个 `kSymbols` 导出并在初始化阶段对 `ItemEquipment` 主虚表做 O(1) 槽位定位。
 但有两件事会随更新变：
 
 1. **文件变了** → 我们记录的版本指纹（文件大小 + PE 链接时间戳）对不上；
@@ -21,27 +21,31 @@ GDIB 优先用 **Game.dll / Engine.dll 的导出修饰名**（MSVC mangled name�
 ## 1. 版本适配要更新的文件
 
 - `game-version.json` 记录游戏显示版本、x64 架构、Steam 构建号和两个模块的文件大小与 PE 时间戳。
-- `src/game/symbols.cpp` 同步更新 `kKnownModules` 和紧邻它的版本注释。按实际导出变化更新 `kSymbols`。
+- `src/game/abi/version_spec.h` 同步更新 `kKnownModules`、紧邻的版本注释，以及（如布局发生变化）`GameLayout` / `GameEnumBridge`。
+- `src/game/symbols.cpp` 按实际导出变化更新 `kSymbols`（所有业务代码已隔离在 `src/game/ports/` 之后，无需改业务编排层）。
 - `README.md` 同步更新安装章节的兼容版本。
 
 ```cpp
+// src/game/abi/version_spec.h
 // 已适配版本：1.3.1.2（x64，Steam build 26655545）
-const KnownModule kKnownModules[] = {
-    {"Game.dll", 11383296ULL, 0x6AF774A6},
-    {"Engine.dll", 4486656ULL, 0x6AF7742E},
+inline constexpr KnownModule kKnownModules[] = {
+    {"Game.dll", 11383296ULL, 0x6AF774A6u},
+    {"Engine.dll", 4486656ULL, 0x6AF7742Eu},
 };
 
-// 一张表：预检（preflight）、解析（resolveSymbols）、装钩子（installHooks）都用它
+// src/game/symbols.cpp
+// 一张表：预检（preflight）、解析（resolveSymbols）、能力位计算与装钩子（installHooks）都用它
 const SymDef kSymbols[] = {
-    {"Game.dll", "?Update@GameEngine@GAME@@QEAAXH@Z", 0, true, (void**)&p_update},
+    {"Game.dll", "?Update@GameEngine@GAME@@QEAAXH@Z", 0, true, (void**)&api().update},
     ...
 };
 ```
 
 - `kKnownModules`：文件名、字节数、PE `TimeDateStamp`。`x64` 目录中的 `Game.dll` 和 `Engine.dll` 各登记一条指纹。
-- `kSymbols`：`{模块, 修饰名, 回退 RVA, 是否必需, 解析结果写到哪个指针}`；`required=false` 的缺失只降级、不阻止注入。
-  加符号只改这一行——预检和解析会自动覆盖，不要再在别处抄名字串。
+- `kSymbols`：`{模块, 修饰名, 回退 RVA, 是否必需, 解析结果写到哪个指针, 是否数据导出}`；`required=false` 的缺失按 `Capability` 独立降级、不阻止注入。
+  加符号只改这一行——预检、解析、能力位计算与 `verify-game-abi.py` 会自动覆盖，不要再在别处抄名字串。
   **`rva` 一律写 `0`**（离线单测 `tests/game_abi_test.cpp` 与 `tools/verify-game-abi.ps1` 会强制拦截任何非零硬编码 RVA，防止过时地址引发崩溃）。
+- **架构门禁**：`build.ps1` 自动校验 `src/game/bridge.cpp`、`src/game/filter_runtime.cpp`、`src/app/frame.cpp` 不得绕过 `src/game/ports/` 直接访问 `game::api()` 或出现硬编码偏移。
 
 `./tools/check-game-version.ps1` 比对版本文件与 C++ 预检常量和版本注释；`./tools/verify-game-abi.ps1` 一步核对全部符号签名、实机 DLL 导出表、缺失符号候选替代、物品子类虚表覆盖以及核心结构体二进制偏移。GitHub Actions 在编译前执行版本校验，并在 `-Test` 中执行离线 ABI 契约校验。游戏原始 DLL 保留在本机，只提交适配代码和版本记录。
 
@@ -60,7 +64,7 @@ const SymDef kSymbols[] = {
 脚本会自动完成：
 1. **离线契约校验**：解码 `kSymbols` 全部 MSVC 修饰名并与 `src/game/api.h` 逐条核对参数个数（含隐式 `this` 与按值返回 `sret`）、返回值大类、数据导出标记、DXGI `Present1` 4 参数和 `winmm.dll` 180 转发导出。
 2. **指纹与导出表核对**：检查 `Game.dll`、`Engine.dll`、`steam_api64.dll` 全部导出存在性与节区属性；任意符号失效时自动按 `方法名@类名` 或 `SteamAPI_<接口>_v*` 列出新版本候选替换导出。
-3. **子类虚表与二进制偏移校验**：扫描 `Game.dll` 检查是否新增未登记的 `Item` 子类虚函数覆写；校验主虚表（`??_7<Cls>@GAME@@6BObject@1@@`）槽位一致性、是否有子类覆写 `GetItemReplicaInfo`、`ItemReplicaInfo` 最高偏移（`0x188` / `sizeof 0x190`）、`RemoveInventoryItemConfigCmd` 分配尺寸（`0x18`）、`InventorySack::GetInventory`（`+0x20`）、`AddItemAndReturnPoint` 隐式 `sret`、`RTTI_ClassInfo::parent`（`+0x10`）及 `GraphicsTexture::GetTexture` 0 参数入口。
+3. **主虚表锚点与二进制偏移校验**：以 `??_7ItemEquipment@GAME@@6BObject@1@@` 为锚点自动发现并校验全部 `Item` 族主虚表（当前 71 个类）的 `RTTI=0`、`GetBitmapName=134`、`GetUIDisplayText=139`、`GetItemReplicaInfo=178` 一致性与无 ICF 碰撞；读取 `src/game/abi/version_spec.h` 全部 27 项 `GameLayout` 常量并通过 Capstone 反汇编校验：`ItemReplicaInfo` 最高偏移（`0x188` / `sizeof 0x190`）、`RemoveInventoryItemConfigCmd` 分配尺寸（`0x18`）、`LocalizationManager::GetLocalizationPath` 隐式 `sret`、`RTTI_ClassInfo::parent`（`+0x10`）、L1 样式覆写偏移（4 品质字段 + 双特效槽，确认已消除 `+0xB88` 写入）、4 组属性累加器栈尺寸、`ItemEquipment::ContributeRacialBonusDamage` + `HasRelic`/`HasEnchantment`、宠物门控与飞升宠物偏移（`0x13A0`/`0x1568->0x5B8`）、`Engine.dll!Actor::Detach`、12 个 `AttributePak`/`CombatAttribute` 虚槽及 `CharAttributeVal::AddToAccumulator` 1-based level 守卫。
 
 ---
 
@@ -174,44 +178,50 @@ OVERLAY 已绘制 600 帧        ← 之后应持续增长
 
 ---
 
-## 6. 符号清单
+## 6. 符号清单与能力分层
 
-### 必需导出
+全部 98 个符号（96 个游戏/引擎导出 + 2 个 `user32.dll` 输入入口）登记于 `src/game/symbols.cpp`（`rva=0`），按 `src/game/abi/version_spec.h` 的 `Capability` 位图独立启用/降级；以下为必需导出与主要可选能力摘要：
+
+### 必需导出（18 项：13 `Game.dll` + 3 `Engine.dll` + 2 `user32.dll`）
 
 | # | 符号 | 作用 | 缺失后果 |
 |---|---|---|---|
 | 1 | `?GetItemReplicaInfo@Item@GAME@@UEBAXAEAUItemReplicaInfo@2@@Z` | 把物品读成字段化副本 | 无法入库 |
 | 2 | `?CreateItem@Item@GAME@@SAPEAV12@AEBUItemReplicaInfo@2@@Z` | 从副本重建物品 | 无法取回 |
-| 3 | `?AddItemAndReturnPoint@InventorySack@GAME@@QEAA?AVVec2@2@PEAVItem@2@@Z` | 按值返回 `Vec2` 的入仓接口（MSVC x64 隐式 `sret` 在 `RDX`，`Item*` 在 `R8`；当前保留预检未直接调用） | 预检失败 |
-| 4 | `?GetPlayerTransfer@GameEngine@GAME@@QEAAAEAV?$vector@PEAVInventorySack@GAME@@@mem@@XZ` | 拿共享仓库页数组 | 整个仓库逻辑失效 |
-| 5 | `?GetItemLevel@Item@GAME@@QEBAIXZ` | 物品等级 | 等级筛选/显示 |
-| 6 | `?IsTransferOpen@GameEngine@GAME@@QEBA_NXZ` | 仓库是否打开（面板门槛） | 面板可能和玩家抢仓库 |
-| 7 | `?FindNextPosition@InventorySack@GAME@@IEBA_NPEBVItem@2@AEAVRect@2@_N@Z` | 找空位 | 取回失败 |
-| 8 | `?GetMainPlayer@GameEngine@GAME@@QEBAPEAVPlayer@2@XZ` | 世界是否加载 / 生成文本需要角色 | 世界判定失效 |
-| 9 | `user32.dll` 的 `PeekMessageA` 与 `GetAsyncKeyState` | 消息队列与按键轮询 | 面板输入不可用 |
-| 10 | `?AddItem@InventorySack@GAME@@QEAA_NAEBVVec2@2@PEAVItem@2@_N@Z` | **捕获钩子**（按格放） | 收不到装备 |
-| 11 | `?AddItem@InventorySack@GAME@@QEAA_NPEAVItem@2@_N1@Z` | **捕获钩子**（按指针放） | 收不到装备 |
-| 12 | `?Update@GameEngine@GAME@@QEAAXH@Z` | **每帧状态机钩子** | 面板/输入/暂停全失效 |
-| 13 | `?SetTransferOpen@GameEngine@GAME@@QEAAX_N@Z` | 仅日志 | 无（可考虑删） |
+| 3 | `?GetPlayerTransfer@GameEngine@GAME@@QEAAAEAV?$vector@PEAVInventorySack@GAME@@@mem@@XZ` | 拿共享仓库页数组 | 整个仓库逻辑失效 |
+| 4 | `?IsTransferOpen@GameEngine@GAME@@QEBA_NXZ` | 仓库是否打开（面板与回填门槛） | 面板可能和玩家抢仓库 |
+| 5 | `?FindNextPosition@InventorySack@GAME@@IEBA_NPEBVItem@2@AEAVRect@2@_N@Z` | 找空位（含满页 200ms 有界轮询恢复） | 取回失败 |
+| 6 | `?GetMainPlayer@GameEngine@GAME@@QEBAPEAVPlayer@2@XZ` | 世界是否加载 / 生成文本需要角色 | 世界判定失效 |
+| 7 | `?IsHardcore@Player@GAME@@QEBA_NXZ` | 当前角色是否专家（HC） | 无法区分普通/专家，不入库 |
+| 8 | `?GetItemLevel@Item@GAME@@QEBAIXZ` | 物品等级 | 等级筛选/显示 |
+| 9 | `??_7ItemEquipment@GAME@@6BObject@1@@`（数据导出） | `ItemEquipment` 主虚表锚点（初始化 O(1) 定位 `GetUIDisplayText` 与 `GetBitmapName` 槽位） | 无法分派显示文本/贴图名 |
+| 10 | `?GetUIDisplayText@ItemEquipment@GAME@@UEBAXPEBVCharacter@2@AEAV?$vector@UGameTextLine@GAME@@@mem@@_N@Z` | `GetUIDisplayText` 主虚表求槽锚点 | 无法生成本地化属性文本 |
+| 11 | `?AddItem@InventorySack@GAME@@QEAA_NAEBVVec2@2@PEAVItem@2@_N@Z` | **捕获钩子**（按格放） | 收不到装备 |
+| 12 | `?AddItem@InventorySack@GAME@@QEAA_NPEAVItem@2@_N1@Z` | **捕获钩子**（按指针放） | 收不到装备 |
+| 13 | `?Update@GameEngine@GAME@@QEAAXH@Z` | **每帧状态机钩子** | 面板/输入/暂停全失效 |
 | 14 | `Engine.dll` `?PauseGameTime@GAME@@YAXXZ` | 面板打开时暂停世界 | 面板开着世界照跑 |
 | 15 | `Engine.dll` `?UnpauseGameTime@GAME@@YAXXZ` | 拦截外部恢复 | 可能被游戏恢复 |
 | 16 | `Engine.dll` `?IsGameTimePaused@GAME@@YA_NXZ` | 判断是否已暂停 | 暂停状态判断 |
-| 17 | `?IsHardcore@Player@GAME@@QEBA_NXZ` | 当前角色是否专家（HC） | 无法区分普通/专家，不入库（防止两种仓库串味） |
+| 17–18 | `user32.dll` `PeekMessageA`、`GetAsyncKeyState` | 消息队列与按键轮询（统一经 `overlay::InputGate` 裁决） | 面板输入不可用 |
 
-### 可选导出与降级
+### 可选导出与按能力位独立降级
 
-| 符号 | 作用 | 缺失后果 |
-|---|---|---|
-| `InventorySack::GetInventory` | 读取目标仓库页布局指纹，用于防幽灵占位与满页去重提示 | 降级跳过布局指纹校验 |
-| `Item::GetBitmapName`、`GetBitmap` 及其各类实现 | 运行时图标路径 | 走离线 ARZ/ARC 图标 |
-| `Engine.dll` 中 `GraphicsTexture::GetTexture`、`GetIsReadyToUse` | 从游戏纹理复制图标 | 走离线 ARZ/ARC 图标 |
-| `Engine.dll` 中 `Singleton<ObjectManager>::Get`、`ObjectManager::DestroyObjectEx`、`DestroyPendingObjects`、`GetNumDeletedObjects` | 将未交付游戏世界的 `CreateItem` 临时物品交还引擎延迟销毁队列 | 自动降级，不调用引擎托管销毁 |
-| `Engine.dll` `?Update@SoundManager@…`、`?Pause@SoundManager@…`、`?UnPause@SoundManager@…` | 面板打开时暂停音频 | 仍会暂停世界，只是音频不停 |
-| `GameEngine::GetCloudStorage` | 读取游戏云存档设置 | 采用本地装备库 |
-| `ItemEquipment`、`ItemArtifact` 类信息，`IsSoulbound`、`IsSoulboundInDBR` | 识别可存入的未绑定装备 | 入库保持关闭 |
-| 地面拾取命令、世界移除、角色交付和原版移除命令相关导出 | 验证并转存单人游戏中的地面拾取 | 停用地面拾取转存 |
+| 能力位 | 代表导出 | 作用 | 缺失后果 |
+|---|---|---|---|
+| `CapDisplayText` / `CapBitmapName` | `ItemEquipment::GetUIDisplayText`、`ItemEquipment::GetBitmapName` | 配合主虚表锚点 O(1) 动态分派所有物品子类 | 分别降级为离线 ARZ/ARC 兜底 |
+| `CapObjectLifecycle` | `Engine.dll` `ObjectManager::*` | 将未交付游戏世界的 `CreateItem` 临时物品交还引擎延迟销毁队列 | 停止批量刷新，避免泄漏 |
+| `CapPauseAudio` | `Engine.dll` `SoundManager::{Update,Pause,UnPause}` | 面板打开时暂停音频 | 仍暂停世界，音频不停 |
+| `CapLiveLanguage` | `Engine.dll` `LocalizationManager::*` | 实时读取游戏运行期语言与汉化包路径 | 回退到 `options.txt` |
+| `CapGroundPickup` | 地面拾取命令、世界移除、角色交付与原版移除命令（14 项） | 单人地面拾取自动入库 | 停用地面拾取转存 |
+| `CapFilterL0` | `PassLootFilter`、`ToggleLootBeam`、`AppendDetailMapData`、`PlayDropSound`、`OnPickup`、`GetItemClassification(bool)` 等 | **零内存写入**核心过滤（显示/隐藏/静音/隐藏原版光柱与地图标记） | 停用装备过滤 |
+| `CapFilterStatsFunc` | 4 组累加器、`Shield` getter、`ContributeRacialBonusDamage`、`HasRelic`、`HasEnchantment` + 离线 ARZ | 函数级精准属性（含 Mod 种族伤害与 ARZ `+全技能`） | 对应条件退化为 `Unavailable`（保护不被 `Hide` 误杀） |
+| `CapFilterStatsLayout` | `HasPetBonus` + `HasAscendantBonus` 双布尔门控 + 宠物正例/防御/转换读取 | 宠物与防御上限/转换属性读取 | 仅影响宠物/转换/上限类精准条件 |
+| `CapFilterVisualOverride` | `Engine.dll!Actor::Detach` + `version_spec.h` L1 品质写与双特效槽 | **L1 版本守卫**自定义光柱/小地图换色（已完全移除 `+0xB88` 写） | 换色样式退化为 `Keep`，L0 隐藏/显示/静音不受影响 |
+| 基础可选 | `GameEngine::GetCloudStorage`、`GameInfo::GetModName`、`ItemEquipment`/`ItemArtifact`/`WeaponArmor_Shield` RTTI、`IsSoulbound*` | 云存档状态、活跃 Mod 识别与资源热载、装备入库准入 | 对应功能按安全默认值降级 |
 
-地面拾取接口的完整清单见 `kSymbols` 和 `groundPickupSymbolsReady()`。其中 `gEngine` 是数据导出，按可读数据页校验。新增接口时依赖导出名，新版本的地址必须重新核实。
+> **已彻底淘汰的旧接口与高危路径**：`InventorySack::GetInventory`（红黑树遍历）、`SetTransferOpen`（仅日志钩子）、`GraphicsTexture::GetTexture` / `GetIsReadyToUse` / `Item*::GetBitmap` 与 256B `RenderTexture` COM 盲扫、`AddItemAndReturnPoint`、`SetCraftingDisplay`、`Item::GetDropClassification`、`Item+0xB88` 持久位写入、45 项运行期虚表探测字符串数组。
+
+完整清单见 `src/game/symbols.cpp`（`kSymbols`）与 `src/game/abi/version_spec.h`。其中 `gEngine`、`vtableDefenseCap`、`vtableItemEquipment` 3 项为数据导出（`data=true`），按可读数据页校验。
 
 ---
 
@@ -263,14 +273,14 @@ OVERLAY 已绘制 600 帧        ← 之后应持续增长
 1. **逐个核对寄存器去向**：确认 `DL`/`R8B`/`R9B` 控制的是哪个分支（例如 `InventorySack::AddItem(Vec2 const&, Item*, bool)` 中 `R9B == 0` 才会调用 `Item::PlayDropSound`，从而确认它是 `skipSound`；`FindNextPosition` 第 4 个 `bool` 为 `true` 会检查预约矩形导致幽灵占位，必须传 `false`）。
 2. **核对虚函数是否被子类覆写**：扫导出表和主虚表（多继承对象如 `Item` 的 `+0x000` 主虚表符号是 `??_7<Cls>@GAME@@6BObject@1@@`，不是次基类 `??_7<Cls>@GAME@@6B@`）。有子类覆写时必须通过对象动态探测主虚表槽位调用，不能直接调用基类导出地址。
 3. **核对跨模块容器与结构体布局**：
-   - `std::basic_string`（MSVC 32 字节 SSO）：**必须按 `cap < 16`（`wstring` 按 `cap < 8`）判断内联或堆指针，严禁按 `size` 判断**；释放时 `< 4096B` 走 `free`，`>= 4096B` 走 32 字节对齐反查 `[ptr - 8]`。
+   - `std::basic_string`（MSVC 32 字节 SSO）：**必须按 `cap < 16`（`wstring` 按 `cap < 8`）判断内联或堆指针，严禁按 `size` 判断**；释放时 `< 4096B` 走 `free`，`>= 4096B` 走 32 字节对齐反查 `[ptr - 8]`；统一使用 `src/game/abi/msvc_abi.h` 的严格版 `tryReadMsvcString` / `tryWriteMsvcString` / `tryBuildItemReplica`。
    - 复杂结构体（如 `ItemReplicaInfo` `0x190`）：对照 `operator=`、`WriteProperties`、`InitializeItem` 反汇编核对总尺寸与每一个参与初始化的字段（例如 `var1` 供 `AddRelic`、`enchantmentLevel` 供 `AddEnchantment`）。
-   - 红黑树容器（`mem::map`）：对照节点分配与插入函数核对 `head/left/parent/right/isNil(+0x19)/key(+0x1C)/value(+0x20)`。
+   - `mem::vector<T>` 容器：统一用 `MsvcVectorView<T>::valid(maxCount, outCount)` 核对边界与元素对齐，不再在业务层手动遍历原生红黑树（`std::map`）。
 
 ### 第四步：安全封装与生命周期约束
 
-- 新符号统一登记到 `src/game/symbols.cpp` 的 `kSymbols`（`rva` 写 `0`，非核心能力标 `required = false` 并提供降级分支），函数指针集中在 `src/game/api.h`。
-- `Item::CreateItem` 产出的未交付临时对象必须通过 `TempItem`（`ObjectManager::DestroyObjectEx`）交还引擎延迟销毁队列，禁止直接释放内存或调内部析构。
+- 新符号统一登记到 `src/game/symbols.cpp` 的 `kSymbols`（`rva` 写 `0`，非核心能力标 `required = false` 并映射到 `src/game/abi/version_spec.h` 的 `Capability` 位图），函数指针集中在 `src/game/api.h`，布局常量集中在 `version_spec.h::GameLayout`，外部交互一律封装在 `src/game/ports/`（业务层 `bridge.cpp` / `filter_runtime.cpp` / `app/frame.cpp` 禁止直接访问 `game::api()` 或偏移常量）。
+- `Item::CreateItem` 产出的未交付临时对象必须通过 `game::ports::ManagedItem`（`ObjectManager::DestroyObjectEx`）交还引擎延迟销毁队列，禁止直接释放内存或调内部析构。
 - Hook 内保持最短路径，不写复杂业务；涉及重入时用 `thread_local` 或显式状态标志防护。
 
 ### 第五步：写回归测试并双重验收
@@ -285,15 +295,15 @@ OVERLAY 已绘制 600 帧        ← 之后应持续增长
 
 - **同一个方法有多个重载**：`InventorySack::AddItem` 有两个（`Vec2` 和指针），两个都要勾，漏一个会漏收。
 - **`const` 会进名字**：`QEAA` 和 `QEBA` 是两个名字，别看错。
-- **按类导出的虚函数是一组**：`GetBitmap` / `GetBitmapName` / `GetUIDisplayText` 每个 Item 子类一份（`kBitmapExports` / `kBitmapNameExports` / `kDisplayTextExports`）。新增资料片如果加了物品子类，需要在列表里补——但**不要**改 vtable 槽位号：代码是按"导出实现地址"在运行时匹配槽位的，写死槽位必错。
-- **装备右下角的镶嵌物小图不是 `GetUIBitmapOverlay`**：那块图是 `ItemEquipment::GetRelic()`（对象 `+0x1558`）返回的 `ItemRelic` 自己的 `GetBitmap()`，完整时取 `relicBitmap`、碎片时取 `shardBitmap`。`GetUIBitmapOverlay`/`GetRelicOverlayBitmap` 加载的是 `itemOverlayBitmap` / `itemOverlayBitmapPartial`（默认 `PartialRelicOverlay.tex`）状态标记，不是镶嵌物美术。GDIB 用副本里的 `materiaRecord` 离线查 ARZ 的 `relicBitmap`，不需要新增符号。
-- **飞升（Ascendant）装备仍是 `ItemEquipment`**：`ascendant1/ascendant2` 只是 replica 字段，图标/文本走现有的 `ItemEquipment` 实现，不需要新符号；真正新增物品子类时再按上一条补列表。
+- **主虚表初始化 O(1) 槽位定位**：`GetBitmapName` 与 `GetUIDisplayText` 已不再维护 45 项子类导出列表；初始化时在 `ItemEquipment` 主虚表（`??_7ItemEquipment@GAME@@6BObject@1@@`）前 `kItemVtableProbeMax`（200）槽中唯一查找 `ItemEquipment::GetBitmapName` 与 `ItemEquipment::GetUIDisplayText` 的槽号（拒绝 ICF 多槽碰撞），运行期直接通过传入物品自身主虚表按槽号分派，`verify-game-abi.py` 自动扫全 `Game.dll` 验证 71 个 `Item` 族主虚表槽位一致。
+- **装备右下角的镶嵌物小图不是 `GetUIBitmapOverlay`**：GDIB 用副本里的 `materiaRecord` 离线查 ARZ（含活跃 Mod `.arz`）的 `relicBitmap`/`shardBitmap`，再从 ARC（含活跃 Mod `.arc`）加载，不需要任何额外游戏渲染/纹理符号。
+- **飞升（Ascendant）装备仍是 `ItemEquipment`**：`ascendant1/ascendant2` 是 replica 字段，图标/文本走 `ItemEquipment` 主虚表槽位，`+全技能` 走离线 ARZ 聚合，种族伤害走 `ContributeRacialBonusDamage`。
 - **文本类别也要实测，不能只校验导出符号**：1.3.1.2 实际生成的普通到传奇名称类为 `3..7`（旧映射为 `2..6`），`GetItemTextClass` 的默认返回值也是 `3`。旧映射会把传奇名称漏掉，显示成 `d211_ring` 这样的记录文件名，并使稀有度筛选和颜色错位。更新时同时检查 `core/text.cpp`、`core/query.cpp`、`ui/panel.cpp`；启动加载会优先使用缓存的游戏名称行，校正旧版已存下的错误名称。
-- **新增资料片目录会被自动扫描**：游戏根下的 `gdx<数字>`（如以后的 `gdx4`）由 `platform::expansionDirs()` 发现，ARC/ARZ 加载和数据指纹都走它，不用改代码；只有新增 Item 子类才需要补导出列表。
-- **按值返回非平凡类/结构会占用 `RDX` 作为隐式 `sret`**：如 `InventorySack::AddItemAndReturnPoint` 返回 `GAME::Vec2`，真实 x64 调用约定是 `(RCX=sack, RDX=outVec2*, R8=Item*)`，少写 `outVec2` 会把 `Item*` 错放进 `RDX` 导致立即崩溃。
-- **MSVC `std::string`/`std::wstring` SSO 必须看 `cap` 而非 `size`**：长串被重新赋短串后 `cap` 仍 `>= 16`（宽串 `>= 8`），`buf` 里存的是堆指针而非字符，按 `size` 判断会把指针字节当文字读出。
+- **新增资料片与活跃 Mod 目录会被自动扫描**：游戏根下的 `gdx<数字>` 由 `platform::expansionDirs()` 发现；当前活跃 Mod 名经 `GameInfo::GetModName` 实时获取并传入 `arz::openAll` / `arc::openAll` 自动热重载，无需硬编码 Mod 列表。
+- **按值返回非平凡类/结构会占用 `RDX` 作为隐式 `sret`**：如 `LocalizationManager::GetLocalizationPath` 返回 `std::string`，真实 x64 调用约定是 `(RCX=locMgr, RDX=outStdString*)`，少写输出指针参数会导致立即崩溃。
+- **MSVC `std::string`/`std::wstring` SSO 必须看 `cap` 而非 `size`**：长串被重新赋短串后 `cap` 仍 `>= 16`（宽串 `>= 8`），`buf` 里存的是堆指针而非字符，按 `size` 判断会把指针字节当文字读出。所有跨模块读写统一通过 `src/game/abi/msvc_abi.h` 的严格版 `tryReadMsvcString` / `tryWriteMsvcString` / `tryBuildItemReplica`（失败即拒绝，杜绝静默丢词缀）。
 - **`Item` 多继承有两个虚表符号**：对象首地址 `+0x000` 是主虚表 `??_7<Cls>@GAME@@6BObject@1@@`，而不是次基类虚表 `??_7<Cls>@GAME@@6B@`，反汇编查虚表槽位时别看错符号。
-- **严禁把基类空桩放进 vtable 探测表（MSVC `/OPT:ICF` 陷阱）**：`Item::GetBitmap`（`return nullptr`）在 `Game.dll` 中与 74 个函数合并并出现在更靠前的槽 125，`Item::GetBitmapName`（空 `ret`）与 1,574 个函数合并。`kBitmapExports` / `kBitmapNameExports` 只放非平凡子类覆写，且 `findVtableSlot()` 要求目标地址在同张虚表中仅出现 1 次。
+- **严禁把基类空桩用于虚表锚定（MSVC `/OPT:ICF` 陷阱）**：`Item::GetBitmapName`（空 `ret`）在 `Game.dll` 中与 1,574 个函数合并；初始化求槽只以非平凡的 `ItemEquipment::GetBitmapName` / `ItemEquipment::GetUIDisplayText` 为锚点，且 `findUniqueSlotInVtable()` 要求目标地址在同张虚表中仅出现 1 次。
 - **`buildReplica` 不要只照抄旧工具字段**：更新版本时对照 `ItemEquipment::InitializeItem` 与 `ItemReplicaInfo::WriteProperties`，确保像 `var1`（镶嵌物完成度）和 `enchantmentLevel` 这类参与重建的字段不被遗漏。
 - **COM / DXGI 钩子必须按 SDK 头文件核对完整参数**：如 `IDXGISwapChain1::Present1` 是 4 参数 `(This, SyncInterval, PresentFlags, pPresentParameters)`，漏掉 `PresentFlags` 会让后续指针参数错位。
 - **不要保留硬编码回退 RVA**：`kSymbols` 中 `rva` 一律为 `0`（已由 `tests/game_abi_test.cpp` 与 `tools/verify-game-abi.ps1` 强制校验）；历史 RVA 跨版本一定过时，跳进去必崩。

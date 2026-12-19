@@ -2,6 +2,7 @@
 #include "platform/log.h"
 #include "platform/steam_cloud.h"
 #include "platform/store_control.h"
+#include "platform/win_utf8.h"
 
 #include <windows.h>
 #include <sqlite3.h>
@@ -30,12 +31,14 @@ int writes = 0;
 int mainWrites = 0;
 int walWrites = 0;
 int batchDepth = 0;
+int unmatchedEndBatch = 0;
 bool readFails = false;
 bool readWalFails = false;
 bool writeFails = false;
 bool writeMainFails = false;
 bool writeWalFails = false;
 bool failWalResetOnce = false;
+bool failBatchBegin = false;
 bool failBatchEnd = false;
 bool shrinkFails = false;
 bool steamEnabled = true;
@@ -3367,6 +3370,98 @@ int runInteropCli(int argc, char** argv) {
     return 0;
 }
 
+// 2026-12-19 审查回归：P1-05 非 ASCII / 多语言 Unicode 路径读写 + P2-02 beginBatch 失败不失配调用 endBatch
+void testUnicodeAndBatchRegressions20261219(const std::string& base) {
+    createDir(base);
+    // 1) 构造含中文、日文与希腊字母的 UTF-8 路径（覆盖不同系统 ACP 无法表示的字符）
+    const std::string uniDir = base + "\\GDIB_\xE6\xB5\x8B\xE8\xAF\x95_\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E_\xCE\xB1\xCE\xB2";
+    const int wlen = MultiByteToWideChar(CP_UTF8, 0, uniDir.c_str(), static_cast<int>(uniDir.size()), nullptr, 0);
+    require(wlen > 0, "Unicode 路径宽字符转换");
+    std::wstring wdir(static_cast<size_t>(wlen), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, uniDir.c_str(), static_cast<int>(uniDir.size()), &wdir[0], wlen);
+    CreateDirectoryW(wdir.c_str(), nullptr);
+
+    std::vector<gdia::ItemRecord> items;
+    require(openStore(uniDir, false, items) && gdia::storeWritable() && items.empty(),
+            "P1-05: 非 ASCII Unicode 路径打开本地装备库成功");
+
+    auto a = item("records/items/test/unicode_a.dbr", 5001);
+    a.lines.push_back({1, "Unicode \xE6\xB5\x8B\xE8\xAF\x95\xE8\xA3\x85\xE5\xA4\x87"});
+    require(gdia::storeAppend(a) == 1, "P1-05: Unicode 路径 WAL 写入成功");
+    require(gdia::descUpsert(a, "stamp_uni"), "P1-05: Unicode 路径 SQLite 描述写入成功");
+    require(gdia::storeCheckpointNow(), "P1-05: Unicode 路径主库合并成功");
+
+    std::vector<gdia::ItemRecord> reloaded;
+    require(openStore(uniDir, false, reloaded) && reloaded.size() == 1 &&
+                reloaded[0].baseRecord == a.baseRecord,
+            "P1-05: Unicode 路径重启回读 GSV2 成功");
+    std::string stamp;
+    std::vector<gdia::TextLine> loadedLines;
+    require(gdia::descFill(reloaded, stamp) && stamp == "stamp_uni" &&
+                gdia::descLoadLines(1, loadedLines) &&
+                loadedLines.size() == 1 && loadedLines[0].text == a.lines[0].text,
+            "P1-05: Unicode 路径 SQLite 描述回读成功");
+
+    // 2) P2-02：Steam beginBatch() 返回 false 时不得失配调用 endBatch()
+    const std::string steamDir = base + "\\steam-batch-guard";
+    createDir(steamDir);
+    clearAllSteamCloudKeys();
+    unmatchedEndBatch = 0;
+    failBatchBegin = true;
+    require(openStore(steamDir, true, items) && gdia::storeWritable(), "P2-02: 打开 Steam 装备库");
+    auto b = item("records/items/test/batch_guard.dbr", 5002);
+    require(gdia::storeAppend(b) == 1, "P2-02: beginBatch=false 时仍可安全提交首次写入");
+    require(gdia::storeCheckpointNow(), "P2-02: beginBatch=false 时仍可安全执行合并检查点");
+    failBatchBegin = false;
+    require(unmatchedEndBatch == 0 && batchDepth == 0,
+            "P2-02: beginBatch 返回 false 时未失配调用 endBatch");
+
+    // 3) platform::win_utf8 统一编码转换与安全路径段校验
+    {
+        const std::string zh = "中文Mod_测试-01";
+        const std::wstring wzh = gdia::platform::win_utf8::toWide(zh);
+        require(!wzh.empty() && gdia::platform::win_utf8::toUtf8(wzh) == zh,
+                "win_utf8 UTF-8 <-> UTF-16 往返一致");
+        require(gdia::platform::win_utf8::toWide("").empty() &&
+                    gdia::platform::win_utf8::toUtf8(L"").empty(),
+                "win_utf8 空串安全返回空");
+        require(gdia::platform::win_utf8::isSafePathSegment("grimarillion"), "合法 Mod 名通过");
+        require(!gdia::platform::win_utf8::isSafePathSegment(""), "空段拒绝");
+        require(!gdia::platform::win_utf8::isSafePathSegment("."), "单点段拒绝");
+        require(!gdia::platform::win_utf8::isSafePathSegment(".."), "父目录穿越拒绝");
+        require(!gdia::platform::win_utf8::isSafePathSegment("a/b"), "正斜杠拒绝");
+        require(!gdia::platform::win_utf8::isSafePathSegment("a\\b"), "反斜杠拒绝");
+        require(!gdia::platform::win_utf8::isSafePathSegment("c:mod"), "盘符冒号拒绝");
+    }
+
+    // 4) steam_cloud::WriteBatchGuard RAII：正常提交、提前返回自动收尾、beginBatch 失败不失配
+    {
+        unmatchedEndBatch = 0;
+        batchDepth = 0;
+        {
+            gdia::steam_cloud::WriteBatchGuard guard;
+            require(guard.active() && batchDepth == 1, "WriteBatchGuard 构造自动进入批次");
+            require(guard.finish() && !guard.active() && batchDepth == 0, "WriteBatchGuard 显式 finish 提交并幂等");
+        }
+        require(batchDepth == 0 && unmatchedEndBatch == 0, "WriteBatchGuard 析构不重复调用 endBatch");
+
+        {
+            gdia::steam_cloud::WriteBatchGuard guard;
+            require(guard.active() && batchDepth == 1, "WriteBatchGuard 提前返回前保持开启");
+        }
+        require(batchDepth == 0 && unmatchedEndBatch == 0, "WriteBatchGuard 提前返回由析构自动收尾");
+
+        failBatchBegin = true;
+        {
+            gdia::steam_cloud::WriteBatchGuard guard;
+            require(!guard.active() && batchDepth == 0, "beginBatch 失败时 guard.active()==false");
+            require(guard.finish(), "未激活 guard 调用 finish 安全返回 true");
+        }
+        failBatchBegin = false;
+        require(batchDepth == 0 && unmatchedEndBatch == 0, "beginBatch 失败时 WriteBatchGuard 零失配");
+    }
+}
+
 }  // namespace
 
 namespace gdia {
@@ -3451,12 +3546,14 @@ int64_t fileTimestamp(const char* name) {
 }
 
 bool beginBatch() {
+    if (failBatchBegin) return false;
     ++batchDepth;
     return true;
 }
 
 bool endBatch() {
     if (batchDepth > 0) --batchDepth;
+    else ++unmatchedEndBatch;
     return !failBatchEnd;
 }
 
@@ -3661,6 +3758,8 @@ int main(int argc, char** argv) {
     testUnifiedConflictAndHistory(root + "\\unified-conflict");
     clearAllSteamCloudKeys();
     testReviewRegressions20261218(root + "\\review-regressions-20261218");
-    require(batchDepth == 0, "Steam 批处理嵌套必须成对关闭");
+    clearAllSteamCloudKeys();
+    testUnicodeAndBatchRegressions20261219(root + "\\unicode-batch-20261219");
+    require(batchDepth == 0 && unmatchedEndBatch == 0, "Steam 批处理嵌套必须成对关闭");
     puts("GSV2 主库、WAL v2、v1 自动升级、高版本拦截与 GDIA→GDIB 迁移离线测试全部通过");
 }

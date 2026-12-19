@@ -19,6 +19,7 @@
 #include "core/text.h"
 #include "platform/arc.h"
 #include "platform/paths.h"
+#include "platform/win_utf8.h"
 
 namespace gdia {
 namespace arz {
@@ -62,6 +63,9 @@ struct TypedLoc : Loc {
 std::vector<std::unique_ptr<Db>> g_dbs;
 std::unordered_map<std::string, Loc> g_records;
 std::unordered_map<std::string, std::string> g_itemClasses;
+std::unordered_map<std::string, std::pair<bool, int>> g_augmentAllCache;
+std::unordered_map<std::string, std::pair<bool, std::vector<std::string>>> g_racialTagsCache;
+std::string g_activeMod;
 
 // 1.3.1.2 的 GameEngine::GetGameTextStyleName 所用的 gameengine.dbr 字段顺序。
 constexpr std::string_view kTextStyleFields[] = {
@@ -207,12 +211,8 @@ bool loadDirectory(const std::string& dir, Load load, bool requireAny = false) {
     if (h == INVALID_HANDLE_VALUE) return !requireAny;
     do {
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        const int n = WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, nullptr, 0, nullptr, nullptr);
-        if (n > 1) {
-            std::string nm(static_cast<size_t>(n - 1), '\0');
-            WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, &nm[0], n - 1, nullptr, nullptr);
-            files.push_back(std::move(nm));
-        }
+        std::string nm = platform::win_utf8::toUtf8(fd.cFileName);
+        if (!nm.empty()) files.push_back(std::move(nm));
     } while (FindNextFileW(h, &fd));
     FindClose(h);
     if (files.empty()) return !requireAny;
@@ -227,18 +227,22 @@ bool loadDirectory(const std::string& dir, Load load, bool requireAny = false) {
 
 bool isOpen() { return !g_dbs.empty(); }
 size_t recordCount() { return g_records.size(); }
+const std::string& activeMod() { return g_activeMod; }
 
 void close() {
     g_textStyles = {};
     g_textStylesLoaded = false;
     g_itemClasses.clear();
+    g_augmentAllCache.clear();
+    g_racialTagsCache.clear();
+    g_activeMod.clear();
     g_dbs.clear();
     g_records.clear();
 }
 
-bool openAll(const std::string& gameDir) {
+bool openAll(const std::string& gameDir, const std::string& modName) {
     close();
-    // 试炼场先垫底（仅补主线缺失的专属记录），再由本体 -> gdx1..N 覆盖，避免试炼场版本覆盖主线 Boss 掉落表
+    // 试炼场先垫底（仅补主线缺失的专属记录），再由本体 -> gdx1..N -> 活跃 Mod 覆盖
     for (const auto& dir : platform::survivalDirs(gameDir))
         loadDirectory(gameDir + "\\" + dir + "\\database",
                       [](const auto& path) { return loadDb(path, g_dbs, g_records); });
@@ -246,22 +250,27 @@ bool openAll(const std::string& gameDir) {
     for (const auto& dir : platform::expansionDirs(gameDir))
         loadDirectory(gameDir + "\\" + dir + "\\database",
                       [](const auto& path) { return loadDb(path, g_dbs, g_records); });
+    if (platform::win_utf8::isSafePathSegment(modName)) {
+        loadDirectory(gameDir + "\\mods\\" + modName + "\\database",
+                      [](const auto& path) { return loadDb(path, g_dbs, g_records); });
+        g_activeMod = modName;
+    }
     return !g_dbs.empty();
 }
 
 namespace {
 
 template <typename Visit>
-void visitFields(const Db& db, const Rec& r, std::vector<uint8_t>& packedBuf, std::vector<uint8_t>& data, Visit visit) {
+bool visitFields(const Db& db, const Rec& r, std::vector<uint8_t>& packedBuf, std::vector<uint8_t>& data, Visit visit) {
     if (r.compSize == 0 || r.compSize > 4u * 1024 * 1024 || r.uncompSize == 0 ||
         r.uncompSize > 4u * 1024 * 1024)
-        return;
+        return false;
 
     // 统一走 ReadFile 读入复用缓冲，规避 MapViewOfFile 缺 SEH 保护导致 EXCEPTION_IN_PAGE_ERROR 崩溃
     const auto offset = static_cast<uint64_t>(r.offset) + 24;
     packedBuf.resize(r.compSize);
-    if (!readAt(db.f, offset, packedBuf.data(), packedBuf.size())) return;
-    if (!arc::lz4Decompress(packedBuf.data(), r.compSize, data, r.uncompSize)) return;
+    if (!readAt(db.f, offset, packedBuf.data(), packedBuf.size())) return false;
+    if (!arc::lz4Decompress(packedBuf.data(), r.compSize, data, r.uncompSize)) return false;
 
     size_t off = 0;
     while (off + 8 <= data.size()) {
@@ -272,9 +281,10 @@ void visitFields(const Db& db, const Rec& r, std::vector<uint8_t>& packedBuf, st
         const size_t vals = off + 8;
         if (vals + (size_t)numEntries * 4 > data.size()) break;
         if (numEntries > 0 && nameIdx < db.strings.size() &&
-            visit(db, db.strings[nameIdx], type, data.data() + vals, numEntries)) return;
+            visit(db, db.strings[nameIdx], type, data.data() + vals, numEntries)) return true;
         off = vals + (size_t)numEntries * 4;
     }
+    return true;
 }
 
 template <typename Visit>
@@ -411,6 +421,76 @@ std::string relicBitmapOf(const std::string& recordPath) {
     std::string s = stringFieldOf(recordPath, "relicBitmap");
     if (!s.empty()) return s;
     return stringFieldOf(recordPath, "shardBitmap");
+}
+
+bool augmentAllLevelOf(const std::string& recordPath, int& outLevel) {
+    outLevel = 0;
+    if (!isOpen() || recordPath.empty()) return false;
+    const std::string norm = normalizeRecordPath(recordPath);
+    if (auto cit = g_augmentAllCache.find(norm); cit != g_augmentAllCache.end()) {
+        outLevel = cit->second.second;
+        return cit->second.first;
+    }
+    const auto it = g_records.find(norm);
+    if (it == g_records.end()) {
+        g_augmentAllCache.emplace(norm, std::make_pair(false, 0));
+        return false;
+    }
+    int level = 0;
+    std::vector<uint8_t> packedBuf;
+    std::vector<uint8_t> data;
+    const bool decoded = visitFields(
+        *g_dbs[it->second.db], it->second.rec, packedBuf, data,
+        [&](const Db&, std::string_view name, uint16_t type, const uint8_t* values, unsigned count) {
+            if (name != "augmentAllLevel" || count == 0) return false;
+            const uint32_t raw = rd32(values);
+            if (type == 1) {
+                float fv = 0.0f;
+                memcpy(&fv, &raw, sizeof(fv));
+                if (std::isfinite(fv)) level = static_cast<int>(fv);
+            } else if (type != 2) {
+                level = static_cast<int32_t>(raw);
+            }
+            return true;
+        });
+    g_augmentAllCache.emplace(norm, std::make_pair(decoded, decoded ? level : 0));
+    if (!decoded) return false;
+    outLevel = level;
+    return true;
+}
+
+bool racialTagsOf(const std::string& recordPath, std::vector<std::string>& outTags) {
+    if (!isOpen() || recordPath.empty()) return false;
+    const std::string norm = normalizeRecordPath(recordPath);
+    if (auto cit = g_racialTagsCache.find(norm); cit != g_racialTagsCache.end()) {
+        if (!cit->second.first) return false;
+        outTags.insert(outTags.end(), cit->second.second.begin(), cit->second.second.end());
+        return true;
+    }
+    const auto it = g_records.find(norm);
+    if (it == g_records.end()) {
+        g_racialTagsCache.emplace(norm, std::make_pair(false, std::vector<std::string>{}));
+        return false;
+    }
+    std::vector<std::string> tags;
+    std::vector<uint8_t> packedBuf;
+    std::vector<uint8_t> data;
+    const bool decoded = visitFields(
+        *g_dbs[it->second.db], it->second.rec, packedBuf, data,
+        [&](const Db& db, std::string_view name, uint16_t type, const uint8_t* values, unsigned count) {
+            if (type != 2 || name != "racialBonusRace") return false;
+            for (unsigned i = 0; i < count; ++i) {
+                const uint32_t idx = rd32(values + i * 4);
+                if (idx < db.strings.size() && !db.strings[idx].empty()) {
+                    tags.push_back(db.strings[idx]);
+                }
+            }
+            return false;
+        });
+    g_racialTagsCache.emplace(norm, std::make_pair(decoded, tags));
+    if (!decoded) return false;
+    outTags.insert(outTags.end(), tags.begin(), tags.end());
+    return true;
 }
 
 }  // namespace arz

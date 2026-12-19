@@ -27,6 +27,7 @@
 #include "gdia.h"
 #include "platform/steam_cloud.h"
 #include "platform/store_control.h"
+#include "platform/win_utf8.h"
 
 namespace gdia {
 
@@ -557,10 +558,24 @@ uint64_t currentWallTimeMs() {
     return fileTimeToUnixMs(ft);
 }
 
+std::wstring toWidePath(const std::string& s) {
+    return platform::win_utf8::toWide(s);
+}
+
+std::string wideToUtf8(const wchar_t* ws) {
+    return platform::win_utf8::toUtf8(ws);
+}
+
+std::string toUtf8Path(const std::string& s) {
+    const std::string utf8 = platform::win_utf8::pathToUtf8(s);
+    return utf8.empty() ? s : utf8;
+}
+
 uint64_t fileWriteTimeMs(const std::string& path) {
-    if (path.empty()) return 0;
+    const std::wstring wpath = toWidePath(path);
+    if (wpath.empty()) return 0;
     WIN32_FILE_ATTRIBUTE_DATA data{};
-    if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &data)) return 0;
+    if (!GetFileAttributesExW(wpath.c_str(), GetFileExInfoStandard, &data)) return 0;
     return fileTimeToUnixMs(data.ftLastWriteTime);
 }
 
@@ -585,21 +600,8 @@ std::string formatLocalStampCompact(uint64_t unixMs) {
     return std::to_string(unixMs);
 }
 
-std::string ansiPathToUtf8(const std::string& s) {
-    if (s.empty()) return s;
-    const int wlen = MultiByteToWideChar(CP_ACP, 0, s.c_str(), (int)s.size(), nullptr, 0);
-    if (wlen <= 0) return s;
-    std::wstring w((size_t)wlen, L'\0');
-    MultiByteToWideChar(CP_ACP, 0, s.c_str(), (int)s.size(), &w[0], wlen);
-    const int ulen = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), wlen, nullptr, 0, nullptr, nullptr);
-    if (ulen <= 0) return s;
-    std::string u((size_t)ulen, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), wlen, &u[0], ulen, nullptr, nullptr);
-    return u;
-}
-
-sqlite3* openDescDb(const std::string& ansiPath, int flags) {
-    const std::string utf8 = ansiPathToUtf8(ansiPath);
+sqlite3* openDescDb(const std::string& path, int flags) {
+    const std::string utf8 = toUtf8Path(path);
     sqlite3* db = nullptr;
     if (sqlite3_open_v2(utf8.c_str(), &db, flags, nullptr) != SQLITE_OK) {
         if (db) sqlite3_close(db);
@@ -730,7 +732,9 @@ bool missingFile(DWORD error) {
 bool readDiskBytesAllowEmpty(const std::string& path, std::vector<uint8_t>& bytes, bool& missing) {
     bytes.clear();
     missing = false;
-    const HANDLE file = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+    const std::wstring wpath = toWidePath(path);
+    if (wpath.empty()) return false;
+    const HANDLE file = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
         if (missingFile(GetLastError())) {
@@ -759,7 +763,9 @@ bool readDiskBytes(const std::string& path, std::vector<uint8_t>& bytes) {
 }
 
 bool writeDiskFile(const std::string& path, const void* bytes, DWORD size) {
-    const HANDLE file = CreateFileA(path.c_str(), GENERIC_WRITE, 0, nullptr,
+    const std::wstring wpath = toWidePath(path);
+    if (wpath.empty()) return false;
+    const HANDLE file = CreateFileW(wpath.c_str(), GENERIC_WRITE, 0, nullptr,
                                     CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
     DWORD put = 0;
@@ -771,15 +777,19 @@ bool writeDiskFile(const std::string& path, const void* bytes, DWORD size) {
 
 bool writeDiskBytes(const std::string& path, const void* bytes, DWORD size) {
     const std::string tmp = path + ".tmp";
-    if (writeDiskFile(tmp, bytes, size) &&
-        MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    const std::wstring wtmp = toWidePath(tmp);
+    const std::wstring wpath = toWidePath(path);
+    if (!wtmp.empty() && !wpath.empty() && writeDiskFile(tmp, bytes, size) &&
+        MoveFileExW(wtmp.c_str(), wpath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         return true;
-    DeleteFileA(tmp.c_str());
+    if (!wtmp.empty()) DeleteFileW(wtmp.c_str());
     return false;
 }
 
 bool removeDiskFile(const std::string& path) {
-    return DeleteFileA(path.c_str()) || missingFile(GetLastError());
+    const std::wstring wpath = toWidePath(path);
+    if (wpath.empty()) return false;
+    return DeleteFileW(wpath.c_str()) || missingFile(GetLastError());
 }
 
 // ---------------------------------------------------------------- 强摘要、墓碑、迁移凭据与严格归档
@@ -902,7 +912,8 @@ bool archiveOriginalBytes(const std::string& dir, const std::string& stem, const
     const std::string basePath = dir + "\\" + stem + ext;
     auto tryPath = [&](const std::string& p, bool& alreadyMatched) -> bool {
         alreadyMatched = false;
-        const DWORD attrs = GetFileAttributesA(p.c_str());
+        const std::wstring wp = toWidePath(p);
+        const DWORD attrs = wp.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(wp.c_str());
         if (attrs != INVALID_FILE_ATTRIBUTES) {
             if (attrs & FILE_ATTRIBUTE_DIRECTORY) return false;
             std::vector<uint8_t> existing;
@@ -927,7 +938,8 @@ bool archiveOriginalBytes(const std::string& dir, const std::string& stem, const
         return true;
     };
 
-    const DWORD baseAttrs = GetFileAttributesA(basePath.c_str());
+    const std::wstring wbase = toWidePath(basePath);
+    const DWORD baseAttrs = wbase.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(wbase.c_str());
     if (baseAttrs != INVALID_FILE_ATTRIBUTES && (baseAttrs & FILE_ATTRIBUTE_DIRECTORY)) {
         return false;
     }
@@ -948,9 +960,11 @@ bool archiveOriginalBytes(const std::string& dir, const std::string& stem, const
 bool isLegacyLibraryLocked(const std::string& legacyDir) {
     if (legacyDir.empty()) return false;
     const std::string lockPath = legacyDir + "\\library.lock";
-    const DWORD attrs = GetFileAttributesA(lockPath.c_str());
+    const std::wstring wlock = toWidePath(lockPath);
+    if (wlock.empty()) return false;
+    const DWORD attrs = GetFileAttributesW(wlock.c_str());
     if (attrs == INVALID_FILE_ATTRIBUTES && missingFile(GetLastError())) return false;
-    const HANDLE h = CreateFileA(lockPath.c_str(), GENERIC_READ, 0, nullptr,
+    const HANDLE h = CreateFileW(wlock.c_str(), GENERIC_READ, 0, nullptr,
                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h != INVALID_HANDLE_VALUE) {
         CloseHandle(h);
@@ -2172,12 +2186,16 @@ void closeLocalWalFile() {
 }
 
 HANDLE openLocalMainFile(DWORD disposition) {
-    return CreateFileA(g_storeFile.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+    const std::wstring wp = toWidePath(g_storeFile);
+    if (wp.empty()) return INVALID_HANDLE_VALUE;
+    return CreateFileW(wp.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr,
                        disposition, FILE_ATTRIBUTE_NORMAL, nullptr);
 }
 
 HANDLE openLocalWalFile(DWORD disposition) {
-    return CreateFileA(g_walFilePath.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+    const std::wstring wp = toWidePath(g_walFilePath);
+    if (wp.empty()) return INVALID_HANDLE_VALUE;
+    return CreateFileW(wp.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr,
                        disposition, FILE_ATTRIBUTE_NORMAL, nullptr);
 }
 
@@ -2188,7 +2206,10 @@ bool replaceLocalMainSnapshot(const std::vector<uint8_t>& packed) {
         return false;
     }
     closeLocalMainFile();
-    const bool replaced = MoveFileExA(tmp.c_str(), g_storeFile.c_str(),
+    const std::wstring wtmp = toWidePath(tmp);
+    const std::wstring wdst = toWidePath(g_storeFile);
+    const bool replaced = !wtmp.empty() && !wdst.empty() &&
+                          MoveFileExW(wtmp.c_str(), wdst.c_str(),
                                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
     g_file = openLocalMainFile(OPEN_EXISTING);
     if (g_file == INVALID_HANDLE_VALUE) logf("STORE 替换主库后无法重新打开，本次暂停装备操作");
@@ -2226,9 +2247,11 @@ uint32_t v1TransitionTag(uint64_t snapshotId, uint64_t contentHash) {
 
 bool pruneIconFiles(const std::string& dir, bool keepLive) {
     const auto root = dir + "\\icons\\";
-    WIN32_FIND_DATAA data;
+    const std::wstring wpat = toWidePath(root + "*");
+    if (wpat.empty()) return false;
+    WIN32_FIND_DATAW data{};
     // 单次遍历同时匹配 .icon 和 .ovl，跳过 8.3 短名并开启大缓冲预取
-    const HANDLE search = FindFirstFileExA((root + "*").c_str(), FindExInfoBasic, &data,
+    const HANDLE search = FindFirstFileExW(wpat.c_str(), FindExInfoBasic, &data,
                                            FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
     if (search == INVALID_HANDLE_VALUE) {
         return missingFile(GetLastError());
@@ -2236,8 +2259,9 @@ bool pruneIconFiles(const std::string& dir, bool keepLive) {
     bool ok = true;
     do {
         if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        const char* name = data.cFileName;
-        const size_t nameLen = strlen(name);
+        const std::string nameStr = wideToUtf8(data.cFileName);
+        const char* name = nameStr.c_str();
+        const size_t nameLen = nameStr.size();
         size_t extLen = 0;
         if (nameLen > 5 && _stricmp(name + nameLen - 5, ".icon") == 0) extLen = 5;
         else if (nameLen > 4 && _stricmp(name + nameLen - 4, ".ovl") == 0) extLen = 4;
@@ -2249,8 +2273,8 @@ bool pruneIconFiles(const std::string& dir, bool keepLive) {
             const auto parsed = std::from_chars(name, end, id);
             if (parsed.ec != std::errc{} || parsed.ptr != end || liveContains(id)) continue;
         }
-        if (!removeDiskFile(root + name)) ok = false;
-    } while (FindNextFileA(search, &data));
+        if (!removeDiskFile(root + nameStr)) ok = false;
+    } while (FindNextFileW(search, &data));
     const DWORD error = GetLastError();
     FindClose(search);
     return ok && error == ERROR_NO_MORE_FILES;
@@ -2301,8 +2325,10 @@ bool claimLegacyStore(bool checkLegacyGdiaOwner) {
     }
     if (cur == OwnerCheck::OwnedBySelf) return true;
 
-    const HANDLE file = CreateFileA(path.c_str(), GENERIC_WRITE, 0, nullptr,
-                                    CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const std::wstring wpath = toWidePath(path);
+    const HANDLE file = wpath.empty() ? INVALID_HANDLE_VALUE
+                                      : CreateFileW(wpath.c_str(), GENERIC_WRITE, 0, nullptr,
+                                                    CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file != INVALID_HANDLE_VALUE) {
         DWORD put = 0;
         const bool ok = WriteFile(file, &g_steamAccount, sizeof(g_steamAccount), &put, nullptr) &&
@@ -2338,8 +2364,11 @@ bool backupWalSnapshot() {
 bool appendWalBackup(uint64_t oldSize, const void* frame, DWORD frameLen, bool& incremental) {
     incremental = false;
     if (!g_walBackupSynced) return backupWalSnapshot();
-    const HANDLE file = CreateFileA(g_walFilePath.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES,
-                                    FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const std::wstring wwal = toWidePath(g_walFilePath);
+    const HANDLE file = wwal.empty()
+                            ? INVALID_HANDLE_VALUE
+                            : CreateFileW(wwal.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+                                          FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
         g_walBackupSynced = false;
         return backupWalSnapshot();
@@ -2624,12 +2653,14 @@ bool checkReturnIntentOnCandidateMap(const std::unordered_map<uint32_t, std::vec
 
 // ---------------------------------------------------------------- WAL v2 写入与检查点合并
 
-bool resetWalToEmpty(bool inSteamBatch) {
+bool resetWalToEmpty(steam_cloud::WriteBatchGuard* batch = nullptr) {
     auto emptyWal = makeEmptyWalV2Bytes(g_vaultId, g_generation, g_snapshotId, g_contentHash,
                                         g_mainItemCount, g_nextId);
     if (g_steamMode) {
         const bool ok = steam_cloud::writeFile(steam_cloud::kWalFile, emptyWal);
-        if (inSteamBatch) steam_cloud::endBatch();
+        if (batch && !batch->finish()) {
+            logf("STEAM 结束文件批提交失败（resetWalToEmpty）");
+        }
         if (!ok) {
             g_walFileInitialized = false;
             return false;
@@ -2664,10 +2695,9 @@ bool commitWalFrames(const std::vector<uint8_t>& frame, uint32_t count, WalOp op
     if (g_steamMode) {
         if (!g_steamLoaded) return false;
         const bool firstCommit = !g_steamMainCommitted;
-        if (firstCommit) steam_cloud::beginBatch();
+        steam_cloud::WriteBatchGuard batch(firstCommit);
         if (firstCommit) {
             if (!steam_cloud::writeFile(steam_cloud::kMainFile, g_steamBytes)) {
-                steam_cloud::endBatch();
                 logf("STEAM 首次提交主装备库失败，放弃本次%s", action);
                 return false;
             }
@@ -2683,7 +2713,6 @@ bool commitWalFrames(const std::vector<uint8_t>& frame, uint32_t count, WalOp op
         }
         if (g_walBytes.size() + frame.size() > steam_cloud::kMaxBytes) {
             g_walBytes.resize(oldSize);
-            if (firstCommit) steam_cloud::endBatch();
             return false;
         }
         const size_t appendOffset = g_walBytes.size();
@@ -2694,7 +2723,6 @@ bool commitWalFrames(const std::vector<uint8_t>& frame, uint32_t count, WalOp op
         const auto written = PerfClock::now();
         if (!ok) {
             g_walBytes.resize(oldSize);
-            if (firstCommit) steam_cloud::endBatch();
             logf("STEAM WAL %s提交失败（%zu 字节） 准备=%.3fms Steam写入=%.3fms",
                  action, appendOffset + frame.size(), perfMs(prepared - started), perfMs(written - prepared));
             return false;
@@ -2715,7 +2743,9 @@ bool commitWalFrames(const std::vector<uint8_t>& frame, uint32_t count, WalOp op
                 }
             }
         }
-        if (firstCommit) steam_cloud::endBatch();
+        if (!batch.finish()) {
+            logf("STEAM 结束文件批提交失败（commitWalFrames）");
+        }
         bool incremental = false;
         if (!needHeader && g_walBackupSynced)
             appendWalBackup(appendOffset, frame.data(), static_cast<DWORD>(frame.size()), incremental);
@@ -2829,10 +2859,9 @@ bool checkpointStore(bool force) {
     const auto marked = PerfClock::now();
 
     const size_t mergedRecords = g_walRecordCount;
+    steam_cloud::WriteBatchGuard batch(g_steamMode);
     if (g_steamMode) {
-        steam_cloud::beginBatch();
         if (!steam_cloud::writeFile(steam_cloud::kMainFile, nextMain)) {
-            steam_cloud::endBatch();
             logf("STEAM WAL 合并主库提交失败，保留现有主库与 WAL");
             return false;
         }
@@ -2862,7 +2891,7 @@ bool checkpointStore(bool force) {
         g_steamMainCommitted = true;
         backupSteamSnapshot();
     }
-    const bool walCleared = resetWalToEmpty(g_steamMode);
+    const bool walCleared = resetWalToEmpty(&batch);
     if (!walCleared) logf("WAL 合并主库已提交，但清空 WAL 失败（重启后将按检查点自动清理）");
     if (g_damaged == 0 && !g_walMismatch && !g_rescue.active) g_layoutVerified = true;
 
@@ -2935,18 +2964,23 @@ bool isSafeHistoryId(const std::string& id) {
 }
 
 bool removeDirectoryRecursive(const std::string& dir) {
-    WIN32_FIND_DATAA fd{};
-    const HANDLE h = FindFirstFileA((dir + "\\*").c_str(), &fd);
-    if (h != INVALID_HANDLE_VALUE) {
-        do {
-            if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
-            const std::string child = dir + "\\" + fd.cFileName;
-            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) removeDirectoryRecursive(child);
-            else DeleteFileA(child.c_str());
-        } while (FindNextFileA(h, &fd));
-        FindClose(h);
+    const std::wstring wpat = toWidePath(dir + "\\*");
+    if (!wpat.empty()) {
+        WIN32_FIND_DATAW fd{};
+        const HANDLE h = FindFirstFileW(wpat.c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+                const std::string child = dir + "\\" + wideToUtf8(fd.cFileName);
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) removeDirectoryRecursive(child);
+                else removeDiskFile(child);
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
     }
-    return RemoveDirectoryA(dir.c_str()) != 0 || missingFile(GetLastError());
+    const std::wstring wdir = toWidePath(dir);
+    if (wdir.empty()) return false;
+    return RemoveDirectoryW(wdir.c_str()) != 0 || missingFile(GetLastError());
 }
 
 StoreItemPreview makeItemPreview(const ItemRecord& r) {
@@ -3234,15 +3268,17 @@ void computeVaultDiff(const std::vector<ItemRecord>& itemsA,
 void pruneOldHistoryDirs(const std::string& keepId) {
     const std::string root = historyRootDir();
     if (root.empty()) return;
-    WIN32_FIND_DATAA fd{};
-    const HANDLE h = FindFirstFileA((root + "\\*").c_str(), &fd);
+    const std::wstring wpat = toWidePath(root + "\\*");
+    if (wpat.empty()) return;
+    WIN32_FIND_DATAW fd{};
+    const HANDLE h = FindFirstFileW(wpat.c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) return;
     std::vector<std::string> dirs;
     do {
         if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
-        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
-        dirs.emplace_back(fd.cFileName);
-    } while (FindNextFileA(h, &fd));
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        dirs.emplace_back(wideToUtf8(fd.cFileName));
+    } while (FindNextFileW(h, &fd));
     FindClose(h);
     if (dirs.size() <= kMaxHistoryEntries) return;
     std::sort(dirs.begin(), dirs.end()); // 按时间戳字典序升序，最旧在前
@@ -3272,8 +3308,10 @@ bool archiveHistorySnapshot(const std::string& reasonTag,
     outId.clear();
     if (g_storeDir.empty() || (mainRaw.empty() && walRaw.empty())) return false;
     const std::string root = historyRootDir();
-    CreateDirectoryA(root.c_str(), nullptr);
-    const DWORD attrs = GetFileAttributesA(root.c_str());
+    const std::wstring wroot = toWidePath(root);
+    if (wroot.empty()) return false;
+    CreateDirectoryW(wroot.c_str(), nullptr);
+    const DWORD attrs = GetFileAttributesW(wroot.c_str());
     if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY)) return false;
 
     const uint64_t nowMs = currentWallTimeMs();
@@ -3287,13 +3325,16 @@ bool archiveHistorySnapshot(const std::string& reasonTag,
     std::string chosenId = baseName;
     std::string dir = root + "\\" + chosenId;
     for (int suffix = 2; suffix <= 99; ++suffix) {
-        if (GetFileAttributesA(dir.c_str()) == INVALID_FILE_ATTRIBUTES && missingFile(GetLastError())) break;
+        const std::wstring wdir = toWidePath(dir);
+        if (!wdir.empty() && GetFileAttributesW(wdir.c_str()) == INVALID_FILE_ATTRIBUTES &&
+            missingFile(GetLastError())) break;
         char suf[16] = {};
         snprintf(suf, sizeof(suf), "_%02d", suffix);
         chosenId = std::string(baseName) + suf;
         dir = root + "\\" + chosenId;
     }
-    if (!CreateDirectoryA(dir.c_str(), nullptr)) return false;
+    const std::wstring wchosen = toWidePath(dir);
+    if (wchosen.empty() || !CreateDirectoryW(wchosen.c_str(), nullptr)) return false;
 
     if (!mainRaw.empty() && !writeAndVerifyFile(dir + "\\items.gsv", mainRaw)) {
         removeDirectoryRecursive(dir);
@@ -3441,10 +3482,9 @@ bool publishResolvedInventory(const std::unordered_map<uint32_t, std::vector<uin
         }
     }
 
+    steam_cloud::WriteBatchGuard batch(g_steamMode);
     if (g_steamMode) {
-        steam_cloud::beginBatch();
         if (!steam_cloud::writeFile(steam_cloud::kMainFile, packed)) {
-            steam_cloud::endBatch();
             logf("STEAM 裁决发布主档提交失败");
             return false;
         }
@@ -3479,7 +3519,7 @@ bool publishResolvedInventory(const std::unordered_map<uint32_t, std::vector<uin
     // P1-07：按变更差量失效或清空同号旧装备的 SQLite 描述缓存，防止切换版本后套用旧名称/旧图标
     invalidateDescRowsForVaultChange(prevVaultId, vaultId, prevPayloads, targetPayloads);
 
-    const bool walResetOk = resetWalToEmpty(g_steamMode);
+    const bool walResetOk = resetWalToEmpty(&batch);
     if (!walResetOk) {
         // P1-05：主档已提交但重置 WAL 失败 → 显式进入只读阻塞态，禁止继续写入并立刻提示用户
         g_damaged = 0;
@@ -3879,11 +3919,10 @@ int loadAndUpgradeV1(const std::vector<uint8_t>& v1MainRaw, const std::vector<ui
         }
     }
 
+    steam_cloud::WriteBatchGuard batch(g_steamMode);
     bool mainOk = false;
     if (g_steamMode) {
-        steam_cloud::beginBatch();
         mainOk = steam_cloud::writeFile(steam_cloud::kMainFile, v2Bytes);
-        if (!mainOk) steam_cloud::endBatch();
     } else {
         mainOk = replaceLocalMainSnapshot(v2Bytes);
     }
@@ -3906,7 +3945,7 @@ int loadAndUpgradeV1(const std::vector<uint8_t>& v1MainRaw, const std::vector<ui
         g_steamMainCommitted = true;
         backupSteamSnapshot();
     }
-    if (!resetWalToEmpty(g_steamMode)) {
+    if (!resetWalToEmpty(&batch)) {
         logf("STORE v1→v2 主档已升级提交，但重置 v2 WAL 失败（重启后将按过渡检查点自动清理）");
     }
     g_layoutVerified = true;
@@ -4569,7 +4608,7 @@ int executeLegacyMigration(std::vector<ItemRecord>& out) {
     // 3) 提交目标 GDIB 主档 + 64 B 有效空 WAL +（Steam）migration.meta，写后回读校验
     if (g_steamMode) {
         const auto metaBytes = makeMigrationMetaBytes(meta);
-        steam_cloud::beginBatch();
+        steam_cloud::WriteBatchGuard batch(true);
         bool ok = steam_cloud::writeFile(steam_cloud::kMainFile, newMain);
         if (ok) ok = steam_cloud::writeFile(steam_cloud::kWalFile, emptyWal);
         if (ok) {
@@ -4577,7 +4616,7 @@ int executeLegacyMigration(std::vector<ItemRecord>& out) {
             cloudMeta.stage = kMigStageTargetWritten;
             ok = steam_cloud::writeFile(steam_cloud::kMigrationMetaFile, makeMigrationMetaBytes(cloudMeta));
         }
-        const bool batchEndOk = steam_cloud::endBatch();
+        const bool batchEndOk = batch.finish();
         std::vector<uint8_t> rbMain, rbWal;
         if (!ok || !batchEndOk ||
             !steam_cloud::readFile(steam_cloud::kMainFile, rbMain) || rbMain != newMain ||
@@ -4877,7 +4916,8 @@ bool openSteamStore(const std::string& dir) {
 
         // 3b) 新旧云键均为空：若本机仍留有旧版 GDIA 账号镜像，必须保护之，绝不误导入 Windows 共享本地库
         if (!g_legacyStoreDir.empty()) {
-            const DWORD oldMirrorAttrs = GetFileAttributesA((g_legacyStoreDir + "\\items.gsv").c_str());
+            const std::wstring wold = toWidePath(g_legacyStoreDir + "\\items.gsv");
+            const DWORD oldMirrorAttrs = wold.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(wold.c_str());
             if (oldMirrorAttrs != INVALID_FILE_ATTRIBUTES || !missingFile(GetLastError())) {
                 g_blockReason = "云端无存档但检测到旧版盒子账号镜像，已暂停操作以防误导入共享本地库";
                 logf("STEAM %s（%s\\items.gsv）", g_blockReason.c_str(), g_legacyStoreDir.c_str());
@@ -5462,7 +5502,7 @@ bool writeSchemaV2TempAndReplace(const std::string& targetPath, size_t count, It
                                  const std::string& stamp) {
     const auto started = PerfClock::now();
     const std::string tmp = targetPath + ".tmp";
-    DeleteFileA(tmp.c_str());
+    removeDiskFile(tmp);
 
     sqlite3* db = openDescDb(tmp, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
     if (!db) {
@@ -5585,7 +5625,7 @@ bool writeSchemaV2TempAndReplace(const std::string& targetPath, size_t count, It
          written, totalLines, perfMs(prepared - started), perfMs(inserted - prepared), perfMs(closed - indexing));
 
     if (!ok) {
-        DeleteFileA(tmp.c_str());
+        removeDiskFile(tmp);
         logf("DESC v2 重建失败，保留旧缓存");
         return false;
     }
@@ -5608,13 +5648,16 @@ bool writeSchemaV2TempAndReplace(const std::string& targetPath, size_t count, It
             }
             g_queryDbPath.clear();
         }
-        moved = MoveFileExA(tmp.c_str(), targetPath.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+        const std::wstring wtmp = toWidePath(tmp);
+        const std::wstring wdst = toWidePath(targetPath);
+        moved = !wtmp.empty() && !wdst.empty() &&
+                MoveFileExW(wtmp.c_str(), wdst.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
         if (moved) g_descNeedsPrune = false;
     }
     if (!moved) {
         const DWORD error = GetLastError();
         logf("DESC v2 替换失败 err=%lu 用时=%.3fms", error, perfMs(PerfClock::now() - replacing));
-        DeleteFileA(tmp.c_str());
+        removeDiskFile(tmp);
         return false;
     }
     logf("DESC v2 已重建：%zu 件，替换=%.3fms", written, perfMs(PerfClock::now() - replacing));
@@ -5690,10 +5733,9 @@ bool storeConfirmRescue() {
         }
     }
 
+    steam_cloud::WriteBatchGuard batch(g_steamMode);
     if (g_steamMode) {
-        steam_cloud::beginBatch();
         if (!steam_cloud::writeFile(steam_cloud::kMainFile, packed)) {
-            steam_cloud::endBatch();
             logf("STEAM 抢救发布主档提交失败，仍维持只读抢救态");
             return false;
         }
@@ -5716,7 +5758,7 @@ bool storeConfirmRescue() {
         g_steamMainCommitted = true;
         backupSteamSnapshot();
     }
-    resetWalToEmpty(g_steamMode);
+    resetWalToEmpty(&batch);
     g_damaged = 0;
     g_walDamaged = 0;
     g_walMismatch = false;
@@ -5753,7 +5795,7 @@ bool storeResolveWalConflict(bool rescueAdds, std::vector<ItemRecord>& rescued) 
 
     const bool mustUpgradeV1 = g_walConflict.sourceIsV1;
     if (!mustUpgradeV1 && (!rescueAdds || g_walConflict.rescueItems.empty())) {
-        if (!resetWalToEmpty(false)) {
+        if (!resetWalToEmpty()) {
             logf("WAL 冲突解决失败：重置 WAL 未成功，仍维持只读");
             return false;
         }
@@ -6048,7 +6090,7 @@ bool storeResolveConflict(StoreConflictAction action, std::vector<ItemRecord>& o
                 if (!publishResolvedInventory(targetA, g_vaultId, g_generation + 1, nextId, false))
                     return false;
             } else {
-                if (!resetWalToEmpty(false)) return false;
+                if (!resetWalToEmpty()) return false;
                 if (g_steamMode) backupSteamSnapshot();
                 g_walMismatch = false;
                 g_walNeedsCheckpoint = false;
@@ -6116,7 +6158,7 @@ bool storeResolveConflict(StoreConflictAction action, std::vector<ItemRecord>& o
                                           std::max(g_nextId, g_conflictState.nextIdA), false))
                 return false;
         } else {
-            if (!resetWalToEmpty(false)) return false;
+            if (!resetWalToEmpty()) return false;
             if (g_steamMode) backupSteamSnapshot();
             g_walMismatch = false;
             g_walNeedsCheckpoint = false;
@@ -6223,15 +6265,18 @@ std::vector<StoreHistoryEntry> storeListHistory() {
     std::vector<StoreHistoryEntry> list;
     const std::string root = historyRootDir();
     if (root.empty()) return list;
-    WIN32_FIND_DATAA fd{};
-    const HANDLE h = FindFirstFileA((root + "\\*").c_str(), &fd);
+    const std::wstring wpat = toWidePath(root + "\\*");
+    if (wpat.empty()) return list;
+    WIN32_FIND_DATAW fd{};
+    const HANDLE h = FindFirstFileW(wpat.c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) return list;
     std::vector<std::string> names;
     do {
         if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
-        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
-        if (isSafeHistoryId(fd.cFileName)) names.emplace_back(fd.cFileName);
-    } while (FindNextFileA(h, &fd));
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        const std::string name = wideToUtf8(fd.cFileName);
+        if (isSafeHistoryId(name)) names.emplace_back(name);
+    } while (FindNextFileW(h, &fd));
     FindClose(h);
     std::sort(names.begin(), names.end(), std::greater<std::string>());
     for (const auto& id : names) {
@@ -6572,11 +6617,13 @@ std::string prepareStore(const std::string& root, GameCloudState gameCloudState,
             ? (legacyRoot + "\\steam\\" + std::to_string(g_steamAccount))
             : std::string();
     if (status == steam_cloud::Status::Disabled) {
-        const auto gdibAttrs = GetFileAttributesA((dir + "\\items.gsv").c_str());
+        const std::wstring wgdib = toWidePath(dir + "\\items.gsv");
+        const auto gdibAttrs = wgdib.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(wgdib.c_str());
         const bool hasGdibMirror = !(gdibAttrs == INVALID_FILE_ATTRIBUTES && missingFile(GetLastError()));
         bool hasLegacyMirror = false;
         if (!legacyAccDir.empty()) {
-            const auto oldAttrs = GetFileAttributesA((legacyAccDir + "\\items.gsv").c_str());
+            const std::wstring wold = toWidePath(legacyAccDir + "\\items.gsv");
+            const auto oldAttrs = wold.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(wold.c_str());
             hasLegacyMirror = !(oldAttrs == INVALID_FILE_ATTRIBUTES && missingFile(GetLastError()));
         }
         if (!hasGdibMirror && !hasLegacyMirror) {
@@ -6588,10 +6635,15 @@ std::string prepareStore(const std::string& root, GameCloudState gameCloudState,
     g_steamMode = true;
     g_storeDir = dir;
     g_legacyStoreDir = legacyAccDir;
-    CreateDirectoryA(steamDir.c_str(), nullptr);
-    CreateDirectoryA(dir.c_str(), nullptr);
-    g_storeLock = CreateFileA((dir + "\\library.lock").c_str(), GENERIC_READ | GENERIC_WRITE,
-                              0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const std::wstring wsteamDir = toWidePath(steamDir);
+    const std::wstring wdir = toWidePath(dir);
+    if (!wsteamDir.empty()) CreateDirectoryW(wsteamDir.c_str(), nullptr);
+    if (!wdir.empty()) CreateDirectoryW(wdir.c_str(), nullptr);
+    const std::wstring wlock = toWidePath(dir + "\\library.lock");
+    g_storeLock = wlock.empty()
+                      ? INVALID_HANDLE_VALUE
+                      : CreateFileW(wlock.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                    0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     g_steamAvailable = g_storeLock != INVALID_HANDLE_VALUE;
     if (!g_steamAvailable) {
         g_blockReason = "无法锁定 Steam 装备库（可能已有另一实例运行）";
@@ -6666,7 +6718,9 @@ uint32_t storeInterruptedReturn() { return g_returnIntent; }
 bool storeStagePickup(const ItemRecord& item) {
     if (!storeWritable() || g_pickupFile.empty() || item.cloudId.rfind("pickup:", 0) != 0 ||
         (g_steamMode && !steam_cloud::enabled())) return false;
-    if (GetFileAttributesA(g_pickupFile.c_str()) != INVALID_FILE_ATTRIBUTES || !missingFile(GetLastError()))
+    const std::wstring wpickup = toWidePath(g_pickupFile);
+    if (wpickup.empty() || GetFileAttributesW(wpickup.c_str()) != INVALID_FILE_ATTRIBUTES ||
+        !missingFile(GetLastError()))
         return false;
     std::vector<uint8_t> payload;
     if (!encodeCompactPayload(item, payload)) return false;
@@ -6758,8 +6812,11 @@ bool storeInit(const std::string& dir) {
         return ok;
     }
 
-    g_storeLock = CreateFileA((dir + "\\library.lock").c_str(), GENERIC_READ | GENERIC_WRITE,
-                              0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const std::wstring wlock = toWidePath(dir + "\\library.lock");
+    g_storeLock = wlock.empty()
+                      ? INVALID_HANDLE_VALUE
+                      : CreateFileW(wlock.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                    0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (g_storeLock == INVALID_HANDLE_VALUE) {
         g_blockReason = "无法锁定本地装备库（可能已有另一实例运行）";
         logf("STORE 无法锁定 %s（err=%lu），本次只用内存", g_storeFile.c_str(), GetLastError());
@@ -7646,7 +7703,7 @@ static int loadStoreRecords(std::vector<ItemRecord>& out) {
                        : (g_rescue.active ? " [只读抢救待确认]" : (g_walMismatch ? " [WAL冲突只读]" : "")));
 
     if (walCleanAfterCheckpoint && storeWritable()) {
-        resetWalToEmpty(false);
+        resetWalToEmpty();
         g_layoutVerified = !g_damaged && !g_walMismatch && !g_rescue.active;
     } else if (storeWritable() && !g_returnIntent) {
         if (needAutoSelfHeal || g_walNeedsCheckpoint || (g_walRecordCount > 0 && liveIsEmpty())) {
@@ -7667,7 +7724,7 @@ static int loadStoreRecords(std::vector<ItemRecord>& out) {
                        (g_localReceipt.flags & kMigFlagExpectEmptyWal)) {
                 m = &g_localReceipt;
             }
-            if (m && resetWalToEmpty(false)) {
+            if (m && resetWalToEmpty()) {
                 logf("STORE 按迁移凭据补写了 64 B 有效空 WAL 头（vault=%016llx gen=%llu）",
                      static_cast<unsigned long long>(g_vaultId), static_cast<unsigned long long>(g_generation));
             }
@@ -7796,21 +7853,25 @@ const char* importIagd(const std::vector<uint8_t>& bytes, std::vector<ItemRecord
 
 void checkIagdImport(std::vector<ItemRecord>& out) {
     const auto dir = g_root + "\\import";
-    const DWORD attrs = GetFileAttributesA(dir.c_str());
+    const std::wstring wdir = toWidePath(dir);
+    const DWORD attrs = wdir.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(wdir.c_str());
     if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY) ||
         (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return;
     const auto source = dir + "\\iagd.wal";
+    const std::wstring wsource = toWidePath(source);
     const bool cloud = g_importMode == GameCloudState::Enabled;
     if (g_importMode == GameCloudState::Unknown || (cloud && !g_steamAccount)) {
-        if (GetFileAttributesA(source.c_str()) != INVALID_FILE_ATTRIBUTES)
+        if (!wsource.empty() && GetFileAttributesW(wsource.c_str()) != INVALID_FILE_ATTRIBUTES)
             g_importMessage = "导入暂缓。无法确定要导入的装备库，请确认当前账号和存档设置后重启游戏。";
         return;
     }
 
     // 在同一目录原子认领，重试不跨本地/云库或 Steam 账号。Steam 临时回退本地时不投递。
     const auto pending = dir + "\\iagd." + (cloud ? std::to_string(g_steamAccount) : "local") + ".wal";
-    if (GetFileAttributesA(pending.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        if (!MoveFileExA(source.c_str(), pending.c_str(), MOVEFILE_WRITE_THROUGH)) {
+    const std::wstring wpending = toWidePath(pending);
+    if (wpending.empty()) return;
+    if (GetFileAttributesW(wpending.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        if (wsource.empty() || !MoveFileExW(wsource.c_str(), wpending.c_str(), MOVEFILE_WRITE_THROUGH)) {
             if (!missingFile(GetLastError()))
                 g_importMessage = "导入失败。无法接收导入文件，请检查文件是否被占用或受写入限制，然后重启游戏。";
             return;
@@ -7822,14 +7883,16 @@ void checkIagdImport(std::vector<ItemRecord>& out) {
         return;
     }
     for (const auto& path : {g_pickupFile, g_storeDir + "\\return.pending"}) {
-        if (GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES || !missingFile(GetLastError())) {
+        const std::wstring wpath = toWidePath(path);
+        if (wpath.empty() || GetFileAttributesW(wpath.c_str()) != INVALID_FILE_ATTRIBUTES ||
+            !missingFile(GetLastError())) {
             g_importMessage = "导入暂缓。请先处理上次未完成的拾取或取回，再重启游戏。";
             return;
         }
     }
 
     // 独占读并预先取得删除权限，提交后只清理已验证的同一个文件。
-    HANDLE file = CreateFileA(pending.c_str(), GENERIC_READ | DELETE, 0, nullptr, OPEN_EXISTING,
+    HANDLE file = CreateFileW(wpending.c_str(), GENERIC_READ | DELETE, 0, nullptr, OPEN_EXISTING,
                               FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
         g_importMessage = "导入失败。无法打开导入文件，请关闭占用文件的程序并检查文件权限，然后重启游戏。";
@@ -8537,7 +8600,8 @@ bool descDelete(uint32_t id) {
     std::lock_guard<std::mutex> fileLock(g_descFileMu);
     sqlite3* db = openDescDb(g_descFile, SQLITE_OPEN_READWRITE);
     if (!db) {
-        const DWORD attrs = GetFileAttributesA(g_descFile.c_str());
+        const std::wstring wdesc = toWidePath(g_descFile);
+        const DWORD attrs = wdesc.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(wdesc.c_str());
         if (attrs == INVALID_FILE_ATTRIBUTES && missingFile(GetLastError())) return true;
         g_descNeedsPrune = true;
         return false;

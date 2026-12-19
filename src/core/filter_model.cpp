@@ -515,7 +515,7 @@ bool matchAffixStatInSlot(AffixSlot slot, std::string_view statId, IItemView& it
 }
 
 bool evalPrecisionRule(const PrecisionRule& rule, IItemView& item, const AffixStatIndex* index,
-                       bool& deferredOut) {
+                       bool& deferredOut, bool& unresolvedOut) {
     // 规则内所有条件为且关系；先执行最廉价的词缀路径与词缀属性索引，再执行 Accumulator 数值读取，任一失败立即短路
     for (const auto& c : rule.conditions) {
         if (c.kind == PrecisionCondition::Kind::Affix) {
@@ -530,16 +530,25 @@ bool evalPrecisionRule(const PrecisionRule& rule, IItemView& item, const AffixSt
     for (const auto& c : rule.conditions) {
         if (c.kind == PrecisionCondition::Kind::ItemStat) {
             const StatSpec* spec = findStat(c.statId);
-            if (!spec) return false;
+            if (!spec) {
+                unresolvedOut = true;
+                return false;
+            }
             if (c.op == CompareOp::GtStashMax) {
                 const StashStatBounds b = item.stashStatBounds(*spec);
                 if (b.status == StashStatStatus::Pending) {
                     deferredOut = true;
                     return false;
                 }
-                if (b.status == StashStatStatus::Unavailable) return false;
+                if (b.status == StashStatStatus::Unavailable) {
+                    unresolvedOut = true;
+                    return false;
+                }
                 float actualF = 0.0f;
-                if (!item.tryReadStat(*spec, actualF)) return false;
+                if (!item.tryReadStat(*spec, actualF)) {
+                    unresolvedOut = true;
+                    return false;
+                }
                 if (b.count == 0) continue;  // 当前模式仓库确实无同底材装备：视为破纪录满足
                 const double actual = static_cast<double>(actualF);
                 if (!(actual > static_cast<double>(b.maxVal) + kEqEpsilon)) return false;
@@ -549,15 +558,24 @@ bool evalPrecisionRule(const PrecisionRule& rule, IItemView& item, const AffixSt
                     deferredOut = true;
                     return false;
                 }
-                if (b.status == StashStatStatus::Unavailable) return false;
+                if (b.status == StashStatStatus::Unavailable) {
+                    unresolvedOut = true;
+                    return false;
+                }
                 if (b.count == 0) return false;  // 当前模式仓库无同底材装备：绝不视为低于最小值
                 float actualF = 0.0f;
-                if (!item.tryReadStat(*spec, actualF)) return false;
+                if (!item.tryReadStat(*spec, actualF)) {
+                    unresolvedOut = true;
+                    return false;
+                }
                 const double actual = static_cast<double>(actualF);
                 if (!(actual < static_cast<double>(b.minVal) - kEqEpsilon)) return false;
             } else {
                 float actualF = 0.0f;
-                if (!item.tryReadStat(*spec, actualF)) return false;
+                if (!item.tryReadStat(*spec, actualF)) {
+                    unresolvedOut = true;
+                    return false;
+                }
                 const double actual = static_cast<double>(actualF);
                 if (!evalCompare(actual, c.op, c.value)) return false;
             }
@@ -1222,7 +1240,8 @@ FilterDecision evaluate(const CompiledProfile& profile, IItemView& item, const A
         if (it != profile.byBaseRecord.end()) {
             for (const PrecisionRule* rule : it->second) {
                 bool deferred = false;
-                if (evalPrecisionRule(*rule, item, index, deferred)) {
+                bool unresolved = false;
+                if (evalPrecisionRule(*rule, item, index, deferred, unresolved)) {
                     dec.matched = true;
                     dec.fromPrecision = true;
                     dec.matchedRuleId = rule->id;
@@ -1230,13 +1249,19 @@ FilterDecision evaluate(const CompiledProfile& profile, IItemView& item, const A
                     return dec;
                 }
                 if (deferred) dec.deferred = true;
+                if (unresolved) dec.unresolved = true;
             }
         }
     }
 
-    // 2. 通用规则次之：按用户手动顺序逐条匹配，首条命中即停
+    // 2. 通用规则次之：按用户手动顺序逐条匹配，首条命中即停；
+    // 若更高优先级精准规则因待计算（deferred）或不可读（unresolved）未能裁决，绝不被 Hide 规则或兜底 Hide 误隐藏
     for (const auto& rule : profile.generalStorage) {
         if (evalGeneralRule(rule, item)) {
+            if ((dec.deferred || dec.unresolved) && rule.action.visibility == VisibilityAction::Hide) {
+                dec.action.visibility = VisibilityAction::Vanilla;
+                return dec;
+            }
             dec.matched = true;
             dec.fromPrecision = false;
             dec.matchedRuleId = rule.id;
@@ -1245,7 +1270,10 @@ FilterDecision evaluate(const CompiledProfile& profile, IItemView& item, const A
         }
     }
 
-    // 3. 全部未命中：走全局兜底选项
+    // 3. 全部未命中：走全局兜底选项（未决/不可读保护）
+    if ((dec.deferred || dec.unresolved) && dec.action.visibility == VisibilityAction::Hide) {
+        dec.action.visibility = VisibilityAction::Vanilla;
+    }
     return dec;
 }
 

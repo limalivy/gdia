@@ -36,6 +36,7 @@ Fn load(HMODULE module, const char* name) {
 
 Status connect(uint64_t& account) {
     account = 0;
+    g_storage = nullptr;
     // 复用游戏已经初始化的会话。Steam 初始化、回调和关闭仍由游戏负责。
     HMODULE steam = GetModuleHandleW(L"steam_api64.dll");
     if (!steam) return Status::Unavailable;
@@ -62,17 +63,26 @@ Status connect(uint64_t& account) {
     g_storage = getStorage();
     void* user = getUser();
     void* utils = getUtils();
-    if (!g_storage || !user || !utils || getAppId(utils) != kGrimDawnAppId) return Status::Unavailable;
+    if (!g_storage || !user || !utils || getAppId(utils) != kGrimDawnAppId) {
+        g_storage = nullptr;
+        return Status::Unavailable;
+    }
     account = getSteamId(user);
-    if (!account) return Status::Unavailable;
+    if (!account) {
+        g_storage = nullptr;
+        return Status::Unavailable;
+    }
     return enabled() ? Status::Ready : Status::Disabled;
 }
 
-bool enabled() { return g_accountEnabled(g_storage) && g_appEnabled(g_storage); }
+bool enabled() {
+    return g_storage && g_accountEnabled && g_appEnabled &&
+           g_accountEnabled(g_storage) && g_appEnabled(g_storage);
+}
 
 bool readFile(const char* name, std::vector<uint8_t>& bytes) {
     bytes.clear();
-    if (!name || !name[0]) return false;
+    if (!g_storage || !g_exists || !g_size || !g_read || !name || !name[0]) return false;
     if (!g_exists(g_storage, name)) return true;
     const int32_t size = g_size(g_storage, name);
     if (size <= 0 || static_cast<size_t>(size) > kMaxBytes) return false;
@@ -81,8 +91,8 @@ bool readFile(const char* name, std::vector<uint8_t>& bytes) {
 }
 
 bool writeFile(const char* name, const std::vector<uint8_t>& bytes) {
-    return name && name[0] && !bytes.empty() && bytes.size() <= kMaxBytes && enabled() &&
-           g_write(g_storage, name, bytes.data(), static_cast<int32_t>(bytes.size()));
+    return g_storage && g_write && name && name[0] && !bytes.empty() && bytes.size() <= kMaxBytes &&
+           enabled() && g_write(g_storage, name, bytes.data(), static_cast<int32_t>(bytes.size()));
 }
 
 int64_t fileTimestamp(const char* name) {
@@ -92,8 +102,8 @@ int64_t fileTimestamp(const char* name) {
     return ts > 0 ? ts : 0;
 }
 
-bool beginBatch() { return !g_beginBatch || g_beginBatch(g_storage); }
+bool beginBatch() { return g_storage && (!g_beginBatch || g_beginBatch(g_storage)); }
 
-bool endBatch() { return !g_endBatch || g_endBatch(g_storage); }
+bool endBatch() { return g_storage && (!g_endBatch || g_endBatch(g_storage)); }
 
 }  // namespace gdia::steam_cloud

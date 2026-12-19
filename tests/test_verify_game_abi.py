@@ -3,9 +3,9 @@
 verify-game-abi.py 的离线反例与回归测试（由 build.ps1 -Test 自动运行）。
 
 覆盖以下 5 类关键失败模式，防止检查器自身静默放过错误：
-1. 参数类型错配：Update(void*, int -> float)、AddItemAndReturnPoint 漏 sret、Present1 漏参；
+1. 参数类型错配：Update(void*, int -> float)、LocMgrGetPathFn 漏 sret、多参 sret 签名解析、Present1 漏参；
 2. 严格模式拦截：--offline 与 --require-game 互斥、--require-game 缺少 Capstone 时必须失败；
-3. 主虚表逐类检查：5 个子类缺项且 RTTI 槽为空时必须失败，ICF 多槽命中必须失败；
+3. 主虚表锚点与逐类检查：ItemEquipment 锚点/代表类缺项且 RTTI 槽为空时必须失败，ICF 多槽命中必须失败；
 4. 缺失导出韧性：缺失可选/必需导出时反汇编检查不得抛 KeyError，且继续执行其余独立检查；
 5. 真实仓库基线：--offline 在当前仓库必须通过（0 失败）。
 """
@@ -31,6 +31,7 @@ def load_verifier():
 def copy_minimal_repo(dst: str):
     for rel in (
         "game-version.json",
+        "src/game/abi/version_spec.h",
         "src/game/api.h",
         "src/game/symbols.cpp",
         "src/ui/present.cpp",
@@ -86,16 +87,24 @@ def test_counterexample_param_type_mismatch(v):
         v.verify_offline(tmp, errs, warns)
         assert any("update" in e and "float" in e and "int32" in e for e in errs), f"未捕获 int->float 错配: {errs}"
 
-        # 1b) 删除 AddItemAndReturnPointFn 的隐式 sret 参数
+        # 1b) 删除 LocMgrGetPathFn 的隐式 sret 参数，并校验多参 sret 解析器行为
         mut_sret = orig_api.replace(
-            "typedef void* (*AddItemAndReturnPointFn)(void* sack, void* outVec2, void* item);",
-            "typedef void (*AddItemAndReturnPointFn)(void* sack, void* item);",
+            "typedef void* (*LocMgrGetPathFn)(const void* locMgr, void* outStdString);",
+            "typedef void (*LocMgrGetPathFn)(const void* locMgr);",
         )
         assert mut_sret != orig_api
         open(api_p, "w", encoding="utf-8").write(mut_sret)
         errs, warns = [], []
         v.verify_offline(tmp, errs, warns)
-        assert any("addItemAtPoint" in e for e in errs), f"未捕获 sret 漏参: {errs}"
+        assert any("locGetLocalizationPath" in e for e in errs), f"未捕获 LocMgrGetPathFn sret 漏参: {errs}"
+
+        multi_sret = v.parse_demangled_sig(
+            "?AddItemAndReturnPoint@InventorySack@GAME@@QEAA?AVVector2@2@PEAVItem@2@@Z",
+            "public: class GAME::Vector2 __cdecl GAME::InventorySack::AddItemAndReturnPoint(class GAME::Item * __ptr64) __ptr64",
+        )
+        assert multi_sret is not None and multi_sret["has_sret"] is True and multi_sret["expected_arg_types"] == ["ptr", "ptr", "ptr"], (
+            f"多参 sret 签名解析异常: {multi_sret}"
+        )
 
         # 1c) 恢复 api.h，篡改 present.cpp 中 hkPresent1 为 3 参数
         open(api_p, "w", encoding="utf-8").write(orig_api)
@@ -139,19 +148,13 @@ def test_counterexample_strict_mode(v):
 
 def test_counterexample_vtable_missing_and_icf(v):
     rep_sym = "?GetItemReplicaInfo@Item@GAME@@UEBAXAEAUItemReplicaInfo@2@@Z"
-    bmp_sym = "?GetBitmap@ItemEquipment@GAME@@UEBAPEBVGraphicsTexture@2@XZ"
     bmp_name_sym = "?GetBitmapName@ItemEquipment@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z"
     dt_sym = "?GetUIDisplayText@ItemEquipment@GAME@@UEBAXPEBVCharacter@2@AEAV?$vector@UGameTextLine@GAME@@@mem@@_N@Z"
-    arrays = {
-        "kBitmapExports": [bmp_sym],
-        "kBitmapNameExports": [bmp_name_sym],
-        "kDisplayTextExports": [dt_sym],
-    }
+    layout = {"kItemVtableProbeMax": 200}
 
     # 3a) 6 份主虚表中 5 个子类缺少目标方法，且全部 RTTI 槽留空
     img = FakePEImage()
     img.add_export(rep_sym, 0x2000, is_exec=True)
-    img.add_export(bmp_sym, 0x2100, is_exec=True)
     img.add_export(bmp_name_sym, 0x2200, is_exec=True)
     img.add_export(dt_sym, 0x2300, is_exec=True)
     for idx, cls in enumerate(v.VTABLE_CHECKED_CLASSES):
@@ -159,21 +162,20 @@ def test_counterexample_vtable_missing_and_icf(v):
         img.add_export(f"??_7{cls}@GAME@@6BObject@1@@", vt_rva, is_exec=False)
         if cls == "ItemEquipment":
             # 仅填 1 个子类的非 RTTI 方法，其余 5 个类全空，且 slot[0] 留 0
-            img.write_u64(vt_rva + 133 * 8, img.image_base + 0x2100)
             img.write_u64(vt_rva + 134 * 8, img.image_base + 0x2200)
             img.write_u64(vt_rva + 139 * 8, img.image_base + 0x2300)
             img.write_u64(vt_rva + 178 * 8, img.image_base + 0x2000)
 
     errs = []
-    v.check_vtable_invariants(img, arrays, errs)
+    v.check_vtable_invariants(img, layout, errs)
     assert any("rtti(slot[0])" in e for e in errs), f"未捕获空 RTTI 槽: {errs}"
     for missing_cls in ("ItemArtifact", "ItemRelic", "OneShot_Potion", "WeaponMelee_Sword"):
-        assert any(missing_cls in e and "bitmap" in e for e in errs), f"未捕获 {missing_cls} 缺失 bitmap: {errs}"
+        assert any(missing_cls in e and "GetBitmapName" in e for e in errs), f"未捕获 {missing_cls} 缺失 GetBitmapName: {errs}"
+        assert any(missing_cls in e and "displayText" in e for e in errs), f"未捕获 {missing_cls} 缺失 displayText: {errs}"
 
-    # 3b) ICF 碰撞：同一子类主虚表中 bitmap 地址出现在两个槽位（125 与 133）
+    # 3b) ICF 碰撞：同一子类主虚表中 GetBitmapName 地址出现在两个槽位（125 与 134）
     img2 = FakePEImage()
     img2.add_export(rep_sym, 0x2000, is_exec=True)
-    img2.add_export(bmp_sym, 0x2100, is_exec=True)
     img2.add_export(bmp_name_sym, 0x2200, is_exec=True)
     img2.add_export(dt_sym, 0x2300, is_exec=True)
     for idx, cls in enumerate(v.VTABLE_CHECKED_CLASSES):
@@ -182,26 +184,26 @@ def test_counterexample_vtable_missing_and_icf(v):
         vt_rva = 0x20000 + idx * 0x1000
         img2.add_export(f"??_7{cls}@GAME@@6BObject@1@@", vt_rva, is_exec=False)
         img2.write_u64(vt_rva + 0 * 8, img2.image_base + rtti_rva)
-        img2.write_u64(vt_rva + 133 * 8, img2.image_base + 0x2100)
         img2.write_u64(vt_rva + 134 * 8, img2.image_base + 0x2200)
         img2.write_u64(vt_rva + 139 * 8, img2.image_base + 0x2300)
         img2.write_u64(vt_rva + 178 * 8, img2.image_base + 0x2000)
         if cls == "ItemEquipment":
-            img2.write_u64(vt_rva + 125 * 8, img2.image_base + 0x2100)  # ICF 折叠碰撞
+            img2.write_u64(vt_rva + 125 * 8, img2.image_base + 0x2200)  # ICF 折叠碰撞
 
     errs2 = []
-    v.check_vtable_invariants(img2, arrays, errs2)
+    v.check_vtable_invariants(img2, layout, errs2)
     assert any("ItemEquipment" in e and "ICF" in e and "125" in e for e in errs2), f"未捕获 ICF 碰撞: {errs2}"
-    print("  [PASS] 反例 3：子类虚表缺项、空 RTTI 槽与 MSVC ICF 多槽碰撞均被精确拦截")
+    print("  [PASS] 反例 3：ItemEquipment 锚点与子类虚表缺项、空 RTTI 槽、MSVC ICF 多槽碰撞均被精确拦截")
 
 
 def test_counterexample_missing_export_resilience(v):
     if not v.HAS_CAPSTONE:
         print("  [SKIP] 未安装 capstone，跳过反汇编缺失导出韧性测试")
         return
-    # 模拟缺失 GraphicsTexture::GetTexture 与 InventorySack::GetInventory，但其余导出完好
+    # 模拟缺失 ContributeRacialBonusDamage 与 GetLocalizationPath，但其余独立导出完好
     game = FakePEImage()
     eng = FakePEImage()
+    _, layout = v.parse_version_spec_h(os.path.join(REPO, "src/game/abi/version_spec.h"))
     # 只放入 SendRemoveItemFromInventory 的 `mov ecx, 0x18; ret` (B9 18 00 00 00 C3) 验证后续检查继续执行
     sr_sym = "?SendRemoveItemFromInventory@ControllerCharacter@GAME@@QEAAXI@Z"
     game.add_export(sr_sym, 0x4000, is_exec=True)
@@ -209,9 +211,9 @@ def test_counterexample_missing_export_resilience(v):
 
     errs, warns = [], []
     # 不应抛出 KeyError
-    v.check_binary_abi_invariants(game, eng, errs, warns, strict=False)
-    assert any("GetTexture" in w for w in warns), f"缺失 GetTexture 应在警告汇总说明: {warns}"
-    assert any("GetInventory" in w for w in warns), f"缺失 GetInventory 应在警告汇总说明: {warns}"
+    v.check_binary_abi_invariants(game, eng, layout, errs, warns, strict=False)
+    assert any("ContributeRacialBonusDamage" in w for w in warns), f"缺失 ContributeRacialBonusDamage 应在警告汇总说明: {warns}"
+    assert any("GetLocalizationPath" in w for w in warns), f"缺失 GetLocalizationPath 应在警告汇总说明: {warns}"
     assert not any("SendRemoveItemFromInventory" in e for e in errs), f"独立检查不应被中断或误报: {errs}"
     print("  [PASS] 反例 4：缺失导出不引发 KeyError，保留跳过汇总并继续执行其余独立反汇编检查")
 

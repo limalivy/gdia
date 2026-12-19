@@ -10,6 +10,7 @@
 
 #include "gdia.h"
 #include "ui/ime.h"
+#include "ui/input_gate.h"
 #include "ui/internal.h"
 
 // imgui 的头文件里刻意把这条声明放进了 #if 0（避免拖入 <windows.h>），
@@ -71,7 +72,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             wp == VK_ESCAPE) {
             const bool isDown = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
             const bool isRepeat = (lp & 0x40000000) != 0;
-            if (isDown && !isRepeat) InterlockedExchange(&g_requestEscape, 1);
+            if (isDown && !isRepeat) inputGate().requestEscape();
             return 1;
         }
         if (io.WantCaptureKeyboard &&
