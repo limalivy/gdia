@@ -104,6 +104,7 @@ enum class ConfigLoadStatus : uint8_t {
 
 struct ConfigPersistenceStatus {
     ConfigLoadStatus loadStatus = ConfigLoadStatus::Ok;
+    bool writeBlocked = false;
     std::string loadNotice;
     bool saveFailed = false;
     std::string saveNotice;

@@ -207,7 +207,7 @@ void drawBar(float height) {
                            "输入法：%s", st == 3 ? "中文" : st == 2 ? "英文（按 Shift 切中文）" : "关闭");
         ImGui::SameLine(0.0f, 24.0f);
     }
-    ImGui::TextDisabled("点列表选择 · 搜索支持名称/拼音(仅名称)/词缀/属性/路径 · Ctrl+F 聚焦搜索 · F8 / ESC 关闭");
+    ImGui::TextDisabled("点列表选择 · 搜索支持名称/拼音(仅名称)/词缀/属性/路径 · F8 / ESC 关闭");
     ImGui::EndChild();
 }
 

@@ -1805,6 +1805,7 @@ static void drawLevelFields(float fieldWidth) {
 
 static void drawStatFields() {
     ImGui::SetNextItemWidth(-1.0f);
+    if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
     ImGui::InputTextWithHint("##stat", "属性关键词", g_statName, sizeof(g_statName));
     ImGui::SetNextItemWidth(-1.0f);
     if (ImGui::BeginCombo("##statPresets", "常用属性")) {
@@ -1941,9 +1942,6 @@ static void drawToolbar(bool hardcore, bool busy, size_t total, size_t limit) {
     ImGui::BeginDisabled(busy);
     ImGui::SameLine(0, 14.0f + gap);
     ImGui::SetNextItemWidth(std::max(80.0f, searchWidth));
-    if (!busy && !g_modalOpen && ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_F)) {
-        ImGui::SetKeyboardFocusHere();
-    }
     ImGui::InputTextWithHint("##search", "关键词 / 拼音", g_search, sizeof(g_search));
     if (showLevels) {
         ImGui::SameLine();
@@ -2113,6 +2111,7 @@ void drawPanel(bool* visible) {
             focusCodexEntry(jumpCodex);
             g_activePage = PanelPage::Codex;
         }
+        if (g_activePage != PanelPage::Filter) filter_svc::flushPendingSave(true);
         if (g_modalOpen) g_panelRect = {0, 0, static_cast<LONG>(screen.x), static_cast<LONG>(screen.y)};
         ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(), footerY));
         ime::drawBar(imeBarH);

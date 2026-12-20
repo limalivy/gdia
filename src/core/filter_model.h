@@ -155,32 +155,7 @@ std::vector<const StatSpec*> findStatsByDbrKey(std::string_view dbrKey);
 bool statSupportsAffixIndex(const StatSpec& spec);
 const std::vector<const char*>& statCategories();
 
-// ---- 通用规则（作用于所有装备，仅包含 5 类可选条件，规则内为且关系）
-struct GeneralRule {
-    uint64_t id = 0;
-    std::string name;
-    bool enabled = true;
-
-    uint32_t qualityMask = 0;  // 0 = 不限；非 0 = 品质命中选中集合中任一档
-
-    bool hasReqLevel = false;
-    CompareOp reqLevelOp = CompareOp::Ge;
-    int reqLevel = 1;
-
-    bool hasStashCount = false;
-    CompareOp stashCountOp = CompareOp::Lt;
-    int stashCount = 1;
-
-    int ascendedMode = 0;  // 0 = 不限，1 = 是飞升装备，2 = 不是飞升装备
-
-    int setMode = 0;  // 0 = 不限，1 = 属于套装，2 = 不属于套装
-    std::vector<std::string> setPaths;  // 空 = 任意套装；非空 = 命中集合中任一套装 DBR
-    std::vector<std::string> setNames;  // 界面展示缓存名（与 setPaths 同步）
-
-    FilterAction action;
-};
-
-// ---- 精准规则条件（规则内所有条件为且关系，采用 A 方案语义）
+// 两类规则共用词缀和词缀属性条件，整件属性仅用于精准规则。
 struct PrecisionCondition {
     enum class Kind : uint8_t {
         ItemStat  = 0,  // 整件装备最终合并属性值（> / >= / < / <= / =）
@@ -204,6 +179,31 @@ struct PrecisionCondition {
     std::string affixName;
     bool allTiers = true;
     std::vector<std::string> affixPaths;  // 规范化 DBR 路径集合
+};
+
+// ---- 通用规则（不绑定底材，全部条件为且关系）
+struct GeneralRule {
+    uint64_t id = 0;
+    std::string name;
+    bool enabled = true;
+
+    uint32_t qualityMask = 0;  // 0 = 不限；非 0 = 品质命中选中集合中任一档
+
+    bool hasReqLevel = false;
+    CompareOp reqLevelOp = CompareOp::Ge;
+    int reqLevel = 1;
+
+    bool hasStashCount = false;
+    CompareOp stashCountOp = CompareOp::Lt;
+    int stashCount = 1;
+
+    int ascendedMode = 0;  // 0 = 不限，1 = 是飞升装备，2 = 不是飞升装备
+
+    int setMode = 0;  // 0 = 不限，1 = 属于套装，2 = 不属于套装
+    std::vector<std::string> setPaths;  // 空 = 任意套装；非空 = 命中集合中任一套装 DBR
+    std::vector<std::string> setNames;  // 界面展示缓存名（与 setPaths 同步）
+    std::vector<PrecisionCondition> conditions;  // 仅 Affix / AffixStat
+    FilterAction action;
 };
 
 // ---- 精准规则（绑定单个目标装备，支持单档位 / 全部同名档位 / 自定义多选档位）

@@ -382,6 +382,7 @@ ConfigPersistenceStatus persistenceStatus() {
     std::lock_guard<std::mutex> lk(s.mu);
     ConfigPersistenceStatus st;
     st.loadStatus = s.loadStatus;
+    st.writeBlocked = s.blockAutoWrite;
     st.loadNotice = s.loadNotice;
     st.saveFailed = s.saveFailed;
     st.saveNotice = s.saveNotice;
@@ -424,6 +425,7 @@ bool updateConfig(const std::function<void(filter::FilterConfig&)>& mutator) {
     std::lock_guard<std::mutex> iolk(s.ioMu);
     {
         std::lock_guard<std::mutex> lk(s.mu);
+        if (s.blockAutoWrite) return false;
         if (mutator) mutator(s.config);
         s.config.ensureValid();
         ++s.editVersion;
@@ -437,6 +439,7 @@ bool updateConfig(const std::function<void(filter::FilterConfig&)>& mutator) {
 bool updateConfigMemory(const std::function<void(filter::FilterConfig&)>& mutator, uint64_t expectedVersion) {
     auto& s = svc();
     std::lock_guard<std::mutex> lk(s.mu);
+    if (s.blockAutoWrite) return false;
     if (expectedVersion != 0 && s.editVersion != expectedVersion) {
         return false;
     }
@@ -541,7 +544,7 @@ bool loadCodexIndexFromPath(const std::string& codexDbPath) {
         if (!st.finishedOk()) return false;
     }
 
-    // 2) 加载词缀 -> 规范 statId 倒排索引（供精准规则 AffixStat O(1) 判定）
+    // 2) 加载词缀 -> 规范 statId 倒排索引（供两类规则判断词缀属性）
     {
         Stmt st(db.get(),
                 "SELECT p.path, p.key FROM prop p JOIN entry e ON e.path=p.path WHERE e.kind IN(1,2,3,4,5)");

@@ -461,6 +461,71 @@ void readStringArray(const JsonVal* v, std::vector<std::string>& out, bool canon
     }
 }
 
+void writeConditionsJson(std::ostringstream& oss, const std::vector<PrecisionCondition>& conditions) {
+    oss << ",\"conditions\":[";
+    for (size_t ci = 0; ci < conditions.size(); ++ci) {
+        const auto& c = conditions[ci];
+        if (ci) oss << ",";
+        oss << "{\"kind\":\"" << condKindToCode(c.kind) << "\""
+            << ",\"statId\":\"" << jsonEscape(c.statId) << "\""
+            << ",\"statLabel\":\"" << jsonEscape(c.statLabel) << "\""
+            << ",\"op\":\"" << opToCode(c.op) << "\""
+            << ",\"value\":" << formatNumber(c.value, true)
+            << ",\"affixSlot\":\"" << slotToCode(c.affixSlot) << "\""
+            << ",\"affixName\":\"" << jsonEscape(c.affixName) << "\""
+            << ",\"allTiers\":" << (c.allTiers ? "true" : "false")
+            << ",\"affixPaths\":";
+        writeStringArray(oss, c.affixPaths);
+        oss << "}";
+    }
+    oss << "]";
+}
+
+bool readConditionsJson(const JsonVal& rule, std::vector<PrecisionCondition>& conditions, bool affixesOnly) {
+    const auto* cs = rule.get("conditions");
+    if (!cs) return true;
+    if (cs->type != JsonVal::Type::Array) return false;
+    for (const auto& cv : cs->arr) {
+        if (cv.type != JsonVal::Type::Object) return false;
+        PrecisionCondition c;
+        if (auto* v = cv.get("kind")) c.kind = condKindFromCode(v->asString());
+        if (auto* v = cv.get("statId")) c.statId = v->asString();
+        if (auto* v = cv.get("statLabel")) c.statLabel = v->asString();
+        if (auto* v = cv.get("op")) c.op = opFromCode(v->asString());
+        if (auto* v = cv.get("value")) c.value = v->asDouble(0.0);
+        if (auto* v = cv.get("affixSlot")) c.affixSlot = slotFromCode(v->asString());
+        if (auto* v = cv.get("affixFamily")) c.affixFamily = v->asString();
+        if (auto* v = cv.get("affixName")) c.affixName = v->asString();
+        if (auto* v = cv.get("allTiers")) c.allTiers = v->asBool(true);
+        readStringArray(cv.get("affixPaths"), c.affixPaths, true);
+        // 通用规则不能忽略未知条件，否则原本受限的隐藏规则可能匹配全部装备。
+        if (affixesOnly && c.kind != PrecisionCondition::Kind::Affix &&
+            c.kind != PrecisionCondition::Kind::AffixStat) return false;
+        conditions.push_back(std::move(c));
+    }
+    return true;
+}
+
+void expandAffixTiers(std::vector<PrecisionCondition>& conditions, const AffixStatIndex* index) {
+    for (auto& cond : conditions) {
+        if (cond.kind == PrecisionCondition::Kind::Affix) {
+            std::unordered_set<std::string> ap;
+            if (cond.allTiers && index) {
+                const std::string anchor = !cond.affixPaths.empty() ? canonicalPath(cond.affixPaths.front())
+                                                                    : std::string{};
+                if (const auto* siblings = index->siblingPathsByRecord(anchor, cond.affixFamily)) {
+                    for (const auto& p : *siblings) ap.insert(canonicalPath(p));
+                }
+            }
+            for (const auto& p : cond.affixPaths) {
+                const auto cp = canonicalPath(p);
+                if (!cp.empty()) ap.insert(cp);
+            }
+            cond.affixPaths.assign(ap.begin(), ap.end());
+        }
+    }
+}
+
 bool matchQualityMask(uint32_t mask, IItemView& item) {
     if (mask == 0) return true;
     const int eff = item.effectiveClass();
@@ -514,15 +579,15 @@ bool matchAffixStatInSlot(AffixSlot slot, std::string_view statId, IItemView& it
     return false;
 }
 
-bool evalPrecisionRule(const PrecisionRule& rule, IItemView& item, const AffixStatIndex* index,
-                       bool& deferredOut, bool& unresolvedOut) {
-    // 规则内所有条件为且关系；先执行最廉价的词缀路径与词缀属性索引，再执行 Accumulator 数值读取，任一失败立即短路
-    for (const auto& c : rule.conditions) {
+bool evalAffixConditions(const std::vector<PrecisionCondition>& conditions, IItemView& item,
+                         const AffixStatIndex* index, bool& unresolvedOut) {
+    // 先按词缀路径短路，再查词缀属性索引。
+    for (const auto& c : conditions) {
         if (c.kind == PrecisionCondition::Kind::Affix) {
             if (!matchAffixPathInSlot(c.affixSlot, c.affixPaths, item)) return false;
         }
     }
-    for (const auto& c : rule.conditions) {
+    for (const auto& c : conditions) {
         if (c.kind == PrecisionCondition::Kind::AffixStat) {
             if (!matchAffixStatInSlot(c.affixSlot, c.statId, item, index)) {
                 const auto unknown = [&](std::string_view path) {
@@ -537,6 +602,12 @@ bool evalPrecisionRule(const PrecisionRule& rule, IItemView& item, const AffixSt
             }
         }
     }
+    return true;
+}
+
+bool evalPrecisionRule(const PrecisionRule& rule, IItemView& item, const AffixStatIndex* index,
+                       bool& deferredOut, bool& unresolvedOut) {
+    if (!evalAffixConditions(rule.conditions, item, index, unresolvedOut)) return false;
     for (const auto& c : rule.conditions) {
         if (c.kind == PrecisionCondition::Kind::ItemStat) {
             const StatSpec* spec = findStat(c.statId);
@@ -594,7 +665,7 @@ bool evalPrecisionRule(const PrecisionRule& rule, IItemView& item, const AffixSt
     return true;
 }
 
-bool evalGeneralRule(const GeneralRule& rule, IItemView& item) {
+bool evalGeneralRule(const GeneralRule& rule, IItemView& item, const AffixStatIndex* index, bool& unresolvedOut) {
     // 1. 装备品质（最廉价）
     if (rule.qualityMask != 0 && !matchQualityMask(rule.qualityMask, item)) return false;
     // 2. 穿戴需求等级
@@ -630,7 +701,7 @@ bool evalGeneralRule(const GeneralRule& rule, IItemView& item) {
                                            static_cast<double>(rule.stashCount))) {
         return false;
     }
-    return true;
+    return evalAffixConditions(rule.conditions, item, index, unresolvedOut);
 }
 
 }  // namespace
@@ -1187,23 +1258,7 @@ CompiledProfile compileActiveProfile(const FilterConfig& config, const AffixStat
         r.targetBaseRecords.assign(targets.begin(), targets.end());
         if (r.targetBaseRecords.empty()) continue;
 
-        for (auto& cond : r.conditions) {
-            if (cond.kind == PrecisionCondition::Kind::Affix) {
-                std::unordered_set<std::string> ap;
-                if (cond.allTiers && index) {
-                    const std::string anchor = !cond.affixPaths.empty() ? canonicalPath(cond.affixPaths.front())
-                                                                        : std::string{};
-                    if (const auto* siblings = index->siblingPathsByRecord(anchor, cond.affixFamily)) {
-                        for (const auto& p : *siblings) ap.insert(canonicalPath(p));
-                    }
-                }
-                for (const auto& p : cond.affixPaths) {
-                    const auto cp = canonicalPath(p);
-                    if (!cp.empty()) ap.insert(cp);
-                }
-                cond.affixPaths.assign(ap.begin(), ap.end());
-            }
-        }
+        expandAffixTiers(r.conditions, index);
         out.precisionStorage.push_back(std::move(r));
     }
 
@@ -1230,6 +1285,7 @@ CompiledProfile compileActiveProfile(const FilterConfig& config, const AffixStat
         if (!src.enabled) continue;
         GeneralRule r = src;
         for (auto& sp : r.setPaths) sp = canonicalPath(sp);
+        expandAffixTiers(r.conditions, index);
         out.generalStorage.push_back(std::move(r));
     }
     return out;
@@ -1269,9 +1325,10 @@ FilterDecision evaluate(const CompiledProfile& profile, IItemView& item, const A
     }
 
     // 2. 通用规则次之：按用户手动顺序逐条匹配，首条命中即停；
-    // 若更高优先级精准规则因待计算（deferred）或不可读（unresolved）未能裁决，绝不被 Hide 规则或兜底 Hide 误隐藏
+    // 更高优先级规则尚未裁决时，不允许后续规则或兜底动作误隐藏装备。
     for (const auto& rule : profile.generalStorage) {
-        if (evalGeneralRule(rule, item)) {
+        bool unresolved = false;
+        if (evalGeneralRule(rule, item, index, unresolved)) {
             if ((dec.deferred || dec.unresolved) && rule.action.visibility == VisibilityAction::Hide) {
                 dec.action.visibility = VisibilityAction::Vanilla;
                 return dec;
@@ -1282,6 +1339,7 @@ FilterDecision evaluate(const CompiledProfile& profile, IItemView& item, const A
             dec.action = rule.action;
             return dec;
         }
+        if (unresolved) dec.unresolved = true;
     }
 
     // 3. 全部未命中：走全局兜底选项（未决/不可读保护）
@@ -1340,6 +1398,7 @@ std::string summarizeGeneralRule(const GeneralRule& rule) {
         }
         parts.push_back(std::move(s));
     }
+    for (const auto& c : rule.conditions) parts.push_back(summarizePrecisionCondition(c));
 
     std::string cond;
     if (parts.empty()) {
@@ -1411,23 +1470,8 @@ std::string serializeConfigJson(const FilterConfig& config) {
                 << ",\"allTiers\":" << (r.allTiers ? "true" : "false")
                 << ",\"targetBaseRecords\":";
             writeStringArray(oss, r.targetBaseRecords);
-            oss << ",\"conditions\":[";
-            for (size_t ci = 0; ci < r.conditions.size(); ++ci) {
-                const auto& c = r.conditions[ci];
-                if (ci) oss << ",";
-                oss << "{\"kind\":\"" << condKindToCode(c.kind) << "\""
-                    << ",\"statId\":\"" << jsonEscape(c.statId) << "\""
-                    << ",\"statLabel\":\"" << jsonEscape(c.statLabel) << "\""
-                    << ",\"op\":\"" << opToCode(c.op) << "\""
-                    << ",\"value\":" << formatNumber(c.value, true)
-                    << ",\"affixSlot\":\"" << slotToCode(c.affixSlot) << "\""
-                    << ",\"affixName\":\"" << jsonEscape(c.affixName) << "\""
-                    << ",\"allTiers\":" << (c.allTiers ? "true" : "false")
-                    << ",\"affixPaths\":";
-                writeStringArray(oss, c.affixPaths);
-                oss << "}";
-            }
-            oss << "],\"action\":";
+            writeConditionsJson(oss, r.conditions);
+            oss << ",\"action\":";
             writeActionJson(oss, r.action);
             oss << "}" << (ri + 1 < p.precisionRules.size() ? "," : "") << "\n";
         }
@@ -1451,6 +1495,7 @@ std::string serializeConfigJson(const FilterConfig& config) {
             writeStringArray(oss, r.setPaths);
             oss << ",\"setNames\":";
             writeStringArray(oss, r.setNames);
+            if (!r.conditions.empty()) writeConditionsJson(oss, r.conditions);
             oss << ",\"action\":";
             writeActionJson(oss, r.action);
             oss << "}" << (ri + 1 < p.generalRules.size() ? "," : "") << "\n";
@@ -1494,8 +1539,7 @@ bool parseConfigJson(std::string_view json, FilterConfig& outConfig, bool* unsup
 
             if (auto* prs = pv.get("precisionRules"); prs && prs->type == JsonVal::Type::Array) {
                 for (const auto& rv : prs->arr) {
-                    if (rv.type != JsonVal::Type::Object || !arrayOrMissing(rv, "conditions") ||
-                        !arrayOrMissing(rv, "targetBaseRecords")) return false;
+                    if (rv.type != JsonVal::Type::Object || !arrayOrMissing(rv, "targetBaseRecords")) return false;
                     PrecisionRule r;
                     if (auto* v = rv.get("id")) r.id = v->asU64(0);
                     if (auto* v = rv.get("name")) r.name = v->asString();
@@ -1505,23 +1549,7 @@ bool parseConfigJson(std::string_view json, FilterConfig& outConfig, bool* unsup
                     if (auto* v = rv.get("primaryBaseRecord")) r.primaryBaseRecord = canonicalPath(v->asString());
                     if (auto* v = rv.get("allTiers")) r.allTiers = v->asBool(false);
                     readStringArray(rv.get("targetBaseRecords"), r.targetBaseRecords, true);
-                    if (auto* cs = rv.get("conditions"); cs && cs->type == JsonVal::Type::Array) {
-                        for (const auto& cv : cs->arr) {
-                            if (cv.type != JsonVal::Type::Object) return false;
-                            PrecisionCondition c;
-                            if (auto* v = cv.get("kind")) c.kind = condKindFromCode(v->asString());
-                            if (auto* v = cv.get("statId")) c.statId = v->asString();
-                            if (auto* v = cv.get("statLabel")) c.statLabel = v->asString();
-                            if (auto* v = cv.get("op")) c.op = opFromCode(v->asString());
-                            if (auto* v = cv.get("value")) c.value = v->asDouble(0.0);
-                            if (auto* v = cv.get("affixSlot")) c.affixSlot = slotFromCode(v->asString());
-                            if (auto* v = cv.get("affixFamily")) c.affixFamily = v->asString();
-                            if (auto* v = cv.get("affixName")) c.affixName = v->asString();
-                            if (auto* v = cv.get("allTiers")) c.allTiers = v->asBool(true);
-                            readStringArray(cv.get("affixPaths"), c.affixPaths, true);
-                            r.conditions.push_back(std::move(c));
-                        }
-                    }
+                    if (!readConditionsJson(rv, r.conditions, false)) return false;
                     r.action = readActionJson(rv.get("action"));
                     p.precisionRules.push_back(std::move(r));
                 }
@@ -1545,6 +1573,7 @@ bool parseConfigJson(std::string_view json, FilterConfig& outConfig, bool* unsup
                     if (auto* v = rv.get("setMode")) r.setMode = v->asInt(0);
                     readStringArray(rv.get("setPaths"), r.setPaths, true);
                     readStringArray(rv.get("setNames"), r.setNames, false);
+                    if (!readConditionsJson(rv, r.conditions, true)) return false;
                     r.action = readActionJson(rv.get("action"));
                     p.generalRules.push_back(std::move(r));
                 }

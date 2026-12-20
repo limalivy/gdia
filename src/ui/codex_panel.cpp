@@ -227,6 +227,7 @@ void filterPopup(View& v, const Page* page, bool& popupOpen) {
     updated |= ImGui::InputInt("等级范围", &f.maxLevel, 0);
     ImGui::Separator();
     ImGui::SetNextItemWidth(180);
+    if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
     bool typed = ImGui::InputTextWithHint("属性", "例如 火焰伤害", v.stat, sizeof(v.stat));
     ImGui::SetNextItemWidth(82);
     typed |= ImGui::InputTextWithHint("##属性下限", "下限", v.low, sizeof(v.low), ImGuiInputTextFlags_CharsDecimal);

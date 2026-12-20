@@ -192,6 +192,129 @@ static void testFilter() {
     job.get();
 }
 
+static void testGeneralRuleEditor() {
+    using namespace gdia::filter;
+    using namespace gdia::overlay;
+    filter_svc::updateConfigMemory([](FilterConfig& cfg) {
+        auto& profile = *cfg.activeProfile();
+        profile.precisionRules.clear();
+        profile.generalRules = {GeneralRule{}};
+    });
+    std::string savedDir;
+    savedDir.swap(g_storeDir);  // 离线绘制不启动图鉴后台扫描。
+    auto& ctx = *ImGui::CreateContext();
+    auto& io = ImGui::GetIO();
+    io.IniFilename = io.LogFilename = nullptr;
+    io.DisplaySize = {1400, 1100};
+    io.Fonts->Build();
+    g_activePage = PanelPage::Filter;
+    auto frame = [&] {
+        bool visible = true;
+        ImGui::NewFrame();
+        drawPanel(&visible);
+        ImGui::Render();
+    };
+    frame();
+    ImGuiWindow* editor = nullptr;
+    for (auto* window : ctx.Windows) {
+        if (window->Active && std::strstr(window->Name, "/##genBody_")) {
+            editor = window;
+            break;
+        }
+    }
+    check(editor != nullptr, "通用规则编辑器可见");
+    ImGui::ActivateItemByID(editor->GetID("+ 词缀属性"));
+    frame();
+    const auto cfg = filter_svc::configSnapshot();
+    const auto& conditions = cfg.activeProfile()->generalRules.front().conditions;
+    check(conditions.size() == 1 && conditions[0].kind == PrecisionCondition::Kind::AffixStat &&
+          conditions[0].affixSlot == AffixSlot::Any && conditions[0].statId == "oa",
+          "通用规则添加词缀属性使用精准规则的默认值");
+    auto* root = editor->RootWindow;
+    for (const char* tab : {"图鉴", "仓库"}) {
+        g_activePage = PanelPage::Filter;
+        check(filter_svc::updateConfigMemory([&](FilterConfig& c) {
+            c.activeProfile()->generalRules.front().name = tab;
+        }), "准备切页前的待保存编辑");
+        ImGui::ActivateItemByID(root->GetID(tab));
+        frame();
+        check(g_activePage != PanelPage::Filter && !filter_svc::persistenceStatus().dirtyPending,
+              "UI-12 离开过滤页时立即写盘");
+        filter_svc::init(savedDir);
+        const auto reread = filter_svc::configSnapshot();
+        check(!reread.activeProfile()->generalRules.empty() && reread.activeProfile()->generalRules.front().name == tab,
+              "UI-12 切页后读取实际文件确认保存");
+    }
+    ImGui::DestroyContext();
+    savedDir.swap(g_storeDir);
+}
+
+static void testSearchFocus(bool codexPage, bool compact) {
+    using namespace gdia::overlay;
+    std::string savedDir;
+    savedDir.swap(g_storeDir);  // 禁止离线用例启动图鉴扫描。
+    auto& ctx = *ImGui::CreateContext();
+    auto& io = ImGui::GetIO();
+    io.IniFilename = io.LogFilename = nullptr;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    io.DisplaySize = {compact ? 490.0f : 1600.0f, 950.0f};
+    io.Fonts->Build();
+    auto frame = [&] {
+        g_modalOpen = false;
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos({0, 0});
+        ImGui::SetNextWindowSize(io.DisplaySize);
+        ImGui::Begin("search");
+        if (codexPage) drawCodexPanel(0, false, 1, g_modalOpen, g_fullscreen);
+        else drawToolbar(false, false, 0, 500000);
+        ImGui::End();
+        ImGui::Render();
+    };
+    frame();
+    auto* owner = ImGui::FindWindowByName("search");
+    auto pressCtrlF = [&] {
+        io.AddKeyEvent(ImGuiMod_Ctrl, true);
+        io.AddKeyEvent(ImGuiKey_F, true);
+        frame();
+        io.AddKeyEvent(ImGuiKey_F, false);
+        io.AddKeyEvent(ImGuiMod_Ctrl, false);
+        frame();
+        frame();
+    };
+    if (!codexPage) {
+        for (auto* w : ctx.Windows)
+            if (w->Active && std::strstr(w->Name, "/toolbar_")) owner = w;
+        pressCtrlF();
+        check(!io.WantTextInput && !ctx.ActiveId, "移除快捷键后 Ctrl+F 不应激活仓库搜索");
+    }
+    check(owner != nullptr, "找到仓库或图鉴筛选入口");
+    ImGui::ActivateItemByID(owner->GetID(codexPage ? "筛选" : compact ? "###filters" : "属性"));
+    for (int i = 0; i < 4; ++i) frame();
+    check(ctx.OpenPopupStack.Size == 1 && ctx.OpenPopupStack.back().Window, "打开属性筛选弹窗");
+    auto* popup = ctx.OpenPopupStack.back().Window;
+    const auto field = popup->GetID(codexPage ? "属性" : "##stat");
+    check(ctx.ActiveId == field && io.WantTextInput, "弹窗首次显示时聚焦属性关键词");
+    input::commitImeResult(L"火焰");
+    frame();
+    const auto* text = ImGui::GetInputTextState(field);
+    check(text && text->CurLenW == 2 && text->TextW[0] == L'火' && text->TextW[1] == L'焰',
+          "首次打开直接接收输入法提交的中文");
+    const auto numeric = popup->GetID(codexPage ? "##属性下限" : "##statmin");
+    ImGui::ActivateItemByID(numeric);
+    frame();
+    frame();
+    check(ctx.ActiveId == numeric, "转到数值框后属性搜索框不抢回焦点");
+    if (!codexPage) {
+        pressCtrlF();
+        check(ctx.ActiveId == numeric, "仓库 Ctrl+F 不抢占弹窗焦点");
+        g_statName[0] = '\0';
+    }
+    g_modalOpen = false;
+    input::resetText();
+    ImGui::DestroyContext();
+    savedDir.swap(g_storeDir);
+}
+
 static void testGridTooltip() {
     ImGuiContext& ctx = *ImGui::CreateContext();
     auto& io = ImGui::GetIO();
@@ -504,6 +627,10 @@ int main(int argc, char** argv) {
     testStorage(argv[1]);
     testRecovery(argv[1]);
     testFilter();
+    testGeneralRuleEditor();
+    testSearchFocus(false, false);
+    testSearchFocus(false, true);
+    testSearchFocus(true, false);
     testGridTooltip();
     testDelete();
     testPause();

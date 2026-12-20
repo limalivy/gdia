@@ -200,6 +200,29 @@ if ($Test) {
     & $filterTestExe
     if ($LASTEXITCODE -ne 0) { throw "装备过滤测试未通过" }
 
+    # 控件采集仅在独立的 ImGui 测试程序中启用，正式 DLL 不链接测试替身。
+    Write-Host "== 运行过滤面板 ImGui 交互回归 =="
+    $uiTestExe = Join-Path $build 'gdib_filter_ui_tests.exe'
+    $uiTestSources = @(
+        'tests/filter_ui_test.cpp', 'src/core/query.cpp', 'src/core/filter_model.cpp',
+        'src/core/codex_model.cpp', 'src/core/codex_localization.cpp', 'src/core/text.cpp',
+        'src/platform/codex_store.cpp', 'src/platform/filter_service.cpp', 'src/platform/paths.cpp',
+        'third_party/imgui/imgui.cpp', 'third_party/imgui/imgui_draw.cpp',
+        'third_party/imgui/imgui_tables.cpp', 'third_party/imgui/imgui_widgets.cpp'
+    ) | ForEach-Object { Join-Path $root $_ }
+    & $Compiler @flags -O0 -DIMGUI_ENABLE_TEST_ENGINE -static -o $uiTestExe @uiTestSources @pinyinSources $sqliteObj -lgdi32 -limm32
+    if ($LASTEXITCODE -ne 0) { throw '过滤面板测试编译失败' }
+    $uiWork = [IO.Directory]::CreateTempSubdirectory('gdib-filter-ui-')
+    try {
+        & $uiTestExe $uiWork.FullName
+        if ($LASTEXITCODE -ne 0) { throw '过滤面板测试未通过' }
+    } finally {
+        if ($uiWork.Parent.FullName -eq [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath()) -and
+            $uiWork.Name.StartsWith('gdib-filter-ui-') -and -not ($uiWork.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            Remove-Item -LiteralPath $uiWork.FullName -Recurse -Force
+        }
+    }
+
     Write-Host "== 运行游戏 ABI / Hook / 符号表离线测试 =="
     $abiTestExe = Join-Path $build 'gdib_game_abi_tests.exe'
     & $Compiler @flags -static -static-libgcc -static-libstdc++ `

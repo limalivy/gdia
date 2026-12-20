@@ -156,7 +156,7 @@ struct MockItem final : public IItemView {
     }
 };
 
-// 1) 通用规则 5 项条件 + 品质互斥清晰性 + 手动顺序优先级 + 启用/停用 + 兜底
+// 1) 通用规则基础条件 + 品质互斥清晰性 + 手动顺序优先级 + 启用/停用 + 兜底
 void testGeneralRulesAndOrdering() {
     FilterConfig cfg;
     cfg.enabled = true;
@@ -281,6 +281,114 @@ void testGeneralRulesAndOrdering() {
     cp = compileActiveProfile(cfg);
     dec = evaluate(cp, miDr);
     CHECK(!dec.matched && dec.action.visibility == VisibilityAction::Vanilla);
+}
+
+// 同一组词缀条件，通用规则跨底材生效，精准规则仍优先。
+void testGeneralAffixes() {
+    FilterConfig cfg;
+    cfg.enabled = true;
+    cfg.ensureValid();
+    auto& profile = *cfg.activeProfile();
+    profile.fallback = VisibilityAction::Hide;
+
+    AffixStatIndex index;
+    index.pathToFamily["test/pre1.dbr"] = "new_family";
+    index.familyToPaths["new_family"] = {"test/pre1.dbr", "test/pre2.dbr"};
+    index.affixToStats["test/post.dbr"] = {"da"};
+    index.affixToStats["test/asc.dbr"] = {"oa"};
+
+    PrecisionCondition pre;
+    pre.kind = PrecisionCondition::Kind::Affix;
+    pre.affixSlot = AffixSlot::Prefix;
+    pre.affixPaths = {"TEST\\PRE1.DBR"};
+    pre.affixName = "测试前缀";
+    PrecisionCondition post;
+    post.kind = PrecisionCondition::Kind::AffixStat;
+    post.affixSlot = AffixSlot::Suffix;
+    post.statId = "da";
+
+    GeneralRule rule;
+    rule.id = 41;
+    rule.qualityMask = QMonsterMI;
+    rule.hasReqLevel = true;
+    rule.reqLevel = 90;
+    rule.conditions = {post, pre};
+    rule.action.visibility = VisibilityAction::Show;
+    profile.generalRules.push_back(rule);
+    MockItem item;
+    item.pre = "test/pre2.dbr";
+    item.suf = "test/post.dbr";
+    PrecisionRule precise;
+    precise.id = 42;
+    precise.primaryBaseRecord = item.base;
+    precise.conditions = rule.conditions;
+    precise.action.visibility = VisibilityAction::Hide;
+    profile.precisionRules.push_back(precise);
+
+    FilterConfig loaded;
+    CHECK(parseConfigJson(serializeConfigJson(cfg), loaded));
+    auto& general = loaded.activeProfile()->generalRules.front();
+    CHECK(general.conditions.size() == 2 && general.conditions[1].affixPaths == std::vector<std::string>{"test/pre1.dbr"});
+    const auto summary = summarizeGeneralRule(general);
+    CHECK(summary.find("测试前缀") != std::string::npos && summary.find("含[") != std::string::npos);
+    auto compiled = compileActiveProfile(loaded, &index);
+    auto decision = evaluate(compiled, item, &index);
+    CHECK(decision.fromPrecision && decision.matchedRuleId == 42 && decision.action.visibility == VisibilityAction::Hide);
+    item.base = "test/other.dbr";
+    decision = evaluate(compiled, item, &index);
+    CHECK(!decision.fromPrecision && decision.matchedRuleId == 41 && decision.action.visibility == VisibilityAction::Show);
+    item.reqLv = 50;
+    CHECK(!evaluate(compiled, item, &index).matched);
+    item.reqLv = 94;
+    item.baseCls = canonical_class::kCommon;
+    CHECK(!evaluate(compiled, item, &index).matched);
+    item.baseCls = canonical_class::kRare;
+
+    // 先按指定词缀短路。仅当确实需要读取未知词缀属性时，才保护后续隐藏动作。
+    item.pre.clear();
+    CHECK(!evaluate(compiled, item).unresolved);
+    item.pre = "test/pre2.dbr";
+    decision = evaluate(compiled, item);
+    CHECK(!decision.matched && decision.unresolved && decision.action.visibility == VisibilityAction::Vanilla);
+    GeneralRule hide;
+    hide.id = 43;
+    hide.action.visibility = VisibilityAction::Hide;
+    profile.generalRules.push_back(hide);
+    auto ordered = compileActiveProfile(cfg, &index);
+    item.suf = "test/unknown.dbr";
+    decision = evaluate(ordered, item, &index);
+    CHECK(!decision.matched && decision.unresolved && decision.action.visibility == VisibilityAction::Vanilla);
+    item.suf = "test/asc.dbr";
+    CHECK(evaluate(ordered, item, &index).matchedRuleId == 43);
+    item.suf = "test/post.dbr";
+
+    // 自选多档只匹配选中路径，飞升两个槽位和任意槽位均能按路径及属性匹配。
+    auto& path = general.conditions[1];
+    path.allTiers = false;
+    path.affixPaths.push_back("test/pre3.dbr");
+    CHECK(parseConfigJson(serializeConfigJson(loaded), cfg));
+    auto custom = compileActiveProfile(cfg, &index);
+    CHECK(!evaluate(custom, item, &index).matched);
+    item.pre = "test/pre3.dbr";
+    CHECK(evaluate(custom, item, &index).matchedRuleId == 41);
+    path.affixPaths = {"test/asc.dbr"};
+    general.conditions[0].statId = "oa";
+    for (auto slot : {AffixSlot::Ascendant, AffixSlot::Any}) {
+        path.affixSlot = general.conditions[0].affixSlot = slot;
+        auto asc = compileActiveProfile(loaded, &index);
+        item.asc2 = "test/asc.dbr";
+        CHECK(evaluate(asc, item, &index).matchedRuleId == 41);
+        item.asc1.swap(item.asc2);
+        CHECK(evaluate(asc, item, &index).matchedRuleId == 41);
+        item.asc1.clear();
+        CHECK(!evaluate(asc, item, &index).matched);
+    }
+    CHECK(item.statReadCalls == 0);
+    path.affixPaths.clear();
+    item.pre = "test/asc.dbr";
+    CHECK(!evaluate(compileActiveProfile(loaded, &index), item, &index).matched);
+    CHECK(!parseConfigJson(R"({"profiles":[{"generalRules":[{"conditions":{}}]}]})", cfg));
+    CHECK(!parseConfigJson(R"({"profiles":[{"generalRules":[{"conditions":[{"kind":"item_stat"}]}]}]})", cfg));
 }
 
 // 2) 精准规则优先于通用规则 + 同装备多条精准规则 + 多档位 + A方案语义 + 短路验证
@@ -759,6 +867,11 @@ void testNormalHardcoreIsolationAndPersistence() {
         g.hasStashCount = true;
         g.stashCountOp = CompareOp::Lt;
         g.stashCount = 2;
+        PrecisionCondition pre;
+        pre.kind = PrecisionCondition::Kind::Affix;
+        pre.affixSlot = AffixSlot::Prefix;
+        pre.affixPaths = {"records/items/lootaffixes/prefix/p_oa.dbr"};
+        g.conditions.push_back(pre);
         g.action.visibility = VisibilityAction::Show;
         g.action.beam = BeamStyle::Legendary;
         cfg.activeProfile()->generalRules.push_back(g);
@@ -767,6 +880,8 @@ void testNormalHardcoreIsolationAndPersistence() {
     CHECK(gdia::filter_svc::isEnabled());
     const auto reloaded = gdia::filter_svc::configSnapshot();
     CHECK(reloaded.activeProfile()->generalRules.size() == 1);
+    CHECK(reloaded.activeProfile()->generalRules[0].conditions.size() == 1);
+    CHECK(reloaded.activeProfile()->generalRules[0].conditions[0].affixSlot == AffixSlot::Prefix);
 
     // 5) 图鉴 SQLite 联动与汉化包切换本地化名称刷新测试
     const std::string codexPath = workDir + "\\codex.db";
@@ -794,7 +909,11 @@ void testNormalHardcoreIsolationAndPersistence() {
         af1.properties.push_back({"characterOffensiveAbility", "攻击能力", "60", {55.0, 65.0}, true});
         af1.properties.push_back({"defensiveFire", "火焰抗性", "30", {25.0, 35.0}, true});
 
-        cat.entries = {base1, af1};
+        auto outsidePool = af1;
+        outsidePool.name = "池外前缀";
+        outsidePool.path = "records/test/other_prefix.dbr";
+        outsidePool.family = "other_prefix";
+        cat.entries = {base1, af1, outsidePool};
         cat.pools.push_back({baseA, "tbl_pre", "src_boss", gdia::codex::Slot::RarePrefix, {1, 200, 10}});
         cat.members.push_back({"tbl_pre", af1.path, {1, 200, 10}});
 
@@ -824,6 +943,9 @@ void testNormalHardcoreIsolationAndPersistence() {
     CHECK(tiersByPath.size() == 1 && tiersByPath[0].path == baseA);
     const auto affixes = gdia::filter_svc::listAffixesForBases(codexPath, {baseA}, AffixSlot::Prefix);
     CHECK(affixes.size() == 1 && affixes[0].name == "无畏的");
+    const auto allPrefixes = gdia::filter_svc::listAffixesForBases(codexPath, {}, AffixSlot::Prefix);
+    CHECK(allPrefixes.size() == 2);
+    CHECK(gdia::filter_svc::listAffixesForBases(codexPath, {}, AffixSlot::Suffix).empty());
     const auto hints = gdia::filter_svc::listStatHintsForBases(codexPath, {baseA});
     CHECK(hints.size() >= 2);
 
@@ -931,6 +1053,9 @@ void testNormalHardcoreIsolationAndPersistence() {
         CHECK(persistenceStatus().loadStatus == ConfigLoadStatus::UnsupportedVersion);
         allowOverwriteAfterIoError();
         CHECK(!updateConfig([](auto& cfg) { cfg.enabled = true; }));
+        CHECK(!updateConfigMemory([](auto& cfg) { cfg.enabled = true; }));
+        CHECK(persistenceStatus().writeBlocked && !persistenceStatus().dirtyPending && !isEnabled());
+        CHECK(!retryLoadConfig() && persistenceStatus().writeBlocked);
         std::string actual;
         std::getline(std::ifstream(path), actual);
         CHECK(actual == future);
@@ -944,6 +1069,7 @@ void testNormalHardcoreIsolationAndPersistence() {
         CHECK(h != INVALID_HANDLE_VALUE);
         init(workDir);
         CHECK(persistenceStatus().loadStatus == ConfigLoadStatus::BackupFailed);
+        CHECK(persistenceStatus().writeBlocked && !updateConfigMemory([](auto& cfg) { cfg.enabled = true; }));
         CloseHandle(h);
         allowOverwriteAfterIoError();
         CHECK(!updateConfig([](auto& cfg) { cfg.enabled = false; }));
@@ -1364,6 +1490,32 @@ void testRuntimeRegressions20261218() {
         gdia::filter_svc::updateConfig([&](FilterConfig& dst) { dst = cfg; });
     };
     const std::string base = "records/items/gearhead/rt_reg_helm.dbr";
+
+    // 模拟真实掉落入口，同一件装备修改通用词缀条件后应立即重新判定。
+    {
+        FilterConfig cfg;
+        cfg.enabled = true;
+        cfg.ensureValid();
+        GeneralRule rule;
+        rule.id = 40;
+        rule.action.visibility = VisibilityAction::Show;
+        PrecisionCondition affix;
+        affix.kind = PrecisionCondition::Kind::Affix;
+        affix.affixSlot = AffixSlot::Suffix;
+        affix.affixPaths = {"test/post.dbr"};
+        rule.conditions.push_back(affix);
+        cfg.activeProfile()->generalRules.push_back(rule);
+        applyCfg(cfg);
+        rt_mock::FakeGameItem drop;
+        drop.objId = 200;
+        drop.baseRecord = base;
+        drop.effClass() = 2;
+        drop.suffixRecord = "TEST\\POST.DBR";
+        CHECK(gdia::filter_rt::onPassLootFilter(&drop, 0, rt_mock::vanillaOnlyLegendary));
+        cfg.activeProfile()->generalRules.front().conditions.front().affixSlot = AffixSlot::Prefix;
+        applyCfg(cfg);
+        CHECK(!gdia::filter_rt::onPassLootFilter(&drop, 0, rt_mock::vanillaOnlyLegendary));
+    }
 
     // P2-01：小地图 Hook 临时改写品质为传奇（4）后重入 PassLootFilter，原版过滤必须看到真实稀有品质（2）
     {
@@ -1926,6 +2078,7 @@ void testRuntimeRegressions20261218() {
 
 int main() {
     testGeneralRulesAndOrdering();
+    testGeneralAffixes();
     testPrecisionRulesAndShortCircuit();
     testStashStatBoundsAndLanguageIndependence();
     testJsonRoundTrip();
