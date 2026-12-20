@@ -271,9 +271,11 @@ for (const auto& l : it.lines) { hay += l.text; hay += '\n'; }
 
 ## 七、复现步骤
 
+> 以下是历史版本的测量环境。当前 `stress_make.py` 从旧版目录只读获取模板，在新临时目录生成指定数量的样本并打印路径。游戏不会自动加载这些样本。当前 GDIB 的离线压测请在退出游戏后运行 `.\build.ps1 -Test`。
+
 ```powershell
 # 0) 退游戏（运行中会锁 GDIA.dll）
-# 1) 造数据：把库里现有装备复制到 1200 件（原始 3 件先备份到 items.backup-<日期>）
+# 1) 在新临时目录生成 1200 件，后续步骤仅记录历史环境
 python tools\stress_make.py 1200
 
 # 2) 构建 + 安装
@@ -292,7 +294,7 @@ Get-Content "$env:TEMP\gdia.log" | Select-String 'BENCH|PERF'
 
 在线数据（`PERF 面板 ...`）需要面板真的打开（游戏内 F8，且共享仓库关闭），每 300 帧一行。
 
-还原数据：删掉 `%LOCALAPPDATA%\GDIA\items\*.gdi`，把 `items.backup-<日期>` 里的 3 个文件拷回去。
+当前脚本无需还原原库。清理时只处理脚本打印的临时样本目录，切勿删除原始装备。
 
 ---
 

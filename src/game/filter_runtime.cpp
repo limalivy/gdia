@@ -135,12 +135,6 @@ struct RuntimeCache {
                 it = loggedSigByObj.erase(it);
             }
         }
-        if (appliedBeam.size() > 8192) {
-            size_t toDrop = appliedBeam.size() / 4;
-            for (auto it = appliedBeam.begin(); it != appliedBeam.end() && toDrop > 0; --toDrop) {
-                it = appliedBeam.erase(it);
-            }
-        }
         if (stashBoundsByBaseStat.size() > 2048) stashBoundsByBaseStat.clear();
         if (stashItemStat.size() > 16384) stashItemStat.clear();
     }
@@ -292,7 +286,7 @@ filter::StashStatBounds lookupOrQueueStashBounds(
 void stepStashPrecompute(void* player, bool hc, const std::string& activeMod) {
     auto& c = cache();
     if (c.pendingTasks.empty()) return;
-    if (!game::hasCapability(game::abi::CapObjectLifecycle)) {
+    if (!game::ports::canCreateManagedItem()) {
         c.pendingTasks.clear();
         c.queuedBases.clear();
         return;
@@ -436,7 +430,9 @@ bool evaluateGroundItem(const void* item, filter::FilterDecision& out) {
     void* player = game::ports::mainPlayer(g_engine);
     const int mode = game::ports::currentMode(g_engine);
     const bool hc = (mode >= 0) ? (mode == 1) : (g_hardcore != 0);
-    const std::string activeMod = game::ports::activeModName();
+    std::string activeMod;
+    const bool knownMod = game::ports::queryActiveModName(activeMod);
+    if (snap.sourceBound && (!knownMod || activeMod != snap.sourceMod)) return false;
 
     auto& c = cache();
     c.validateEpoch(snap.filterVersion, snap.syncedLibVersion, hc, activeMod);
@@ -518,7 +514,7 @@ void tick(void* engine) {
 
     const auto snap = filter_svc::runtimeSnapshot();
     c.validateEpoch(snap.filterVersion, snap.syncedLibVersion, hc, activeMod);
-    stepStashPrecompute(player, hc, activeMod);
+    if (!snap.sourceBound || snap.sourceMod == activeMod) stepStashPrecompute(player, hc, activeMod);
 }
 
 bool onPassLootFilter(const void* item, int ignoreMode, PassLootFilterFn orig) {
@@ -552,8 +548,7 @@ void onCreateBeamLoop(void* item, ItemVoidFn orig) {
     if (!evaluateGroundItem(item, dec)) {
         if (oid != 0) {
             auto it = c.appliedBeam.find(key);
-            if (it != c.appliedBeam.end()) {
-                game::ports::destroyBeamOnItem(item);
+            if (it != c.appliedBeam.end() && game::ports::destroyBeamOnItem(item)) {
                 c.appliedBeam.erase(it);
             }
         }
@@ -563,30 +558,31 @@ void onCreateBeamLoop(void* item, ItemVoidFn orig) {
 
     // L0 零写入抑制：直接拦截创建，并清理可能存在的旧实例，绝不写入会进入存档/联机同步的 +0xB88
     if (dec.action.visibility == filter::VisibilityAction::Hide || dec.action.beam == filter::BeamStyle::None) {
-        game::ports::destroyBeamOnItem(item);
-        if (oid != 0) c.appliedBeam[key] = filter::BeamStyle::None;
+        const bool cleared = game::ports::destroyBeamOnItem(item);
+        if (cleared && oid && (c.appliedBeam.size() < 8192 || c.appliedBeam.count(key))) c.appliedBeam[key] = filter::BeamStyle::None;
         return;
     }
 
     // L1 版本守卫样式换色：若 CapFilterVisualOverride 不可用则自动降级为 Keep（透传原版）
-    if (dec.action.beam != filter::BeamStyle::Keep && game::ports::visualOverrideAvailable()) {
+    if (dec.action.beam != filter::BeamStyle::Keep && oid && game::ports::canReplaceBeam() &&
+        (c.appliedBeam.size() < 8192 || c.appliedBeam.count(key))) {
         const int32_t targetCls = game::abi::enumBridge().beamStyleToGameClass(dec.action.beam);
-        if (targetCls >= 0) {
-            game::ports::destroyBeamOnItem(item);
+        if (targetCls >= 0 && game::ports::destroyBeamOnItem(item)) {
+            c.appliedBeam.erase(key);
             ScopedBool hookGuard(t_inHookOverride);
             {
                 game::ports::ScopedItemClassOverride guard(item, targetCls);
                 orig(item);
+                if (guard.active() && game::ports::hasActiveBeamLoop(item))
+                    c.appliedBeam[key] = dec.action.beam;
             }
-            if (oid != 0) c.appliedBeam[key] = dec.action.beam;
             return;
         }
     }
 
     if (oid != 0) {
         auto it = c.appliedBeam.find(key);
-        if (it != c.appliedBeam.end()) {
-            game::ports::destroyBeamOnItem(item);
+        if (it != c.appliedBeam.end() && game::ports::destroyBeamOnItem(item)) {
             c.appliedBeam.erase(it);
         }
     }
@@ -606,7 +602,7 @@ void onCreateBeamEnd(void* item, ItemVoidFn orig) {
     if (dec.action.visibility == filter::VisibilityAction::Hide || dec.action.beam == filter::BeamStyle::None) {
         return;
     }
-    if (dec.action.beam != filter::BeamStyle::Keep && game::ports::visualOverrideAvailable()) {
+    if (dec.action.beam != filter::BeamStyle::Keep && game::ports::canReplaceBeam()) {
         const int32_t targetCls = game::abi::enumBridge().beamStyleToGameClass(dec.action.beam);
         if (targetCls >= 0) {
             ScopedBool hookGuard(t_inHookOverride);
@@ -631,11 +627,10 @@ void onToggleLootBeam(void* item, bool show, ToggleLootBeamFn orig) {
     if (!evaluateGroundItem(item, dec)) {
         if (show && oid != 0) {
             auto it = c.appliedBeam.find(key);
-            if (it != c.appliedBeam.end()) {
-                game::ports::destroyBeamOnItem(item);
-                c.appliedBeam.erase(it);
+            if (it != c.appliedBeam.end() && game::ports::canReplaceBeam() &&
+                game::ports::destroyBeamOnItem(item)) {
                 ScopedBool hookGuard(t_inHookOverride);
-                game::ports::createVanillaBeamLoop(item);
+                if (game::ports::createVanillaBeamLoop(item)) c.appliedBeam.erase(it);
             }
         }
         orig(item, show);
@@ -645,8 +640,8 @@ void onToggleLootBeam(void* item, bool show, ToggleLootBeamFn orig) {
     // L0 零写入隐藏：优先调用原版 ToggleLootBeam(false) 隐藏已有光柱，不写 +0xB88 请求位
     if (dec.action.visibility == filter::VisibilityAction::Hide || dec.action.beam == filter::BeamStyle::None) {
         orig(item, false);
-        game::ports::destroyBeamOnItem(item);
-        if (oid != 0) c.appliedBeam[key] = filter::BeamStyle::None;
+        const bool cleared = game::ports::destroyBeamOnItem(item);
+        if (cleared && oid && (c.appliedBeam.size() < 8192 || c.appliedBeam.count(key))) c.appliedBeam[key] = filter::BeamStyle::None;
         return;
     }
 
@@ -655,20 +650,19 @@ void onToggleLootBeam(void* item, bool show, ToggleLootBeamFn orig) {
         return;
     }
 
-    if (dec.action.beam != filter::BeamStyle::Keep && game::ports::visualOverrideAvailable()) {
+    if (dec.action.beam != filter::BeamStyle::Keep && oid && game::ports::canReplaceBeam() &&
+        (c.appliedBeam.size() < 8192 || c.appliedBeam.count(key))) {
         auto it = (oid != 0) ? c.appliedBeam.find(key) : c.appliedBeam.end();
         const bool sameApplied = (it != c.appliedBeam.end() && it->second == dec.action.beam &&
                                   game::ports::hasActiveBeamLoop(item));
         if (!sameApplied) {
             const int32_t targetCls = game::abi::enumBridge().beamStyleToGameClass(dec.action.beam);
-            if (targetCls >= 0) {
-                game::ports::destroyBeamOnItem(item);
+            if (targetCls >= 0 && game::ports::destroyBeamOnItem(item)) {
+                c.appliedBeam.erase(key);
                 ScopedBool hookGuard(t_inHookOverride);
-                {
-                    game::ports::ScopedItemClassOverride guard(item, targetCls);
-                    game::ports::createVanillaBeamLoop(item);
-                }
-                if (oid != 0) c.appliedBeam[key] = dec.action.beam;
+                game::ports::ScopedItemClassOverride guard(item, targetCls);
+                if (guard.active() && game::ports::createVanillaBeamLoop(item))
+                    c.appliedBeam[key] = dec.action.beam;
             }
         }
         orig(item, true);
@@ -677,11 +671,10 @@ void onToggleLootBeam(void* item, bool show, ToggleLootBeamFn orig) {
 
     if (oid != 0) {
         auto it = c.appliedBeam.find(key);
-        if (it != c.appliedBeam.end()) {
-            game::ports::destroyBeamOnItem(item);
-            c.appliedBeam.erase(it);
+        if (it != c.appliedBeam.end() && game::ports::canReplaceBeam() &&
+            game::ports::destroyBeamOnItem(item)) {
             ScopedBool hookGuard(t_inHookOverride);
-            game::ports::createVanillaBeamLoop(item);
+            if (game::ports::createVanillaBeamLoop(item)) c.appliedBeam.erase(it);
         }
     }
     orig(item, true);

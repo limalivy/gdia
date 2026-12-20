@@ -375,6 +375,8 @@ void list(View& v, const Page& page, ImVec2 size, bool stale) {
         if (pager("目录分页", v.query.filter.page, page.total)) {
             v.query.selection.clear();
             v.query.relationPage = 0;
+            v.query.relationSlot = -1;
+            v.query.tierCompare = 0;
             v.resetList = v.resetDetail = true;
             changed(v);
         }
@@ -738,7 +740,10 @@ CodexPanelAction detail(View& v, const Page& page, ImVec2 size, bool stale) {
             if (row.kind == Kind::Base && row.owned) {
                 ImGui::SameLine();
                 const auto label = "在仓库查看（" + std::to_string(row.owned) + "件）";
-                if (button(label.c_str())) result.locateInWarehouse = e.path;
+        if (button(label.c_str())) {
+            result.locateInWarehouse = e.path;
+            result.ownershipMod = v.mod;
+        }
             }
             if (!e.description.empty()) richText(e.description, panelStyle::color(panelStyle::dim));
             ImGui::Separator();

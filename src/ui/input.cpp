@@ -22,7 +22,10 @@ namespace gdia {
 namespace overlay {
 
 namespace {
-void feedInputChar(HWND hwnd, unsigned int wp);   // 实现在文件末尾
+void feedInputChar(unsigned int wp, bool imeChar);
+std::wstring g_imeEcho;
+size_t g_echoPos[2]{};  // WM_CHAR 与 WM_IME_CHAR 可能各自回显一次
+uint64_t g_echoUntil = 0;
 }
 
 bool pointInPanel(int x, int y) {
@@ -31,12 +34,25 @@ bool pointInPanel(int x, int y) {
 }
 
 void feedMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (!g_ready) return;
+    if (!g_ready || !isGameMessageContext(hwnd)) return;
+    if (msg == WM_KILLFOCUS) ime::reset(hwnd);
+    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
+        g_imeEcho.clear();
+        if (wp == VK_ESCAPE) {
+            if (lp & 0x40000000) return;
+            if (ime::active() || imeComposing()) {
+                ime::reset(hwnd);
+                (void)inputGate().consumeEscape();
+                return;
+            }
+            inputGate().requestEscape();
+        }
+    }
 
     // WM_CHAR 不交给后端：它会按 ANSI 窗口把 wParam 截成单字节（ASCII 正常、中文变 ?）
     if (msg == WM_CHAR || msg == WM_IME_CHAR) {
         // 刚由组合串提交过 → 这批字节是同一批文本，跳过以免重复
-        feedInputChar(hwnd, (unsigned int)wp);
+        feedInputChar((unsigned int)wp, msg == WM_IME_CHAR);
         return;
     }
     ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp);
@@ -46,12 +62,13 @@ namespace input {
 namespace {
 
 LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (g_ready && g_visible) {
+    if (g_ready && g_visible && isGameMessageContext(hwnd)) {
         // 输入法消息先交给 ime（它自己决定是否消费）
         LRESULT imeOut = 0;
         if (ime::handleMessage(hwnd, msg, wp, lp, g_origWndProc, imeOut)) return imeOut;
 
-        ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp);
+        feedMessage(hwnd, msg, wp, lp);
+        if (msg == WM_IME_CHAR || msg == WM_CHAR) return 1;
         ImGuiIO& io = ImGui::GetIO();
 
         if (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) {
@@ -70,9 +87,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // 面板开着时 ESC 不传给游戏；交给渲染帧按「IME组合 → 弹窗 → 主面板」逐层消费
         if (g_visible && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYUP) &&
             wp == VK_ESCAPE) {
-            const bool isDown = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
-            const bool isRepeat = (lp & 0x40000000) != 0;
-            if (isDown && !isRepeat) inputGate().requestEscape();
             return 1;
         }
         if (io.WantCaptureKeyboard &&
@@ -105,13 +119,23 @@ bool acpIsDbcs() {
     return cached != 0;
 }
 
-// 输入法按当前代码页**逐字节**投递（GBK 一个字拆成两条消息），所以要攒够再解码。
-// 注意顺序：先看是否在等尾字节，再判断是不是新的前导字节 —— GBK 尾字节范围是 0x40–0xFE，
-// IsDBCSLeadByteEx 对尾字节也返回真，顺序反了会把每对字节当成两个前导字节。
-void feedInputChar(HWND hwnd, unsigned int wp) {
-    ImGuiIO& io = ImGui::GetIO();
+void emitChar(wchar_t c, bool imeChar) {
+    if (!g_imeEcho.empty()) {
+        auto& pos = g_echoPos[imeChar ? 1 : 0];
+        if (GetTickCount64() <= g_echoUntil && pos < g_imeEcho.size() && g_imeEcho[pos] == c) {
+            ++pos;
+            return;
+        }
+        g_imeEcho.clear();
+    }
+    ImGui::GetIO().AddInputCharacterUTF16((ImWchar16)c);
+}
+
+// ANSI 队列的 WM_CHAR 可按字节投递，先匹配待处理的尾字节，再识别新前导字节。
+void feedInputChar(unsigned int wp, bool imeChar) {
     if (wp > 0xFF) {   // 已经是完整码位
-        io.AddInputCharacterUTF16((ImWchar16)(wp & 0xFFFF));
+        g_pendingBytes.clear();
+        emitChar(static_cast<wchar_t>(wp), imeChar);
         return;
     }
     // 组合（拼音）阶段的 ASCII 是按键回显，不是提交的文本
@@ -137,10 +161,24 @@ void feedInputChar(HWND hwnd, unsigned int wp) {
     wchar_t wbuf[8] = {};
     int n = MultiByteToWideChar(GetACP(), 0, bytes.data(), (int)bytes.size(), wbuf, 8);
     if (n == 0 && bytes.size() > 1) n = MultiByteToWideChar(GetACP(), 0, &b, 1, wbuf, 8);
-    for (int i = 0; i < n; ++i) io.AddInputCharacterUTF16((ImWchar16)wbuf[i]);
+    for (int i = 0; i < n; ++i) emitChar(wbuf[i], imeChar);
 }
 
 }  // namespace
+
+void input::resetText() {
+    inputGate().markImeEnd();
+    g_pendingBytes.clear();
+    g_imeEcho.clear();
+}
+
+void input::commitImeResult(const std::wstring& text) {
+    resetText();
+    for (wchar_t c : text) ImGui::GetIO().AddInputCharacterUTF16((ImWchar16)c);
+    g_imeEcho = text;
+    g_echoPos[0] = g_echoPos[1] = 0;
+    g_echoUntil = GetTickCount64() + 150;
+}
 
 }  // namespace overlay
 }  // namespace gdia

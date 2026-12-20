@@ -46,7 +46,7 @@ GDIB 由 x64 `winmm.dll` 代理和 `GDIB.dll` 组成。代理随 Grim Dawn 进�
 1. 面板将取回请求排队并标成「已取回」，防止重复点按；详情栏亦提供带确认与防抖的「删除」操作，直接从正式库与描述缓存移除记录。
 2. 共享仓库打开后，游戏线程重新检查角色模式、活跃 Mod 与目标页。严格只使用倒数第二页（只有一页时用该页）；该页空间不足时暂停回填并按本次开仓会话 / 队首 ID / 待取回数量去重弹出一次性提醒，不向前顺延，也不回填收货末页；期间以 200ms 有界间隔复检 `FindNextPosition`，玩家整理该页空出格位后立即自动恢复（已移除红黑树遍历）。
 3. 使用 `CreateItem` 经严格 `tryBuildItemReplica` 与回读一致性校验重建副本，经 `FindNextPosition` 后调用原版 `AddItem` 回填（同时通过 `ScopedSuppressDropSoundFilter` 屏蔽掉落过滤对回填音效的干扰），单帧最多连续回填 8 件。回填过程中用 `g_inserting` 抑制再次捕获；共享仓库关闭、退出世界或切换角色时立即清理任何未投递的临时对象。
-4. 游戏确认回填后，清除正式库中的对应记录与描述缓存。Steam 模式先写 `return.pending`，若装备已交给游戏但清块提交失败，只重试清块。
+4. 本地与 Steam 模式均在调用 `AddItem` 前写入本机 `return.pending`。游戏拒收时清理凭据。游戏确认接收后，移除正式库中的对应记录与描述缓存。若移除提交失败，只重试清账，重启后由面板核对归属。
 
 普通与专家模式按 `Player::IsHardcore()` 划分。捕获时写入模式，面板按当前模式显示，取回前再次核对。
 
@@ -54,7 +54,7 @@ GDIB 由 x64 `winmm.dll` 代理和 `GDIB.dll` 组成。代理随 Grim Dawn 进�
 
 `ItemReplicaInfo` 是跨 ABI 的游戏结构，内部包含 MSVC `std::string`。字符串对象占 32 字节，超过内联容量的记录路径通过堆指针持有。持久化只复制有效字段，取回时经 `src/game/abi/msvc_abi.h`（由 `replica.h` 兼容转发）的严格版 `tryBuildItemReplica` 构建兼容字符串并做回读校验。结构大小与字段偏移由 `msvc_abi.h` 的 `static_assert` 与 `tools/verify-game-abi.py` 双重校验。历史字段布局参考 iagd 的 `GrimTypes.h`。[Grim Dawn Item Assistant](https://github.com/marius00/iagd)
 
-重建物品时将游戏运行时对象 ID 置为 0，单件装备的 `stackSize` 置为 1。早期直接保存含指针的副本，或者把旧 object ID 填回原版工厂，均曾导致跨会话取回故障。
+重建物品时将游戏运行时对象 ID 置为 0，单件装备的 `stackSize` 置为 1。旧记录的数量大于 1 时保留库存并禁用取回。无法识别当前 Mod 时拒绝新捕获，取回请求留在队列等待重试。早期直接保存含指针的副本，或者把旧 object ID 填回原版工厂，均曾导致跨会话取回故障。
 
 **遵循「谁托管、谁回收」原则处理 `CreateItem` 临时对象。** `Item::CreateItem` 底层经 `Engine.dll` 的 `ObjectManager::CreateObjectFromFile` 创建并登记对象；游戏内部（仓库清空、交易销毁、属性对比、物品析构）均通过 `Engine.dll` 公开导出的 `ObjectManager::DestroyObjectEx(om, obj, nullptr, 0)` 将对象移出活动表、触发 `OnDestroy` 并排入待销毁队列，再由引擎在 `Engine::Update` 的 `ObjectManager::DestroyPendingObjects` 中完成真正析构与子对象级联清理。
 
@@ -73,7 +73,7 @@ GDIB 仅对**自己创建且从未交付给游戏世界或仓库**的临时物�
 
 ## 会话、输入和暂停
 
-- 面板在角色已经进入世界、共享仓库关闭且状态允许切换时响应 F8。世界状态来自游戏的当前角色与仓库查询。进入和离开世界使用连续 30 帧确认，暂停目标状态需稳定 600 ms。
+- 游戏窗口在前台、角色已进入世界、共享仓库关闭且状态允许切换时响应 F8。后台只更新按键状态，按住 F8 切回游戏需松开再按。进入和离开世界使用连续 30 帧确认，暂停目标状态需稳定 600 ms。
 - 面板使用引擎暂停与恢复接口，音频接口可用时一并处理。记录暂停归属，关闭时只恢复由 GDIB 接管的暂停。
 - 面板打开时，窗口过程与 `PeekMessageA` / `GetAsyncKeyState` 统一经 `ui/input_gate.h`（`overlay::InputGate`）裁决 ImGui 输入拦截、ESC 吞吐与按键状态。游戏保留原生光标。
 - 游戏可能在场景切换后重新设置窗口过程。队列处理会补 `TranslateMessage`，文本输入路径妥善处理 ANSI/DBCS 字符并提交给 ImGui，避免把汉字直接截成单字节。
@@ -84,7 +84,7 @@ GDIB 仅对**自己创建且从未交付给游戏世界或仓库**的临时物�
 
 1. 在 `WM_IME_SETCONTEXT` 清除系统组合窗和候选窗的显示标志，处理 `WM_IME_STARTCOMPOSITION`。
 2. 读取 `GCS_COMPSTR`、`GCS_RESULTSTR` 和 `ImmGetCandidateListW`（按 `dwPageStart`/`dwPageSize` 正确支持候选词翻页），提交文本并在面板底部动态渲染候选栏。
-3. 面板收起时取消残留组合并清空状态。
+3. 面板收起或失焦时取消残留组合并清空候选、组合计时与未完成字节。结果串提交后短时按字符核对回显，新的按键结束抑制。
 
 早期移动或隐藏系统 IME 窗口的方案曾造成系统级死锁。TSF 路线曾完成上下文和锁初始化，但输入法未调用预期的文本存储接口。维护时沿用 IMM32 通道。
 
@@ -92,10 +92,11 @@ GDIB 仅对**自己创建且从未交付给游戏世界或仓库**的临时物�
 
 角色加载、改变分辨率和全屏切换都可能更换交换链后缓冲。只依据 RTV 是否为空会继续使用旧缓冲，早期实测曾导致持续花屏。保持这些检查：
 
-1. 用 `GetBuffer(0)` 核对后缓冲身份，发生变化时更新 RTV；`initGraphics` 中若 `createRTV` 失败立即完整回滚 ImGui/Hook 状态，避免半初始化泄漏。
-2. `ResizeBuffers` 调用原版前释放 RTV 和后缓冲引用；`Present` 与 `Present1` 共用 `beforePresent`/`afterPresent` 模板，确保两侧渲染安全路径一致。
+1. `ensureTarget` 用 `GetBuffer(0)` 核对后缓冲身份。视图创建成功后才保留缓冲与 RTV。初始化失败时释放引用并回滚 ImGui，运行中失败时解除输入和暂停，后续有效帧重试。
+2. 先装 `ResizeBuffers`，再装 `Present` 和可选的 `Present1`。改变尺寸前释放 RTV 和后缓冲引用。输入与渲染资源就绪且首个非探测帧成功呈现后才开放共享仓库和地面拾取的新捕获。失效时继续处理已发生的交付和恢复。
 3. 通过 `GetDeviceRemovedReason()`、`Present` 和 `Present1` 检测设备丢失或重置。触发后停用本次进程的 GDIB 绘制。
 4. 保留进程启动满 15 秒的初始化延迟，避免与游戏渲染器和 Steam overlay 同时初始化。
+5. 校验窗口、Update 和 Present 线程一致后再初始化覆盖层。ImGui 后端负责保存和还原视口，外层保存全部颜色输出槽和深度目标，绘制后恢复绑定并释放额外引用。
 
 [早期 D3D11 测试宿主](research/overlay/README.md) 展示窗口缩放和交换链重建，实机回归应覆盖进出世界、切分辨率和全屏切换。
 

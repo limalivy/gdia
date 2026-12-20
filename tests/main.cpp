@@ -393,10 +393,20 @@ void testLibraryNotifications() {
     gdia::lib::init("offline");
     CHECK(gdia::lib::snapshot(nullptr)->empty());   // 重启不把已回填的装备重新加载进来
 
+    auto legacyStack = item;
+    legacyStack.stackSize = 4;
+    CHECK(gdia::lib::add(legacyStack, "offline"));
+    CHECK(!gdia::lib::enqueueInsert(legacyStack.id) && gdia::lib::pendingCount() == 0);
+    CHECK(gdia::lib::read(legacyStack.id, current) && current.stackSize == 4 &&
+          current.returnState == gdia::ReturnState::Available);
+    CHECK(gdia::lib::remove(legacyStack.id));
+
     CHECK(gdia::lib::add(item, "offline") && gdia::lib::enqueueInsert(item.id));
-    gdia::lib::pendingDrop(item.id);   // 无法继续回填时仍保留标记，不重新开放按钮
-    CHECK(gdia::lib::read(item.id, current) && current.returnState == gdia::ReturnState::Queued);
-    CHECK(!gdia::lib::enqueueInsert(item.id) && gdia::lib::pendingCount() == 0);
+    gdia::lib::pendingDrop(item.id);
+    CHECK(gdia::lib::read(item.id, current) && current.returnState == gdia::ReturnState::Available);
+    CHECK(gdia::lib::enqueueInsert(item.id) && gdia::lib::pendingCount() == 1);
+    gdia::lib::pendingPop();
+    CHECK(!gdia::lib::pendingCount() && gdia::lib::enqueueInsert(item.id));
     gdia::lib::init("offline");   // 未回填的装备仍在本地，重启后恢复可取回
     CHECK(gdia::lib::read(item.id, current) && current.returnState == gdia::ReturnState::Available);
     CHECK(gdia::lib::snapshot(nullptr)->size() == 1);

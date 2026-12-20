@@ -98,6 +98,8 @@ enum class ConfigLoadStatus : uint8_t {
     DefaultCreated = 1,
     ParseErrorBackedUp = 2,
     IoErrorBlocked = 3,
+    BackupFailed = 4,
+    UnsupportedVersion = 5,
 };
 
 struct ConfigPersistenceStatus {
@@ -114,6 +116,8 @@ struct RuntimeSnapshot {
     uint64_t syncedLibVersion = 0;
     std::shared_ptr<const filter::CompiledProfile> compiled;
     std::shared_ptr<const filter::AffixStatIndex> affixIndex;
+    bool sourceBound = false;
+    std::string sourceMod;
 };
 
 // 初始化配置目录并加载 filter_rules.json（可重复调用用于离线测试切换目录）
@@ -135,6 +139,7 @@ std::shared_ptr<const filter::CompiledProfile> compiledProfile();
 RuntimeSnapshot runtimeSnapshot();
 
 // ---- 图鉴词缀属性索引与多语言名称缓存（随 codex.db 重建自动刷新，兼容切换汉化包）
+bool setRuntimeCatalogStamp(const std::string& stamp);
 bool refreshCodexIndexIfNeeded(const std::string& codexDbPath, uint64_t codexEpoch);
 bool loadCodexIndexFromPath(const std::string& codexDbPath);  // 显式加载（含离线测试）
 std::shared_ptr<const filter::AffixStatIndex> affixStatIndex();

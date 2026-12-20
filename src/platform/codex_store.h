@@ -11,6 +11,8 @@ struct sqlite3;
 namespace gdia::codex {
 
 constexpr int kPageSize = 100;
+constexpr int kCatalogSchema = 11;
+std::string runtimeCatalogStamp(const std::string& mod);
 
 struct Filters {
     int pageKind = 0; // 0 底材，1 前缀，2 后缀，3 特殊

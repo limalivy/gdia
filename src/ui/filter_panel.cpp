@@ -324,6 +324,7 @@ const std::unordered_map<std::string, std::string>& statSearchIndex() {
 }
 
 struct PanelState {
+    std::unique_ptr<FilterConfig> conflictingDraft;
     // 选中的规则（精确区分精准/通用与 ruleId）
     bool selectedIsPrecision = true;
     uint64_t selectedRuleId = 0;
@@ -1296,58 +1297,65 @@ void openFilterWithItem(const FilterLinkRequest& req) {
                                      : (hasInfo ? (info.style.empty() ? info.name : info.style + " " + info.name)
                                                 : localizedEntryName(base, base));
 
+    // 图鉴查询和名称回退会访问过滤服务，必须先完成，再进入持锁的配置更新回调。
+    PrecisionRule r;
+    r.enabled = true;
+    r.baseFamily = family;
+    r.baseName = dispName;
+    r.primaryBaseRecord = base;
+    r.allTiers = false;
+    r.targetBaseRecords = {base};
+    r.action.visibility = VisibilityAction::Show;
+    r.action.beam = BeamStyle::Keep;
+    r.action.minimap = MinimapStyle::Keep;
+    r.action.sound = SoundStyle::Keep;
+
+    if (req.autoAddAffixes) {
+        auto addAffix = [&](const std::string& rawPath, AffixSlot fallbackSlot) {
+            const std::string ap = canonicalPath(rawPath);
+            if (ap.empty()) return;
+            AffixFamilyOption af;
+            PrecisionCondition c;
+            c.kind = PrecisionCondition::Kind::Affix;
+            if (lookupAffixInfo(db, ap, af)) {
+                c.affixSlot = af.slot == AffixSlot::Any ? fallbackSlot : af.slot;
+                c.affixFamily = af.family;
+                c.affixName = af.name;
+                c.allTiers = true;
+                for (const auto& t : af.tiers) c.affixPaths.push_back(t.path);
+            } else {
+                c.affixSlot = fallbackSlot;
+                c.affixName = localizedEntryName(ap, ap);
+                c.allTiers = false;
+                c.affixPaths = {ap};
+            }
+            r.conditions.push_back(std::move(c));
+        };
+        addAffix(req.prefixRecord, AffixSlot::Prefix);
+        addAffix(req.suffixRecord, AffixSlot::Suffix);
+        addAffix(req.ascendantRecord, AffixSlot::Ascendant);
+        addAffix(req.ascendantRecord2, AffixSlot::Ascendant);
+    }
+
     uint64_t createdId = 0;
     updateConfig([&](FilterConfig& cfg) {
         auto* prof = cfg.activeProfile();
         if (!prof) return;
-        PrecisionRule r;
-        r.enabled = true;
-        r.baseFamily = family;
-        r.baseName = dispName;
-        r.primaryBaseRecord = base;
-        r.allTiers = false;
-        r.targetBaseRecords = {base};
-        r.action.visibility = VisibilityAction::Show;
-        r.action.beam = BeamStyle::Keep;
-        r.action.minimap = MinimapStyle::Keep;
-        r.action.sound = SoundStyle::Keep;
-
-        if (req.autoAddAffixes) {
-            auto addAffix = [&](const std::string& rawPath, AffixSlot fallbackSlot) {
-                const std::string ap = canonicalPath(rawPath);
-                if (ap.empty()) return;
-                AffixFamilyOption af;
-                PrecisionCondition c;
-                c.kind = PrecisionCondition::Kind::Affix;
-                if (lookupAffixInfo(db, ap, af)) {
-                    c.affixSlot = af.slot == AffixSlot::Any ? fallbackSlot : af.slot;
-                    c.affixFamily = af.family;
-                    c.affixName = af.name;
-                    c.allTiers = true;
-                    for (const auto& t : af.tiers) c.affixPaths.push_back(t.path);
-                } else {
-                    c.affixSlot = fallbackSlot;
-                    c.affixName = localizedEntryName(ap, ap);
-                    c.allTiers = false;
-                    c.affixPaths = {ap};
-                }
-                r.conditions.push_back(std::move(c));
-            };
-            addAffix(req.prefixRecord, AffixSlot::Prefix);
-            addAffix(req.suffixRecord, AffixSlot::Suffix);
-            addAffix(req.ascendantRecord, AffixSlot::Ascendant);
-            addAffix(req.ascendantRecord2, AffixSlot::Ascendant);
-        }
 
         // 若已存在目标底材与条件完全相同的精准规则，直接定位到该规则避免重复堆积
         for (const auto& existing : prof->precisionRules) {
-            if (existing.primaryBaseRecord != r.primaryBaseRecord || existing.allTiers != r.allTiers) continue;
+            if (!existing.enabled || existing.allTiers != r.allTiers) continue;
+            const bool covers = existing.targetBaseRecords.empty()
+                ? canonicalPath(existing.primaryBaseRecord) == base
+                : std::any_of(existing.targetBaseRecords.begin(), existing.targetBaseRecords.end(),
+                              [&](const auto& path) { return canonicalPath(path) == base; });
+            if (!covers) continue;
             if (existing.conditions.size() != r.conditions.size()) continue;
             bool same = true;
             for (size_t ci = 0; ci < r.conditions.size(); ++ci) {
                 const auto& a = existing.conditions[ci];
                 const auto& b = r.conditions[ci];
-                if (a.kind != b.kind || a.affixSlot != b.affixSlot || a.affixPaths != b.affixPaths) {
+                if (a.kind != b.kind || a.affixSlot != b.affixSlot || a.allTiers != b.allTiers || a.affixPaths != b.affixPaths) {
                     same = false;
                     break;
                 }
@@ -1402,10 +1410,22 @@ std::string drawFilterPanel(float footerHeight, bool hardcore, uint64_t /*dataVe
 
     // 定期落盘此前防抖暂存的配置修改
     flushPendingSave(false);
+    if (!affixStatIndex())
+        ImGui::TextWrapped("当前世界的词缀索引尚未就绪。依赖未知词缀属性的判定会保留原版显示。");
+    if (st.conflictingDraft) {
+        ImGui::TextWrapped("配置已被其他操作更新，本帧编辑保留为草稿。");
+        if (styledButton("用草稿替换当前配置")) {
+            updateConfig([&](FilterConfig& dst) { dst = *st.conflictingDraft; });
+            st.conflictingDraft.reset();
+        }
+        ImGui::SameLine();
+        if (styledButton("放弃草稿")) st.conflictingDraft.reset();
+    }
 
     // 若配置读取/保存出现异常（坏配置已备份 / 文件被占用只读保护 / 写盘失败），在顶栏明确提示
     const auto pstat = persistenceStatus();
     if (pstat.loadStatus == ConfigLoadStatus::IoErrorBlocked ||
+        pstat.loadStatus == ConfigLoadStatus::UnsupportedVersion || pstat.loadStatus == ConfigLoadStatus::BackupFailed ||
         pstat.loadStatus == ConfigLoadStatus::ParseErrorBackedUp ||
         pstat.saveFailed) {
         ImGui::PushStyleColor(ImGuiCol_ChildBg, panelStyle::color(panelStyle::card));
@@ -1420,6 +1440,9 @@ std::string drawFilterPanel(float footerHeight, bool hardcore, uint64_t /*dataVe
                 if (styledButton("重试读取配置")) retryLoadConfig();
                 ImGui::SameLine();
                 if (styledButton("放弃旧文件并允许覆盖保存")) allowOverwriteAfterIoError();
+            } else if (pstat.loadStatus == ConfigLoadStatus::BackupFailed ||
+                       pstat.loadStatus == ConfigLoadStatus::UnsupportedVersion) {
+                if (styledButton("重试读取配置")) retryLoadConfig();
             } else if (pstat.loadStatus == ConfigLoadStatus::ParseErrorBackedUp) {
                 if (styledButton("我知道了")) allowOverwriteAfterIoError();
             } else if (pstat.saveFailed) {
@@ -2083,8 +2106,9 @@ std::string drawFilterPanel(float footerHeight, bool hardcore, uint64_t /*dataVe
     }
 
     if (dirty) {
-        updateConfigMemory([&](FilterConfig& dst) { dst = cfg; }, snapVer);
-        if (flushNow) flushPendingSave(true);
+        if (!updateConfigMemory([&](FilterConfig& dst) { dst = cfg; }, snapVer))
+            st.conflictingDraft = std::make_unique<FilterConfig>(std::move(cfg));
+        else if (flushNow) flushPendingSave(true);
     }
     return jumpCodexPath;
 }

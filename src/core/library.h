@@ -25,6 +25,7 @@ InitResult init(const std::string& dir);
 
 // ---- 读
 uint64_t version();
+uint64_t generation();  // 仅初始化、整库替换时变化
 // 只包含仍在本地的记录；成功回填并移除的装备不再出现在快照中。
 // 快照元素为不可变共享指针，变更时仅替换受影响的条目并浅拷贝指针数组。
 std::shared_ptr<const ItemList> snapshot(uint64_t* version);
@@ -52,7 +53,7 @@ bool remove(uint32_t id);
 bool markReturned(uint32_t id);
 // 刷新缓存时逐件换文本：只改内存，收尾时由调用方统一 bumpVersion()
 bool replaceInMemory(uint32_t id, const ItemRecord& nr);
-bool updateDisplay(uint32_t id, uint32_t level, std::string name, std::vector<TextLine> lines);
+bool updateDisplay(uint32_t id, uint32_t level, std::string name, std::vector<TextLine> lines, std::string bitmapName = {});
 // 后台落盘完成后释放常驻内存里的属性行，详情改为按需从 SQLite 读取
 void clearAllLines();
 void bumpVersion();
@@ -62,7 +63,7 @@ bool enqueueInsert(uint32_t id);
 size_t pendingCount();
 bool pendingFront(uint32_t& id);
 void pendingPop();
-// 放弃队首回填，但保留本次已取回标记与禁用状态。
+// 未交付时取消队首，允许再次取回；已交付的 Returned 保持锁定。
 void pendingDrop(uint32_t id);
 bool pendingContains(uint32_t id);
 

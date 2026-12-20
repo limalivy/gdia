@@ -524,7 +524,17 @@ bool evalPrecisionRule(const PrecisionRule& rule, IItemView& item, const AffixSt
     }
     for (const auto& c : rule.conditions) {
         if (c.kind == PrecisionCondition::Kind::AffixStat) {
-            if (!matchAffixStatInSlot(c.affixSlot, c.statId, item, index)) return false;
+            if (!matchAffixStatInSlot(c.affixSlot, c.statId, item, index)) {
+                const auto unknown = [&](std::string_view path) {
+                    return !path.empty() && (!index || !index->affixToStats.count(std::string(path)));
+                };
+                const bool any = c.affixSlot == AffixSlot::Any;
+                unresolvedOut = ((any || c.affixSlot == AffixSlot::Prefix) && unknown(item.prefixRecord())) ||
+                                ((any || c.affixSlot == AffixSlot::Suffix) && unknown(item.suffixRecord())) ||
+                                ((any || c.affixSlot == AffixSlot::Ascendant) &&
+                                 (unknown(item.ascendant1()) || unknown(item.ascendant2())));
+                return false;
+            }
         }
     }
     for (const auto& c : rule.conditions) {
@@ -1242,6 +1252,10 @@ FilterDecision evaluate(const CompiledProfile& profile, IItemView& item, const A
                 bool deferred = false;
                 bool unresolved = false;
                 if (evalPrecisionRule(*rule, item, index, deferred, unresolved)) {
+                    if ((dec.deferred || dec.unresolved) && rule->action.visibility == VisibilityAction::Hide) {
+                        dec.action.visibility = VisibilityAction::Vanilla;
+                        return dec;
+                    }
                     dec.matched = true;
                     dec.fromPrecision = true;
                     dec.matchedRuleId = rule->id;
@@ -1448,10 +1462,21 @@ std::string serializeConfigJson(const FilterConfig& config) {
     return oss.str();
 }
 
-bool parseConfigJson(std::string_view json, FilterConfig& outConfig) {
+bool parseConfigJson(std::string_view json, FilterConfig& outConfig, bool* unsupportedVersion) {
+    if (unsupportedVersion) *unsupportedVersion = false;
     JsonVal root;
     JsonParser parser(json);
     if (!parser.parse(root) || root.type != JsonVal::Type::Object) return false;
+    if (const auto* ver = root.get("schemaVersion");
+        ver && (ver->type != JsonVal::Type::Number || ver->num != 1)) {
+        if (unsupportedVersion) *unsupportedVersion = true;
+        return false;
+    }
+    const auto arrayOrMissing = [](const JsonVal& obj, const char* key) {
+        const auto* value = obj.get(key);
+        return !value || value->type == JsonVal::Type::Array;
+    };
+    if (!arrayOrMissing(root, "profiles")) return false;
 
     FilterConfig cfg;
     if (auto* v = root.get("enabled")) cfg.enabled = v->asBool(false);
@@ -1460,7 +1485,8 @@ bool parseConfigJson(std::string_view json, FilterConfig& outConfig) {
 
     if (auto* profs = root.get("profiles"); profs && profs->type == JsonVal::Type::Array) {
         for (const auto& pv : profs->arr) {
-            if (pv.type != JsonVal::Type::Object) continue;
+            if (pv.type != JsonVal::Type::Object || !arrayOrMissing(pv, "precisionRules") ||
+                !arrayOrMissing(pv, "generalRules")) return false;
             FilterProfile p;
             if (auto* v = pv.get("id")) p.id = v->asString();
             if (auto* v = pv.get("name")) p.name = v->asString();
@@ -1468,7 +1494,8 @@ bool parseConfigJson(std::string_view json, FilterConfig& outConfig) {
 
             if (auto* prs = pv.get("precisionRules"); prs && prs->type == JsonVal::Type::Array) {
                 for (const auto& rv : prs->arr) {
-                    if (rv.type != JsonVal::Type::Object) continue;
+                    if (rv.type != JsonVal::Type::Object || !arrayOrMissing(rv, "conditions") ||
+                        !arrayOrMissing(rv, "targetBaseRecords")) return false;
                     PrecisionRule r;
                     if (auto* v = rv.get("id")) r.id = v->asU64(0);
                     if (auto* v = rv.get("name")) r.name = v->asString();
@@ -1480,7 +1507,7 @@ bool parseConfigJson(std::string_view json, FilterConfig& outConfig) {
                     readStringArray(rv.get("targetBaseRecords"), r.targetBaseRecords, true);
                     if (auto* cs = rv.get("conditions"); cs && cs->type == JsonVal::Type::Array) {
                         for (const auto& cv : cs->arr) {
-                            if (cv.type != JsonVal::Type::Object) continue;
+                            if (cv.type != JsonVal::Type::Object) return false;
                             PrecisionCondition c;
                             if (auto* v = cv.get("kind")) c.kind = condKindFromCode(v->asString());
                             if (auto* v = cv.get("statId")) c.statId = v->asString();
@@ -1502,7 +1529,7 @@ bool parseConfigJson(std::string_view json, FilterConfig& outConfig) {
 
             if (auto* grs = pv.get("generalRules"); grs && grs->type == JsonVal::Type::Array) {
                 for (const auto& rv : grs->arr) {
-                    if (rv.type != JsonVal::Type::Object) continue;
+                    if (rv.type != JsonVal::Type::Object) return false;
                     GeneralRule r;
                     if (auto* v = rv.get("id")) r.id = v->asU64(0);
                     if (auto* v = rv.get("name")) r.name = v->asString();

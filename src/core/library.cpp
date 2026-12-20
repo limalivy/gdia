@@ -18,6 +18,7 @@ std::deque<uint32_t> g_pending;
 // 只读快照：数据突变时只把版本 +1（O(1)，不拷贝），
 // 渲染侧发现版本变了才浅拷贝一次指针数组（50 万件约 5ms / 8MiB），避免整库深拷贝。
 std::atomic<uint64_t> g_version{0};
+std::atomic<uint64_t> g_generation{0};
 std::atomic<size_t> g_count{0};
 std::atomic<size_t> g_maxItems{kMaxItems};
 std::shared_ptr<const ItemList> g_published;
@@ -25,18 +26,24 @@ uint64_t g_publishedVersion = 0;   // g_published 对应的版本（持 g_mutex 
 
 void bumpLocked() { g_version.fetch_add(1, std::memory_order_release); }
 
-void dropFrontLocked() {
-    if (g_pending.empty()) return;
-    g_pending.pop_front();
-    // 回填未完成也保留已取回标记，直到重启，不重新开放取回按钮。
-    bumpLocked();
-}
 
 // g_records 始终按 id 升序维护，查询走 O(log N) 二分，避免刷新/删除等路径退化成 O(N²)。
 ItemList::iterator findRecordLocked(uint32_t id) {
     auto it = std::lower_bound(g_records.begin(), g_records.end(), id,
                                [](const ItemPtr& r, uint32_t key) { return r->id < key; });
     return (it != g_records.end() && (*it)->id == id) ? it : g_records.end();
+}
+
+void dropFrontLocked() {
+    if (g_pending.empty()) return;
+    const auto it = findRecordLocked(g_pending.front());
+    if (it != g_records.end() && (*it)->returnState == ReturnState::Queued) {
+        auto updated = std::make_shared<ItemRecord>(**it);
+        updated->returnState = ReturnState::Available;
+        *it = std::move(updated);
+    }
+    g_pending.pop_front();
+    bumpLocked();
 }
 
 ItemRecord copyWithoutLines(const ItemRecord& src) {
@@ -105,11 +112,13 @@ InitResult init(const std::string& dir) {
     }
     r.loaded = g_records.size();
     g_count.store(g_records.size(), std::memory_order_release);
+    g_generation.fetch_add(1, std::memory_order_release);
     bumpLocked();
     return r;
 }
 
 uint64_t version() { return g_version.load(std::memory_order_acquire); }
+uint64_t generation() { return g_generation.load(std::memory_order_acquire); }
 
 std::shared_ptr<const ItemList> snapshot(uint64_t* versionOut) {
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -240,6 +249,7 @@ void replaceAll(std::vector<ItemRecord> items, std::string& descStampOut) {
         g_records.push_back(std::make_shared<const ItemRecord>(std::move(item)));
     }
     g_count.store(g_records.size(), std::memory_order_release);
+    g_generation.fetch_add(1, std::memory_order_release);
     bumpLocked();
 }
 
@@ -280,13 +290,14 @@ bool replaceInMemory(uint32_t id, const ItemRecord& nr) {
     return true;
 }
 
-bool updateDisplay(uint32_t id, uint32_t level, std::string name, std::vector<TextLine> lines) {
+bool updateDisplay(uint32_t id, uint32_t level, std::string name, std::vector<TextLine> lines, std::string bitmapName) {
     std::lock_guard<std::mutex> lock(g_mutex);
     const auto it = findRecordLocked(id);
     if (it == g_records.end()) return false;
     auto updated = std::make_shared<ItemRecord>(**it);
     updated->level = level;
     updated->name = std::move(name);
+    updated->bitmapName = std::move(bitmapName);
     updated->lines = std::move(lines);
     *it = std::move(updated);
     // 重建落盘前就要读取新属性，面板的数据版本仍由整批刷新收尾时更新。
@@ -312,7 +323,8 @@ bool enqueueInsert(uint32_t id) {
     for (uint32_t v : g_pending)
         if (v == id) return false;
     const auto it = findRecordLocked(id);
-    if (it == g_records.end() || (*it)->returnState != ReturnState::Available) return false;
+    // 旧库可以保留堆叠记录，但目前游戏重建只支持单件（历史 0 与 1 均表示单件）。
+    if (it == g_records.end() || (*it)->returnState != ReturnState::Available || (*it)->stackSize > 1) return false;
     auto updated = std::make_shared<ItemRecord>(**it);
     updated->returnState = ReturnState::Queued;
     *it = std::move(updated);

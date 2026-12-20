@@ -555,9 +555,32 @@ void testLegacyMigrationAndAsyncConcurrency(const std::string& workDir) {
     gdia::DescQueryIdsResult resAll;
     require(gdia::descQueryIds(pAll, resAll) && resAll.ok && resAll.ids.size() == 5000,
             "异步替换后 5000 件全量命中，0 漏查");
+    // 按真实重启路径，用重建时对应的装备回填。旧样例 #1 是另一底材。
+    items[0] = *newItems.front();
+    items[0].name.clear();
+    items[0].lines.clear();
     require(gdia::descFill(items, stamp) && stamp == "stamp-async", "重建后恢复有效指纹");
     require(gdia::descLoadLines(1, loadedLines) && loadedLines.size() == 2 &&
                 loadedLines[1].text == "+100% 火焰伤害", "重建后恢复属性详情");
+    ++items[0].seed;
+    require(!gdia::descFill(items, stamp) && stamp.empty() &&
+            items[0].name.find("异步重建装备") == std::string::npos &&
+            gdia::descLoadLines(1, loadedLines) && loadedLines.empty(),
+            "D01 同底材种子变化时失效旧名称和详情");
+    gdia::descCloseQueryConn();
+    // 模拟无内容摘要的旧 v2 描述库，不应直接信任同号旧名称。
+    sqlite3* oldDb = nullptr;
+    require(sqlite3_open_v2(dbPath.c_str(), &oldDb, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK &&
+            sqlite3_exec(oldDb, "ALTER TABLE item_desc DROP COLUMN content_key;"
+                                "UPDATE item_desc SET name='旧缓存' WHERE id=1", nullptr, nullptr, nullptr) == SQLITE_OK,
+            "D01 构造旧版 v2 描述库");
+    sqlite3_close(oldDb);
+    require(!gdia::descFill(items, stamp) && stamp.empty() && items[0].name != "旧缓存" &&
+            gdia::descQueryIds(qp, qr) && qr.ids == std::vector<uint32_t>{1},
+            "D01 无身份摘要时按主档重建可查骨架");
+    items[0].lines = newItems.front()->lines;
+    require(gdia::descUpsert(items[0], "stamp-async") && gdia::descLoadLines(1, loadedLines) &&
+            loadedLines.size() == 2, "D01 重建后的库仍支持增量更新详情");
     gdia::descCloseQueryConn();
     printf("  PASS: schema=1 自动升级、缺缓存骨架恢复、并发异步替换（%.1f ms，并发读 %d 次）全部通过\n",
            elapsedMs, readerRuns.load());

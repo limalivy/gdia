@@ -205,16 +205,21 @@ template <typename Load>
 bool loadDirectory(const std::string& dir, Load load, bool requireAny = false) {
     std::vector<std::string> files;
     const std::wstring wpat = platform::pathToWide(dir + "\\*.arz");
-    if (wpat.empty()) return !requireAny;
+    if (wpat.empty()) return false;
     WIN32_FIND_DATAW fd{};
     HANDLE h = FindFirstFileW(wpat.c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) return !requireAny;
+    if (h == INVALID_HANDLE_VALUE) {
+        const DWORD err = GetLastError();
+        return !requireAny && (err == ERROR_PATH_NOT_FOUND || err == ERROR_FILE_NOT_FOUND);
+    }
     do {
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
         std::string nm = platform::win_utf8::toUtf8(fd.cFileName);
         if (!nm.empty()) files.push_back(std::move(nm));
     } while (FindNextFileW(h, &fd));
+    const DWORD err = GetLastError();
     FindClose(h);
+    if (err != ERROR_NO_MORE_FILES) return false;
     if (files.empty()) return !requireAny;
     std::sort(files.begin(), files.end());
     for (const auto& name : files) {
@@ -241,21 +246,22 @@ void close() {
 }
 
 bool openAll(const std::string& gameDir, const std::string& modName) {
-    close();
-    // 试炼场先垫底（仅补主线缺失的专属记录），再由本体 -> gdx1..N -> 活跃 Mod 覆盖
+    // 先在局部集合完成全部包验证，坏包不能暴露半张记录表或伪造活跃 Mod。
+    decltype(g_dbs) dbs;
+    decltype(g_records) records;
+    const auto load = [&](const auto& path) { return loadDb(path, dbs, records); };
     for (const auto& dir : platform::survivalDirs(gameDir))
-        loadDirectory(gameDir + "\\" + dir + "\\database",
-                      [](const auto& path) { return loadDb(path, g_dbs, g_records); });
-    loadDb(gameDir + "\\database\\database.arz", g_dbs, g_records);
+        if (!loadDirectory(gameDir + "\\" + dir + "\\database", load)) return false;
+    if (!load(gameDir + "\\database\\database.arz")) return false;
     for (const auto& dir : platform::expansionDirs(gameDir))
-        loadDirectory(gameDir + "\\" + dir + "\\database",
-                      [](const auto& path) { return loadDb(path, g_dbs, g_records); });
-    if (platform::win_utf8::isSafePathSegment(modName)) {
-        loadDirectory(gameDir + "\\mods\\" + modName + "\\database",
-                      [](const auto& path) { return loadDb(path, g_dbs, g_records); });
-        g_activeMod = modName;
-    }
-    return !g_dbs.empty();
+        if (!loadDirectory(gameDir + "\\" + dir + "\\database", load)) return false;
+    if (!modName.empty() && (!platform::win_utf8::isSafePathSegment(modName) ||
+        !loadDirectory(gameDir + "\\mods\\" + modName + "\\database", load, true))) return false;
+    close();
+    g_dbs.swap(dbs);
+    g_records.swap(records);
+    g_activeMod = modName;
+    return true;
 }
 
 namespace {

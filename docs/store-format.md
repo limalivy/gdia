@@ -12,7 +12,9 @@
 
 装备描述（名称、属性行）会随游戏补丁、汉化包变化，所以**永远不写进 `items.gsv`**；刷新缓存只重写 `items.desc.db`，装备本体一个字节都不动。
 
-列表的 `[已取回]` 标记仅保存在内存，不加入这两个文件。点击后立即标记并禁用按钮，完成回填后移除记录；未完成的装备重启后恢复为可取回。
+取回队列仅保存在内存。尚未交付的排队请求会在重启后取消。本地与 Steam 模式均在交付前将 `return.pending` 写入当前库的本机目录，若交付结果未能确认，重启后暂停写入，等待玩家核对。
+
+库存设计上限为 50 万件。主档与 WAL 各自沿用 100 MiB 的单文件读取上限。新增前按紧凑编码后的合并体积判断，接近上限时扣除已删除的帧。普通库存无需逐件扫描。超限时拒绝新增，仍可删除已有装备以释放主档空间。
 
 ---
 
@@ -108,7 +110,8 @@ CREATE TABLE item_desc(
   name        TEXT NOT NULL,        -- 显示名（含 ^X 颜色码）
   name_lines  INTEGER NOT NULL,
   bitmap      TEXT NOT NULL,        -- GetBitmapName，按需查图标用
-  search_text TEXT NOT NULL         -- 预归一化小写全文检索字段
+  search_text TEXT NOT NULL,        -- 预归一化小写全文检索字段
+  content_key BLOB                  -- 装备紧凑载荷的 128 位身份摘要
 );
 CREATE TABLE item_stats(
   id         INTEGER PRIMARY KEY,
@@ -123,6 +126,7 @@ CREATE TABLE item_detail(
 复合索引：`idx_desc_hc_lv_id(hardcore, level_req DESC, id DESC)`、`idx_desc_hc_type(hardcore, type_label, level_req DESC, id DESC)`、`idx_desc_hc_rar(hardcore, rarity_idx, level_req DESC, id DESC)`、`idx_desc_hc_name(hardcore, name, id)`。
 
 - **schema v1 → v2 无缝升级**：打开旧版 `schema = 1` 描述库时自动触发迁移重建，不触碰 `items.gsv`。
+- **同号装备校验**　读取及部分刷新时核对装备载荷摘要。编号相同而内容变化时，只替换该件的描述、详情和检索字段。缺少 `content_key` 列的旧 v2 库首次使用时按主档重建可查询骨架，需在游戏中刷新缓存以恢复完整属性。
 - **增量写**：捕获一件时，本体与描述在同一次捕获里一起落盘（同时更新 `meta.data_stamp`）。
 - **删除与清理**：取回/删除时按 ID 删除三张表的对应行。主库完整载入时先在 C++ 侧按有效装备集合 O(1) 筛出孤儿 ID（无孤儿时零写事务）；空闲页至少 16 页且占一半时自动 `VACUUM`。
 - **分帧重建与后台异步落盘**：点「刷新缓存」时游戏线程按帧预算分帧生成显示文本，完成后由后台线程写入 `items.desc.db.tmp` → 关闭 → `MoveFileEx(..., MOVEFILE_REPLACE_EXISTING)` 原子替换，随后释放常驻内存中的属性行以降低内存占用。
@@ -134,7 +138,7 @@ CREATE TABLE item_detail(
 
 ## 3. 迁移
 
-- **旧 `.gdi` → 主存档**：一次性离线脚本 `python tools\migrate_gdi.py`。
+- **旧 `.gdi` 导出**　运行 `python tools\migrate_gdi.py --dry-run` 预检，去掉 `--dry-run` 后只向全新临时目录导出旧版 v1 主档与描述缓存。脚本打印结果路径。坏记录、重复编号或 `--force` 请求会中止导出。请保留原始文件，勿将导出结果覆盖到现有库或与现有 WAL 混用。
 - **v1 `items.gsv` → v2 GSV2**：首次启动 GDIB 自动单向完成，无需手工工具。
 - **旧版 GDIA → GDIB 品牌升级迁移**：首次启动 GDIB 自动只读迁移 `%LOCALAPPDATA%\GDIA\` 或旧云键 `gdia/items.gsv` 到独立新目录与 `gdib/` 云键，留存原始 `.v1.bak` 备份与 `migration.receipt`/`gdib/migration.meta` 凭据，并向 `gdia/items.gsv` 写入 128 B `GDIBTOMB` 保护墓碑；切勿手工将旧版 GDIA 目录下的 `steam\` 或 `items.gsv` 复制到 GDIB 目录。
 
@@ -158,7 +162,7 @@ CREATE TABLE item_detail(
 - 云模式的本机备份与派生缓存按 Steam 账号放在 `%LOCALAPPDATA%\GDIB\steam\<账号ID>`。
 - 备份更新与派生缓存清理严格晚于高版本检查、损坏抢救判定与 WAL 分叉检测。
 - 合并提交主库与清空 WAL 时通过 `steam_cloud::WriteBatchGuard` RAII 封装调用 `BeginFileWriteBatch` / `EndFileWriteBatch`（接口缺失或 `Begin` 失败时安全降级，杜绝失配调用）。
-- 取回已交付游戏但 Steam 提交失败时当前会话只重试清除；重启后若命中未确认 `return.pending`，暂停写入等待核对原共享仓库。
+- 本地或 Steam 模式下，装备交付游戏后若日志提交失败，当前会话只重试移除原库中同一件装备。重启后若命中未确认的 `return.pending`，暂停写入等待核对原共享仓库。
 
 ---
 
@@ -203,12 +207,13 @@ CREATE TABLE item_detail(
 
 ### 7.3 容错、合并与同基线分叉检测
 
-- **单条损坏隔离**：载荷损坏时按边界探测跳过或重同步；帧头损坏时扫描下一个合法 `GDIAWR02` 帧头重新对齐，留存 `items.wal.corrupt` 后合并自愈。出现序号断档、无法辨认操作码的截断残片、或非空主档下的未知帧头损坏时，锁定只读抢救以防已取回装备复活。
+- **单条损坏隔离**　载荷损坏时按边界探测跳过或重同步。帧头损坏时扫描下一个合法 `GDIAWR02` 帧头重新对齐，留存 `items.wal.corrupt`。序号为零、重复、倒退、整条缺失造成的断档、无法辨认操作码的截断残片或非空主档下的未知帧头损坏会触发只读抢救，防止已取回装备复活。兼容旧版单条最大序号的耗尽状态。
 - **自动合并时机**。WAL 累计满 **500 条**（软阈值）标记待合并，共享仓库关闭且空闲时自动合并回 `items.gsv`。持续写入至 **600 条**（硬阈值）或库存归零时，在没有待确认取回的情况下立即尝试合并。启动时重放 WAL 或整批导入 IAGD 后，达到软阈值就尝试合并。
 - **升级与批量导入**。阈值只控制合并时机。旧 WAL 即使超过 600 条，也按原有校验规则完整重放，包括删除记录和历史 ID。旧日志需要合并但提交失败时保留日志并暂缓导入。IAGD 导入按整批校验、去重和提交，超过 600 件也无需拆包。正式 WAL 提交成功后若合并失败，下次启动从正式 WAL 恢复。
 - **三步合并协议**：写 `OP_CHECKPOINT(targetGeneration, targetSnapshotId, targetContentHash)` → 提交新 `items.gsv` → 重置绑定新快照的 64 字节空 `items.wal`。同一次提交失败重试沿用原 `targetSnapshotId`。
 - **Steam 冲突对齐与滚动历史归档**：Steam 交付的主档与 WAL 均完整自洽（无损坏、无跨代半同步、无未决取回）时，默认对齐用户在 Steam 冲突弹窗中的选择直接采用该版本；覆写本机镜像前先将旧镜像原子归档到 `<storeDir>\history\`（滚动保留最近 10 份并回读校验），并在游戏内面板提示可随时对比或切回。若检测到云端 WAL 缺失但本机有未合并日志、旧主档配更新代数日志（含 64 B 空头）、主档缺失或文件损坏，则锁定只读并在游戏内弹出对比裁决面板。
-- **`return.pending` v2**：除 `id` 与 `slotCrc` 外额外记录 `vaultId`、`generation`、`snapshotId`、`hardcore`、`timeMs` 与 `baseRecord`（向后兼容旧 8 字节格式）。切换分支导致快照不匹配时不静默删除，交由游戏内面板核对结案。
+- **历史完整性**　新归档的 `meta.txt` 记录主档和日志的长度及 CRC32，写入后回读核对。旧归档按 `wal_count` 核对业务帧数。元数据不可用、预期日志缺失或检查不符时禁止正常采用或合并，原始备份仍可保留核查。
+- **`return.pending` v2**：除 `id` 与 `slotCrc` 外额外记录 `vaultId`、`generation`、`snapshotId`、`hardcore`、`timeMs` 与 `baseRecord`（向后兼容旧 8 字节格式）。切换分支导致快照不匹配时不静默删除，交由游戏内面板核对结案。 已确认移除且 WAL 已保存后，若凭据清理失败，本次会话只允许重试清理。
 
 ## 8. IAGD 待导入文件
 

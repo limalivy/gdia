@@ -19,6 +19,7 @@
 #include "game/api.h"
 #include "game/filter_runtime.h"
 #include "game/ports/loot_visual_port.h"
+#include "game/ports/object_lifecycle.h"
 #include "game/replica.h"
 #include "game/symbols.h"
 #include "gdia.h"
@@ -363,6 +364,10 @@ void testPrecisionRulesAndShortCircuit() {
     CHECK(dec.matched && dec.fromPrecision && dec.matchedRuleId == 201);
     CHECK(dec.action.beam == BeamStyle::Legendary);
     CHECK(item.statReadCalls == 1);
+    auto missing = evaluate(cp, item, nullptr);
+    CHECK(!missing.matched && missing.unresolved && missing.action.visibility == VisibilityAction::Vanilla);
+    AffixStatIndex emptyIndex;
+    CHECK(evaluate(cp, item, &emptyIndex).unresolved);
 
     // 2.2 前缀不满足 p1 -> 短路不调 readStat，切换到 p2 隐藏（且压过通用规则 g1！）
     MockItem badPre = item;
@@ -471,6 +476,21 @@ void testStashStatBoundsAndLanguageIndependence() {
     unavailItem.stashBounds["oa"] = {0, 0.0f, 0.0f, StashStatStatus::Unavailable};
     dec = evaluate(cp, unavailItem, &idx);
     CHECK(!dec.matched && !dec.deferred && dec.unresolved && dec.action.visibility == VisibilityAction::Vanilla);
+    {
+        auto guard = reloaded;
+        auto& rules = guard.activeProfile()->precisionRules;
+        auto lower = rules.front();
+        lower.id = 490;
+        lower.conditions.clear();
+        lower.action.visibility = VisibilityAction::Hide;
+        rules = {rules.front(), lower};
+        auto guarded = compileActiveProfile(guard, &idx);
+        CHECK(evaluate(guarded, pendingItem, &idx).action.visibility == VisibilityAction::Vanilla);
+        CHECK(evaluate(guarded, unavailItem, &idx).action.visibility == VisibilityAction::Vanilla);
+        std::swap(rules[0], rules[1]);
+        auto reversed = compileActiveProfile(guard, &idx);
+        CHECK(evaluate(reversed, pendingItem, &idx).action.visibility == VisibilityAction::Hide);
+    }
 
     // 1.6) 当全局兜底或低优先级通用规则为 Hide 时，属性不可用（unresolved）必须保护装备退回 Vanilla
     {
@@ -783,7 +803,11 @@ void testNormalHardcoreIsolationAndPersistence() {
         CHECK(db.replace(cat, "stamp_zh1"));
     }
 
-    gdia::filter_svc::loadCodexIndexFromPath(codexPath);
+    uint64_t editVer = 0;
+    gdia::filter_svc::configSnapshot(&editVer);
+    CHECK(gdia::filter_svc::loadCodexIndexFromPath(codexPath));
+    CHECK(gdia::filter_svc::updateConfigMemory([](auto&) {}, editVer));
+    CHECK(!gdia::filter_svc::updateConfigMemory([](auto&) {}, editVer));
     auto idx = gdia::filter_svc::affixStatIndex();
     CHECK(idx != nullptr);
     CHECK(idx->hasStat("records/items/lootaffixes/prefix/p_oa.dbr", "oa"));
@@ -889,6 +913,43 @@ void testNormalHardcoreIsolationAndPersistence() {
     CHECK(gdia::filter_svc::lookupAffixInfo(codexPath, "records/items/lootaffixes/prefix/p_oa.dbr", affixInfo));
     CHECK(!gdia::filter_svc::lookupAffixInfo(codexPath, baseA, affixInfo));
 
+    {
+        using namespace gdia::filter_svc;
+        const std::string path = configFilePath();
+        HANDLE h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        CHECK(h != INVALID_HANDLE_VALUE);
+        CHECK(!updateConfig([](auto& cfg) { cfg.enabled = false; }));
+        CHECK(persistenceStatus().dirtyPending && persistenceStatus().saveFailed);
+        CloseHandle(h);
+        flushPendingSave(true);
+        CHECK(!persistenceStatus().saveFailed && !persistenceStatus().dirtyPending);
+        init(workDir);
+        CHECK(!isEnabled());
+        const std::string future = R"({"schemaVersion":2,"profiles":"new","extra":1})";
+        std::ofstream(path) << future;
+        init(workDir);
+        CHECK(persistenceStatus().loadStatus == ConfigLoadStatus::UnsupportedVersion);
+        allowOverwriteAfterIoError();
+        CHECK(!updateConfig([](auto& cfg) { cfg.enabled = true; }));
+        std::string actual;
+        std::getline(std::ifstream(path), actual);
+        CHECK(actual == future);
+        setRuntimeCatalogStamp("stamp_kind");
+        CHECK(loadCodexIndexFromPath(codexPath));
+        setRuntimeCatalogStamp("other_mod");
+        CHECK(!loadCodexIndexFromPath(codexPath) && !affixStatIndex());
+        const std::string broken = R"({"schemaVersion":1,"profiles":"bad"})";
+        std::ofstream(path) << broken;
+        h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        CHECK(h != INVALID_HANDLE_VALUE);
+        init(workDir);
+        CHECK(persistenceStatus().loadStatus == ConfigLoadStatus::BackupFailed);
+        CloseHandle(h);
+        allowOverwriteAfterIoError();
+        CHECK(!updateConfig([](auto& cfg) { cfg.enabled = false; }));
+        std::getline(std::ifstream(path), actual);
+        CHECK(actual == broken);
+    }
     // 损坏 JSON 持久化保护：保留 .corrupt 备份并上报 ParseErrorBackedUp
     {
         std::ofstream ofs(workDir + "\\filter_rules.json", std::ios::binary | std::ios::trunc);
@@ -1502,6 +1563,19 @@ void testRuntimeRegressions20261218() {
                 {"racialBonusRace", 2, {}, {}, {"Race012", "ModCustomRace"}},
             }},
         }));
+    {
+        std::ifstream src(baseArzPath, std::ios::binary);
+        std::vector<char> bytes((std::istreambuf_iterator<char>(src)), {});
+        src.close();
+        auto bad = bytes;
+        const uint32_t shortSize = 8;
+        memcpy(bad.data() + 8, &shortSize, sizeof(shortSize));
+        std::ofstream(baseArzPath, std::ios::binary).write(bad.data(), bad.size());
+        gdia::arz::close();
+        CHECK(!gdia::arz::openAll(fakeGameDir, "testmod") && !gdia::arz::isOpen());
+        std::ofstream(baseArzPath, std::ios::binary).write(bytes.data(), bytes.size());
+        CHECK(!gdia::arz::openAll(fakeGameDir, "missing") && !gdia::arz::isOpen());
+    }
         CHECK(gdia::arz::openAll(fakeGameDir, "testmod"));
         CHECK(gdia::arz::activeMod() == "testmod");
 
@@ -1675,6 +1749,27 @@ void testRuntimeRegressions20261218() {
         *reinterpret_cast<void**>(hideItem.raw + 0xB78) = &loopBeam;
         rt_mock::g_destroyedObjs.clear();
         rt_mock::g_toggleBeamFalseCalls = 0;
+    {
+        auto& a = gdia::game::api();
+        const auto manager = a.getObjectManager;
+        const auto detach = a.actorDetach;
+        const auto destroy = a.destroyObjectEx;
+        const int created = rt_mock::g_createItemCalls;
+        gdia::ItemRecord sample;
+        sample.baseRecord = base;
+        a.getObjectManager = []() -> void* { return nullptr; };
+        CHECK(!gdia::game::ports::createTempItem(sample));
+        gdia::filter_rt::onCreateBeamLoop(&hideItem, [](void*) {});
+        CHECK(loopBeam.detachCalls == 0 && startBeam.detachCalls == 0);
+        a.getObjectManager = manager;
+        a.actorDetach = nullptr;
+        gdia::filter_rt::onCreateBeamLoop(&hideItem, [](void*) {});
+        CHECK(*reinterpret_cast<void**>(hideItem.raw + 0xB78) == &loopBeam);
+        a.actorDetach = detach;
+        a.destroyObjectEx = nullptr;
+        CHECK(!gdia::game::ports::createTempItem(sample) && created == rt_mock::g_createItemCalls);
+        a.destroyObjectEx = destroy;
+    }
         gdia::filter_rt::onCreateBeamLoop(&hideItem, [](void*) {});
         CHECK(hideItem.raw[0xB88] == 0x5Au);  // 严禁写 +0xB88
         CHECK(startBeam.detachCalls == 1);
@@ -1728,6 +1823,26 @@ void testRuntimeRegressions20261218() {
             }
             CHECK(rt_mock::g_soundCalls == beforeMute + 1);
             gdia::game::setDisabledCapabilitiesForTest(0);
+        auto& api = gdia::game::api();
+        static int observedClass = -1;
+        static rt_mock::FakeBeamActor beam{};
+        api.createBeamLoop = [](void* ptr) {
+            auto& item = *static_cast<rt_mock::FakeGameItem*>(ptr);
+            observedClass = item.effClass();
+            *reinterpret_cast<void**>(item.raw + 0xB78) = &beam;
+        };
+        auto detach = api.actorDetach;
+        api.actorDetach = nullptr;
+        gdia::filter_rt::onCreateBeamLoop(&miItem, api.createBeamLoop);
+        CHECK(observedClass == 2 && beam.detachCalls == 0);
+        api.actorDetach = detach;
+        gdia::filter_rt::onCreateBeamLoop(&miItem, api.createBeamLoop);
+        CHECK(observedClass == gdia::game::abi::enumBridge().beamStyleToGameClass(BeamStyle::Legendary));
+        CHECK(beam.detachCalls == 1 && miItem.effClass() == 2 && miItem.baseClass() == 2);
+        CHECK(miItem.raw[0xB88] == 0xA5u);
+        *reinterpret_cast<void**>(miItem.raw + 0xB70) = &beam;
+        CHECK(gdia::game::ports::destroyBeamOnItem(&miItem) && beam.detachCalls == 2);
+        api.createBeamLoop = nullptr;
         }
 
         // O-11：完整库存样本门控——同底材 2 件库存中有 1 件 CreateItem 失败时，必须标 Unavailable（不得只按剩余 1 件下判断）
@@ -1779,6 +1894,28 @@ void testRuntimeRegressions20261218() {
         RemoveDirectoryA(fakeGameDir.c_str());
     }
 
+    // 最后模拟创建后管理器消失。故障锁在进程内不可重置。
+    {
+        gdia::ItemRecord record;
+        record.baseRecord = base;
+        record.stackSize = 1;
+        auto& api = gdia::game::api();
+        gdia::game::setDisabledCapabilitiesForTest(gdia::game::abi::CapObjectLifecycle);
+        CHECK(!gdia::game::ports::createTempItem(record));
+        gdia::game::setDisabledCapabilitiesForTest(0);
+        const auto count = rt_mock::g_destroyedObjs.size();
+        auto sent = gdia::game::ports::createTempItem(record);
+        CHECK(sent.release() && !sent.reset() && count == rt_mock::g_destroyedObjs.size());
+        auto temp = gdia::game::ports::createTempItem(record);
+        CHECK(temp.reset() && rt_mock::g_destroyedObjs.size() == count + 1);
+        auto lost = gdia::game::ports::createTempItem(record);
+        CHECK(lost.get());
+        api.getObjectManager = nullptr;
+        CHECK(!lost.reset());
+        api.getObjectManager = rt_mock::getObjectManager;
+        const int created = rt_mock::g_createItemCalls;
+        CHECK(!gdia::game::ports::createTempItem(record) && rt_mock::g_createItemCalls == created);
+    }
     gdia::filter_rt::setHooksActive(false);
     rt_mock::cleanupCreated();
     DeleteFileA((rtWorkDir + "\\filter_rules.json").c_str());

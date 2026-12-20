@@ -53,13 +53,18 @@ public static class RemoteInjector
             VirtualFreeEx(proc, remote, UIntPtr.Zero, 0x8000); CloseHandle(proc);
             return "CreateRemoteThread 失败: " + Marshal.GetLastWin32Error();
         }
-        WaitForSingleObject(thread, 10000);
-        IntPtr exitCode;
-        GetExitCodeThread(thread, out exitCode);
-        VirtualFreeEx(proc, remote, UIntPtr.Zero, 0x8000);
-        CloseHandle(thread); CloseHandle(proc);
-        return exitCode == IntPtr.Zero ? "LoadLibraryW 返回 0（DLL 加载失败）"
-                                        : "OK module=0x" + exitCode.ToInt64().ToString("X");
+        uint wait = WaitForSingleObject(thread, 10000);
+        try {
+            if (wait == 258) return "等待超时，状态未知，保留仍可能使用的参数";
+            if (wait != 0) return "等待失败，状态未知，保留参数";
+            IntPtr exitCode;
+            if (!GetExitCodeThread(thread, out exitCode)) return "无法读取线程结果";
+            return exitCode == IntPtr.Zero ? "DLL 加载失败" : "等待初始化";
+        } finally {
+            if (wait == 0) VirtualFreeEx(proc, remote, UIntPtr.Zero, 0x8000);
+            CloseHandle(thread);
+            CloseHandle(proc);
+        }
     }
 }
 '@
@@ -77,23 +82,38 @@ if (-not $target) {
 }
 
 Write-Host "目标进程: $($target.ProcessName) (pid $($target.Id))"
-try {
-    $loadedOld = $target.Modules | Where-Object { $_.ModuleName -ieq 'GDIA.dll' }
-    if ($loadedOld) {
-        Write-Host "拒绝注入：目标进程已加载旧版 GDIA.dll，请退出游戏并卸载旧版后再试。" -ForegroundColor Red
-        exit 1
-    }
-} catch {}
+if ($target.Modules | Where-Object { $_.ModuleName -ieq 'GDIB.dll' }) {
+    throw '目标进程已加载 GDIB，请勿重复载入'
+}
+$loadedOld = $target.Modules | Where-Object { $_.ModuleName -ieq 'GDIA.dll' }
+if ($loadedOld) {
+    Write-Host "拒绝注入：目标进程已加载旧版 GDIA.dll，请退出游戏并卸载旧版后再试。" -ForegroundColor Red
+    exit 1
+}
+$started = [DateTime]::UtcNow
 $result = [RemoteInjector]::Inject($target.Id, $Dll)
 Write-Host "注入结果: $result"
-if ($result -notlike 'OK*') { exit 1 }
+if ($result -ne '等待初始化') { exit 1 }
 
-Start-Sleep -Seconds $WaitSeconds
 $logPath = Join-Path $env:TEMP 'gdib.log'
-if (Test-Path $logPath) {
-    Write-Host "`n---- gdib.log ----" -ForegroundColor Cyan
-    Get-Content $logPath | Select-Object -Last 15
-}
+$initialized = $false
+$deadline = [DateTime]::UtcNow.AddSeconds([Math]::Max(20, $WaitSeconds))
+do {
+    Start-Sleep -Milliseconds 300
+    if ($target.HasExited) { throw '游戏已退出' }
+    if (-not (Test-Path -LiteralPath $logPath) -or
+        (Get-Item -LiteralPath $logPath).LastWriteTimeUtc -lt $started) { continue }
+    $content = [string](Get-Content -LiteralPath $logPath -Raw -Encoding utf8)
+    if (-not $content.Contains("=== GDIB 载入 pid=$($target.Id) ===")) { continue }
+    if ($content -match '预检失败|FATAL') { throw '本次初始化失败' }
+    if ($content.Contains('钩子安装完成') -and $content.Contains('OVERLAY ready')) {
+        $initialized = $true
+        break
+    }
+} while ([DateTime]::UtcNow -lt $deadline)
+if (-not $initialized) { throw '等待 GDIB 初始化超时，结果未知' }
+Write-Host '本次 GDIB 初始化完成'
+Start-Sleep -Seconds $WaitSeconds
 
 if ($Snapshot) {
     Add-Type -AssemblyName System.Drawing

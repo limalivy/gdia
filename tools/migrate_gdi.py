@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# 一次性迁移：把旧的 items\<id>.gdi 转成 items.gsv + items.desc.db（格式见 docs/store-format.md）。
-# 旧目录原样保留，确认新库能用后再手动删。
+# 将旧单件装备导出为 v1 主档和描述缓存，仅发布到全新的临时目录。
+# --store 指定只读来源，旧目录和当前仓库均保持原样。
 #
 #   python tools\migrate_gdi.py --dry-run
 #   python tools\migrate_gdi.py
@@ -11,6 +11,8 @@ import sqlite3
 import struct
 import sys
 import zlib
+import tempfile
+from pathlib import Path
 
 MAGIC = b"GDIASV01"
 VERSION = 1
@@ -22,7 +24,7 @@ GAME_DEFAULT = r"C:\Program Files (x86)\Steam\steamapps\common\Grim Dawn"
 
 # ---------------------------------------------------------------- 旧 .gdi
 def read_gdi(path):
-    d = open(path, "rb").read()
+    d = Path(path).read_bytes()
     if len(d) < 16 or d[:4] != b"GDIA":
         raise ValueError("magic 不对")
     o = 4
@@ -45,7 +47,9 @@ def read_gdi(path):
         nonlocal o
         n = struct.unpack_from("<H", d, o)[0]; o += 2
         s = d[o:o + n]; o += n
-        return s.decode("utf-8", "replace")
+        if len(s) != n:
+            raise ValueError("字符串截断")
+        return s.decode("utf-8")
 
     for k in ("baseRecord", "prefixRecord", "suffixRecord", "modifierRecord", "materiaRecord",
               "relicBonus", "enchantmentRecord", "transmuteRecord", "ascendant1", "ascendant2"):
@@ -53,11 +57,15 @@ def read_gdi(path):
     lines = []
     if ver >= 3:
         cnt = struct.unpack_from("<I", d, o)[0]; o += 4
-        for _ in range(min(cnt, 400)):
+        if cnt > 400:
+            raise ValueError("文本行超限")
+        for _ in range(cnt):
             cls = struct.unpack_from("<I", d, o)[0]; o += 4
             lines.append((cls, rdstr()))
     r["lines"] = lines
     r["bitmapName"] = rdstr() if ver >= 4 else ""
+    if o != len(d) or not r["id"] or not r["baseRecord"]:
+        raise ValueError("记录长度、编号或底材无效")
     r["name"] = ""
     for cls, text in lines:            # 和 C++ 侧 isNameClass 一致
         if (2 <= cls <= 6) or cls in (9, 0xD):
@@ -125,7 +133,8 @@ def write_gsv(path, items):
     assert len(buf) == HEADER
     for it in items:
         buf += make_block(it)
-    open(path, "wb").write(buf)
+    with open(path, "xb") as output:
+        output.write(buf)
 
 
 # ---------------------------------------------------------------- 数据指纹（必须和 C++ 侧一致）
@@ -166,27 +175,27 @@ def build_stamp(root):
 
 # ---------------------------------------------------------------- 描述库
 def write_desc(path, items, stamp):
-    tmp = path + ".tmp"
-    if os.path.exists(tmp):
-        os.remove(tmp)
-    db = sqlite3.connect(tmp)
-    db.execute("PRAGMA journal_mode=OFF")
-    db.execute("PRAGMA synchronous=OFF")
-    db.execute("CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT)")
-    db.execute("CREATE TABLE item_desc(id INTEGER PRIMARY KEY, name TEXT, rarity INTEGER, "
-               "level_req INTEGER, bitmap TEXT)")
-    db.execute("CREATE TABLE item_line(item_id INTEGER, ord INTEGER, cls INTEGER, text TEXT, "
-               "PRIMARY KEY(item_id, ord))")
-    with db:
-        for it in items:
-            db.execute("INSERT INTO item_desc VALUES(?,?,?,?,?)",
-                       (it["id"], it["name"], 0, it["level"], it["bitmapName"]))
-            for i, (cls, text) in enumerate(it["lines"]):
-                db.execute("INSERT INTO item_line VALUES(?,?,?,?)", (it["id"], i, cls, text))
-        db.execute("INSERT INTO meta VALUES('schema','1')")
-        db.execute("INSERT INTO meta VALUES('data_stamp',?)", (stamp,))
-    db.close()
-    os.replace(tmp, path)
+    with open(path, "xb"):
+        pass
+    db = sqlite3.connect(path)
+    try:
+        db.execute("PRAGMA journal_mode=OFF")
+        db.execute("PRAGMA synchronous=OFF")
+        db.execute("CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT)")
+        db.execute("CREATE TABLE item_desc(id INTEGER PRIMARY KEY, name TEXT, rarity INTEGER, "
+                   "level_req INTEGER, bitmap TEXT)")
+        db.execute("CREATE TABLE item_line(item_id INTEGER, ord INTEGER, cls INTEGER, text TEXT, "
+                   "PRIMARY KEY(item_id, ord))")
+        with db:
+            for it in items:
+                db.execute("INSERT INTO item_desc VALUES(?,?,?,?,?)",
+                           (it["id"], it["name"], 0, it["level"], it["bitmapName"]))
+                for i, (cls, text) in enumerate(it["lines"]):
+                    db.execute("INSERT INTO item_line VALUES(?,?,?,?)", (it["id"], i, cls, text))
+            db.execute("INSERT INTO meta VALUES('schema','1')")
+            db.execute("INSERT INTO meta VALUES('data_stamp',?)", (stamp,))
+    finally:
+        db.close()
 
 
 # ---------------------------------------------------------------- main
@@ -196,7 +205,7 @@ def main():
                     help="GDIA 数据目录（默认 %%LOCALAPPDATA%%\\GDIA）")
     ap.add_argument("--game-dir", default=GAME_DEFAULT)
     ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--force", action="store_true", help="允许覆盖已存在的 items.gsv")
+    ap.add_argument("--force", action="store_true", help="已停用，禁止覆盖仓库")
     args = ap.parse_args()
 
     src = os.path.join(args.store, "items")
@@ -208,17 +217,17 @@ def main():
     items, bad = [], 0
     for p in files:
         try:
-            items.append(read_gdi(p))
+            item = read_gdi(p)
+            make_block(item)  # 试跑也要检查目标格式能否完整编码
+            items.append(item)
         except Exception as e:
             bad += 1
-            print("跳过 %s：%s" % (os.path.basename(p), e))
+            print("错误 %s：%s" % (os.path.basename(p), e))
     items.sort(key=lambda x: x["id"])
     print("解析 %d 件（失败 %d）" % (len(items), bad))
 
-    gsv = os.path.join(args.store, "items.gsv")
-    desc = os.path.join(args.store, "items.desc.db")
-    if os.path.exists(gsv) and not args.force:
-        print("已存在 %s；确认要覆盖请加 --force" % gsv)
+    if args.force or bad or len({it["id"] for it in items}) != len(items):
+        print("拒绝覆盖或发布不完整的迁移结果，请检查源文件和重复编号")
         return 1
 
     stamp = build_stamp(args.game_dir)
@@ -227,15 +236,17 @@ def main():
 
     if args.dry_run:
         approx = HEADER + len(items) * BLOCK
-        print("将写入 %s：%d 件，约 %.2f MB" % (gsv, len(items), approx / 1048576))
-        print("将写入 %s：%d 条文本行" % (desc, sum(len(i["lines"]) for i in items)))
+        print("临时目录 items.gsv：%d 件，约 %.2f MB" % (len(items), approx / 1048576))
+        print("临时目录 items.desc.db：%d 条文本行" % sum(len(i["lines"]) for i in items))
         print("数据指纹 %d 项" % stamp.count("\n"))
         return 0
 
-    write_gsv(gsv, items)
-    write_desc(desc, items, stamp)
-    print("已写入 %s（%.2f MB）" % (gsv, os.path.getsize(gsv) / 1048576))
-    print("已写入 %s（%.2f MB）" % (desc, os.path.getsize(desc) / 1048576))
+    root = Path(tempfile.mkdtemp(prefix="gdib-migration-"))
+    with tempfile.TemporaryDirectory(dir=root) as work:
+        write_gsv(Path(work) / "items.gsv", items)
+        write_desc(Path(work) / "items.desc.db", items, stamp)
+        Path(work).rename(root / "result")
+    print("已导出旧版 v1 文件到 %s" % (root / "result"))
     print("旧目录保持原样：%s" % src)
     return 0
 

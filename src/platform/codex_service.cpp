@@ -551,6 +551,10 @@ State state() {
     return b.state;
 }
 
+std::string runtimeCatalogStamp(const std::string& mod) {
+    return makeStamp(Config{"", "", mod, false}, currentLanguagePref());
+}
+
 bool catalogStarted() {
     return g_bus.load(std::memory_order_acquire) != nullptr;
 }

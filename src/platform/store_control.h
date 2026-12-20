@@ -21,7 +21,7 @@ const std::string& storeImportMessage();   // 本次启动的导入结果，未�
 void requestIconCachePrune();   // 图标删除受阻后，请求按有效装备重试清理
 bool iconCacheWritable();       // 清理受阻时允许显示图标，暂停新建缓存文件
 
-// 先记下云模式的取回意图，再把装备交给游戏。中断后避免再次取回同一件。
+// 先记下本地或云模式的取回意图，再把装备交给游戏。中断后避免再次取回同一件。
 bool storeBeginReturn(uint32_t id);
 void storeFinishReturn();
 uint32_t storeInterruptedReturn();
@@ -85,6 +85,9 @@ struct StoreVaultSummary {
 struct StoreDiffSummary {
     size_t onlyInACount = 0;
     size_t onlyInBCount = 0;
+    size_t mergeableCount = 0;
+    size_t skippedOldCount = 0;
+    size_t skippedLimitCount = 0;
     size_t sameIdDiffCount = 0;
     size_t removedInACount = 0; // B 中存在但 A 中缺失的旧 ID（可能已在 A 侧取回/删除）
     size_t removedInBCount = 0; // A 中存在但 B 中缺失的旧 ID（可能已在 B 侧取回/删除）
@@ -102,6 +105,7 @@ struct StorePendingReturnInfo {
     std::string baseRecord;
     std::string displayName;
     bool presentInCurrent = false;
+    bool cleanupOnly = false; // 移除已持久化，只能重试清理取回凭据
     int stagedDecision = 0; // 阻塞冲突并存时已登记的核对决定：0=未决，-1=随裁决移除，+1=随裁决保留
 };
 

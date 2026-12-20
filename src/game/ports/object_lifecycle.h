@@ -10,6 +10,7 @@ namespace gdia::game::ports {
 
 // 将未交付给游戏世界/仓库的托管对象交还 Engine.dll ObjectManager 延迟销毁队列。
 bool recycleObject(void* obj);
+bool canCreateManagedItem();
 uint32_t pendingDeletedCount();
 void drainDeletedObjects(uint32_t maxCount);
 

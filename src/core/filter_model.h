@@ -349,6 +349,6 @@ std::string summarizePrecisionCondition(const PrecisionCondition& cond);
 
 // JSON 持久化序列化与反序列化（纯 C++17，跨平台可单测）
 std::string serializeConfigJson(const FilterConfig& config);
-bool parseConfigJson(std::string_view json, FilterConfig& outConfig);
+bool parseConfigJson(std::string_view json, FilterConfig& outConfig, bool* unsupportedVersion = nullptr);
 
 }  // namespace gdia::filter

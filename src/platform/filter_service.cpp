@@ -15,6 +15,7 @@
 #include "sqlite3.h"
 
 #include "core/codex_model.h"
+#include "platform/codex_store.h"
 #include "core/library.h"
 #include "platform/log.h"
 #include "platform/paths.h"
@@ -92,9 +93,9 @@ bool writeFileAtomicUtf8(const std::string& path, const std::string& content) {
     if (h == INVALID_HANDLE_VALUE) return false;
     DWORD written = 0;
     const BOOL ok = WriteFile(h, content.data(), static_cast<DWORD>(content.size()), &written, nullptr);
-    if (ok) FlushFileBuffers(h);
+    const bool flushed = ok && FlushFileBuffers(h);
     CloseHandle(h);
-    if (!ok || written != content.size()) {
+    if (!flushed || written != content.size()) {
         DeleteFileW(wtmp.c_str());
         return false;
     }
@@ -209,6 +210,9 @@ struct ServiceState {
     std::unordered_map<std::string, std::string> setNames;    // canonical setPath -> localized set name
     std::atomic<bool> enabled{false};
     std::atomic<uint64_t> version{1};
+    uint64_t editVersion = 1;
+    std::string runtimeStamp;
+    bool requireRuntimeStamp = false;
     std::atomic<uint64_t> loadedCodexEpoch{0};
     ConfigLoadStatus loadStatus = ConfigLoadStatus::Ok;
     std::string loadNotice;
@@ -266,6 +270,7 @@ bool loadConfigLocked(ServiceState& s) {
     s.saveFailed = false;
     s.saveNotice.clear();
     s.dirtyPending = false;
+    ++s.editVersion;
 
     if (rs == FileReadStatus::NotFound) {
         s.config = filter::FilterConfig{};
@@ -287,7 +292,8 @@ bool loadConfigLocked(ServiceState& s) {
         logf("[filter] WARN %s: %s", s.loadNotice.c_str(), s.configPath.c_str());
         return false;
     }
-    if (!raw.empty() && filter::parseConfigJson(raw, loaded)) {
+    bool unsupported = false;
+    if (!raw.empty() && filter::parseConfigJson(raw, loaded, &unsupported)) {
         s.config = std::move(loaded);
         s.loadStatus = ConfigLoadStatus::Ok;
         s.loadNotice.clear();
@@ -298,12 +304,15 @@ bool loadConfigLocked(ServiceState& s) {
         return true;
     }
     std::string backup;
-    const bool backedUp = archiveCorruptFile(s.configPath, backup);
+    const bool backedUp = !unsupported && archiveCorruptFile(s.configPath, backup);
     s.config = filter::FilterConfig{};
     s.config.ensureValid();
-    s.loadStatus = ConfigLoadStatus::ParseErrorBackedUp;
+    s.loadStatus = unsupported ? ConfigLoadStatus::UnsupportedVersion :
+                   backedUp ? ConfigLoadStatus::ParseErrorBackedUp : ConfigLoadStatus::BackupFailed;
     s.blockAutoWrite = !backedUp;
-    if (backedUp) {
+    if (unsupported) {
+        s.loadNotice = "无法识别过滤配置版本，原文件已保护，请使用兼容版本读取。";
+    } else if (backedUp) {
         s.loadNotice = "原过滤配置解析失败，已备份至 " + backup + " 并恢复默认配置";
     } else {
         s.loadNotice = "原过滤配置解析失败且无法备份，已暂停自动覆盖以保护原文件";
@@ -316,6 +325,7 @@ bool loadConfigLocked(ServiceState& s) {
 bool persistLatestConfigLockedIo(ServiceState& s) {
     std::string json;
     std::string path;
+    uint64_t savingVersion = 0;
     {
         std::lock_guard<std::mutex> lk(s.mu);
         if (s.blockAutoWrite) {
@@ -329,14 +339,15 @@ bool persistLatestConfigLockedIo(ServiceState& s) {
         }
         json = filter::serializeConfigJson(s.config);
         path = s.configPath;
-        s.dirtyPending = false;
+        savingVersion = s.editVersion;
     }
     const bool ok = writeFileAtomicUtf8(path, json);
     {
         std::lock_guard<std::mutex> lk(s.mu);
         s.saveFailed = !ok;
         s.saveNotice = ok ? std::string{} : ("保存过滤配置失败：" + path);
-        if (!ok) s.dirtyPending = false;
+        if (ok && s.editVersion == savingVersion) s.dirtyPending = false;
+        if (!ok) s.dirtySinceMs = GetTickCount64();
     }
     if (!ok) logf("[filter] WARN 写入过滤配置失败: %s", path.c_str());
     return ok;
@@ -350,6 +361,13 @@ void init(const std::string& dir) {
     std::lock_guard<std::mutex> lk(s.mu);
     s.dir = dir;
     s.configPath = dir.empty() ? "filter_rules.json" : (dir + "\\filter_rules.json");
+    s.requireRuntimeStamp = false;
+    s.runtimeStamp.clear();
+    s.loadedCodexEpoch.store(0);
+    s.affixIndex.reset();
+    s.entryNames.clear();
+    s.entryIcons.clear();
+    s.setNames.clear();
     loadConfigLocked(s);
 }
 
@@ -381,6 +399,8 @@ bool retryLoadConfig() {
 void allowOverwriteAfterIoError() {
     auto& s = svc();
     std::lock_guard<std::mutex> lk(s.mu);
+    if (s.loadStatus != ConfigLoadStatus::IoErrorBlocked &&
+        s.loadStatus != ConfigLoadStatus::ParseErrorBackedUp) return;
     s.blockAutoWrite = false;
     s.loadStatus = ConfigLoadStatus::Ok;
     s.loadNotice.clear();
@@ -395,7 +415,7 @@ uint64_t filterVersion() { return svc().version.load(std::memory_order_acquire);
 filter::FilterConfig configSnapshot(uint64_t* outVersion) {
     auto& s = svc();
     std::lock_guard<std::mutex> lk(s.mu);
-    if (outVersion) *outVersion = s.version.load(std::memory_order_acquire);
+    if (outVersion) *outVersion = s.editVersion;
     return s.config;
 }
 
@@ -406,6 +426,7 @@ bool updateConfig(const std::function<void(filter::FilterConfig&)>& mutator) {
         std::lock_guard<std::mutex> lk(s.mu);
         if (mutator) mutator(s.config);
         s.config.ensureValid();
+        ++s.editVersion;
         rebuildCompiledLocked(s);
         s.dirtyPending = true;
         s.dirtySinceMs = GetTickCount64();
@@ -416,11 +437,12 @@ bool updateConfig(const std::function<void(filter::FilterConfig&)>& mutator) {
 bool updateConfigMemory(const std::function<void(filter::FilterConfig&)>& mutator, uint64_t expectedVersion) {
     auto& s = svc();
     std::lock_guard<std::mutex> lk(s.mu);
-    if (expectedVersion != 0 && s.version.load(std::memory_order_acquire) != expectedVersion) {
+    if (expectedVersion != 0 && s.editVersion != expectedVersion) {
         return false;
     }
     if (mutator) mutator(s.config);
     s.config.ensureValid();
+    ++s.editVersion;
     rebuildCompiledLocked(s);
     s.dirtyPending = true;
     s.dirtySinceMs = GetTickCount64();
@@ -432,7 +454,7 @@ void flushPendingSave(bool force) {
     bool shouldWrite = false;
     {
         std::lock_guard<std::mutex> lk(s.mu);
-        if (!s.dirtyPending) return;
+        if (!s.dirtyPending || (!force && s.saveFailed)) return;
         const uint64_t now = GetTickCount64();
         if (force || now - s.dirtySinceMs >= 350) {
             shouldWrite = true;
@@ -458,12 +480,39 @@ RuntimeSnapshot runtimeSnapshot() {
     snap.syncedLibVersion = s.syncedLibVersion.load(std::memory_order_acquire);
     snap.compiled = s.compiled;
     snap.affixIndex = s.affixIndex;
+    snap.sourceBound = s.requireRuntimeStamp;
+    if (snap.sourceBound) snap.sourceMod = s.runtimeStamp.substr(0, s.runtimeStamp.find('|'));
     return snap;
+}
+
+bool setRuntimeCatalogStamp(const std::string& stamp) {
+    auto& s = svc();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (s.requireRuntimeStamp && stamp == s.runtimeStamp) return false;
+    s.requireRuntimeStamp = true;
+    s.runtimeStamp = stamp;
+    s.affixIndex.reset();
+    s.entryNames.clear();
+    s.entryIcons.clear();
+    s.setNames.clear();
+    s.loadedCodexEpoch.store(0);
+    rebuildCompiledLocked(s);
+    return true;
 }
 
 bool loadCodexIndexFromPath(const std::string& codexDbPath) {
     RoDb db(codexDbPath);
-    if (!db) return false;
+    // 元信息、词缀和属性必须来自同一 SQLite 快照，避免建库线程在两条 SELECT 间切换来源。
+    if (!db || sqlite3_exec(db.get(), "BEGIN", nullptr, nullptr, nullptr) != SQLITE_OK) return false;
+    auto& s = svc();
+    std::string stamp;
+    {
+        Stmt meta(db.get(), "SELECT version,stamp FROM meta LIMIT 1");
+        if (!meta || !meta.next() || meta.colStr(0) != std::to_string(codex::kCatalogSchema)) return false;
+        stamp = meta.colStr(1);
+        std::lock_guard<std::mutex> lk(s.mu);
+        if (s.requireRuntimeStamp && (stamp.empty() || stamp != s.runtimeStamp)) return false;
+    }
 
     auto idx = std::make_shared<filter::AffixStatIndex>();
     std::unordered_map<std::string, std::string> names;
@@ -472,13 +521,14 @@ bool loadCodexIndexFromPath(const std::string& codexDbPath) {
 
     // 1) 加载全部条目的家族映射与当前语言/汉化包本地化名称、图标
     {
-        Stmt st(db.get(), "SELECT path, family, style, name, icon FROM entry ORDER BY lv, itemLv, path");
+        Stmt st(db.get(), "SELECT path, family, style, name, icon, kind FROM entry ORDER BY lv, itemLv, path");
         if (!st) return false;
         while (st.next()) {
             const std::string path = filter::canonicalPath(st.colStr(0));
             const std::string family = st.colStr(1);
             const std::string disp = buildDisplayName(st.colStr(2), st.colStr(3));
             const std::string icon = st.colStr(4);
+            if (st.colStr(5) != "0" && !path.empty()) idx->affixToStats.try_emplace(path);
             if (!family.empty() && !path.empty()) {
                 idx->pathToFamily[path] = family;
                 idx->familyToPaths[family].push_back(path);
@@ -525,8 +575,9 @@ bool loadCodexIndexFromPath(const std::string& codexDbPath) {
         if (!st.finishedOk()) return false;
     }
 
-    auto& s = svc();
+    if (sqlite3_exec(db.get(), "COMMIT", nullptr, nullptr, nullptr) != SQLITE_OK) return false;
     std::lock_guard<std::mutex> lk(s.mu);
+    if (s.requireRuntimeStamp && stamp != s.runtimeStamp) return false;
     const size_t affixCnt = idx->affixToStats.size();
     const size_t famCnt = idx->familyToPaths.size();
     s.affixIndex = std::move(idx);

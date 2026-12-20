@@ -164,12 +164,7 @@ static BOOL WINAPI hkPeekMessageA(LPMSG msg, HWND hwnd, UINT min, UINT max, UINT
             (msg->message == WM_KEYDOWN || msg->message == WM_SYSKEYDOWN || msg->message == WM_KEYUP ||
              msg->message == WM_SYSKEYUP) &&
             msg->wParam == VK_ESCAPE) {
-            const bool isDown = (msg->message == WM_KEYDOWN || msg->message == WM_SYSKEYDOWN);
-            const bool isRepeat = (msg->lParam & 0x40000000) != 0;
             overlay::feedMessage(msg->hwnd, msg->message, msg->wParam, msg->lParam);
-            if (isDown && !isRepeat) {
-                overlay::inputGate().requestEscape();
-            }
             continue;
         }
 
@@ -192,11 +187,11 @@ static BOOL WINAPI hkPeekMessageA(LPMSG msg, HWND hwnd, UINT min, UINT max, UINT
 }
 
 // ---- 面板打开时暂停游戏时间 + 音频
-static bool g_pausedByUs = false;
+static std::atomic<bool> g_pausedByUs{false};
 static SoundUpdateFn o_soundUpdate = nullptr;
 static SoundPauseFn o_soundUnPause = nullptr;
-static void* g_soundManager = nullptr;
-static bool g_audioPausedByUs = false;
+static std::atomic<void*> g_soundManager{nullptr};
+static std::atomic<bool> g_audioPausedByUs{false};
 static UnpauseGameTimeFn o_unpauseGameTime = nullptr;
 
 static void hkSoundUpdate(void* self, int a, const void* frustum) {
@@ -205,41 +200,41 @@ static void hkSoundUpdate(void* self, int a, const void* frustum) {
 }
 
 static void hkSoundUnPause(void* self) {
-    if (g_wantPause) {
-        static unsigned n = 0;
-        if ((++n % 20) == 1) logf("拦下 SoundManager::UnPause（面板打开中，累计 %u 次）", n);
+    if (g_wantPause && g_audioPausedByUs.load()) {
+        static std::atomic<unsigned> n{0};
+        if ((++n % 20) == 1) logf("拦下 SoundManager::UnPause（面板打开中，累计 %u 次）", n.load());
         return;
     }
+    g_audioPausedByUs = false;
     if (o_soundUnPause) o_soundUnPause(self);
 }
 
 static void applyAudioPause(bool pause) {
-    if (!g_soundManager) return;
+    void* manager = g_soundManager.load();
+    if (!manager) return;
     if (pause) {
         if (!g_audioPausedByUs && game::api().soundPause) {
-            game::api().soundPause(g_soundManager);
+            game::api().soundPause(manager);
             g_audioPausedByUs = true;
             logf("面板打开 → 已暂停音频");
         }
     } else {
-        if (g_audioPausedByUs) {
+        if (g_audioPausedByUs.exchange(false)) {
             if (o_soundUnPause)
-                o_soundUnPause(g_soundManager);
+                o_soundUnPause(manager);
             else if (game::api().soundUnPause)
-                game::api().soundUnPause(g_soundManager);
-            g_audioPausedByUs = false;
+                game::api().soundUnPause(manager);
             logf("面板关闭 → 恢复音频");
         }
     }
 }
 
-void updatePauseState() {
+static void updatePauseStateAt(uint64_t now) {
     if (!game::api().pauseGameTime || !game::api().unpauseGameTime) return;
 
     static long pendingWant = -1;
     static uint64_t pendingSince = 0;
     const long target = (g_wantPause != 0) ? 1 : 0;
-    const uint64_t now = GetTickCount64();
     if (target != pendingWant) {
         pendingWant = target;
         pendingSince = now;
@@ -260,24 +255,28 @@ void updatePauseState() {
         } else {
             logf("检测到世界时间被恢复 → 重新暂停（面板仍打开）");
         }
-    } else if (g_pausedByUs) {
-        if (o_unpauseGameTime)
-            o_unpauseGameTime();
-        else
-            game::api().unpauseGameTime();
-        g_pausedByUs = false;
+    } else if (g_pausedByUs.load() || g_audioPausedByUs.load()) {
+        if (g_pausedByUs.exchange(false)) {
+            if (o_unpauseGameTime)
+                o_unpauseGameTime();
+            else
+                game::api().unpauseGameTime();
+        }
         applyAudioPause(false);
         logf("面板关闭 → 恢复游戏时间");
     }
 }
 
+void updatePauseState() { updatePauseStateAt(GetTickCount64()); }
+
 static void hkUnpauseGameTime() {
-    if (g_wantPause) {
-        static unsigned swallowed = 0;
+    if (g_wantPause && g_pausedByUs.load()) {
+        static std::atomic<unsigned> swallowed{0};
         if ((++swallowed % 20) == 1)
-            logf("拦下 UnpauseGameTime（面板打开中，累计 %u 次）", swallowed);
+            logf("拦下 UnpauseGameTime（面板打开中，累计 %u 次）", swallowed.load());
         return;
     }
+    g_pausedByUs = false;
     if (o_unpauseGameTime) o_unpauseGameTime();
 }
 

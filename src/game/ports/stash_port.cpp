@@ -108,9 +108,10 @@ uint32_t readItemLevel(const void* item) {
 }
 
 bool verifyReconstructedItem(const void* item, const ItemRecord& expected) {
+    if (expected.stackSize > 1) return false;
     ItemRecord actual;
     if (!readItemReplica(item, actual)) return false;
-    return actual.baseRecord == expected.baseRecord &&
+    return actual.stackSize <= 1 && actual.baseRecord == expected.baseRecord &&
            actual.prefixRecord == expected.prefixRecord &&
            actual.suffixRecord == expected.suffixRecord &&
            actual.modifierRecord == expected.modifierRecord &&

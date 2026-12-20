@@ -140,6 +140,7 @@ bool imeComposing();
 
 namespace overlay {
 void install();
+bool captureReady();  // 首帧呈现且窗口输入可用，才允许从游戏接收新装备
 
 // 队列层拦截下来的鼠标消息由这里喂给 ImGui（此时窗口过程收不到）
 void feedMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);

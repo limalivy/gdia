@@ -9,6 +9,7 @@ namespace gdia::overlay {
 
 struct CodexPanelAction {
     std::string locateInWarehouse;  // 请求在仓库精确定位的底材路径
+    std::string ownershipMod;
     FilterLinkRequest createFilter; // 请求在过滤面板创建精准规则（baseRecord 非空即触发）
 };
 

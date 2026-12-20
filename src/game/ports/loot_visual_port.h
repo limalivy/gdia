@@ -66,7 +66,8 @@ private:
 
 // 清理物品当前挂载的循环光柱 (+0xB78) 与周期闪光 (+0xB70)：
 // 使用 Engine.dll 具名 Actor::Detach + ObjectManager::DestroyObjectEx，绝不修改持久化请求位 +0xB88。
-void destroyBeamOnItem(void* item);
+bool destroyBeamOnItem(void* item);
+bool canReplaceBeam();
 
 // L1 检查循环光柱槽 (+0xB78) 是否已有实例（仅在 CapFilterVisualOverride 启用时读取）。
 bool hasActiveBeamLoop(const void* item);

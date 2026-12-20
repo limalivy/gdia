@@ -111,21 +111,35 @@ ScopedRestoreOriginalItemClass::~ScopedRestoreOriginalItemClass() {
     *ov_->pSuf_  = ov_->overSuf_;
 }
 
-void destroyBeamOnItem(void* item) {
-    if (!item || !visualOverrideAvailable()) return;
+bool canReplaceBeam() {
     const auto& a = game::api();
-    // 若缺少回收或解绑能力，绝不擅自清空游戏持有的特效槽造成泄漏或悬空父子关系
-    if (!a.actorDetach || !a.getObjectManager || !a.destroyObjectEx) return;
+    return visualOverrideAvailable() && a.getItemClassification && a.getPrefixClassification &&
+           a.getSuffixClassification && a.actorDetach && a.createBeamLoop &&
+           a.getObjectManager && a.destroyObjectEx && a.getObjectManager();
+}
+
+bool destroyBeamOnItem(void* item) {
+    if (!item || !visualOverrideAvailable()) return false;
+    const auto& a = game::api();
+    if (!a.actorDetach || !a.getObjectManager || !a.destroyObjectEx) return false;
+    // 先取得本次清理所需的管理器，绝不在解绑后再次查询。
+    void* manager = a.getObjectManager();
+    if (!manager) return false;
+    void* destroyed = nullptr;
 
     const size_t offsets[2] = {abi::GameLayout::kItemBeamLoop, abi::GameLayout::kItemBeamStart};
     for (size_t off : offsets) {
         auto* slot = reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(item) + off);
         void* existing = *slot;
         if (!existing) continue;
-        a.actorDetach(item, existing);
-        recycleObject(existing);
+        if (existing != destroyed) {
+            a.actorDetach(item, existing);
+            a.destroyObjectEx(manager, existing, nullptr, 0);
+            destroyed = existing;
+        }
         *slot = nullptr;
     }
+    return true;
 }
 
 bool hasActiveBeamLoop(const void* item) {
@@ -139,7 +153,7 @@ bool createVanillaBeamLoop(void* item) {
     const auto& a = game::api();
     if (!item || !a.createBeamLoop) return false;
     a.createBeamLoop(item);
-    return true;
+    return hasActiveBeamLoop(item);
 }
 
 }  // namespace gdia::game::ports

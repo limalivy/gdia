@@ -518,6 +518,8 @@ struct UnifiedConflictState {
     uint32_t stagedPendingSlotCrc = 0;
     bool sideAClean = false;
     bool sideBClean = false;
+    bool walRescuePreview = false; // 无本机镜像时，显式构造的冲突日志抢救候选
+    uint32_t pendingRescueId = 0; // 冲突日志中的待核对原件在候选 B 中分配的新编号
     bool cloudMainMissingMirror = false;
 };
 UnifiedConflictState g_conflictState;
@@ -535,6 +537,7 @@ std::string g_descFile;
 int g_damaged = 0;
 bool g_layoutVerified = false;
 bool g_descNeedsPrune = false;
+std::atomic<bool> g_descIdentityBlocked{false}; // 身份未核实或修复失败时不向 UI 提供旧行
 std::atomic<uint64_t> g_iconPruneRequested{0};
 std::atomic<uint64_t> g_iconPruneCompleted{0};
 
@@ -1587,6 +1590,24 @@ size_t liveCount() {
 
 bool liveIsEmpty() { return liveCount() == 0; }
 
+// 主档与 WAL 读取均有字节上限。普通库存按最坏的增量大小快速放行，只有接近上限才核算实际净增量。
+bool fitsNextSnapshot(size_t payloadSize) {
+    size_t bytes = 2 * kGsv2AnchorSize + g_mainPayloads.arena.size() +
+                   (g_mainPayloads.size() + 1) * kFrameOverhead + payloadSize;
+    if (bytes + g_walItems.size() * (kMaxPayloadLen + kFrameOverhead) <= steam_cloud::kMaxBytes)
+        return true;
+    for (uint32_t id : g_walRemoved) {
+        if (const auto* old = g_mainPayloads.find(id)) bytes -= kFrameOverhead + old->length;
+    }
+    for (const auto& [id, payload] : g_walItems) {
+        if (const auto* old = g_mainPayloads.find(id)) bytes -= kFrameOverhead + old->length;
+        bytes += kFrameOverhead + payload.size();
+    }
+    if (bytes <= steam_cloud::kMaxBytes) return true;
+    logf("STORE 合并后主档将超过 100 MiB（%zu 字节），拒绝新增并保留原件", bytes);
+    return false;
+}
+
 void appendGsv2FrameRaw(std::vector<uint8_t>& out, uint32_t itemId, const uint8_t* payload, size_t payLen,
                         uint32_t* payCrcOut = nullptr) {
     const Gsv2FrameHeader hdr = makeFrameHeader(itemId, static_cast<uint16_t>(payLen));
@@ -1963,6 +1984,7 @@ struct WalParseResult {
     int damaged = 0;
     bool hasUncertainOrRemovedDamage = false;
     bool hasSeqGap = false;
+    bool invalidOrder = false;
     bool hasUnknownHeaderDamage = false;
     bool hasCheckpointV1 = false;
     uint32_t checkpointV1Crc = 0;
@@ -2120,9 +2142,14 @@ WalParseResult parseWalRecords(const std::vector<uint8_t>& bytes, size_t startOf
                 res.hasPostCheckpointV1Biz = false;
             }
         }
-        if (res.maxSeq > 0 && hdr.seq > res.maxSeq + 1) res.hasSeqGap = true;
-        else if (res.records.empty() && hdr.seq > 1 && res.damaged == 0 && hdr.seq != (std::numeric_limits<uint32_t>::max)())
+        // 保留旧快照中单条 UINT32_MAX 的耗尽标记，其后不得继续追加或回绕。
+        if (!hdr.seq || (!res.records.empty() && hdr.seq <= res.maxSeq)) {
+            res.invalidOrder = res.hasSeqGap = res.hasUncertainOrRemovedDamage = true;
+        } else if ((!res.records.empty() && hdr.seq - res.maxSeq != 1) ||
+                   (res.records.empty() && hdr.seq > 1 && !res.damaged &&
+                    hdr.seq != (std::numeric_limits<uint32_t>::max)())) {
             res.hasSeqGap = true;
+        }
         if (hdr.seq > res.maxSeq) res.maxSeq = hdr.seq;
         res.records.push_back(std::move(rec));
         pos += frameSize;
@@ -2482,7 +2509,8 @@ bool returnIntentForMap(uint32_t id, const std::unordered_map<uint32_t, uint32_t
 }
 
 // 检查是否存在待确认的取回意图；allowCleanup=false 时只读检测（供 v1 升级前置护栏使用）
-bool checkReturnIntent(const std::unordered_map<uint32_t, uint32_t>& crcMap, bool allowCleanup) {
+bool checkReturnIntent(const std::unordered_map<uint32_t, uint32_t>& crcMap,
+                       const std::unordered_map<uint32_t, std::vector<uint8_t>>& upgraded, bool allowCleanup) {
     g_pendingReturnInfo = {};
     g_crossBranchReturn = false;
     std::vector<uint8_t> bytes;
@@ -2500,6 +2528,13 @@ bool checkReturnIntent(const std::unordered_map<uint32_t, uint32_t>& crcMap, boo
     }
     ReturnIntent current{};
     if (returnIntentForMap(saved.id, crcMap, current) && current.slotCrc == saved.slotCrc) {
+        // v1 凭据绑定旧槽位，仅在旧校验命中后换算为裁决时使用的紧凑帧校验。
+        const auto it = upgraded.find(saved.id);
+        if (it == upgraded.end()) {
+            g_unreadableIntent = true;
+            return true;
+        }
+        g_pendingReturnSlotCrc = computeFramePayCrc(saved.id, it->second);
         g_returnIntent = saved.id;
         g_pendingReturnInfo.active = true;
         g_pendingReturnInfo.crossBranch = false;
@@ -2525,14 +2560,14 @@ bool checkReturnIntentLive(bool allowCleanup) {
     std::vector<uint8_t> bytes;
     if (!readDiskBytes(g_returnFile, bytes)) {
         g_unreadableIntent = true;
-        logf("STEAM 取回记录无法校验，本次暂停装备操作");
+        logf("STORE 取回记录无法校验，本次暂停装备操作");
         return true;
     }
     if (bytes.empty()) return false;
     ParsedReturnIntent saved{};
     if (!parseReturnIntentBytes(bytes, saved)) {
         g_unreadableIntent = true;
-        logf("STEAM 取回记录格式损坏，本次暂停装备操作");
+        logf("STORE 取回记录格式损坏，本次暂停装备操作");
         return true;
     }
     uint32_t currentCrc = 0;
@@ -2553,7 +2588,7 @@ bool checkReturnIntentLive(bool allowCleanup) {
             g_pendingReturnInfo.hardcore = saved.hardcore;
             g_pendingReturnInfo.baseRecord = saved.baseRecord;
         }
-        logf("STEAM 上次取回未确认 id=%u，已禁止重复取回，需核对共享仓库", saved.id);
+        logf("STORE 上次取回未确认 id=%u，已禁止重复取回，需核对共享仓库", saved.id);
         return true;
     }
     // P0-8：若 v2 取回凭据绑定的快照/库与当前分支不一致，绝不静默删掉凭据，交由游戏内人工核对结案
@@ -2575,7 +2610,7 @@ bool checkReturnIntentLive(bool allowCleanup) {
         fake.baseRecord = saved.baseRecord;
         g_pendingReturnInfo.displayName = text::displayName(fake);
         g_pendingReturnInfo.presentInCurrent = false;
-        logf("STEAM 检测到跨分支待核对取回记录 id=%u（原快照 gen=%llu snap=%016llx，当前 gen=%llu snap=%016llx），保留凭据待确认",
+        logf("STORE 检测到跨分支待核对取回记录 id=%u（原快照 gen=%llu snap=%016llx，当前 gen=%llu snap=%016llx），保留凭据待确认",
              saved.id, static_cast<unsigned long long>(saved.generation),
              static_cast<unsigned long long>(saved.snapshotId),
              static_cast<unsigned long long>(g_generation),
@@ -2584,7 +2619,7 @@ bool checkReturnIntentLive(bool allowCleanup) {
     }
     if (allowCleanup && !removeDiskFile(g_returnFile)) {
         g_unreadableIntent = true;
-        logf("STEAM 已采用的库不含待确认条目，但无法清理取回记录");
+        logf("STORE 已采用的库不含待确认条目，但无法清理取回记录");
         return true;
     }
     return false;
@@ -2654,6 +2689,11 @@ bool checkReturnIntentOnCandidateMap(const std::unordered_map<uint32_t, std::vec
 // ---------------------------------------------------------------- WAL v2 写入与检查点合并
 
 bool resetWalToEmpty(steam_cloud::WriteBatchGuard* batch = nullptr) {
+    // 旧日志已并入主档或明确废弃。即便空头写入失败，下次原子替换也必须从序号 1 开始。
+    g_walSeq = 0;
+    g_walRecordCount = 0;
+    g_walDamaged = 0;
+    g_walNeedsCheckpoint = false;
     auto emptyWal = makeEmptyWalV2Bytes(g_vaultId, g_generation, g_snapshotId, g_contentHash,
                                         g_mainItemCount, g_nextId);
     if (g_steamMode) {
@@ -2668,10 +2708,6 @@ bool resetWalToEmpty(steam_cloud::WriteBatchGuard* batch = nullptr) {
         g_walBytes = std::move(emptyWal);
         backupWalSnapshot();
         g_walFileInitialized = true;
-        g_walSeq = 0;
-        g_walRecordCount = 0;
-        g_walDamaged = 0;
-        g_walNeedsCheckpoint = false;
         return true;
     }
     closeLocalWalFile();
@@ -2681,10 +2717,6 @@ bool resetWalToEmpty(steam_cloud::WriteBatchGuard* batch = nullptr) {
     }
     g_walFile = openLocalWalFile(OPEN_EXISTING);
     g_walFileInitialized = (g_walFile != INVALID_HANDLE_VALUE);
-    g_walSeq = 0;
-    g_walRecordCount = 0;
-    g_walDamaged = 0;
-    g_walNeedsCheckpoint = false;
     return g_walFileInitialized;
 }
 
@@ -2692,6 +2724,8 @@ bool resetWalToEmpty(steam_cloud::WriteBatchGuard* batch = nullptr) {
 bool commitWalFrames(const std::vector<uint8_t>& frame, uint32_t count, WalOp op,
                      uint32_t itemId, const char* action, bool importBatch) {
     const auto started = PerfClock::now();
+    const size_t reserve = op == kWalOpCheckpoint ? 0 : kWalRecordHeaderSize + sizeof(WalCheckpointV2);
+    if (kWalHeaderSize + frame.size() + reserve > steam_cloud::kMaxBytes) return false;
     if (g_steamMode) {
         if (!g_steamLoaded) return false;
         const bool firstCommit = !g_steamMainCommitted;
@@ -2704,25 +2738,21 @@ bool commitWalFrames(const std::vector<uint8_t>& frame, uint32_t count, WalOp op
             backupSteamSnapshot();
             g_steamMainCommitted = true;
         }
-        const size_t oldSize = g_walBytes.size();
         const bool needHeader = !g_walFileInitialized || g_walBytes.size() < kWalHeaderSize;
         if (needHeader) {
             g_walBytes = makeEmptyWalV2Bytes(g_vaultId, g_generation, g_snapshotId, g_contentHash,
                                              g_mainItemCount, g_mainBaseNextId);
             g_walBackupSynced = false;
         }
-        if (g_walBytes.size() + frame.size() > steam_cloud::kMaxBytes) {
-            g_walBytes.resize(oldSize);
-            return false;
-        }
         const size_t appendOffset = g_walBytes.size();
+        if (appendOffset + frame.size() + reserve > steam_cloud::kMaxBytes) return false;
         g_walBytes.insert(g_walBytes.end(), frame.begin(), frame.end());
         const auto prepared = PerfClock::now();
 
         const bool ok = steam_cloud::writeFile(steam_cloud::kWalFile, g_walBytes);
         const auto written = PerfClock::now();
         if (!ok) {
-            g_walBytes.resize(oldSize);
+            g_walBytes.resize(appendOffset);
             logf("STEAM WAL %s提交失败（%zu 字节） 准备=%.3fms Steam写入=%.3fms",
                  action, appendOffset + frame.size(), perfMs(prepared - started), perfMs(written - prepared));
             return false;
@@ -2770,8 +2800,7 @@ bool commitWalFrames(const std::vector<uint8_t>& frame, uint32_t count, WalOp op
         if (g_walFileInitialized) {
             // 保留已验证 WAL 的全部操作，防止崩溃留下半批新增。
             if (!readDiskBytes(g_walFilePath, initial) || initial.size() < kWalHeaderSize ||
-                initial.size() + frame.size() + kWalRecordHeaderSize + sizeof(WalCheckpointV2) >
-                    steam_cloud::kMaxBytes) return false;
+                initial.size() + frame.size() + reserve > steam_cloud::kMaxBytes) return false;
         } else {
             initial = makeEmptyWalV2Bytes(g_vaultId, g_generation, g_snapshotId, g_contentHash,
                                           g_mainItemCount, g_mainBaseNextId);
@@ -2791,6 +2820,8 @@ bool commitWalFrames(const std::vector<uint8_t>& frame, uint32_t count, WalOp op
     }
     LARGE_INTEGER oldSize{};
     if (!GetFileSizeEx(g_walFile, &oldSize)) return false;
+    if (static_cast<uint64_t>(oldSize.QuadPart) + frame.size() + reserve > steam_cloud::kMaxBytes)
+        return false;
     OVERLAPPED ov{};
     ov.Offset = static_cast<DWORD>(static_cast<uint64_t>(oldSize.QuadPart) & 0xFFFFFFFFull);
     ov.OffsetHigh = static_cast<DWORD>(static_cast<uint64_t>(oldSize.QuadPart) >> 32);
@@ -2840,8 +2871,8 @@ bool checkpointStore(bool force) {
 
     const std::vector<uint8_t> nextMain = buildGsv2SnapshotFromTable(nextMainItems, g_nextId, g_vaultId,
                                                                      targetGen, targetSnap);
-    if (g_steamMode && nextMain.size() > steam_cloud::kMaxBytes) {
-        logf("STEAM WAL 合并后主库超过 100 MiB 上限（%zu 字节），取消合并并保留 WAL", nextMain.size());
+    if (nextMain.size() > steam_cloud::kMaxBytes) {
+        logf("STORE WAL 合并后主库超过 100 MiB 上限（%zu 字节），取消合并并保留 WAL", nextMain.size());
         return false;
     }
     const auto built = PerfClock::now();
@@ -3099,7 +3130,12 @@ bool reconstructVaultReadOnly(const std::vector<uint8_t>& mainRaw,
         summaryOut.damagedFrames = damaged;
         summaryOut.status = damaged > 0 ? "旧版 v1（存在损坏）" : "旧版 v1 完整";
         fillVaultSummaryStats(itemsOut, summaryOut);
-        cleanOut = (damaged == 0 && validV1Header(vh));
+        WalHeaderV1 emptyWal{};
+        const bool noChanges = walRaw.empty() ||
+            (walRaw.size() == sizeof(emptyWal) &&
+             (memcpy(&emptyWal, walRaw.data(), sizeof(emptyWal)), validWalHeaderV1(emptyWal)));
+        cleanOut = damaged == 0 && validV1Header(vh) && body % kV1BlockSize == 0 && noChanges;
+        if (!cleanOut) summaryOut.status = "旧版主档或日志无法完整验证";
         return true;
     }
 
@@ -3185,6 +3221,22 @@ bool reconstructVaultReadOnly(const std::vector<uint8_t>& mainRaw,
     return true;
 }
 
+// 能列出幸存装备不代表镜像完整。读取失败也不能当成原本没有日志。
+void reconstructMirrorB(const char* label, uint64_t fileTimeMs) {
+    auto& c = g_conflictState;
+    reconstructVaultReadOnly(c.rawMainB, c.rawWalB, true, label, fileTimeMs,
+                             c.itemsB, c.payloadsB, c.nextIdB, c.report.sideB, c.sideBClean);
+    if (!g_walDiskBackupReadable) {
+        c.sideBClean = false;
+        c.report.sideB.status = "本机镜像日志无法读取，暂不能恢复";
+    }
+}
+
+bool canPublishSideB() {
+    return g_conflictState.report.sideB.valid &&
+           (g_conflictState.sideBClean || g_conflictState.walRescuePreview);
+}
+
 std::string itemContentKey(const ItemRecord& item, const std::unordered_map<uint32_t, std::vector<uint8_t>>& payloads) {
     std::string key;
     key.push_back(item.hardcore ? '1' : '0');
@@ -3208,17 +3260,24 @@ void computeVaultDiff(const std::vector<ItemRecord>& itemsA,
                       const std::vector<ItemRecord>& itemsB,
                       const std::unordered_map<uint32_t, std::vector<uint8_t>>& payloadsB,
                       uint32_t nextIdB,
-                      StoreDiffSummary& diff) {
+                      StoreDiffSummary& diff, uint32_t liveNextId = 0,
+                      std::vector<uint32_t>* mergeIds = nullptr) {
     diff = {};
     // 1) 多集合内容差（按完整载荷+模式计数，绝不把同载荷多件压成一件）
-    std::unordered_map<std::string, size_t> countA, countB;
-    countA.reserve(itemsA.size() * 2 + 1);
-    countB.reserve(itemsB.size() * 2 + 1);
-    for (const auto& a : itemsA) ++countA[itemContentKey(a, payloadsA)];
-    for (const auto& b : itemsB) ++countB[itemContentKey(b, payloadsB)];
+    // 先抵消同号同载荷，再按内容比较余下的装备。否则 B 的已删旧号会抢占
+    // A 中仍在的同款，导致真正的共同项被当成新增并重新编号。
+    auto sameSlot = [&](uint32_t id) {
+        const auto a = payloadsA.find(id), b = payloadsB.find(id);
+        return a != payloadsA.end() && b != payloadsB.end() && a->second == b->second;
+    };
+    std::unordered_map<std::string, size_t> remA, remB;
+    for (const auto& a : itemsA)
+        if (!sameSlot(a.id)) ++remA[itemContentKey(a, payloadsA)];
+    for (const auto& b : itemsB)
+        if (!sameSlot(b.id)) ++remB[itemContentKey(b, payloadsB)];
 
-    auto remB = countB;
     for (const auto& a : itemsA) {
+        if (sameSlot(a.id)) continue;
         const std::string k = itemContentKey(a, payloadsA);
         auto it = remB.find(k);
         if (it != remB.end() && it->second > 0) {
@@ -3229,14 +3288,30 @@ void computeVaultDiff(const std::vector<ItemRecord>& itemsA,
                 diff.onlyInAPreview.push_back(makeItemPreview(a));
         }
     }
-    auto remA = countA;
-    for (const auto& b : itemsB) {
+    // 预览与提交均按 B 的编号顺序消耗重复件，保留原分支的防复活边界。
+    uint32_t availableId = std::max({nextIdA, nextIdB, liveNextId});
+    std::vector<const ItemRecord*> ordered;
+    ordered.reserve(itemsB.size());
+    for (const auto& item : itemsB) if (!sameSlot(item.id)) ordered.push_back(&item);
+    std::sort(ordered.begin(), ordered.end(), [](const auto* a, const auto* b) { return a->id < b->id; });
+    for (const auto* ptr : ordered) {
+        const auto& b = *ptr;
         const std::string k = itemContentKey(b, payloadsB);
         auto it = remA.find(k);
         if (it != remA.end() && it->second > 0) {
             --it->second;
         } else {
             ++diff.onlyInBCount;
+            if ((b.id < nextIdA && !payloadsA.count(b.id)) || !payloadsB.count(b.id)) {
+                ++diff.skippedOldCount;
+            } else if (payloadsA.size() + diff.mergeableCount >= lib::kMaxItems ||
+                       availableId == (std::numeric_limits<uint32_t>::max)()) {
+                ++diff.skippedLimitCount;
+            } else {
+                if (mergeIds) mergeIds->push_back(b.id);
+                ++availableId;
+                ++diff.mergeableCount;
+            }
             if (diff.onlyInBPreview.size() < kMaxDiffPreviewItems)
                 diff.onlyInBPreview.push_back(makeItemPreview(b));
         }
@@ -3299,6 +3374,14 @@ bool writeAndVerifyFile(const std::string& path, const std::vector<uint8_t>& byt
     return readDiskBytesAllowEmpty(path, check, missing) && !missing && check == bytes;
 }
 
+// 日志可能恰好丢失整帧甚至整个文件，逐帧校验无法识别这种截断。
+std::string historyFileCheck(const std::vector<uint8_t>& main, const std::vector<uint8_t>& wal) {
+    auto part = [](const std::vector<uint8_t>& raw) {
+        return std::to_string(raw.size()) + "-" + std::to_string(crc32(raw.data(), raw.size()));
+    };
+    return part(main) + "/" + part(wal);
+}
+
 bool archiveHistorySnapshot(const std::string& reasonTag,
                             const std::string& reasonText,
                             const std::vector<uint8_t>& mainRaw,
@@ -3346,7 +3429,7 @@ bool archiveHistorySnapshot(const std::string& reasonTag,
     }
 
     // 写可读元数据（供「设置 → 存档历史备份」快速列举）
-    std::string meta;
+    std::string meta = "files_v1=" + historyFileCheck(mainRaw, walRaw) + "\n";
     meta += "reason=" + reasonText + "\n";
     meta += "archived_ms=" + std::to_string(nowMs) + "\n";
     meta += "label=" + summary.label + "\n";
@@ -3372,7 +3455,10 @@ bool archiveHistorySnapshot(const std::string& reasonTag,
         meta += "last_item_suffix=" + top.suffixRecord + "\n";
         meta += "last_item_name=" + top.displayName + "\n";
     }
-    writeDiskBytes(dir + "\\meta.txt", meta.data(), static_cast<DWORD>(meta.size()));
+    if (!writeAndVerifyFile(dir + "\\meta.txt", std::vector<uint8_t>(meta.begin(), meta.end()))) {
+        removeDirectoryRecursive(dir);
+        return false;
+    }
 
     outId = chosenId;
     pruneOldHistoryDirs(chosenId);
@@ -3382,7 +3468,12 @@ bool archiveHistorySnapshot(const std::string& reasonTag,
     return true;
 }
 
-bool parseHistoryMetaFile(const std::string& path, StoreHistoryEntry& entry) {
+struct HistoryCheck {
+    std::string files;
+    std::string walCount;
+};
+
+bool parseHistoryMetaFile(const std::string& path, StoreHistoryEntry& entry, HistoryCheck* check = nullptr) {
     std::vector<uint8_t> raw;
     bool missing = false;
     if (!readDiskBytesAllowEmpty(path, raw, missing) || missing || raw.empty()) return false;
@@ -3410,7 +3501,11 @@ bool parseHistoryMetaFile(const std::string& path, StoreHistoryEntry& entry) {
             else if (k == "generation") entry.summary.generation = std::strtoull(v.c_str(), nullptr, 10);
             else if (k == "snapshot_id") entry.summary.snapshotId = std::strtoull(v.c_str(), nullptr, 10);
             else if (k == "next_id") entry.summary.nextId = static_cast<uint32_t>(std::strtoul(v.c_str(), nullptr, 10));
-            else if (k == "wal_count") entry.summary.walRecordCount = static_cast<size_t>(std::strtoull(v.c_str(), nullptr, 10));
+            else if (k == "files_v1" && check) check->files = v;
+            else if (k == "wal_count") {
+                entry.summary.walRecordCount = static_cast<size_t>(std::strtoull(v.c_str(), nullptr, 10));
+                if (check) check->walCount = v;
+            }
             else if (k == "damaged") entry.summary.damagedFrames = std::atoi(v.c_str());
             else if (k == "last_time_ms") entry.summary.lastItemTimeMs = std::strtoull(v.c_str(), nullptr, 10);
             else if (k == "file_time_ms") entry.summary.fileTimeMs = std::strtoull(v.c_str(), nullptr, 10);
@@ -3466,7 +3561,7 @@ bool publishResolvedInventory(const std::unordered_map<uint32_t, std::vector<uin
     uint64_t contentHash = 0;
     const std::vector<uint8_t> packed =
         buildGsv2SnapshotFromTable(nextTable, targetNextId, vaultId, gen, snapId, &contentHash);
-    if (g_steamMode && packed.size() > steam_cloud::kMaxBytes) {
+    if (packed.size() > steam_cloud::kMaxBytes) {
         logf("STORE 发布目标主档超过 100 MiB 上限（%zu 字节），中止发布", packed.size());
         return false;
     }
@@ -3714,7 +3809,7 @@ int loadAndUpgradeV1(const std::vector<uint8_t>& v1MainRaw, const std::vector<ui
     uint32_t nextIdUpper = std::max(maxId + 1, mainRes.nextIdHint);
 
     // 提前只读检查在途取回意图（绝不提前删除标记，防止冲突分支绕过取回锁定）
-    const bool hasPendingReturnOnBase = g_steamMode && checkReturnIntent(v1Crcs, false);
+    const bool hasPendingReturnOnBase = g_steamMode && checkReturnIntent(v1Crcs, upgradedPayloads, false);
 
     bool hasV1WalBusiness = false;
     uint32_t v1WalMaxSeq = 0;
@@ -3730,7 +3825,7 @@ int loadAndUpgradeV1(const std::vector<uint8_t>& v1MainRaw, const std::vector<ui
                              (memcpy(&wh2, v1WalRaw.data(), sizeof(wh2)), validWalHeaderV2(wh2));
         if (isV2Wal) {
             const WalParseResult p2 = parseWalRecords(v1WalRaw, kWalHeaderSize, true);
-            if (p2.businessRecords > 0 || p2.damaged > 0) {
+            if (p2.businessRecords > 0 || p2.damaged > 0 || p2.hasSeqGap) {
                 g_mainPayloads = tableFromMap(upgradedPayloads);
                 g_walMismatch = true;
                 g_walConflict = {};
@@ -3749,6 +3844,7 @@ int loadAndUpgradeV1(const std::vector<uint8_t>& v1MainRaw, const std::vector<ui
                                  (memcpy(&wh, v1WalRaw.data(), sizeof(wh)), validWalHeaderV1(wh));
             const WalParseResult parsed = parseWalRecords(v1WalRaw, whValid ? kWalHeaderSize : 0, false);
             v1WalMaxSeq = parsed.maxSeq;
+            if (parsed.hasSeqGap) mainRes.complete = false;  // 禁止自动升级顺序不明的旧日志
 
             if (whValid && parsed.businessRecords == 0 && parsed.damaged == 0) {
                 // 空 v1 WAL，无业务数据
@@ -3826,7 +3922,7 @@ int loadAndUpgradeV1(const std::vector<uint8_t>& v1MainRaw, const std::vector<ui
 
     // 2) 若 v1 主档本身不完整（含尾截断/头失信/损坏槽位），先只读抢救并保留原档，绝不清理在途取回标记
     if (!mainRes.complete || mainRes.damagedSlots > 0) {
-        if (g_steamMode && !hasPendingReturnOnBase) checkReturnIntent(v1Crcs, false);
+        if (g_steamMode && !hasPendingReturnOnBase) checkReturnIntent(v1Crcs, upgradedPayloads, false);
         g_rescue = {};
         g_rescue.active = true;
         g_rescue.rescuedCount = out.size();
@@ -3874,11 +3970,11 @@ int loadAndUpgradeV1(const std::vector<uint8_t>& v1MainRaw, const std::vector<ui
     }
 
     // 3) 在途取回前置护栏（评审 §2.4）：若存在未确认 return.pending，暂缓升级，锁定等待核对共享仓库
-    if (hasPendingReturnOnBase || (g_steamMode && checkReturnIntent(v1Crcs, false))) {
+    if (hasPendingReturnOnBase || (g_steamMode && checkReturnIntent(v1Crcs, upgradedPayloads, false))) {
         logf("STORE 存在未确认的 v1 取回记录，暂缓自动升级至 v2");
         return static_cast<int>(out.size());
     }
-    if (g_steamMode) checkReturnIntent(v1Crcs, true);
+    if (g_steamMode) checkReturnIntent(v1Crcs, upgradedPayloads, true);
 
     // 4) Steam 只读模式（云开关关闭）不写回，仅在内存展示
     if (g_steamMode && g_steamReadOnly) {
@@ -3902,9 +3998,10 @@ int loadAndUpgradeV1(const std::vector<uint8_t>& v1MainRaw, const std::vector<ui
     uint64_t newContentHash = 0;
     const std::vector<uint8_t> v2Bytes = buildGsv2SnapshotFromTable(g_mainPayloads, g_nextId, newVaultId,
                                                                     newGen, newSnapId, &newContentHash);
-    if (g_steamMode && v2Bytes.size() > steam_cloud::kMaxBytes) {
-        logf("STORE v1 自动升级为 v2 超出 Steam 上限（%zu 字节），本次维持只读", v2Bytes.size());
-        g_steamReadOnly = true;
+    if (v2Bytes.size() > steam_cloud::kMaxBytes) {
+        logf("STORE v1 自动升级为 v2 超出 100 MiB 上限（%zu 字节），本次维持只读", v2Bytes.size());
+        if (g_steamMode) g_steamReadOnly = true;
+        else closeLocalMainFile();
         return static_cast<int>(out.size());
     }
 
@@ -4043,7 +4140,7 @@ LegacyParseResult parseLegacySourceReadOnly(const std::vector<uint8_t>& mainRaw,
                                  (memcpy(&wh2, walRaw.data(), sizeof(wh2)), validWalHeaderV2(wh2));
             if (isV2Wal) {
                 const WalParseResult p2 = parseWalRecords(walRaw, kWalHeaderSize, true);
-                if (p2.businessRecords > 0 || p2.damaged > 0) {
+                if (p2.businessRecords > 0 || p2.damaged > 0 || p2.hasSeqGap) {
                     res.kind = LegacySourceKind::V1DamagedOrConflict;
                     collectConflictRescueItems(res.items, p2.records, res.conflictRescueItems, res.conflictRemoveCount);
                     res.nextId = std::max(res.nextId, p2.maxSeenItemId + 1);
@@ -4054,9 +4151,9 @@ LegacyParseResult parseLegacySourceReadOnly(const std::vector<uint8_t>& mainRaw,
                 const bool wh1Ok = walRaw.size() >= kWalHeaderSize &&
                                    (memcpy(&wh1, walRaw.data(), sizeof(wh1)), validWalHeaderV1(wh1));
                 const WalParseResult p1 = parseWalRecords(walRaw, wh1Ok ? kWalHeaderSize : 0, false);
-                if (!wh1Ok || p1.damaged > 0) {
+                if (!wh1Ok || p1.damaged > 0 || p1.hasSeqGap) {
                     res.kind = LegacySourceKind::V1DamagedOrConflict;
-                    res.damagedCount += p1.damaged + (wh1Ok ? 0 : 1);
+                    res.damagedCount += p1.damaged + (p1.hasSeqGap ? 1 : 0) + (wh1Ok ? 0 : 1);
                     collectConflictRescueItems(res.items, p1.records, res.conflictRescueItems, res.conflictRemoveCount);
                     return res;
                 }
@@ -4137,9 +4234,9 @@ LegacyParseResult parseLegacySourceReadOnly(const std::vector<uint8_t>& mainRaw,
             return res;
         }
         const WalParseResult pw = parseWalRecords(walRaw, kWalHeaderSize, true);
-        if (pw.damaged > 0) {
+        if (pw.damaged > 0 || pw.hasSeqGap) {
             res.kind = LegacySourceKind::Gsv2DamagedOrConflict;
-            res.damagedCount = pw.damaged;
+            res.damagedCount = pw.damaged + (pw.hasSeqGap ? 1 : 0);
             collectConflictRescueItems(res.items, pw.records, res.conflictRescueItems, res.conflictRemoveCount);
             return res;
         }
@@ -4573,10 +4670,11 @@ int executeLegacyMigration(std::vector<ItemRecord>& out) {
                                                            targetGen, targetSnapId, &targetContentHash);
     const std::vector<uint8_t> emptyWal = makeEmptyWalV2Bytes(targetVaultId, targetGen, targetSnapId, targetContentHash,
                                                               static_cast<uint32_t>(parsed.payloads.size()), parsed.nextId);
-    if (g_steamMode && newMain.size() > steam_cloud::kMaxBytes) {
+    if (newMain.size() > steam_cloud::kMaxBytes) {
         out = parsed.items;
-        g_blockReason = "迁移后主存档超出 Steam 100 MiB 上限，已维持只读";
-        g_steamReadOnly = true;
+        g_blockReason = "迁移后主存档超出 100 MiB 上限，已维持只读";
+        if (g_steamMode) g_steamReadOnly = true;
+        else closeLocalMainFile();
         return static_cast<int>(out.size());
     }
 
@@ -4771,7 +4869,8 @@ bool openSteamStore(const std::string& dir) {
         logf("STEAM 本地备份无法读取");
     }
     bool walBakMissing = false;
-    g_walDiskBackupReadable = readDiskBytesAllowEmpty(g_walFilePath, g_walDiskBackup, walBakMissing);
+    g_walDiskBackupReadable = readDiskBytesAllowEmpty(g_walFilePath, g_walDiskBackup, walBakMissing) &&
+                               (walBakMissing || !g_walDiskBackup.empty());
     if (!g_walDiskBackupReadable) {
         g_walDiskBackup.clear();
         logf("STEAM 本地 WAL 备份无法读取");
@@ -4838,11 +4937,7 @@ bool openSteamStore(const std::string& dir) {
                 g_conflictState.rawMainB = g_steamDiskBackup;
                 g_conflictState.rawWalB = g_walDiskBackupReadable ? g_walDiskBackup : std::vector<uint8_t>{};
                 const uint64_t bakTime = std::max(fileWriteTimeMs(g_storeFile), fileWriteTimeMs(g_walFilePath));
-                reconstructVaultReadOnly(g_conflictState.rawMainB, g_conflictState.rawWalB, true,
-                                         "存档 B：本机上次镜像备份", bakTime,
-                                         g_conflictState.itemsB, g_conflictState.payloadsB,
-                                         g_conflictState.nextIdB, g_conflictState.report.sideB,
-                                         g_conflictState.sideBClean);
+                reconstructMirrorB("存档 B：本机上次镜像备份", bakTime);
                 g_conflictState.report.sideA.valid = false;
                 g_conflictState.report.sideA.label = "存档 A：Steam 云端当前状态";
                 g_conflictState.report.sideA.status = "缺少主存档，仅存在云端日志";
@@ -4851,10 +4946,10 @@ bool openSteamStore(const std::string& dir) {
                 g_conflictState.report.blocking = true;
                 g_conflictState.report.kind = StoreConflictKind::CloudMainMissing;
                 g_conflictState.report.title = "Steam 云端缺少主存档（仅收到日志）";
-                g_conflictState.report.summary = "云端尚未同步完整主存档，但本机保留了上次的完整备份。推荐先退出游戏等待 Steam 同步完成；若确认云端已丢失，也可使用本机备份重新发布。";
+                g_conflictState.report.summary = "云端尚未同步完整主存档，但本机保留了上次的镜像备份。推荐先退出游戏等待 Steam 同步完成；若确认云端已丢失，也可使用本机备份重新发布。";
                 g_conflictState.report.canWaitForSync = true;
                 g_conflictState.report.canAdoptA = false;
-                g_conflictState.report.canAdoptB = g_conflictState.report.sideB.valid;
+                g_conflictState.report.canAdoptB = canPublishSideB();
                 g_conflictState.report.canMergeUniqueAdds = false;
             }
             return false;
@@ -4868,11 +4963,7 @@ bool openSteamStore(const std::string& dir) {
                 g_conflictState.rawMainB = g_steamDiskBackup;
                 g_conflictState.rawWalB = g_walDiskBackupReadable ? g_walDiskBackup : std::vector<uint8_t>{};
                 const uint64_t bakTime = std::max(fileWriteTimeMs(g_storeFile), fileWriteTimeMs(g_walFilePath));
-                reconstructVaultReadOnly(g_conflictState.rawMainB, g_conflictState.rawWalB, true,
-                                         "存档 B：本机上次镜像备份", bakTime,
-                                         g_conflictState.itemsB, g_conflictState.payloadsB,
-                                         g_conflictState.nextIdB, g_conflictState.report.sideB,
-                                         g_conflictState.sideBClean);
+                reconstructMirrorB("存档 B：本机上次镜像备份", bakTime);
                 g_conflictState.report.sideA.valid = false;
                 g_conflictState.report.sideA.label = "存档 A：Steam 云端当前状态";
                 g_conflictState.report.sideA.status = "云端存档缺失";
@@ -4883,7 +4974,7 @@ bool openSteamStore(const std::string& dir) {
                 g_conflictState.report.summary = "未在 Steam 云端读到主存档，但本机保留了上次的备份。建议先退出等待 Steam 同步完成；若确认需要以本机备份恢复云端，可在下方确认发布。";
                 g_conflictState.report.canWaitForSync = true;
                 g_conflictState.report.canAdoptA = false;
-                g_conflictState.report.canAdoptB = g_conflictState.report.sideB.valid;
+                g_conflictState.report.canAdoptB = canPublishSideB();
                 g_conflictState.report.canMergeUniqueAdds = false;
             }
             return false;
@@ -5020,6 +5111,16 @@ std::mutex g_queryExecMu;
 std::mutex g_queryHandleMu;
 sqlite3* g_queryDb = nullptr;
 std::string g_queryDbPath;
+std::mutex g_pointExecMu;
+sqlite3* g_pointDb = nullptr;  // 可见行和详情点查不排在整表搜索后面
+
+void closeReadersLocked() {
+    std::lock_guard<std::mutex> handleLock(g_queryHandleMu);
+    if (g_queryDb) sqlite3_close(g_queryDb);
+    if (g_pointDb) sqlite3_close(g_pointDb);
+    g_queryDb = g_pointDb = nullptr;
+    g_queryDbPath.clear();
+}
 
 // 后台异步重建状态
 struct DescAsyncRebuildState {
@@ -5050,6 +5151,20 @@ uint32_t descItemFlags(const ItemRecord& r) {
     if (!r.materiaRecord.empty()) f |= 1u;
     if (!r.ascendant1.empty() || !r.ascendant2.empty()) f |= 2u;
     return f;
+}
+
+// 只有与主档同一件装备的缓存才可用作显示、搜索和删除确认。描述和图标不参与身份。
+bool descIdentity(const ItemRecord& r, Hash128& key) {
+    std::vector<uint8_t> payload;
+    if (!encodeCompactPayload(r, payload)) return false;
+    key = computeStrongHash128(payload);
+    return true;
+}
+
+bool bindDescIdentity(sqlite3_stmt* st, int index, const ItemRecord& r) {
+    Hash128 key;
+    return descIdentity(r, key) &&
+           sqlite3_bind_blob(st, index, &key, sizeof(key), SQLITE_TRANSIENT) == SQLITE_OK;
 }
 
 uint32_t descCountLabelLines(const std::string& dispName) {
@@ -5258,7 +5373,7 @@ bool createSchemaV2Tables(sqlite3* db) {
                     "id INTEGER PRIMARY KEY, hardcore INTEGER NOT NULL, level_req INTEGER NOT NULL, "
                     "rarity_idx INTEGER NOT NULL, rarity_cls INTEGER NOT NULL, type_label TEXT NOT NULL, "
                     "flags INTEGER NOT NULL, name TEXT NOT NULL, name_lines INTEGER NOT NULL, "
-                    "bitmap TEXT NOT NULL, search_text TEXT NOT NULL)") &&
+                    "bitmap TEXT NOT NULL, search_text TEXT NOT NULL, content_key BLOB)") &&
            exec(db, "CREATE TABLE IF NOT EXISTS item_stats(id INTEGER PRIMARY KEY, stats_blob BLOB NOT NULL)") &&
            exec(db, "CREATE TABLE IF NOT EXISTS item_detail(id INTEGER PRIMARY KEY, lines_blob BLOB NOT NULL)");
 }
@@ -5275,13 +5390,8 @@ void closeQueryConnLocked() {
         std::lock_guard<std::mutex> handleLock(g_queryHandleMu);
         if (g_queryDb) sqlite3_interrupt(g_queryDb);
     }
-    std::lock_guard<std::mutex> execLock(g_queryExecMu);
-    std::lock_guard<std::mutex> handleLock(g_queryHandleMu);
-    if (g_queryDb) {
-        sqlite3_close(g_queryDb);
-        g_queryDb = nullptr;
-    }
-    g_queryDbPath.clear();
+    std::scoped_lock execLock(g_queryExecMu, g_pointExecMu);
+    closeReadersLocked();
 }
 
 void invalidateDescRowsForVaultChange(uint64_t oldVaultId, uint64_t newVaultId,
@@ -5378,7 +5488,7 @@ void invalidateDescRowsForVaultChange(uint64_t oldVaultId, uint64_t newVaultId,
 
 // 调用方必须已持有 g_queryExecMu
 sqlite3* ensureQueryConnLocked() {
-    if (g_descFile.empty()) return nullptr;
+    if (g_descIdentityBlocked.load() || g_descFile.empty()) return nullptr;
     if (g_queryDb && g_queryDbPath == g_descFile) return g_queryDb;
     {
         std::lock_guard<std::mutex> handleLock(g_queryHandleMu);
@@ -5499,7 +5609,7 @@ void compactDescriptions(sqlite3* db) {
 
 template <typename ItemAccessor>
 bool writeSchemaV2TempAndReplace(const std::string& targetPath, size_t count, ItemAccessor getItem,
-                                 const std::string& stamp) {
+                                 const std::string& stamp, bool keepUnrefreshed = false) {
     const auto started = PerfClock::now();
     const std::string tmp = targetPath + ".tmp";
     removeDiskFile(tmp);
@@ -5525,7 +5635,7 @@ bool writeSchemaV2TempAndReplace(const std::string& targetPath, size_t count, It
         ok = sqlite3_prepare_v2(
                  db,
                  "INSERT INTO item_desc(id,hardcore,level_req,rarity_idx,rarity_cls,type_label,"
-                 "flags,name,name_lines,bitmap,search_text) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                 "flags,name,name_lines,bitmap,search_text,content_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                  -1, &sDesc, nullptr) == SQLITE_OK &&
              sqlite3_prepare_v2(db, "INSERT INTO item_stats(id,stats_blob) VALUES(?,?)", -1, &sStat,
                                 nullptr) == SQLITE_OK &&
@@ -5543,11 +5653,44 @@ bool writeSchemaV2TempAndReplace(const std::string& targetPath, size_t count, It
 
     size_t written = 0;
     size_t totalLines = 0;
+    // 部分刷新时复制旧缓存中的三张表，不按当前世界重新计算其他来源的属性。
+    sqlite3* old = nullptr;
+    sqlite3_stmt* prior = nullptr;
+    if (ok && keepUnrefreshed) {
+        old = openDescDb(targetPath, SQLITE_OPEN_READONLY);
+        ok = old && sqlite3_prepare_v2(old,
+            "SELECT d.id,d.hardcore,d.level_req,d.rarity_idx,d.rarity_cls,d.type_label,d.flags,"
+            "d.name,d.name_lines,d.bitmap,d.search_text,s.stats_blob,t.lines_blob FROM item_desc d "
+            "JOIN item_stats s ON s.id=d.id JOIN item_detail t ON t.id=d.id WHERE d.id=? AND d.content_key=?",
+            -1, &prior, nullptr) == SQLITE_OK;
+    }
     if (ok) {
         for (size_t i = 0; i < count && ok; ++i) {
             const ItemRecord* ptr = getItem(i);
             if (!ptr) continue;
             const ItemRecord& r = *ptr;
+            if (!bindDescIdentity(sDesc, 12, r)) { ok = false; break; }
+            if (prior && r.lines.empty()) {
+                sqlite3_bind_int64(prior, 1, r.id);
+                if (!bindDescIdentity(prior, 2, r)) { ok = false; break; }
+                const int rc = sqlite3_step(prior);
+                if (rc == SQLITE_ROW) {
+                    for (int j = 0; j < 11; ++j) sqlite3_bind_value(sDesc, j + 1, sqlite3_column_value(prior, j));
+                    sqlite3_bind_int64(sStat, 1, r.id);
+                    sqlite3_bind_value(sStat, 2, sqlite3_column_value(prior, 11));
+                    sqlite3_bind_int64(sDet, 1, r.id);
+                    sqlite3_bind_value(sDet, 2, sqlite3_column_value(prior, 12));
+                    for (auto* st : {sDesc, sStat, sDet}) {
+                        if (sqlite3_step(st) != SQLITE_DONE) ok = false;
+                        sqlite3_reset(st);
+                    }
+                    sqlite3_reset(prior);
+                    ++written;
+                    continue;
+                }
+                sqlite3_reset(prior);
+                if (rc != SQLITE_DONE) { ok = false; break; }
+            }
             const std::string dispName = text::displayName(r);
             const uint32_t rarCls = text::rarityOf(r);
             const int rarIdx = query::rarityIndex(r);
@@ -5588,6 +5731,8 @@ bool writeSchemaV2TempAndReplace(const std::string& targetPath, size_t count, It
             ++written;
         }
     }
+    sqlite3_finalize(prior);
+    if (old) sqlite3_close(old);
     sqlite3_finalize(sDesc);
     sqlite3_finalize(sStat);
     sqlite3_finalize(sDet);
@@ -5639,20 +5784,16 @@ bool writeSchemaV2TempAndReplace(const std::string& targetPath, size_t count, It
             std::lock_guard<std::mutex> handleLock(g_queryHandleMu);
             if (g_queryDb) sqlite3_interrupt(g_queryDb);
         }
-        std::lock_guard<std::mutex> execLock(g_queryExecMu);
-        {
-            std::lock_guard<std::mutex> handleLock(g_queryHandleMu);
-            if (g_queryDb) {
-                sqlite3_close(g_queryDb);
-                g_queryDb = nullptr;
-            }
-            g_queryDbPath.clear();
-        }
+        std::scoped_lock execLock(g_queryExecMu, g_pointExecMu);
+        closeReadersLocked();
         const std::wstring wtmp = toWidePath(tmp);
         const std::wstring wdst = toWidePath(targetPath);
         moved = !wtmp.empty() && !wdst.empty() &&
                 MoveFileExW(wtmp.c_str(), wdst.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
-        if (moved) g_descNeedsPrune = false;
+        if (moved) {
+            g_descNeedsPrune = false;
+            g_descIdentityBlocked.store(false);
+        }
     }
     if (!moved) {
         const DWORD error = GetLastError();
@@ -5700,16 +5841,18 @@ StoreRescueInfo storeRescueInfo() {
 
 bool storeConfirmRescue() {
     if (!g_rescue.active || g_unsupportedVersion != 0) return false;
+    if (g_unreadableIntent || g_returnIntent) return false;
     if (g_steamMode) {
-        if (!g_steamLoaded || g_steamReadOnly || g_unreadableIntent || g_returnIntent || !steam_cloud::enabled())
+        if (!g_steamLoaded || g_steamReadOnly || !steam_cloud::enabled())
             return false;
     } else if (g_file == INVALID_HANDLE_VALUE && g_storeLock == INVALID_HANDLE_VALUE) {
         return false;
     }
 
     // 确认发布前先留存损坏现场副本
-    saveCorruptCopy(g_storeFile, g_rescue.rawMain, "STORE 抢救");
-    saveCorruptCopy(g_walFilePath, g_rescue.rawWal, "WAL 抢救");
+    if ((!g_rescue.rawMain.empty() && !writeAndVerifyFile(g_storeFile + ".corrupt", g_rescue.rawMain)) ||
+        (!g_rescue.rawWal.empty() && !writeAndVerifyFile(g_walFilePath + ".corrupt", g_rescue.rawWal)))
+        return false;
 
     CompactPayloadTable nextMainItems = mergeTableWithWal(g_mainPayloads, g_walRemoved, g_walItems);
 
@@ -5719,7 +5862,7 @@ bool storeConfirmRescue() {
     uint64_t nextHash = 0;
     const std::vector<uint8_t> packed = buildGsv2SnapshotFromTable(nextMainItems, g_nextId, nextVaultId,
                                                                    nextGen, nextSnapId, &nextHash);
-    if (g_steamMode && packed.size() > steam_cloud::kMaxBytes) return false;
+    if (packed.size() > steam_cloud::kMaxBytes) return false;
 
     // 若本次抢救包含已匹配的 WAL 记录，先写 OP_CHECKPOINT 再提交主档，防止重置 WAL 失败后重启误报冲突（W10）
     if (g_walFileInitialized && g_walRecordCount > 0 && !g_rescue.sourceIsV1 &&
@@ -5774,24 +5917,19 @@ bool storeConfirmRescue() {
 bool storeResolveWalConflict(bool rescueAdds, std::vector<ItemRecord>& rescued) {
     rescued.clear();
     if (!g_walMismatch || !g_walConflict.active || g_unsupportedVersion != 0) return false;
+    if (g_unreadableIntent || g_returnIntent) return false;
     if (g_steamMode) {
-        if (!g_steamLoaded || g_steamReadOnly || g_unreadableIntent || g_returnIntent || !steam_cloud::enabled())
+        if (!g_steamLoaded || g_steamReadOnly || !steam_cloud::enabled())
             return false;
     } else if (g_file == INVALID_HANDLE_VALUE && g_storeLock == INVALID_HANDLE_VALUE) {
         return false;
     }
 
     // 执行任何修改前，在本机保存一份冲突现场备份（.conflict），防止误点不可逆。
-    if (!g_walConflict.rawWal.empty()) {
-        writeDiskBytes(g_walFilePath + ".conflict", g_walConflict.rawWal.data(),
-                       static_cast<DWORD>(g_walConflict.rawWal.size()));
-    }
-    if (!g_walConflict.rawMain.empty()) {
-        writeDiskBytes(g_storeFile + ".conflict", g_walConflict.rawMain.data(),
-                       static_cast<DWORD>(g_walConflict.rawMain.size()));
-    } else if (g_steamMode && !g_steamBytes.empty()) {
-        writeDiskBytes(g_storeFile + ".conflict", g_steamBytes.data(), static_cast<DWORD>(g_steamBytes.size()));
-    }
+    const auto& mainRaw = g_walConflict.rawMain.empty() && g_steamMode ? g_steamBytes : g_walConflict.rawMain;
+    if ((!g_walConflict.rawWal.empty() && !writeAndVerifyFile(g_walFilePath + ".conflict", g_walConflict.rawWal)) ||
+        (!mainRaw.empty() && !writeAndVerifyFile(g_storeFile + ".conflict", mainRaw)))
+        return false;
 
     const bool mustUpgradeV1 = g_walConflict.sourceIsV1;
     if (!mustUpgradeV1 && (!rescueAdds || g_walConflict.rescueItems.empty())) {
@@ -5907,7 +6045,7 @@ bool syncLiveSideAIfStale() {
             g_conflictState.initialNextIdA ? g_conflictState.initialNextIdA : g_conflictState.nextIdA;
         computeVaultDiff(g_conflictState.itemsA, g_conflictState.payloadsA, branchNextIdA,
                          g_conflictState.itemsB, g_conflictState.payloadsB, g_conflictState.nextIdB,
-                         g_conflictState.report.diff);
+                         g_conflictState.report.diff, g_nextId);
         char msg[256] = {};
         snprintf(msg, sizeof(msg),
                  "当前使用 Steam 交付版本（最新 %zu 件），本机上次镜像（%zu 件）已自动留存到历史备份。如在 Steam 冲突窗口选错，可在此对比或切回。",
@@ -5923,7 +6061,7 @@ bool syncLiveSideAIfStale() {
             g_conflictState.report.riskHint.clear();
         }
         g_conflictState.report.canMergeUniqueAdds =
-            g_conflictState.report.sideB.valid && g_conflictState.report.diff.onlyInBCount > 0 &&
+            canPublishSideB() && g_conflictState.report.diff.mergeableCount > 0 &&
             g_conflictState.report.sideA.vaultId != 0 &&
             g_conflictState.report.sideA.vaultId == g_conflictState.report.sideB.vaultId;
     }
@@ -5977,6 +6115,7 @@ bool storeResolveConflict(StoreConflictAction action, std::vector<ItemRecord>& o
         if (!g_pendingReturnInfo.active) return false;
         const uint32_t id = g_pendingReturnInfo.itemId;
         const bool isRemove = (action == StoreConflictAction::ResolvePendingRemove);
+        if (g_pendingReturnInfo.cleanupOnly && !isRemove) return false;
         const bool coexistingBlocking =
             g_conflictState.report.kind != StoreConflictKind::PendingReturnUnresolved &&
             (g_walMismatch || g_rescue.active || g_conflictState.cloudMainMissingMirror || !storeWritable());
@@ -5984,9 +6123,16 @@ bool storeResolveConflict(StoreConflictAction action, std::vector<ItemRecord>& o
         if (coexistingBlocking) {
             // P1-06：与阻塞型冲突并存时，暂存核对决定并解锁下方候选存档按钮，
             // 保留磁盘 return.pending 直至所选存档完成受保护发布后再原子落实并清理
+            uint32_t targetId = id, targetCrc = g_pendingReturnSlotCrc;
+            if (g_conflictState.pendingRescueId) {
+                targetId = g_conflictState.pendingRescueId;
+                const auto it = g_conflictState.payloadsB.find(targetId);
+                if (it == g_conflictState.payloadsB.end()) return false;
+                targetCrc = computeFramePayCrc(targetId, it->second);
+            }
             g_conflictState.stagedPendingDecision = isRemove ? -1 : 1;
-            g_conflictState.stagedPendingItemId = id;
-            g_conflictState.stagedPendingSlotCrc = g_pendingReturnSlotCrc;
+            g_conflictState.stagedPendingItemId = targetId;
+            g_conflictState.stagedPendingSlotCrc = targetCrc;
             g_pendingReturnInfo.active = false;
             g_conflictState.report.pendingReturn.active = false;
             g_conflictState.report.pendingReturn.stagedDecision = g_conflictState.stagedPendingDecision;
@@ -6003,8 +6149,20 @@ bool storeResolveConflict(StoreConflictAction action, std::vector<ItemRecord>& o
                 logf("STORE 未决取回结案移除失败 id=%u", id);
                 return false;
             }
+            // WAL 删除已经提交。此后只能清理凭据，重试不得重复删除或改选保留。
+            g_pendingReturnInfo.presentInCurrent = false;
+            g_pendingReturnInfo.cleanupOnly = true;
         }
         if (!removeDiskFile(g_returnFile)) {
+            if (g_pendingReturnInfo.cleanupOnly) {
+                outItems = decodeItemsFromPayloadMap(currentLivePayloadMap());
+                auto& report = g_conflictState.report;
+                report.pendingReturn = g_pendingReturnInfo;
+                report.title = "装备已移除，取回凭据尚未清理";
+                report.summary = "请解除文件占用后重试清理。已保存的移除操作不会重复执行。";
+                report.sideA.walRecordCount = g_walRecordCount;
+                fillVaultSummaryStats(outItems, report.sideA);
+            }
             logf("STORE 清理未决取回文件失败 id=%u", id);
             return false;
         }
@@ -6026,8 +6184,8 @@ bool storeResolveConflict(StoreConflictAction action, std::vector<ItemRecord>& o
         return false;
     }
 
-    // P0-03 防御兜底：在 Steam 模式下若磁盘存在未核对的 return.pending 且未登记决定，禁止绕过直接发布
-    if (g_steamMode && g_conflictState.stagedPendingDecision == 0 && !g_returnFile.empty()) {
+    // P0-03 防御兜底：若磁盘存在未核对的 return.pending 且未登记决定，禁止绕过直接发布
+    if (g_conflictState.stagedPendingDecision == 0 && !g_returnFile.empty()) {
         std::vector<uint8_t> retBytes;
         if (!readDiskBytes(g_returnFile, retBytes) || !retBytes.empty()) {
             logf("STORE 检测到磁盘仍存在未核对的 return.pending，拒绝绕过直接裁决");
@@ -6035,16 +6193,15 @@ bool storeResolveConflict(StoreConflictAction action, std::vector<ItemRecord>& o
         }
     }
 
+    auto stagedRemovalMatches = [&](uint32_t id, const std::vector<uint8_t>& payload) {
+        return g_conflictState.stagedPendingDecision == -1 &&
+               id == g_conflictState.stagedPendingItemId &&
+               computeFramePayCrc(id, payload) == g_conflictState.stagedPendingSlotCrc;
+    };
     auto applyStagedPendingRemoval = [&](std::unordered_map<uint32_t, std::vector<uint8_t>>& payloads) -> bool {
-        if (g_conflictState.stagedPendingDecision != -1 || g_conflictState.stagedPendingItemId == 0)
-            return false;
         const uint32_t pid = g_conflictState.stagedPendingItemId;
         auto it = payloads.find(pid);
-        if (it == payloads.end()) return false;
-        if (g_conflictState.stagedPendingSlotCrc != 0 &&
-            computeFramePayCrc(pid, it->second) != g_conflictState.stagedPendingSlotCrc) {
-            return false;
-        }
+        if (it == payloads.end() || !stagedRemovalMatches(pid, it->second)) return false;
         payloads.erase(it);
         logf("STORE 冲突裁决同步移除已交付游戏的未决装备 id=%u", pid);
         return true;
@@ -6105,9 +6262,12 @@ bool storeResolveConflict(StoreConflictAction action, std::vector<ItemRecord>& o
         if (g_conflictState.report.kind == StoreConflictKind::DamagedRescue || g_rescue.active) {
             if (!g_rescue.rawMain.empty() || !g_rescue.rawWal.empty()) {
                 std::string archId;
-                archiveHistorySnapshot("rescue_src", "损坏抢救原件归档",
+                if (!archiveHistorySnapshot("rescue_src", "损坏抢救原件归档",
                                        g_rescue.rawMain, g_rescue.rawWal,
-                                       g_conflictState.report.sideA, archId);
+                                       g_conflictState.report.sideA, archId)) {
+                    logf("STORE 现场归档失败，保留原主档和日志");
+                    return false;
+                }
             }
             auto targetA = g_conflictState.payloadsA;
             const bool removedPending = applyStagedPendingRemoval(targetA);
@@ -6124,9 +6284,12 @@ bool storeResolveConflict(StoreConflictAction action, std::vector<ItemRecord>& o
             // WAL 代数更新但用户明确要按当前旧主档 A 继续：推进新代数覆盖旧 WAL
             if (!g_conflictState.rawWalA.empty()) {
                 std::string archId;
-                archiveHistorySnapshot("wal_newer_src", "旧主档配新日志现场归档",
+                if (!archiveHistorySnapshot("wal_newer_src", "旧主档配新日志现场归档",
                                        g_conflictState.rawMainA, g_conflictState.rawWalA,
-                                       g_conflictState.report.sideA, archId);
+                                       g_conflictState.report.sideA, archId)) {
+                    logf("STORE 现场归档失败，保留原主档和日志");
+                    return false;
+                }
             }
             uint64_t walGen = g_generation;
             if (g_conflictState.rawWalA.size() >= kWalHeaderSize) {
@@ -6147,9 +6310,12 @@ bool storeResolveConflict(StoreConflictAction action, std::vector<ItemRecord>& o
         // 其余 WalMismatch：保留主档 A 并重置空 WAL
         if (!g_conflictState.rawWalA.empty()) {
             std::string archId;
-            archiveHistorySnapshot("wal_mismatch_src", "冲突日志现场归档",
+            if (!archiveHistorySnapshot("wal_mismatch_src", "冲突日志现场归档",
                                    g_conflictState.rawMainA, g_conflictState.rawWalA,
-                                   g_conflictState.report.sideA, archId);
+                                   g_conflictState.report.sideA, archId)) {
+                logf("STORE 现场归档失败，保留原主档和日志");
+                return false;
+            }
         }
         auto targetA = g_conflictState.payloadsA;
         const bool removedPending = applyStagedPendingRemoval(targetA);
@@ -6173,7 +6339,7 @@ bool storeResolveConflict(StoreConflictAction action, std::vector<ItemRecord>& o
     }
 
     if (action == StoreConflictAction::AdoptB) {
-        if (!g_conflictState.report.canAdoptB || !g_conflictState.report.sideB.valid) return false;
+        if (!g_conflictState.report.canAdoptB || !canPublishSideB()) return false;
         if (!g_conflictState.rawMainA.empty() || !g_conflictState.rawWalA.empty()) {
             std::string archId;
             if (!archiveHistorySnapshot("adopt_b_bak_a", "切回存档 B 前自动备份当前存档 A",
@@ -6200,7 +6366,7 @@ bool storeResolveConflict(StoreConflictAction action, std::vector<ItemRecord>& o
     }
 
     if (action == StoreConflictAction::MergeUniqueAdds) {
-        if (!g_conflictState.report.canMergeUniqueAdds || !g_conflictState.report.sideB.valid) return false;
+        if (!g_conflictState.report.canMergeUniqueAdds || !canPublishSideB()) return false;
         if (!g_conflictState.rawMainA.empty() || !g_conflictState.rawWalA.empty()) {
             std::string archIdA;
             if (!archiveHistorySnapshot("merge_bak_a", "合并前自动备份存档 A",
@@ -6217,35 +6383,25 @@ bool storeResolveConflict(StoreConflictAction action, std::vector<ItemRecord>& o
                 return false;
         }
 
-        // 以最新实时 A 为基线，按多集合计数只并入 B 中独有存活的新增装备（不复活 A 已删除的旧 ID）
-        std::unordered_map<std::string, size_t> countA;
-        countA.reserve(g_conflictState.itemsA.size() * 2 + 1);
-        for (const auto& a : g_conflictState.itemsA) ++countA[itemContentKey(a, g_conflictState.payloadsA)];
-
         auto merged = g_conflictState.payloadsA;
         const uint32_t branchNextIdA =
             g_conflictState.initialNextIdA ? g_conflictState.initialNextIdA : g_conflictState.nextIdA;
         uint32_t nextId = std::max({g_nextId, g_conflictState.nextIdA, g_conflictState.nextIdB});
-        std::vector<ItemRecord> sortedB = g_conflictState.itemsB;
-        std::sort(sortedB.begin(), sortedB.end(), [](const ItemRecord& x, const ItemRecord& y) { return x.id < y.id; });
+        StoreDiffSummary plan;
+        std::vector<uint32_t> ids;
+        computeVaultDiff(g_conflictState.itemsA, g_conflictState.payloadsA, branchNextIdA,
+                         g_conflictState.itemsB, g_conflictState.payloadsB, g_conflictState.nextIdB,
+                         plan, nextId, &ids);
+        if (ids.empty() || ids.size() != g_conflictState.report.diff.mergeableCount) return false;
+        // 凭据校验包含原编号。必须分别在 A、B 原编号空间核对，换号后已不能识别。
+        applyStagedPendingRemoval(merged);
         size_t addedCount = 0;
-        for (const auto& b : sortedB) {
-            const std::string key = itemContentKey(b, g_conflictState.payloadsB);
-            auto ait = countA.find(key);
-            if (ait != countA.end() && ait->second > 0) {
-                --ait->second;
-                continue;
-            }
-            // 仅并入在 B 中新分配的 ID（>= 分叉时 A 的 nextId）或与 A 同号异物的新增，绝不复活 A 中已删除的旧 ID
-            const bool isNewAdd = (b.id >= branchNextIdA) || (g_conflictState.payloadsA.count(b.id) > 0);
-            if (!isNewAdd) continue;
-            if (merged.size() >= lib::kMaxItems || nextId == (std::numeric_limits<uint32_t>::max)()) break;
-            auto pit = g_conflictState.payloadsB.find(b.id);
-            if (pit == g_conflictState.payloadsB.end()) continue;
-            merged.emplace(nextId++, pit->second);
+        for (uint32_t id : ids) {
+            const auto& payload = g_conflictState.payloadsB.at(id);
+            if (stagedRemovalMatches(id, payload)) continue;
+            merged.emplace(nextId++, payload);
             ++addedCount;
         }
-        applyStagedPendingRemoval(merged);
         const uint64_t targetVaultId = g_vaultId ? g_vaultId : g_conflictState.report.sideB.vaultId;
         const uint64_t targetGen = std::max({g_generation, g_conflictState.report.sideA.generation,
                                              g_conflictState.report.sideB.generation}) + 1;
@@ -6306,7 +6462,8 @@ std::vector<StoreHistoryEntry> storeListHistory() {
     return list;
 }
 
-bool storeBuildHistoryCompare(const std::string& historyId, StoreConflictReport& outReport) {
+static bool buildHistoryCompare(const std::string& historyId, StoreConflictReport& outReport,
+                                UnifiedConflictState* validated) {
     outReport = {};
     if (!isSafeHistoryId(historyId)) return false;
     const std::string dir = historyRootDir() + "\\" + historyId;
@@ -6318,7 +6475,8 @@ bool storeBuildHistoryCompare(const std::string& historyId, StoreConflictReport&
 
     StoreHistoryEntry metaEntry;
     metaEntry.id = historyId;
-    const bool hasMeta = parseHistoryMetaFile(dir + "\\meta.txt", metaEntry);
+    HistoryCheck check;
+    const bool hasMeta = parseHistoryMetaFile(dir + "\\meta.txt", metaEntry, &check);
 
     std::vector<ItemRecord> itemsB;
     std::unordered_map<uint32_t, std::vector<uint8_t>> payloadsB;
@@ -6333,16 +6491,20 @@ bool storeBuildHistoryCompare(const std::string& historyId, StoreConflictReport&
     if (!reconstructVaultReadOnly(rawMainB, walReadOk ? rawWalB : std::vector<uint8_t>{}, true, labelB, ftimeB,
                                   itemsB, payloadsB, nextIdB, outReport.sideB, cleanB))
         return false;
-    if (!walReadOk) {
+    // 新归档核对完整文件。旧归档至少要求原有的业务帧数一致，包括原本无日志的历史。
+    const bool filesOk = hasMeta && !check.walCount.empty() && (check.files.empty()
+        ? check.walCount == std::to_string(outReport.sideB.walRecordCount)
+        : (wMiss == rawWalB.empty() && check.files == historyFileCheck(rawMainB, rawWalB)));
+    if (!walReadOk || !filesOk) {
         cleanB = false;
         outReport.sideB.damagedFrames += 1;
-        outReport.sideB.status = "历史日志读取失败，无法完整恢复";
+        outReport.sideB.status = "归档文件与元数据缺失或不符，无法完整恢复";
     } else if (!cleanB && outReport.sideB.damagedFrames > 0) {
         outReport.sideB.status = "历史日志截断或损坏，无法完整恢复";
     }
 
-    const auto payloadsA = currentLivePayloadMap();
-    const auto itemsA = decodeItemsFromPayloadMap(payloadsA);
+    auto payloadsA = currentLivePayloadMap();
+    auto itemsA = decodeItemsFromPayloadMap(payloadsA);
     outReport.sideA.valid = true;
     outReport.sideA.label = g_steamMode ? "存档 A：当前 Steam 存档" : "存档 A：当前本地存档";
     outReport.sideA.vaultId = g_vaultId;
@@ -6366,7 +6528,7 @@ bool storeBuildHistoryCompare(const std::string& historyId, StoreConflictReport&
     outReport.title = "历史备份对比与恢复";
     outReport.summary = "当前正在只读对比活跃存档与历史备份。恢复前会自动将当前存档另存一份到历史目录，可随时反悔。";
     if (!cleanB || !walReadOk) {
-        outReport.riskHint = "警告：该历史备份的改动日志读取失败、截断、损坏或与主档不匹配，缺少的变更无法还原；已禁用常规恢复入口以防静默丢件。";
+        outReport.riskHint = "警告：该历史备份的文件不完整、元数据校验失败或日志与主档不匹配，缺少的变更无法还原；已禁用常规恢复入口以防静默丢件。";
     } else if (outReport.diff.removedInACount > 0) {
         char hint[192] = {};
         snprintf(hint, sizeof(hint),
@@ -6378,9 +6540,24 @@ bool storeBuildHistoryCompare(const std::string& historyId, StoreConflictReport&
     outReport.canAdoptA = true;
     outReport.canAdoptB = outReport.sideB.valid && cleanB && walReadOk && storeWritable();
     outReport.canMergeUniqueAdds = storeWritable() && outReport.sideB.valid && cleanB && walReadOk &&
-                                   outReport.diff.onlyInBCount > 0 &&
+                                   outReport.diff.mergeableCount > 0 &&
                                    (g_vaultId == 0 || g_vaultId == outReport.sideB.vaultId);
+    if (validated) {
+        // 发布复用本次校验过的字节与重放结果，避免校验和执行分别读取不同文件。
+        validated->rawMainB = std::move(rawMainB);
+        validated->rawWalB = std::move(rawWalB);
+        validated->itemsB = std::move(itemsB);
+        validated->payloadsB = std::move(payloadsB);
+        validated->nextIdB = nextIdB;
+        validated->sideBClean = cleanB;
+        validated->itemsA = std::move(itemsA);
+        validated->payloadsA = std::move(payloadsA);
+    }
     return true;
+}
+
+bool storeBuildHistoryCompare(const std::string& historyId, StoreConflictReport& outReport) {
+    return buildHistoryCompare(historyId, outReport, nullptr);
 }
 
 bool storeApplyHistoryAction(const std::string& historyId, StoreConflictAction action,
@@ -6393,25 +6570,14 @@ bool storeApplyHistoryAction(const std::string& historyId, StoreConflictAction a
     }
     if (action != StoreConflictAction::AdoptB && action != StoreConflictAction::MergeUniqueAdds)
         return false;
-    if (!isSafeHistoryId(historyId)) return false;
-
-    const std::string dir = historyRootDir() + "\\" + historyId;
-    std::vector<uint8_t> rawMainB, rawWalB;
-    bool mMiss = true, wMiss = true;
-    if (!readDiskBytesAllowEmpty(dir + "\\items.gsv", rawMainB, mMiss) || mMiss || rawMainB.empty())
-        return false;
-    if (!readDiskBytesAllowEmpty(dir + "\\items.wal", rawWalB, wMiss))
-        return false;
-
     // 临时构造一次完整的冲突上下文，复用 storeResolveConflict 的归档与发布逻辑
     UnifiedConflictState saved = std::move(g_conflictState);
     g_conflictState = {};
-    if (!storeBuildHistoryCompare(historyId, g_conflictState.report)) {
+    if (!buildHistoryCompare(historyId, g_conflictState.report, &g_conflictState) ||
+        !g_conflictState.sideBClean) {
         g_conflictState = std::move(saved);
         return false;
     }
-    g_conflictState.payloadsA = currentLivePayloadMap();
-    g_conflictState.itemsA = decodeItemsFromPayloadMap(g_conflictState.payloadsA);
     g_conflictState.nextIdA = g_nextId;
     g_conflictState.initialNextIdA = g_nextId;
     g_conflictState.liveGen = g_generation;
@@ -6427,18 +6593,6 @@ bool storeApplyHistoryAction(const std::string& historyId, StoreConflictAction a
         readDiskBytesAllowEmpty(g_storeFile, g_conflictState.rawMainA, miss);
         readDiskBytesAllowEmpty(g_walFilePath, g_conflictState.rawWalA, miss);
     }
-    g_conflictState.rawMainB = std::move(rawMainB);
-    g_conflictState.rawWalB = std::move(rawWalB);
-    if (!reconstructVaultReadOnly(g_conflictState.rawMainB, g_conflictState.rawWalB, true,
-                                  g_conflictState.report.sideB.label, g_conflictState.report.sideB.fileTimeMs,
-                                  g_conflictState.itemsB, g_conflictState.payloadsB,
-                                  g_conflictState.nextIdB, g_conflictState.report.sideB,
-                                  g_conflictState.sideBClean) ||
-        !g_conflictState.sideBClean) {
-        g_conflictState = std::move(saved);
-        return false;
-    }
-    g_conflictState.report.historyArchiveId = historyId;
 
     const bool ok = storeResolveConflict(action, outItems);
     if (!ok && !g_walMismatch) g_conflictState = std::move(saved);
@@ -6652,7 +6806,6 @@ std::string prepareStore(const std::string& root, GameCloudState gameCloudState,
         logf("STEAM 装备库模式：云端%s（AppID=219990，文件=gdib/items.gsv）",
              g_steamReadOnly ? "只读，Steam Cloud 开关关闭" : "");
     }
-    g_returnFile = dir + "\\return.pending";
     return dir;
 }
 
@@ -6661,15 +6814,14 @@ bool storeUsesSteam() { return g_steamMode; }
 uint64_t storeVaultId() { return g_vaultId; }
 
 bool storeWritable() {
-    if (g_storeModeUnknown || g_unsupportedVersion != 0 || g_walMismatch || g_rescue.active) return false;
-    return g_steamMode ? (g_steamLoaded && !g_steamReadOnly && !g_returnIntent && !g_unreadableIntent)
-                       : (g_file != INVALID_HANDLE_VALUE);
+    if (g_storeModeUnknown || g_unsupportedVersion != 0 || g_walMismatch || g_rescue.active ||
+        g_returnIntent || g_unreadableIntent) return false;
+    return g_steamMode ? (g_steamLoaded && !g_steamReadOnly) : (g_file != INVALID_HANDLE_VALUE);
 }
 
 bool storeBeginReturn(uint32_t id) {
     if (!storeWritable()) return false;
-    if (!g_steamMode) return true;
-    if (!steam_cloud::enabled()) {
+    if (g_steamMode && !steam_cloud::enabled()) {
         logf("STEAM Cloud 已关闭，装备留在库里 id=%u", id);
         return false;
     }
@@ -6678,7 +6830,7 @@ bool storeBeginReturn(uint32_t id) {
     intent.version = kReturnIntentV2Version;
     intent.id = id;
     if (!livePayCrc(id, intent.slotCrc)) {
-        logf("STEAM 写取回记录失败（找不到装备）id=%u，装备留在库里", id);
+        logf("STORE 写取回记录失败（找不到装备）id=%u，装备留在库里", id);
         return false;
     }
     ItemRecord live{};
@@ -6693,7 +6845,7 @@ bool storeBeginReturn(uint32_t id) {
     intent.crc32 = 0;
     intent.crc32 = crc32(reinterpret_cast<const uint8_t*>(&intent), sizeof(intent));
     if (!writeDiskBytes(g_returnFile, &intent, sizeof(intent))) {
-        logf("STEAM 写取回记录失败 id=%u，装备留在库里", id);
+        logf("STORE 写取回记录失败 id=%u，装备留在库里", id);
         return false;
     }
     g_returnIntent = id;
@@ -6701,7 +6853,7 @@ bool storeBeginReturn(uint32_t id) {
 }
 
 void storeFinishReturn() {
-    if (!g_steamMode || !g_returnIntent) return;
+    if (!g_returnIntent) return;
     if (removeDiskFile(g_returnFile)) {
         g_returnIntent = 0;
         if (liveIsEmpty() && g_walRecordCount > 0)
@@ -6709,7 +6861,7 @@ void storeFinishReturn() {
         else if (g_walRecordCount >= kWalHardThreshold)
             checkpointStore(true);
     } else {
-        logf("STEAM 清理取回记录失败 id=%u，本次暂停装备操作", g_returnIntent);
+        logf("STORE 清理取回记录失败 id=%u，本次暂停装备操作", g_returnIntent);
     }
 }
 
@@ -6723,7 +6875,7 @@ bool storeStagePickup(const ItemRecord& item) {
         !missingFile(GetLastError()))
         return false;
     std::vector<uint8_t> payload;
-    if (!encodeCompactPayload(item, payload)) return false;
+    if (!encodeCompactPayload(item, payload) || !fitsNextSnapshot(payload.size())) return false;
     std::vector<uint8_t> frame;
     appendGsv2Frame(frame, 1, payload);
     return writeDiskBytes(g_pickupFile, frame.data(), static_cast<DWORD>(frame.size()));
@@ -6785,8 +6937,14 @@ bool storeInit(const std::string& dir) {
     g_storeDir = dir;
     g_storeFile = dir + "\\items.gsv";
     g_walFilePath = dir + "\\items.wal";
-    g_descFile = dir + "\\items.desc.db";
+    {
+        std::scoped_lock lock(g_queryExecMu, g_pointExecMu);
+        closeReadersLocked();
+        g_descFile = dir + "\\items.desc.db";
+    g_descIdentityBlocked.store(false);
+    }
     g_pickupFile = dir + "\\pickup.pending";
+    g_returnFile = dir + "\\return.pending";
     g_nextId = 1;
     g_mainBaseNextId = 1;
     g_layoutVerified = false;
@@ -7126,7 +7284,7 @@ static int loadStoreRecords(std::vector<ItemRecord>& out) {
             bakWh.baseVaultId == g_vaultId && bakWh.baseGeneration == g_generation &&
             bakWh.baseSnapshotId == g_snapshotId && bakWh.baseContentHash == g_contentHash) {
             const WalParseResult bakW = parseWalRecords(g_walDiskBackup, kWalHeaderSize, true);
-            if (bakW.damaged == 0 && bakW.businessRecords > 0) {
+            if (bakW.damaged == 0 && !bakW.hasSeqGap && bakW.businessRecords > 0) {
                 cloudWalMissingWithLocalWal = true;
                 g_walMismatch = true;
                 g_walConflict = {};
@@ -7147,9 +7305,9 @@ static int loadStoreRecords(std::vector<ItemRecord>& out) {
         if (isV1Wal) {
             const WalParseResult p1 = parseWalRecords(walRaw, kWalHeaderSize, false);
             const uint32_t expectedTag = parsed.anchorTrusted ? v1TransitionTag(g_snapshotId, g_contentHash) : 0u;
-            if ((p1.businessRecords == 0 && p1.damaged == 0) ||
+            if (!p1.hasSeqGap && ((p1.businessRecords == 0 && p1.damaged == 0) ||
                 (parsed.anchorTrusted && p1.hasCheckpointV1 && !p1.hasPostCheckpointV1Biz &&
-                 p1.checkpointV1Crc == expectedTag)) {
+                 p1.checkpointV1Crc == expectedTag))) {
                 logf("WAL 检测到 v1→v2 升级过渡检查点已完成，直接重置为 v2 空日志");
                 walCleanAfterCheckpoint = true;
             } else {
@@ -7189,7 +7347,7 @@ static int loadStoreRecords(std::vector<ItemRecord>& out) {
                     bakWh.baseVaultId == g_vaultId && bakWh.baseGeneration == g_generation &&
                     bakWh.baseSnapshotId == g_snapshotId && bakWh.baseContentHash == g_contentHash) {
                     localBakWalParsed = parseWalRecords(g_walDiskBackup, kWalHeaderSize, true);
-                    if (localBakWalParsed.damaged == 0) {
+                    if (localBakWalParsed.damaged == 0 && !localBakWalParsed.hasSeqGap) {
                         if (parsedWal.damaged == 0 && !parsedWal.hasSeqGap) {
                             if (!walOpsIsPrefixOf(localBakWalParsed.records, parsedWal.records)) {
                                 mirrorHasVersionDiff = true;
@@ -7198,7 +7356,7 @@ static int loadStoreRecords(std::vector<ItemRecord>& out) {
                                 logf("STEAM 检测到同基线 WAL 变更（云端 %zu 条 vs 本机备份 %zu 条），将先归档本机备份并采用 Steam 当前版本",
                                      parsedWal.businessRecords, localBakWalParsed.businessRecords);
                             }
-                        } else if (g_walDiskBackup.size() >= walRaw.size() &&
+                        } else if (!parsedWal.invalidOrder && g_walDiskBackup.size() >= walRaw.size() &&
                                    walOpsIsSubsequenceOf(parsedWal.records, localBakWalParsed.records)) {
                             logf("STEAM 云 WAL 受损（损坏 %d 条），从同基线本机健康 WAL 备份完整还原（%zu 条）",
                                  parsedWal.damaged, localBakWalParsed.businessRecords);
@@ -7306,7 +7464,7 @@ static int loadStoreRecords(std::vector<ItemRecord>& out) {
                 const bool staleOlderEmptyWal = parsed.anchorTrusted &&
                                                 parsedWal.businessRecords == 0 && parsedWal.damaged == 0 &&
                                                 wh2.baseVaultId == g_vaultId && wh2.baseGeneration < g_generation;
-                const bool doneCheckpoint = parsed.anchorTrusted && parsedWal.hasCheckpointV2 &&
+                const bool doneCheckpoint = !parsedWal.hasSeqGap && parsed.anchorTrusted && parsedWal.hasCheckpointV2 &&
                                             !parsedWal.hasPostCheckpointV2Biz &&
                                             parsedWal.checkpointV2.targetGeneration == g_generation &&
                                             parsedWal.checkpointV2.targetSnapshotId == g_snapshotId &&
@@ -7371,7 +7529,7 @@ static int loadStoreRecords(std::vector<ItemRecord>& out) {
                 saveCorruptCopy(g_walFilePath, walRaw, "WAL");
                 ++g_walDamaged;
                 logf("WAL 文件头损坏（%zu 字节），尝试按同步标记恢复有效记录", walRaw.size());
-                const bool doneCheckpoint = parsed.anchorTrusted && parsedWal.hasCheckpointV2 &&
+                const bool doneCheckpoint = !parsedWal.hasSeqGap && parsed.anchorTrusted && parsedWal.hasCheckpointV2 &&
                                             !parsedWal.hasPostCheckpointV2Biz &&
                                             parsedWal.checkpointV2.targetGeneration == g_generation &&
                                             parsedWal.checkpointV2.targetSnapshotId == g_snapshotId &&
@@ -7416,7 +7574,7 @@ static int loadStoreRecords(std::vector<ItemRecord>& out) {
     const bool allowCleanReturn = !g_rescue.active && !g_walMismatch && !cloudRollback &&
                                   g_damaged == 0 && g_walDamaged == 0 &&
                                   (parsed.exactComplete || parsed.singleEndRepairable || restoredFromBackup);
-    if (g_steamMode) checkReturnIntentLive(allowCleanReturn);
+    checkReturnIntentLive(allowCleanReturn);
 
     // 4) Steam 版本切换自动归档（P0-3）与备份/缓存更新（严格晚于损坏、抢救、冲突与未决取回判定）
     const uint64_t sideAFileTime = g_steamMode
@@ -7466,16 +7624,12 @@ static int loadStoreRecords(std::vector<ItemRecord>& out) {
         buildSideAState("存档 A：Steam 当前版本");
         g_conflictState.rawMainB = g_steamDiskBackup;
         g_conflictState.rawWalB = g_walDiskBackupReadable ? g_walDiskBackup : std::vector<uint8_t>{};
-        reconstructVaultReadOnly(g_conflictState.rawMainB, g_conflictState.rawWalB, true,
-                                 "存档 B：本机上次镜像（已自动备份）", localMirrorTime,
-                                 g_conflictState.itemsB, g_conflictState.payloadsB,
-                                 g_conflictState.nextIdB, g_conflictState.report.sideB,
-                                 g_conflictState.sideBClean);
+        reconstructMirrorB("存档 B：本机上次镜像（已自动备份）", localMirrorTime);
         computeVaultDiff(g_conflictState.itemsA, g_conflictState.payloadsA, g_conflictState.nextIdA,
                          g_conflictState.itemsB, g_conflictState.payloadsB, g_conflictState.nextIdB,
                          g_conflictState.report.diff);
         std::string archivedId;
-        if (!archiveHistorySnapshot(mirrorDiffReasonTag.empty() ? "steam_switch" : mirrorDiffReasonTag,
+        if (!g_walDiskBackupReadable || !archiveHistorySnapshot(mirrorDiffReasonTag.empty() ? "steam_switch" : mirrorDiffReasonTag,
                                     mirrorDiffReasonText.empty() ? "Steam 版本切换自动归档" : mirrorDiffReasonText,
                                     g_conflictState.rawMainB, g_conflictState.rawWalB,
                                     g_conflictState.report.sideB, archivedId)) {
@@ -7503,9 +7657,9 @@ static int loadStoreRecords(std::vector<ItemRecord>& out) {
             }
             g_conflictState.report.canWaitForSync = false;
             g_conflictState.report.canAdoptA = true;
-            g_conflictState.report.canAdoptB = g_conflictState.report.sideB.valid;
+            g_conflictState.report.canAdoptB = canPublishSideB();
             g_conflictState.report.canMergeUniqueAdds =
-                g_conflictState.report.sideB.valid && g_conflictState.report.diff.onlyInBCount > 0 &&
+                canPublishSideB() && g_conflictState.report.diff.mergeableCount > 0 &&
                 g_conflictState.report.sideA.vaultId != 0 &&
                 g_conflictState.report.sideA.vaultId == g_conflictState.report.sideB.vaultId;
         }
@@ -7537,11 +7691,7 @@ static int loadStoreRecords(std::vector<ItemRecord>& out) {
         if (cloudWalMissingWithLocalWal) {
             g_conflictState.rawMainB = hasLocalMirror ? g_steamDiskBackup : *mainRawPtr;
             g_conflictState.rawWalB = g_walDiskBackup;
-            reconstructVaultReadOnly(g_conflictState.rawMainB, g_conflictState.rawWalB, true,
-                                     "存档 B：本机镜像（含未合并日志）", localMirrorTime,
-                                     g_conflictState.itemsB, g_conflictState.payloadsB,
-                                     g_conflictState.nextIdB, g_conflictState.report.sideB,
-                                     g_conflictState.sideBClean);
+            reconstructMirrorB("存档 B：本机镜像（含未合并日志）", localMirrorTime);
             computeVaultDiff(g_conflictState.itemsA, g_conflictState.payloadsA, g_conflictState.nextIdA,
                              g_conflictState.itemsB, g_conflictState.payloadsB, g_conflictState.nextIdB,
                              g_conflictState.report.diff);
@@ -7552,7 +7702,7 @@ static int loadStoreRecords(std::vector<ItemRecord>& out) {
             g_conflictState.report.summary = "Steam 当前交付了完整主存档，但缺少对应的改动日志；本机仍保留上次未合并的改动。建议先核对两份存档差异后再决定。";
             g_conflictState.report.canWaitForSync = true;
             g_conflictState.report.canAdoptA = true;
-            g_conflictState.report.canAdoptB = g_conflictState.report.sideB.valid;
+            g_conflictState.report.canAdoptB = canPublishSideB();
             g_conflictState.report.canMergeUniqueAdds = false;
         } else if (walNewerThanMain) {
             g_conflictState.report.active = true;
@@ -7569,18 +7719,14 @@ static int loadStoreRecords(std::vector<ItemRecord>& out) {
             if (hasLocalMirror) {
                 g_conflictState.rawMainB = g_steamDiskBackup;
                 g_conflictState.rawWalB = g_walDiskBackupReadable ? g_walDiskBackup : std::vector<uint8_t>{};
-                reconstructVaultReadOnly(g_conflictState.rawMainB, g_conflictState.rawWalB, true,
-                                         "存档 B：本机上次镜像", localMirrorTime,
-                                         g_conflictState.itemsB, g_conflictState.payloadsB,
-                                         g_conflictState.nextIdB, g_conflictState.report.sideB,
-                                         g_conflictState.sideBClean);
+                reconstructMirrorB("存档 B：本机上次镜像", localMirrorTime);
                 computeVaultDiff(g_conflictState.itemsA, g_conflictState.payloadsA, g_conflictState.nextIdA,
                                  g_conflictState.itemsB, g_conflictState.payloadsB, g_conflictState.nextIdB,
                                  g_conflictState.report.diff);
             }
             g_conflictState.report.canWaitForSync = true;
             g_conflictState.report.canAdoptA = true;
-            g_conflictState.report.canAdoptB = g_conflictState.report.sideB.valid;
+            g_conflictState.report.canAdoptB = canPublishSideB();
             g_conflictState.report.canMergeUniqueAdds = false;
         } else if (g_walMismatch || cloudRollback) {
             g_conflictState.report.active = true;
@@ -7593,26 +7739,27 @@ static int loadStoreRecords(std::vector<ItemRecord>& out) {
             if (hasLocalMirror) {
                 g_conflictState.rawMainB = g_steamDiskBackup;
                 g_conflictState.rawWalB = g_walDiskBackupReadable ? g_walDiskBackup : std::vector<uint8_t>{};
-                reconstructVaultReadOnly(g_conflictState.rawMainB, g_conflictState.rawWalB, true,
-                                         "存档 B：本机上次镜像", localMirrorTime,
-                                         g_conflictState.itemsB, g_conflictState.payloadsB,
-                                         g_conflictState.nextIdB, g_conflictState.report.sideB,
-                                         g_conflictState.sideBClean);
+                reconstructMirrorB("存档 B：本机上次镜像", localMirrorTime);
             } else if (!g_walConflict.rescueItems.empty()) {
                 // 纯本地 WAL 不匹配或无独立本机镜像时，以“当前主档 + 冲突 WAL 候选新增”作为 B 侧预览
                 g_conflictState.itemsB = g_conflictState.itemsA;
                 g_conflictState.payloadsB = g_conflictState.payloadsA;
                 uint32_t nextId = g_nextId;
                 for (auto cand : g_walConflict.rescueItems) {
+                    const uint32_t sourceId = cand.id;
                     cand.id = nextId++;
                     std::vector<uint8_t> enc;
                     if (encodeCompactPayload(cand, enc)) {
+                        if (g_pendingReturnInfo.active && sourceId == g_pendingReturnInfo.itemId &&
+                            computeFramePayCrc(sourceId, enc) == g_pendingReturnSlotCrc)
+                            g_conflictState.pendingRescueId = cand.id;
                         g_conflictState.payloadsB[cand.id] = std::move(enc);
                         g_conflictState.itemsB.push_back(std::move(cand));
                     }
                 }
                 g_conflictState.nextIdB = nextId;
                 g_conflictState.report.sideB.valid = true;
+                g_conflictState.walRescuePreview = true;
                 g_conflictState.report.sideB.label = "存档 B：主存档 + 冲突日志可找回新增";
                 g_conflictState.report.sideB.status = "合并候选预览";
                 g_conflictState.report.sideB.vaultId = g_vaultId;
@@ -7635,10 +7782,10 @@ static int loadStoreRecords(std::vector<ItemRecord>& out) {
             }
             g_conflictState.report.canWaitForSync = g_steamMode;
             g_conflictState.report.canAdoptA = !cloudRollback;
-            g_conflictState.report.canAdoptB = g_conflictState.report.sideB.valid && !cloudRollback;
+            g_conflictState.report.canAdoptB = canPublishSideB() && !cloudRollback;
             g_conflictState.report.canMergeUniqueAdds =
-                !cloudRollback && g_conflictState.report.sideB.valid &&
-                (g_conflictState.report.diff.onlyInBCount > 0 || !g_walConflict.rescueItems.empty()) &&
+                !cloudRollback && canPublishSideB() &&
+                g_conflictState.report.diff.mergeableCount > 0 &&
                 (g_conflictState.report.sideA.vaultId == 0 ||
                  g_conflictState.report.sideA.vaultId == g_conflictState.report.sideB.vaultId);
         } else if (g_rescue.active) {
@@ -7654,11 +7801,7 @@ static int loadStoreRecords(std::vector<ItemRecord>& out) {
             if (hasLocalMirror) {
                 g_conflictState.rawMainB = g_steamDiskBackup;
                 g_conflictState.rawWalB = g_walDiskBackupReadable ? g_walDiskBackup : std::vector<uint8_t>{};
-                reconstructVaultReadOnly(g_conflictState.rawMainB, g_conflictState.rawWalB, true,
-                                         "存档 B：本机上次健康镜像", localMirrorTime,
-                                         g_conflictState.itemsB, g_conflictState.payloadsB,
-                                         g_conflictState.nextIdB, g_conflictState.report.sideB,
-                                         g_conflictState.sideBClean);
+                reconstructMirrorB("存档 B：本机上次健康镜像", localMirrorTime);
                 if (g_conflictState.report.sideB.valid) {
                     computeVaultDiff(g_conflictState.itemsA, g_conflictState.payloadsA, g_conflictState.nextIdA,
                                      g_conflictState.itemsB, g_conflictState.payloadsB, g_conflictState.nextIdB,
@@ -7667,7 +7810,7 @@ static int loadStoreRecords(std::vector<ItemRecord>& out) {
             }
             g_conflictState.report.canWaitForSync = false;
             g_conflictState.report.canAdoptA = true;
-            g_conflictState.report.canAdoptB = g_conflictState.report.sideB.valid && g_conflictState.sideBClean;
+            g_conflictState.report.canAdoptB = canPublishSideB();
             g_conflictState.report.canMergeUniqueAdds = false;
         }
         if (g_pendingReturnInfo.active) {
@@ -7954,7 +8097,7 @@ uint32_t storeAppend(ItemRecord& r) {
     r.id = assigned;
     const auto started = PerfClock::now();
     std::vector<uint8_t> payload;
-    if (!encodeCompactPayload(r, payload)) return 0;
+    if (!encodeCompactPayload(r, payload) || !fitsNextSnapshot(payload.size())) return 0;
     const auto encoded = PerfClock::now();
 
     if (!appendWalRecordV2(kWalOpAdd, assigned, payload, "入库")) {
@@ -7981,11 +8124,10 @@ uint32_t storeAppend(ItemRecord& r) {
 }
 
 bool storeRemove(uint32_t id) {
-    if (g_unsupportedVersion != 0 || g_walMismatch || g_rescue.active) return false;
+    if (g_unsupportedVersion != 0 || g_walMismatch || g_rescue.active || g_unreadableIntent ||
+        (g_returnIntent && g_returnIntent != id)) return false;
     if (g_steamMode) {
-        if (!g_steamLoaded || g_steamReadOnly || g_unreadableIntent ||
-            (g_returnIntent && g_returnIntent != id))
-            return false;
+        if (!g_steamLoaded || g_steamReadOnly) return false;
     } else if (g_file == INVALID_HANDLE_VALUE) {
         return false;
     }
@@ -8044,6 +8186,7 @@ bool descFill(std::vector<ItemRecord>& items, std::string& stamp) {
         logPerfMem("desc.prune", perfMs(PerfClock::now() - tPrune));
     }
     if (items.empty()) return false;
+    g_descIdentityBlocked.store(true);
 
     // items 由 lib::init 按 id 升序传入，正常直接二分定位（零 50 万项哈希表开销）；无序时回退哈希表
     const auto tIdx = PerfClock::now();
@@ -8111,13 +8254,24 @@ bool descFill(std::vector<ItemRecord>& items, std::string& stamp) {
             sqlite3_stmt* st = nullptr;
             if (sqlite3_prepare_v2(db,
                                    "SELECT d.id,d.name,d.level_req,d.bitmap,d.hardcore,d.flags,d.type_label,"
-                                   "length(t.lines_blob) FROM item_desc d LEFT JOIN item_detail t ON t.id=d.id",
+                                   "length(t.lines_blob),d.content_key FROM item_desc d LEFT JOIN item_detail t ON t.id=d.id",
                                    -1, &st, nullptr) == SQLITE_OK) {
                 int rc = SQLITE_OK;
                 while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
                     const size_t pos = findIndexById(static_cast<uint32_t>(sqlite3_column_int64(st, 0)));
                     if (pos >= items.size()) continue;
                     ItemRecord& r = items[pos];
+                    Hash128 key;
+                    if (!descIdentity(r, key) || sqlite3_column_bytes(st, 8) != sizeof(key) ||
+                        !sqlite3_column_blob(st, 8) ||
+                        memcmp(sqlite3_column_blob(st, 8), &key, sizeof(key)) != 0) {
+                        // 按缺行处理，同时替换检索文本、属性和详情，不能只更正名称。
+                        r.name.clear();
+                        r.level = 0;
+                        r.bitmapName.clear();
+                        r.lines.clear();
+                        continue;
+                    }
                     if (const unsigned char* nm = sqlite3_column_text(st, 1))
                         r.name = reinterpret_cast<const char*>(nm);
                     r.level = static_cast<uint32_t>(sqlite3_column_int64(st, 2));
@@ -8160,6 +8314,7 @@ bool descFill(std::vector<ItemRecord>& items, std::string& stamp) {
                     items[i].name = text::displayName(items[i]);
                 }
             }
+            bool synced = missing.empty() && drifted.empty();
             if (!missing.empty() || !drifted.empty()) {
                 const auto tSync = PerfClock::now();
                 std::lock_guard<std::mutex> fileLock(g_descFileMu);
@@ -8191,8 +8346,8 @@ bool descFill(std::vector<ItemRecord>& items, std::string& stamp) {
                         syncOk = sqlite3_prepare_v2(
                                      wdb,
                                      "INSERT OR REPLACE INTO item_desc(id,hardcore,level_req,rarity_idx,rarity_cls,"
-                                     "type_label,flags,name,name_lines,bitmap,search_text) "
-                                     "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                                     "type_label,flags,name,name_lines,bitmap,search_text,content_key) "
+                                     "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                                      -1, &sDesc, nullptr) == SQLITE_OK &&
                                  sqlite3_prepare_v2(wdb, "INSERT OR REPLACE INTO item_stats(id,stats_blob) VALUES(?,?)",
                                                     -1, &sStat, nullptr) == SQLITE_OK &&
@@ -8221,7 +8376,7 @@ bool descFill(std::vector<ItemRecord>& items, std::string& stamp) {
                                               static_cast<int>(r.bitmapName.size()), SQLITE_STATIC);
                             sqlite3_bind_text(sDesc, 11, searchText.data(), static_cast<int>(searchText.size()),
                                               SQLITE_STATIC);
-                            if (sqlite3_step(sDesc) != SQLITE_DONE) syncOk = false;
+                            if (!bindDescIdentity(sDesc, 12, r) || sqlite3_step(sDesc) != SQLITE_DONE) syncOk = false;
                             sqlite3_reset(sDesc);
                             if (syncOk) {
                                 sqlite3_bind_int64(sStat, 1, r.id);
@@ -8242,12 +8397,18 @@ bool descFill(std::vector<ItemRecord>& items, std::string& stamp) {
                         sqlite3_finalize(sStat);
                         sqlite3_finalize(sDet);
                     }
-                    exec(wdb, syncOk ? "COMMIT" : "ROLLBACK");
+                    synced = exec(wdb, syncOk ? "COMMIT" : "ROLLBACK") && syncOk;
                     sqlite3_close(wdb);
                     logf("DESC v2 同步完成：补齐 %zu 件，校正 %zu 件，用时=%.3fms",
                          missing.size(), drifted.size(), perfMs(PerfClock::now() - tSync));
                 }
             }
+            if (!synced) {
+                stamp.clear();
+                logf("DESC 缓存身份同步失败，暂停读取旧索引，请刷新缓存");
+                return false;
+            }
+            g_descIdentityBlocked.store(false);
             char extra[128] = {};
             snprintf(extra, sizeof(extra), "schema=2 matched=%zu/%zu missing=%zu",
                      descRows, items.size(), missing.size());
@@ -8368,6 +8529,8 @@ bool descFill(std::vector<ItemRecord>& items, std::string& stamp) {
     logf("DESC 缓存缺失或不可用，按主档骨架建立 schema=2 索引（%zu 件，面板会提示刷新缓存）", items.size());
     for (auto& r : items) {
         std::vector<TextLine>().swap(r.lines);
+        r.level = 0;
+        r.name.clear();
         r.name = text::displayName(r);
         r.bitmapName.clear();
     }
@@ -8380,13 +8543,13 @@ bool descFill(std::vector<ItemRecord>& items, std::string& stamp) {
     return false;
 }
 
-bool descRebuild(const ItemList& items, const std::string& stamp) {
+bool descRebuild(const ItemList& items, const std::string& stamp, bool keepUnrefreshed) {
     if (g_descFile.empty()) return false;
     return writeSchemaV2TempAndReplace(
-        g_descFile, items.size(), [&](size_t i) { return items[i].get(); }, stamp);
+        g_descFile, items.size(), [&](size_t i) { return items[i].get(); }, stamp, keepUnrefreshed);
 }
 
-bool descRebuildStartAsync(std::shared_ptr<const ItemList> items, const std::string& stamp) {
+bool descRebuildStartAsync(std::shared_ptr<const ItemList> items, const std::string& stamp, bool keepUnrefreshed) {
     if (g_descFile.empty() || !items) return false;
     std::thread oldWorker;
     {
@@ -8401,10 +8564,10 @@ bool descRebuildStartAsync(std::shared_ptr<const ItemList> items, const std::str
     if (oldWorker.joinable()) oldWorker.join();
 
     const std::string targetPath = g_descFile;
-    std::thread t([items = std::move(items), targetPath, stamp]() {
+    std::thread t([items = std::move(items), targetPath, stamp, keepUnrefreshed]() {
         const auto started = PerfClock::now();
         const bool ok = writeSchemaV2TempAndReplace(
-            targetPath, items->size(), [&](size_t i) { return (*items)[i].get(); }, stamp);
+            targetPath, items->size(), [&](size_t i) { return (*items)[i].get(); }, stamp, keepUnrefreshed);
         const double ms = perfMs(PerfClock::now() - started);
         std::lock_guard<std::mutex> lk(g_descAsync.mu);
         g_descAsync.ok = ok;
@@ -8472,6 +8635,11 @@ bool descUpsert(const ItemRecord& r, const std::string& stamp) {
         schema = 2;
     }
 
+    // 空库存启动会跳过 descFill，旧版空表首次增量写时仍需补列。
+    if (ok && schema == 2 &&
+        sqlite3_table_column_metadata(db, nullptr, "item_desc", "content_key", nullptr, nullptr, nullptr,
+                                      nullptr, nullptr) != SQLITE_OK)
+        ok = exec(db, "ALTER TABLE item_desc ADD COLUMN content_key BLOB");
     const auto schemaReady = PerfClock::now();
     if (ok) ok = pruneDescriptions(db);
     const auto pruned = PerfClock::now();
@@ -8495,7 +8663,7 @@ bool descUpsert(const ItemRecord& r, const std::string& stamp) {
         if (sqlite3_prepare_v2(
                 db,
                 "INSERT OR REPLACE INTO item_desc(id,hardcore,level_req,rarity_idx,rarity_cls,type_label,"
-                "flags,name,name_lines,bitmap,search_text) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                "flags,name,name_lines,bitmap,search_text,content_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 -1, &sDesc, nullptr) == SQLITE_OK) {
             sqlite3_bind_int64(sDesc, 1, r.id);
             sqlite3_bind_int(sDesc, 2, r.hardcore ? 1 : 0);
@@ -8508,7 +8676,7 @@ bool descUpsert(const ItemRecord& r, const std::string& stamp) {
             sqlite3_bind_int64(sDesc, 9, nameLines);
             sqlite3_bind_text(sDesc, 10, r.bitmapName.data(), static_cast<int>(r.bitmapName.size()), SQLITE_STATIC);
             sqlite3_bind_text(sDesc, 11, searchText.data(), static_cast<int>(searchText.size()), SQLITE_STATIC);
-            ok = sqlite3_step(sDesc) == SQLITE_DONE;
+            ok = bindDescIdentity(sDesc, 12, r) && sqlite3_step(sDesc) == SQLITE_DONE;
             sqlite3_finalize(sDesc);
         } else {
             ok = false;
@@ -8634,15 +8802,8 @@ bool descDelete(uint32_t id) {
                 std::lock_guard<std::mutex> handleLock(g_queryHandleMu);
                 if (g_queryDb) sqlite3_interrupt(g_queryDb);
             }
-            std::lock_guard<std::mutex> execLock(g_queryExecMu);
-            {
-                std::lock_guard<std::mutex> handleLock(g_queryHandleMu);
-                if (g_queryDb) {
-                    sqlite3_close(g_queryDb);
-                    g_queryDb = nullptr;
-                }
-                g_queryDbPath.clear();
-            }
+            std::scoped_lock execLock(g_queryExecMu, g_pointExecMu);
+            closeReadersLocked();
             compactDescriptions(db);
         }
     }
@@ -8847,8 +9008,10 @@ bool descQueryIds(const DescQueryParams& params, DescQueryIdsResult& out) {
 bool descFetchRows(const std::vector<uint32_t>& ids, std::vector<DescQueryRow>& outRows) {
     outRows.clear();
     if (ids.empty()) return true;
-    std::lock_guard<std::mutex> execLock(g_queryExecMu);
-    sqlite3* db = ensureQueryConnLocked();
+    std::lock_guard<std::mutex> execLock(g_pointExecMu);
+    if (g_descIdentityBlocked.load()) return false;
+    if (!g_pointDb && !g_descFile.empty()) g_pointDb = openDescDb(g_descFile, SQLITE_OPEN_READONLY);
+    sqlite3* db = g_pointDb;
     if (!db) return false;
 
     sqlite3_stmt* st = nullptr;
@@ -8878,8 +9041,10 @@ bool descFetchRows(const std::vector<uint32_t>& ids, std::vector<DescQueryRow>& 
 bool descLoadLines(uint32_t id, std::vector<TextLine>& outLines) {
     outLines.clear();
     if (id == 0) return false;
-    std::lock_guard<std::mutex> execLock(g_queryExecMu);
-    sqlite3* db = ensureQueryConnLocked();
+    std::lock_guard<std::mutex> execLock(g_pointExecMu);
+    if (g_descIdentityBlocked.load()) return false;
+    if (!g_pointDb && !g_descFile.empty()) g_pointDb = openDescDb(g_descFile, SQLITE_OPEN_READONLY);
+    sqlite3* db = g_pointDb;
     if (!db) return false;
 
     sqlite3_stmt* st = nullptr;

@@ -1,5 +1,7 @@
 #include "ui/ime.h"
 #include "ui/panel_style.h"
+#include "ui/input.h"
+#include "ui/input_gate.h"
 
 #include <imm.h>
 
@@ -87,7 +89,8 @@ void imeReadCandidates(HWND hwnd) {
 }  // namespace
 
 void reset(HWND hwnd) {
-    const bool wasComposing = !g_comp.empty() || !g_cands.empty();
+    const bool wasComposing = active() || inputGate().imeComposing();
+    input::resetText();
     g_comp.clear();
     g_cands.clear();
     g_candSel = -1;
@@ -112,6 +115,8 @@ bool handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, WNDPROC orig, LRES
         return true;
     }
     if (msg == WM_IME_STARTCOMPOSITION) {
+        input::resetText();
+        inputGate().markImeStart();
         g_comp.clear();
         g_cands.clear();
         g_candSel = -1;
@@ -123,16 +128,14 @@ bool handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, WNDPROC orig, LRES
         if (ctx) {
             if (lp & GCS_RESULTSTR) {
                 const std::wstring done = imeStr(ctx, GCS_RESULTSTR);
-                if (!done.empty()) {
-                    ImGuiIO& ioo = ImGui::GetIO();
-                    for (wchar_t c : done) ioo.AddInputCharacterUTF16((ImWchar16)c);
-                }
+                input::commitImeResult(done);
                 g_comp.clear();
                 g_cands.clear();
                 g_candSel = -1;
             }
             if (lp & GCS_COMPSTR) {
                 g_comp = imeStr(ctx, GCS_COMPSTR);
+                if (!g_comp.empty()) inputGate().markImeStart();
                 if (g_comp.empty()) {
                     g_cands.clear();
                     g_candSel = -1;
@@ -145,6 +148,7 @@ bool handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, WNDPROC orig, LRES
         return true;
     }
     if (msg == WM_IME_ENDCOMPOSITION) {
+        inputGate().markImeEnd();
         g_comp.clear();
         g_cands.clear();
         g_candSel = -1;

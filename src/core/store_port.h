@@ -16,6 +16,7 @@ using DescTypeResolver = std::string_view (*)(const ItemRecord&);
 struct DescQueryParams {
     std::string search;
     std::string baseRecord;  // 图鉴跳转时精确匹配底材 DBR
+    std::string ownershipMod; // 图鉴定位的资料来源，仅用于已拥有的底材
     std::string statName;
     int statMin = -999999;
     int statMax = 999999;
@@ -24,7 +25,7 @@ struct DescQueryParams {
     bool socketedOnly = false;
     bool ascendedOnly = false;
     uint32_t pinnedId = 0;
-    int levelMin = 1;
+    int levelMin = 0;
     int levelMax = 100;
     bool hardcore = false;
     int sort = 0;            // 0=等级降序 1=等级升序 2=名称 3=最近入库
@@ -55,8 +56,8 @@ const std::string& storePath();
 // ---- items.desc.db（描述缓存与 SQLite 查询引擎，可重建）
 void descSetTypeResolver(DescTypeResolver resolver);
 bool descFill(std::vector<ItemRecord>& items, std::string& stamp);   // 同步/升级 schema=2，填轻量元数据（不再常驻 lines）
-bool descRebuild(const ItemList& items, const std::string& stamp);
-bool descRebuildStartAsync(std::shared_ptr<const ItemList> items, const std::string& stamp);
+bool descRebuild(const ItemList& items, const std::string& stamp, bool keepUnrefreshed = false);
+bool descRebuildStartAsync(std::shared_ptr<const ItemList> items, const std::string& stamp, bool keepUnrefreshed = false);
 bool descRebuildPoll(bool& running, bool& ok, double* elapsedMs = nullptr);
 bool descUpsert(const ItemRecord& r, const std::string& stamp);      // 增量写一条（捕获时）
 bool descDelete(uint32_t id);                                        // 删一条（取回或删除时）

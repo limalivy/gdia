@@ -217,6 +217,10 @@ if ($Test) {
     & python (Join-Path $root 'tests\test_verify_game_abi.py')
     if ($LASTEXITCODE -ne 0) { throw "ABI 检查器反例测试未通过" }
 
+    Write-Host "== 运行离线维护工具和冒烟脚本回归 =="
+    & python -B -X utf8 (Join-Path $root 'tests\test_p2_tools.py')
+    if ($LASTEXITCODE -ne 0) { throw '维护工具回归未通过' }
+
     Write-Host "== 运行 Steam 装备库离线测试（基础 + 边界 + GDIA→GDIB 迁移） =="
     $steamTestExe = Join-Path $build 'gdib_steam_store_tests.exe'
     $steamTestSources = @(
@@ -272,5 +276,27 @@ if ($Test) {
         $objdump = Join-Path (Split-Path -Parent $Compiler) 'objdump.exe'
         & (Join-Path $root 'tools\test_v1_interop.ps1') -Compiler $Compiler -Objdump $objdump -BaselineRef $v1Baseline
         if ($LASTEXITCODE -ne 0) { throw "真实线上 v1 交叉迁移测试未通过" }
+    }
+
+    # 集成测试可访问五个实现文件的内部状态，仅编入测试进程。排除 DLL 入口和重复的翻译单元。
+    Write-Host "== 运行存档、取回、拾取恢复、ImGui 和渲染状态回归 =="
+    $included = @('src\app\main.cpp', 'src\game\bridge.cpp', 'src\ui\panel.cpp',
+                  'src\game\hooks.cpp', 'src\ui\present.cpp', 'src\platform\store.cpp') | ForEach-Object { Join-Path $root $_ }
+    $integrationSources = @($sources | Where-Object { $_ -notin $included }) +
+        @((Join-Path $root 'tests\p1_regression.cpp'), (Join-Path $root 'tests\p1_storage.cpp'))
+    $integrationExe = Join-Path $build 'gdib_p1_tests.exe'
+    & $Compiler @flags -O1 -static -static-libgcc -static-libstdc++ `
+        -o $integrationExe @integrationSources @mhObjs $sqliteObj `
+        -ld3d11 -ldxgi -ld3dcompiler -lole32 -loleaut32 -luuid -lgdi32 -luser32 -ldwmapi -limm32 -lshell32
+    if ($LASTEXITCODE -ne 0) { throw '集成测试编译失败' }
+    $work = [System.IO.Directory]::CreateTempSubdirectory('gdib-integration-')
+    try {
+        & $integrationExe $work.FullName
+        if ($LASTEXITCODE -ne 0) { throw '集成测试未通过' }
+    } finally {
+        if ($work.Parent.FullName -eq [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath()) -and
+            $work.Name.StartsWith('gdib-integration-')) {
+            Remove-Item -LiteralPath $work.FullName -Recurse -Force
+        }
     }
 }

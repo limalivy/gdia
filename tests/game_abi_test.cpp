@@ -638,6 +638,7 @@ struct FakeMhState {
     int uninitCalls = 0;
     void* failCreateTarget = nullptr;
     void* failEnableTarget = nullptr;
+    void* failRemoveTarget = nullptr;
     std::vector<Entry> hooks;
 
     Entry* find(void* t) {
@@ -694,6 +695,7 @@ int fakeMhDisable(void* target) {
     return kMhOk;
 }
 int fakeMhRemove(void* target) {
+    if (target == g_mh.failRemoveTarget) return kMhErrFail;
     for (auto it = g_mh.hooks.begin(); it != g_mh.hooks.end(); ++it) {
         if (it->target == target) {
             g_mh.hooks.erase(it);
@@ -743,9 +745,20 @@ void testHookInstallPlanRecoveryAndRollback() {
     CHECK(rB.requiredOk && !rB.batchEnableOk && !rB.rolledBack);
     CHECK(reqB[0].enabled && reqB[1].enabled && reqB[2].enabled);
     CHECK(optB[0].enabled && !optB[1].enabled && !optB[1].created);
+    CHECK(origs[3] == ptr(4) && !origs[4]);
     CHECK(rB.atomicGroupEnabled);
     CHECK(g_mh.find(ptr(5)) == nullptr);  // 失败可选钩子已清理
     CHECK(g_mh.hooks.size() == 7);
+
+    // H01 恢复暂停时不得再调用已移除的跳板。移除失败须停止安装并回滚。
+    g_mh = {};
+    g_mh.failEnableTarget = ptr(4);
+    const auto unpause = runHookInstallPlan(ops, reqB, 3, optB, 2, nullptr, 0);
+    CHECK(unpause.requiredOk && !origs[3] && origs[4] == ptr(5));
+    g_mh = {};
+    g_mh.failEnableTarget = g_mh.failRemoveTarget = ptr(4);
+    const auto failedRemove = runHookInstallPlan(ops, reqB, 3, optB, 2, nullptr, 0);
+    CHECK(!failedRemove.requiredOk && failedRemove.rolledBack && !g_mh.initialized && !origs[3]);
 
     // 7.3 场景 C：批量启用在必需钩子 reqC[2] 失败，reqC[0..1] 此前已启用
     // 预期：全量回滚（禁用并移除全部钩子 + MH_Uninitialize），不留任何半启用钩子！
@@ -763,6 +776,7 @@ void testHookInstallPlanRecoveryAndRollback() {
     CHECK(!rC.requiredOk && rC.rolledBack && !rC.atomicGroupEnabled);
     CHECK(!g_mh.initialized && g_mh.uninitCalls == 1);
     CHECK(g_mh.hooks.empty());
+    for (auto* original : origs) CHECK(!original);
 
     // 7.4 场景 D：原子地面拾取组第 2 个钩子启用失败
     // 预期：整组 3 个钩子全部禁用并移除，必需组保持正常启用。
@@ -779,6 +793,7 @@ void testHookInstallPlanRecoveryAndRollback() {
     CHECK(rD.requiredOk && !rD.rolledBack && !rD.atomicGroupEnabled);
     CHECK(g_mh.find(ptr(6)) == nullptr && g_mh.find(ptr(7)) == nullptr && g_mh.find(ptr(8)) == nullptr);
     CHECK(g_mh.hooks.size() == 4);
+    CHECK(!origs[5] && !origs[6] && !origs[7]);
 
     // 7.5 场景 E：第 2 原子组（战利品过滤 7 钩子）中途启用失败 -> 整组 2 原子回滚，不影响必需组与组 1
     g_mh = {};
@@ -796,6 +811,13 @@ void testHookInstallPlanRecoveryAndRollback() {
     CHECK(rE.requiredOk && !rE.rolledBack && rE.atomicGroupEnabled && !rE.atomicGroup2Enabled);
     CHECK(g_mh.find(ptr(10)) == nullptr && g_mh.find(ptr(11)) == nullptr && g_mh.find(ptr(12)) == nullptr);
     CHECK(g_mh.hooks.size() == 5);
+    CHECK(!origsE[5] && !origsE[6] && !origsE[7]);
+
+    // 原子组在创建阶段中途失败也会释放已创建的跳板。
+    g_mh = {};
+    g_mh.failCreateTarget = ptr(7);
+    const auto partial = runHookInstallPlan(ops, reqA, 3, optA, 2, grpA, 3);
+    CHECK(partial.requiredOk && !partial.atomicGroupEnabled && !origs[5] && !g_mh.find(ptr(6)));
 }
 
 }  // namespace

@@ -27,7 +27,7 @@ struct Query {
     bool socketedOnly = false;
     bool ascendedOnly = false;
     uint32_t pinnedId = 0;    // 固定件跳过镶嵌和飞升筛选
-    int levelMin = 1;
+    int levelMin = 0;
     int levelMax = 100;
     bool hardcore = false;   // 只看当前模式：false=普通，true=专家（HC）
     int sort = 0;            // 0=等级降序 1=等级升序 2=名称 3=最近入库

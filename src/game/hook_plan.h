@@ -40,6 +40,20 @@ inline bool hookStatusEnabled(int status, const HookOps& ops) {
     return status == ops.ok || status == ops.alreadyEnabled;
 }
 
+// MinHook 移除成功后跳板已释放，恢复游戏时间等非钩子调用点也不能再使用它。
+inline void forgetRemovedHook(HookSpec& hook) {
+    if (hook.original) *hook.original = nullptr;
+    hook.created = false;
+    hook.enabled = false;
+}
+
+inline bool removeCreatedHook(const HookOps& ops, HookSpec& hook) {
+    if (!hook.created) return true;
+    if (!ops.removeHook || ops.removeHook(hook.target) != ops.ok) return false;
+    forgetRemovedHook(hook);
+    return true;
+}
+
 inline void rollbackAllHooks(const HookOps& ops,
                              HookSpec* required, size_t reqCount,
                              HookSpec* optional, size_t optCount,
@@ -47,24 +61,30 @@ inline void rollbackAllHooks(const HookOps& ops,
                              HookSpec* atomicGroup2 = nullptr, size_t atomicCount2 = 0) {
     if (ops.disableHook) ops.disableHook(ops.allHooks);
     auto cleanList = [&](HookSpec* list, size_t n) {
-        for (size_t i = 0; i < n; ++i) {
-            if (list[i].created && ops.removeHook) ops.removeHook(list[i].target);
-            list[i].created = false;
-            list[i].enabled = false;
-        }
+        for (size_t i = 0; i < n; ++i) removeCreatedHook(ops, list[i]);
     };
     cleanList(atomicGroup2, atomicCount2);
     cleanList(atomicGroup, atomicCount);
     cleanList(optional, optCount);
     cleanList(required, reqCount);
-    if (ops.uninitialize) ops.uninitialize();
+    if (ops.uninitialize && ops.uninitialize() == ops.ok) {
+        // 单个移除失败的跳板也已随库释放。若卸载失败，仍存活的钩子须保留原调用入口。
+        auto clearRemaining = [](HookSpec* list, size_t n) {
+            for (size_t i = 0; i < n; ++i)
+                if (list[i].created) forgetRemovedHook(list[i]);
+        };
+        clearRemaining(atomicGroup2, atomicCount2);
+        clearRemaining(atomicGroup, atomicCount);
+        clearRemaining(optional, optCount);
+        clearRemaining(required, reqCount);
+    }
 }
 
 // 规则：
 // 1. required 组任一项缺失、创建失败或启用失败 → 撤销本轮全部已创建/已启用钩子并返回 false；
 // 2. 批量 enableHook(allHooks) 失败时回退逐个启用：已生效的钩子返回 alreadyEnabled 视为成功，
 //    避免误判失败并留下半启用状态；
-// 3. optional 组单项创建/启用失败时立即移除该项，不影响必需组；
+// 3. optional 组单项失败时移除并降级。若移除本身失败，不能确认钩子状态，整体回滚。
 // 4. atomicGroup / atomicGroup2（如地面拾取 3 钩子、装备过滤 7 钩子）全有或全无：任一项失败则禁用并移除整组。
 inline HookInstallReport runHookInstallPlan(const HookOps& ops,
                                             HookSpec* required, size_t reqCount,
@@ -106,6 +126,14 @@ inline HookInstallReport runHookInstallPlan(const HookOps& ops,
         }
     }
 
+    bool cleanupFailed = false;
+    auto rollbackFailedCleanup = [&]() {
+        rollbackAllHooks(ops, required, reqCount, optional, optCount, atomicGroup, atomicCount,
+                         atomicGroup2, atomicCount2);
+        report.requiredOk = report.atomicGroupEnabled = report.atomicGroup2Enabled = false;
+        report.rolledBack = true;
+        return report;
+    };
     // 3) 创建原子可选组（全部成功才保留，否则撤销组内已创建项）
     auto createAtomicGroup = [&](HookSpec* group, size_t count) -> bool {
         if (!group || count == 0) return false;
@@ -120,16 +148,14 @@ inline HookInstallReport runHookInstallPlan(const HookOps& ops,
         }
         if (!ok) {
             for (size_t i = 0; i < count; ++i) {
-                if (group[i].created) {
-                    if (ops.removeHook) ops.removeHook(group[i].target);
-                    group[i].created = false;
-                }
+                if (!removeCreatedHook(ops, group[i])) cleanupFailed = true;
             }
         }
         return ok;
     };
     const bool atomicCreated = createAtomicGroup(atomicGroup, atomicCount);
     const bool atomic2Created = createAtomicGroup(atomicGroup2, atomicCount2);
+    if (cleanupFailed) return rollbackFailedCleanup();
 
     // 4) 批量启用全部已创建钩子
     report.batchEnableStatus = ops.enableHook(ops.allHooks);
@@ -169,9 +195,7 @@ inline HookInstallReport runHookInstallPlan(const HookOps& ops,
         if (hookStatusEnabled(ops.enableHook(optional[i].target), ops)) {
             optional[i].enabled = true;
         } else {
-            if (ops.removeHook) ops.removeHook(optional[i].target);
-            optional[i].created = false;
-            optional[i].enabled = false;
+            if (!removeCreatedHook(ops, optional[i])) return rollbackFailedCleanup();
         }
     }
 
@@ -190,15 +214,14 @@ inline HookInstallReport runHookInstallPlan(const HookOps& ops,
         if (!groupOk) {
             for (size_t i = 0; i < count; ++i) {
                 if (ops.disableHook) ops.disableHook(group[i].target);
-                if (ops.removeHook) ops.removeHook(group[i].target);
-                group[i].created = false;
-                group[i].enabled = false;
+                if (!removeCreatedHook(ops, group[i])) cleanupFailed = true;
             }
         }
         return groupOk;
     };
     report.atomicGroupEnabled = enableAtomicGroup(atomicGroup, atomicCount, atomicCreated);
     report.atomicGroup2Enabled = enableAtomicGroup(atomicGroup2, atomicCount2, atomic2Created);
+    if (cleanupFailed) return rollbackFailedCleanup();
 
     return report;
 }

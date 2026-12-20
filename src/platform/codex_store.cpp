@@ -15,7 +15,7 @@
 namespace gdia::codex {
 namespace {
 
-constexpr int kSchema = 11;
+constexpr int kSchema = kCatalogSchema;
 
 bool run(sqlite3* db, const char* sql) {
     return db && sqlite3_exec(db, sql, nullptr, nullptr, nullptr) == SQLITE_OK;
