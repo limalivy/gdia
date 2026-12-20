@@ -42,9 +42,10 @@ $v1Files = @(
 )
 foreach ($rel in $v1Files) {
     $dst = Join-Path $v1SrcDir ($rel -replace '/', '\')
-    $raw = (& git -C $root show "${baselineSha}:$rel" | Out-String)
+    # 用 cmd 做字节级重定向：PowerShell 管道会按 [Console]::OutputEncoding 解码 git 的
+    # UTF-8 输出，中文 Windows（GBK 936）下双字节字符会吞掉换行符，把 #include 粘进注释。
+    & cmd.exe /c ('git -C "{0}" show "{1}:{2}" > "{3}"' -f $root, $baselineSha, $rel, $dst)
     if ($LASTEXITCODE -ne 0) { throw "无法导出 ${baselineSha}:$rel" }
-    [IO.File]::WriteAllText($dst, $raw, [Text.UTF8Encoding]::new($false))
 }
 
 # 2) 生成真实线上 v1 探针入口（仅替换 steam_cloud 桩到磁盘键文件 gdia_items.gsv，v1 store.cpp 零改动）
