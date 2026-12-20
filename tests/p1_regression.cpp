@@ -192,6 +192,48 @@ static void testFilter() {
     job.get();
 }
 
+static void testGridTooltip() {
+    ImGuiContext& ctx = *ImGui::CreateContext();
+    auto& io = ImGui::GetIO();
+    io.IniFilename = io.LogFilename = nullptr;
+    io.DisplaySize = {1200, 780};
+    io.Fonts->Build();
+    io.AddMousePosEvent(50, 50);
+    auto hover = [&](const char* name) {
+        DescQueryRow row;
+        row.name = name;
+        // 首帧建立悬停窗口，随后让 ImGui 完成提示框的测量与自动缩放。
+        for (int i = 0; i < 3; ++i) {
+            ImGui::NewFrame();
+            ImGui::SetNextWindowPos({0, 0});
+            ImGui::SetNextWindowSize({150, 150});
+            ImGui::Begin("grid", nullptr, ImGuiWindowFlags_NoTitleBar);
+            overlay::drawGridTile({}, row, false, {76, 76});
+            ImGui::End();
+            ImGui::Render();
+        }
+        for (auto* window : ctx.Windows) {
+            if (window->Active && !window->Hidden && (window->Flags & ImGuiWindowFlags_Tooltip))
+                return window->ContentSize;
+        }
+        check(false, "悬停仓库装备应显示提示");
+        return ImVec2{};
+    };
+    for (const char* name : {"测试装备长剑", "^R测试^Y装备^-长剑"}) {
+        const ImVec2 size = hover(name);
+        const ImVec2 expected = ImGui::CalcTextSize("测试装备长剑");
+        check(size.x >= expected.x && size.y == expected.y, "普通和彩色装备名应完整横排在一行");
+    }
+    io.DisplaySize.x = 208;
+    for (const char* name : {"测试装备长剑测试装备长剑测试装备长剑测试装备长剑测试装备长剑",
+                             "^R测试装备长剑测试装备长剑^Y测试装备长剑测试装备长剑测试装备长剑"}) {
+        const auto wrapped = hover(name);
+        check(wrapped.x > io.DisplaySize.x / 2 && wrapped.x + 2 * ctx.Style.WindowPadding.x <= io.DisplaySize.x &&
+              wrapped.y > ImGui::GetTextLineHeight(), "窄屏长装备名应按可见宽度换行");
+    }
+    ImGui::DestroyContext();
+}
+
 static void testDelete() {
     using namespace gdia::overlay;
     ImGuiContext& ctx = *ImGui::CreateContext();
@@ -462,6 +504,7 @@ int main(int argc, char** argv) {
     testStorage(argv[1]);
     testRecovery(argv[1]);
     testFilter();
+    testGridTooltip();
     testDelete();
     testPause();
     testGraphics();

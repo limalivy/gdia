@@ -120,16 +120,18 @@ static ImVec4 spanColor(const text::Color* color, const ImVec4& base) {
     return color ? ImVec4(color->r, color->g, color->b, base.w) : base;
 }
 
-static void drawGameText(const std::string& raw, const ImVec4& base) {
+static void drawGameText(const std::string& raw, const ImVec4& base, float wrapWidth = 0.0f) {
     if (raw.find_first_of("^&{}\r\n") == std::string::npos) {
         ImGui::PushStyleColor(ImGuiCol_Text, base);
+        if (wrapWidth > 0.0f) ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrapWidth);
         ImGui::TextWrapped("%s", raw.c_str());
+        if (wrapWidth > 0.0f) ImGui::PopTextWrapPos();
         ImGui::PopStyleColor();
         return;
     }
 
     // 多段色码文本按可用宽度逐 UTF-8 字符自动折行，避免彩虹词条/长装备名在对比列或窄卡片右侧裁切
-    const float maxWidth = std::max(40.0f, ImGui::GetContentRegionAvail().x);
+    const float maxWidth = wrapWidth > 0.0f ? wrapWidth : std::max(40.0f, ImGui::GetContentRegionAvail().x);
     text::GameText gameText(raw);
     float curX = 0.0f;
     bool startOfLine = true;
@@ -863,7 +865,12 @@ static bool drawGridTile(const ItemRecord& item, const DescQueryRow& row, bool s
     }
     draw->PopClipRect();
     if (hovered && ImGui::BeginTooltip()) {
-        drawGameText(row.name, colorForClass(row.rarityClass));
+        // 提示框按内容自动定宽，首帧可用宽度接近零。普通和彩色名称都按屏幕和字号限制换行。
+        const auto& style = ImGui::GetStyle();
+        const float margin = style.WindowPadding.x + style.DisplaySafeAreaPadding.x;
+        const float available = ImGui::GetMainViewport()->WorkSize.x - 2.0f * margin;
+        const float wrapWidth = std::clamp(available, 1.0f, ImGui::GetFontSize() * 22.0f);
+        drawGameText(row.name, colorForClass(row.rarityClass), wrapWidth);
         ImGui::EndTooltip();
     }
     return click;
