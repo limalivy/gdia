@@ -1420,7 +1420,10 @@ void openFilterWithItem(const FilterLinkRequest& req) {
             for (size_t ci = 0; ci < r.conditions.size(); ++ci) {
                 const auto& a = existing.conditions[ci];
                 const auto& b = r.conditions[ci];
-                if (a.kind != b.kind || a.affixSlot != b.affixSlot || a.allTiers != b.allTiers || a.affixPaths != b.affixPaths) {
+                // 外部导入的档位顺序可能不同，保留原始首路径供图鉴定位。
+                if (a.kind != b.kind || a.affixSlot != b.affixSlot || a.allTiers != b.allTiers ||
+                    !std::is_permutation(a.affixPaths.begin(), a.affixPaths.end(),
+                                         b.affixPaths.begin(), b.affixPaths.end())) {
                     same = false;
                     break;
                 }

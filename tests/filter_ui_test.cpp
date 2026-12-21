@@ -396,6 +396,29 @@ void testPrecision() {
     check(captured.find("当前候选中没有此词缀") == std::string::npos, "UI-07 更换可用词缀后提示消失");
 }
 
+void testImportedAffixOrder() {
+    reset(true, 0);
+    overlay::FilterLinkRequest link;
+    link.baseRecord = "test/base.dbr";
+    link.autoAddAffixes = true;
+    link.prefixRecord = "test/pre1.dbr";
+    overlay::openFilterWithItem(link);
+    check(filter_svc::updateConfig([](FilterConfig& cfg) {
+        auto& rule = cfg.activeProfile()->precisionRules.at(0);
+        rule.name = "导入备注";
+        rule.conditions.at(0).affixPaths = {"test/pre2.dbr", "test/pre1.dbr"};
+    }), "模拟外部导入的逆序档位");
+    reload();
+    overlay::openFilterWithItem(link);
+    const auto rules = current().precisionRules;
+    check(rules.size() == 1 && rules[0].name == "导入备注" &&
+          rules[0].conditions[0].affixPaths.front() == "test/pre2.dbr" && panel.selectedRuleId == rules[0].id,
+          "相同档位不同顺序只定位原规则，保留备注和首路径");
+    link.prefixRecord = "test/prex.dbr";
+    overlay::openFilterWithItem(link);
+    check(current().precisionRules.size() == 2, "不同词缀仍建立新规则");
+}
+
 void testModals() {
     reset(false);
     auto escape = [] {
@@ -482,6 +505,7 @@ int main(int argc, char** argv) {
             testAffixes(false);
             testAffixes(true);
             testPrecision();
+            testImportedAffixOrder();
             testModals();
             testReadOnly();
         }
