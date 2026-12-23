@@ -86,9 +86,12 @@ static void releaseTarget() {
     if (g_bb) { g_bb->Release(); g_bb = nullptr; }
 }
 
-static void suspendPanel() {
+static void suspendPanel(const char* reason) {
     g_captureReady.store(false, std::memory_order_release);
-    if (g_visible) ime::reset(g_hwnd);
+    if (g_visible || g_panelVisible || g_panelBlockInput || g_panelBlockKeyboard) {
+        logf("FOCUS 暂停绘制并重置输入 原因=%s", reason);
+        input::resetPanel(g_hwnd, reason);
+    }
     g_visible = false;
     inputGate().resetAll();
 }
@@ -108,7 +111,7 @@ static void disableOverlay(const char* why, HRESULT hr) {
     logf("OVERLAY 设备丢失 0x%08lX → 永久停手（%s）", (unsigned long)hr, why);
     g_disabled = true;
     g_ready = false;
-    suspendPanel();
+    suspendPanel(why);
     releaseTarget();
     g_boundHwnd.store(nullptr, std::memory_order_release);
     g_boundWinTid.store(0, std::memory_order_release);
@@ -348,7 +351,7 @@ static void drawFrame(IDXGISwapChain* sc) {
         if (FAILED(dr) || targetHr == DXGI_ERROR_DEVICE_REMOVED || targetHr == DXGI_ERROR_DEVICE_RESET)
             disableOverlay("后缓冲不可用", FAILED(dr) ? dr : targetHr);
         else
-            suspendPanel();  // 下一次 Present 即使缓冲身份相同也会重试
+            suspendPanel("后缓冲不可用");  // 下一次 Present 即使缓冲身份相同也会重试
         return;
     }
 
@@ -356,7 +359,7 @@ static void drawFrame(IDXGISwapChain* sc) {
     if (FAILED(sc->GetDesc(&bd)) || bd.OutputWindow != g_hwnd ||
         !bd.BufferDesc.Width || !bd.BufferDesc.Height) {
         releaseTarget();
-        suspendPanel();
+        suspendPanel("交换链窗口或尺寸无效");
         return;
     }
     // 后端的 NewFrame 会忽略着色器创建失败。在处理输入前确认资源，失败后下一帧重试。
@@ -364,7 +367,7 @@ static void drawFrame(IDXGISwapChain* sc) {
         if (!ImGui_ImplDX11_CreateDeviceObjects()) {
             ImGui_ImplDX11_InvalidateDeviceObjects();
             releaseTarget();
-            suspendPanel();
+            suspendPanel("绘制资源创建失败");
             return;
         }
         g_dxObjectsReady = true;
@@ -405,9 +408,9 @@ static void drawFrame(IDXGISwapChain* sc) {
         g_panelVisible = g_visible ? 1 : 0;
         g_wantPause = s.paused ? 1 : 0;
 
-        // 面板可见性切换：收起时取消残留组合并清状态；打开时也清一次，避免显示旧内容
+        // 面板切换时清除上一轮残留的按键和输入法组合。
         if (wasVisible != g_visible) {
-            ime::reset(g_hwnd);
+            input::resetPanel(g_hwnd, g_visible ? "打开" : "收起");
             if (!g_visible) {
                 onPanelHidden();
                 logf("面板收起 → 已清理输入法状态");
@@ -525,7 +528,7 @@ static void afterPresent(bool isBound, HRESULT hr, const char* what) {
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
         disableOverlay(what, hr);
     } else if (hr != S_OK) {
-        suspendPanel();
+        suspendPanel("呈现未成功");
     } else {
         g_captureReady.store(g_ready && g_origWndProc && g_dxObjectsReady && g_bb && g_rtv,
                              std::memory_order_release);
@@ -562,7 +565,7 @@ static HRESULT WINAPI hkResize(IDXGISwapChain* sc, UINT count, UINT w, UINT h, D
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
         disableOverlay("ResizeBuffers", hr);
     else if (FAILED(hr))
-        suspendPanel();
+        suspendPanel("调整缓冲尺寸失败");
     // 下一次取得有效后缓冲后再重建设备资源。
     return hr;
 }

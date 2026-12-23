@@ -180,9 +180,8 @@ static BOOL WINAPI hkPeekMessageA(LPMSG msg, HWND hwnd, UINT min, UINT max, UINT
         if (!g_panelBlockInput || !isMouseMessage(msg->message)) return got;
 
         overlay::feedMessage(msg->hwnd, msg->message, msg->wParam, msg->lParam);
-        static int swallowed = 0;
-        if ((++swallowed % 20) == 1) logf("PeekMessage 已吞掉面板鼠标消息 %d 条（msg=0x%04X）", swallowed, msg->message);
     }
+    if (g_panelVisible) logf("FOCUS 队列连续拦截达到 256 条，下一条直接放行");
     return o_peekMessageA(msg, hwnd, min, max, remove);
 }
 

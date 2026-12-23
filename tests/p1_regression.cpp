@@ -315,6 +315,71 @@ static void testSearchFocus(bool codexPage, bool compact) {
     savedDir.swap(g_storeDir);
 }
 
+// 实机顺序：第一次 ESC 退出编辑，第二次 ESC 关面板，松键只到游戏，F8 重开后再点击。
+static void testReopenSearchFocus() {
+    using namespace gdia::overlay;
+    auto& ctx = *ImGui::CreateContext();
+    auto& io = ctx.IO;
+    io.IniFilename = io.LogFilename = nullptr;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    io.DisplaySize = {640, 480};
+    io.Fonts->Build();
+    char text[64]{};
+    ImVec2 center;
+    auto frame = [&](bool visible = true) {
+        const bool owned = escapeHasOwner();
+        ImGui::NewFrame();
+        if (visible) {
+            ImGui::Begin("仓库搜索测试");
+            ImGui::InputText("##search", text, sizeof(text));
+            center = ctx.LastItemData.NavRect.GetCenter();
+            ImGui::End();
+            finishEscape(false, owned, popupOpen());
+        }
+        ImGui::Render();
+    };
+    auto click = [&] {
+        frame();
+        frame();
+        io.AddMousePosEvent(center.x, center.y);
+        frame();
+        io.AddMouseButtonEvent(0, true);
+        frame();
+        io.AddMouseButtonEvent(0, false);
+        for (int i = 0; i < 10; ++i) frame();
+        check(ctx.ActiveId && io.WantTextInput, "点击搜索框后持续保持编辑焦点");
+    };
+    click();
+    io.AddKeyEvent(ImGuiKey_Escape, true);
+    inputGate().requestEscape();
+    frame();
+    check(!ctx.ActiveId && !inputGate().consumeClosePanel(), "第一次 ESC 只退出编辑");
+    io.AddKeyEvent(ImGuiKey_Escape, false);
+    frame();
+    io.AddKeyEvent(ImGuiKey_Escape, true);
+    inputGate().requestEscape();
+    frame();
+    check(inputGate().consumeClosePanel() && ImGui::IsKeyDown(ImGuiKey_Escape), "关面板时 ESC 尚未松开");
+    input::resetPanel(nullptr, "收起");
+    for (int i = 0; i < 120; ++i) frame(false);
+    check(!ImGui::IsKeyDown(ImGuiKey_Escape), "隐藏期间不再连发 ESC");
+    input::resetPanel(nullptr, "打开");
+    click();
+    input::commitImeResult(L"火焰");
+    frame();
+    check(std::string(text) == "火焰", "重开后搜索框可以接收中文提交");
+
+    io.AddKeyEvent(ImGuiMod_Ctrl, true);
+    io.AddMousePosEvent(5, 6);
+    io.AddInputCharacter('x');
+    io.AddFocusEvent(false);
+    g_visible = true;
+    suspendPanel("测试异常挂起");
+    check(ctx.InputEventsQueue.Size == 2 && ctx.InputEventsQueue[0].Type == ImGuiInputEventType_MousePos &&
+          ctx.InputEventsQueue[1].Type == ImGuiInputEventType_Focus, "挂起清除积压按键和字符，保留鼠标与窗口焦点事件");
+    ImGui::DestroyContext();
+}
+
 static void testGridTooltip() {
     ImGuiContext& ctx = *ImGui::CreateContext();
     auto& io = ImGui::GetIO();
@@ -631,6 +696,7 @@ int main(int argc, char** argv) {
     testSearchFocus(false, false);
     testSearchFocus(false, true);
     testSearchFocus(true, false);
+    testReopenSearchFocus();
     testGridTooltip();
     testDelete();
     testPause();

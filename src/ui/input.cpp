@@ -7,6 +7,7 @@
 #include <string>
 
 #include "imgui.h"
+#include "imgui_internal.h"
 
 #include "gdia.h"
 #include "ui/ime.h"
@@ -35,7 +36,11 @@ bool pointInPanel(int x, int y) {
 
 void feedMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (!g_ready || !isGameMessageContext(hwnd)) return;
-    if (msg == WM_KILLFOCUS) ime::reset(hwnd);
+    if (msg == WM_KILLFOCUS) {
+        if (ImGui::GetIO().WantTextInput || ime::active() || imeComposing())
+            logf("FOCUS 帧=%d 输入期间窗口失焦 输入法组合=%d", ImGui::GetFrameCount(), imeComposing());
+        ime::reset(hwnd);
+    }
     if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
         g_imeEcho.clear();
         if (wp == VK_ESCAPE) {
@@ -165,6 +170,30 @@ void feedInputChar(unsigned int wp, bool imeChar) {
 }
 
 }  // namespace
+
+void input::resetPanel(HWND hwnd, const char* reason) {
+    ime::reset(hwnd);
+    auto* ctx = ImGui::GetCurrentContext();
+    if (!ctx) return;
+
+    // ESC 按下即收起面板，松开时消息可能只到游戏。不要让 ImGui 在下次打开时继续连发。
+    const bool escapeDown = ImGui::GetKeyData(ImGuiKey_Escape)->Down;
+    ctx->IO.ClearInputKeys();
+    ctx->IO.InputQueueSurrogate = 0;
+
+    // ClearInputKeys 不处理尚未分帧投递的事件。保留鼠标和窗口焦点事件及其原始顺序。
+    auto& queue = ctx->InputEventsQueue;
+    int kept = 0;
+    for (const auto& event : queue) {
+        if (event.Type == ImGuiInputEventType_Key || event.Type == ImGuiInputEventType_Text) continue;
+        queue[kept++] = event;
+    }
+    const int dropped = queue.Size - kept;
+    queue.resize(kept);
+    if (escapeDown || dropped)
+        logf("FOCUS 帧=%d 面板键盘重置 原因=%s 重置前ESC按下=%d 清除待处理键盘和文字事件=%d",
+             ctx->FrameCount, reason, escapeDown, dropped);
+}
 
 void input::resetText() {
     inputGate().markImeEnd();
