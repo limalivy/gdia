@@ -479,6 +479,31 @@ bool loadCatalog(const std::string& root, const std::string& language, const std
     for (size_t i = 0; i < dirs.size(); ++i) {
         if (!readTags(dirs[i] + "\\resources\\Text_EN.arc", tags, i == baseIdx)) return false;
     }
+    // 测试服中文包尚未收录这些词条。只替换本体和资料片已有的英文回退，
+    // 后续 Mod 英文、官方中文及社区语言包仍按原顺序覆盖，显式空值也保留。
+    if (language == "ZH") {
+        static constexpr std::pair<const char*, const char*> fallback[] = {
+            {"taggdx3weaponmelee2hb319", "灭绝者长矛"},
+            {"taggdx3weaponmelee2hb320", "碎霜之刃"},
+            {"taggdx3weaponswordb304", "战骨黑刃"},
+            {"taggdx3weaponswordb305", "战骨黑曜石之刃"},
+            {"taggdx3headc304", "克鲁尔之冠"},
+            {"taggdx3headd322", "克鲁尔的禁锢之冠"},
+            {"taggdx3headd322desc", "“这位传奇的战骨兽人酋长试图摆脱死亡的束缚，却在死后戴上了枷锁。”"},
+            {"taggdx3itemskilld381", "克鲁尔的仪式"},
+            {"taggdx3itemskilld381desc", "克鲁尔的黑暗仪式让你的肉身重焕生机，但你的灵魂又将付出怎样的代价？"},
+            {"tagrelicskillc003bdesc", "这门凶狠的技法让敌人血流不止，在痛苦中慢慢死去。^o将浴血用作默认武器攻击时，会造成额外伤害。"},
+            {"taggdx2relicskillc201bdesc", "烈焰随你的攻击喷涌而出，焚尽沿途的一切。^o可由所有默认武器攻击触发。"},
+            {"taggdx3itemawakenedsetc104name", "觉醒 法师领主"},
+            {"taggdx3itemawakenedsetc106name", "觉醒 光明盛装"},
+            {"taggdx3itemawakenedsetc203name", "觉醒 腐败之焰"},
+            {"taggdx3npc_areah_52", "诗人玛拉塔斯卡"},
+        };
+        for (const auto& [key, value] : fallback) {
+            auto it = tags.find(key);
+            if (it != tags.end() && !it->second.empty()) it->second = value;
+        }
+    }
     for (const auto& dir : overlays) {
         if (!readTags(root + "\\" + dir + "\\resources\\Text_EN.arc", tags, false)) return false;
     }

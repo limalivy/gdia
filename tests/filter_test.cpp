@@ -1369,9 +1369,8 @@ void contributeRacial(const void* item, const void* racesVecPtr, void* outPtr, f
         if (it != fi->racialPct.end()) out->percent += it->second * scale;
     }
 }
-void getReplica(const void* item, void* outRep) {
+void getReplica(const void* item, gdia::Replica* rep) {
     const auto* fi = static_cast<const FakeGameItem*>(item);
-    auto* rep = static_cast<gdia::Replica*>(outRep);
     gdia::initReplica(*rep);
     gdia::writeMsvcString(rep->baseRecord, fi->baseRecord);
     gdia::writeMsvcString(rep->prefixRecord, fi->prefixRecord);
@@ -1380,10 +1379,9 @@ void getReplica(const void* item, void* outRep) {
     gdia::writeMsvcString(rep->ascendant2, fi->asc2Record);
     rep->seed = fi->seed;
 }
-void* createItem(const void* repPtr) {
+void* createItem(const gdia::Replica* rep) {
     ++g_createItemCalls;
     if (g_createItemFailOnCall > 0 && g_createItemCalls == g_createItemFailOnCall) return nullptr;
-    const auto* rep = static_cast<const gdia::Replica*>(repPtr);
     auto* fi = new FakeGameItem();
     fi->objId = 9000 + static_cast<uint32_t>(g_createdTempItems.size());
     fi->baseRecord = gdia::readMsvcString(rep->baseRecord);

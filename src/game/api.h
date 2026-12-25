@@ -7,15 +7,17 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include "game/abi/msvc_abi.h"
+
 namespace gdia {
 
 // ---- 签名（x64 __fastcall；成员函数 RCX=this）
 typedef bool (*AddItemFn)(void* sack, const void* pos, void* item, bool skipSound);
 typedef bool (*AddItemDropFn)(void* sack, void* item, bool findPosition, bool skipSound);
-typedef void (*GetReplicaFn)(const void* item, void* outReplica);
-typedef void* (*CreateItemFn)(const void* replica);
+typedef void (*GetReplicaFn)(const void* item, Replica* outReplica);
+typedef void* (*CreateItemFn)(const Replica* replica);
 typedef const void* (*GetModNameFn)(const void* info);
-typedef void* (*GetPlayerTransferFn)(void* engine);
+typedef MsvcVectorView<void*>* (*GetPlayerTransferFn)(void* engine);
 typedef uint32_t (*GetItemLevelFn)(const void* item);
 typedef void (*UpdateFn)(void* engine, int deltaTimeMs);
 typedef bool (*IsTransferOpenFn)(const void* engine);
@@ -23,8 +25,8 @@ typedef bool (*GetCloudStorageFn)(const void* engine);
 typedef bool (*FindNextPositionFn)(const void* sack, const void* item, void* rect, bool checkReserved);
 typedef void* (*GetMainPlayerFn)(const void* engine);
 typedef bool (*IsHardcoreFn)(const void* player);
-typedef void (*GetDisplayTextFn)(const void* item, const void* character, void* outVec, bool flag);
-typedef void (*GetBitmapNameFn)(const void* item, void* outStdString);
+typedef void (*GetDisplayTextFn)(const void* item, const void* character, MsvcGameTextVector* outVec, bool flag);
+typedef void (*GetBitmapNameFn)(const void* item, MsvcString* outStdString);
 typedef void (*PauseGameTimeFn)();
 typedef void (*UnpauseGameTimeFn)();
 typedef bool (*IsGameTimePausedFn)();

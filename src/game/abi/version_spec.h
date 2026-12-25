@@ -17,10 +17,11 @@ struct KnownModule {
     uint32_t stamp;
 };
 
-// 已适配版本：1.3.1.2（x64，Steam build 26655545）
+// Steam playtest 与正式服显示版本相同，必须同时匹配测试服的两个模块。
+// 已适配版本：1.3.1.2（x64，Steam build 27562863）
 inline constexpr KnownModule kKnownModules[] = {
-    {"Game.dll", 11383296ULL, 0x6AF774A6u},
-    {"Engine.dll", 4486656ULL, 0x6AF7742Eu},
+    {"Game.dll", 11393536ULL, 0x6B289AE8u},
+    {"Engine.dll", 4486656ULL, 0x6B289A69u},
 };
 
 // 全部仍保留的游戏原生内存布局常量（均受 tools/verify-game-abi.py 反汇编校验守卫）。

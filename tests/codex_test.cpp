@@ -329,7 +329,10 @@ void testLocalizedDetails() {
     base.strings["itemSkillName"] = {wrapper};
     base.strings["itemSkillAutoController"] = {controller};
     base.strings["itemSkillLevelEq"] = {"(itemLevel*.25)+1"};
-    base.strings["modifiedSkillName1"] = {wrapper};
+    // 带数据库根前缀的引用也要能跟随 buffSkillName，生成完整的技能修正标签。
+    base.strings["modifiedSkillName1"] = {std::string("/database/") + wrapper};
+    CHECK(canonical(R"(\Database\Records\Skills\Synthetic.DBR)") == "records/skills/synthetic.dbr");
+    CHECK(canonical("mods/synthetic/database/records/a.dbr") == "mods/synthetic/database/records/a.dbr");
     base.strings["modifierSkillName1"] = {modifier};
     base.strings["conversionInType2"] = {"Fire"};
     base.strings["conversionOutType2"] = {"Cold"};

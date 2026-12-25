@@ -18,14 +18,14 @@ GDIB（Grim Dawn Item Box，恐怖黎明装备盒子，原名 GDIA）是《恐�
 
 ## 安装
 
-适用于 **Windows 10/11 上的 Steam 版 Grim Dawn v1.3.1.2（Windows x64，构建 26655545）**。推荐使用安装助手完成安装和更新，工具会识别游戏目录、核对版本与 DLL 指纹，并避免误覆盖第三方文件。[盒子助手](https://github.com/limalivy/gdibHelper)
+`develop_test` 仅适配 **Windows 10/11 上的 Steam 测试服（playtest）Grim Dawn v1.3.1.2（x64，构建 27562863）**。正式服构建 26655545 的显示版本相同。选包时请核对构建号，并使用[盒子助手](https://github.com/limalivy/gdibHelper)核对游戏目录和 DLL 指纹。
 
 ![盒子助手界面，展示游戏目录识别、ZIP 拖放区和安装更新按钮](docs/images/gdib-helper.png)
 
 ### 使用安装助手安装和更新（推荐）
 
 1. **下载安装助手**。前往 [盒子助手发布页](https://github.com/limalivy/gdibHelper/releases)，展开最新版本的 **Assets（资产）** 下载 `盒子助手-v*-windows-x64.zip`，解压后得到 `盒子助手.exe`。
-2. **下载盒子压缩包**。前往 [GDIB Releases](https://github.com/limalivy/gdia/releases)，下载与你游戏版本一致的 `GDIB-v*.zip`（**无需解压**；也支持直接导入 GitHub Actions 下载的产物 ZIP）。
+2. **选择盒子压缩包**。测试服请使用从 `develop_test` 构建且 `game-version.json` 中 `steamBuildId` 匹配的 ZIP（**无需解压**）。[GDIB Releases](https://github.com/limalivy/gdia/releases) 提供正式服安装包。
 3. **退出游戏并打开安装助手**。先退出 Grim Dawn，运行 `盒子助手.exe`。窗口会自动查找 Steam 中的 Grim Dawn 安装目录并显示当前游戏版本。如果未能自动识别，点「选择目录...」手动指定包含 `x64` 子目录的游戏安装目录。
 4. **拖入 ZIP 并安装 / 更新**。把下载好的 `GDIB-v*.zip` 拖入窗口（或点击「选择 ZIP...」选中，也可以直接拖到 `盒子助手.exe` 图标上）。确认窗口显示的适配版本与当前游戏一致，点击「安装 / 更新」。
 5. **完成 Steam 启动设置**。安装或更新成功后，窗口会弹出 Steam 设置图解。按图将启动选项设为「玩 Grim Dawn」（Windows x64），点击「我已完成设置」后即可关闭安装助手。

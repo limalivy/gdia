@@ -11,7 +11,7 @@ struct sqlite3;
 namespace gdia::codex {
 
 constexpr int kPageSize = 100;
-constexpr int kCatalogSchema = 11;
+constexpr int kCatalogSchema = 12;  // 重新解析带数据库根前缀的技能引用和测试服中文词条
 std::string runtimeCatalogStamp(const std::string& mod);
 
 struct Filters {

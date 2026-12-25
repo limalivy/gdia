@@ -15,8 +15,8 @@ GDIB 游戏本地 API / Hook / ABI 自动化校验工具。
    - 校验 src/ui/present.cpp 中 IDXGISwapChain1::Present1 typedef 与 hkPresent1 均为 4 参数且转发全部参数
    - 校验 src/proxy/winmm_exports.inc 严格包含 180 个唯一导出
 2. 实机 DLL 校验（检测到本机 x64 游戏目录或显式传入 --game-dir 时自动运行）：
-   - 核对 Game.dll / Engine.dll 的字节数与 PE TimeDateStamp（以及 appmanifest_219990.acf 构建号）
-   - 核对 kSymbols（44 个游戏/引擎符号）、3 组虚函数表（47 个符号）、steam_api64.dll（13 个符号）是否存在且落于正确节区
+   - 核对 Engine::GetVersion、Game.dll / Engine.dll 的字节数与 PE TimeDateStamp、Steam 构建号
+   - 核对 kSymbols 的游戏/引擎导出与节区、Steam 云存档导出、物品副本持久字段与重掷计数
    - 任意符号缺失时，自动按“方法名@类名”或 Steam 接口版本前缀搜索新 DLL 导出表，给出候选替换建议
    - 扫描新 Game.dll 中所有 Item*/OneShot*/QuestItem* 的同签名虚函数覆写，检查是否漏列新增子类
    - 逐类核对 Item 各子类主虚表（??_7<Cls>@GAME@@6BObject@1@@），先验证每个类的 RTTI/GetBitmap/GetBitmapName/GetUIDisplayText/GetItemReplicaInfo 均有效，再比较跨类槽位一致
@@ -594,6 +594,8 @@ def verify_live_dlls(repo: str, game_x64: str, ver: dict, ksymbols: list, layout
     # 4. ItemEquipment 锚定与全物品族主虚表一致校验 + 基于 version_spec.h 的反汇编校验
     check_vtable_invariants(game_img, layout, errors)
     if HAS_CAPSTONE:
+        check_display_version(mods["Engine.dll"], ver["gameVersion"], errors)
+        check_replica_fields(game_img, repo, errors)
         check_binary_abi_invariants(game_img, mods["Engine.dll"], layout, errors, warnings, strict=strict)
     else:
         msg = "未安装 Python capstone，无法执行 version_spec.h 偏移与二进制 ABI 反汇编检查"
@@ -821,6 +823,77 @@ def disasm_list(img: PEImage, rva: int, max_bytes: int = 0x300):
     return insns
 
 
+def check_display_version(img: PEImage, version: str, errors: list):
+    # 两个 Steam 分支可能同名。只读 GetVersion 引用的字符串，仍须独立核对两个模块指纹。
+    entry = img.exports.get("?GetVersion@Engine@GAME@@SAPEBDXZ")
+    code = disasm_list(img, entry[0], 16) if entry else []
+    actual = None
+    if len(code) >= 2 and code[0].mnemonic == "lea" and code[1].mnemonic == "ret":
+        ref = re.fullmatch(r"rax, \[rip \+ (0x[0-9a-f]+)\]", code[0].op_str)
+        if ref:
+            actual = img.cstr_rva(entry[0] + code[0].size + int(ref[1], 16))
+    expected = f"v{version} (x64)"
+    if actual != expected:
+        errors.append(f"Engine::GetVersion 显示版本核对失败：读取={actual!r}，期望={expected!r}")
+    else:
+        print(f"  [OK] Engine::GetVersion = {actual}")
+
+
+# 按 WriteProperties 的调用顺序排列。字段偏移只从参与编译的 offsetof 断言读取。
+REPLICA_WRITE_FIELDS = (
+    "baseRecord", "prefixRecord", "suffixRecord", "modifierRecord", "transmuteRecord", "seed",
+    "materiaRecord", "relicBonus", "relicSeed", "enchantmentRecord", "enchantmentLevel",
+    "enchantmentSeed", "ascendant1", "ascendant2", "var1", "stackSize", "gameSeedRerolls", "gameAffixRerolls",
+)
+
+
+def check_replica_fields(img: PEImage, repo: str, errors: list):
+    with open(os.path.join(repo, "src/game/abi/msvc_abi.h"), encoding="utf-8") as header:
+        offsets = {name: int(value, 0) for name, value in re.findall(
+            r"static_assert\(offsetof\(Replica,\s*(\w+)\)\s*==\s*(0x[0-9a-fA-F]+|\d+)", header.read())}
+    missing = set(REPLICA_WRITE_FIELDS) - offsets.keys()
+    if missing:
+        errors.append(f"Replica 缺少字段偏移断言：{sorted(missing)}")
+        return
+
+    def code(symbol, size):
+        entry = img.exports.get(symbol)
+        return disasm_list(img, entry[0], size) if entry else []
+
+    # 字符串按地址传给写入器，数值走 EDX。即使副本总大小没变，也要拦截中间字段错位。
+    start_errors = len(errors)
+    actual = []
+    for i in code("?WriteProperties@ItemReplicaInfo@GAME@@QEBAXAEAVCheckedWriter@2@@Z", 0x200):
+        field = re.fullmatch(r"(?:lea rdx,|mov edx, dword ptr) \[(?:rcx|rbx) \+ (0x[0-9a-f]+|\d+)\]",
+                             f"{i.mnemonic} {i.op_str}")
+        if field:
+            actual.append((i.mnemonic, int(field[1], 0)))
+        if i.mnemonic in ("jmp", "ret"):
+            break
+    if len(actual) != len(REPLICA_WRITE_FIELDS):
+        errors.append(f"ItemReplicaInfo::WriteProperties 字段数异常：识别 {len(actual)}，期望 {len(REPLICA_WRITE_FIELDS)}")
+    for name, (op, offset) in zip(REPLICA_WRITE_FIELDS, actual):
+        string_field = name.endswith("Record") or name in ("relicBonus", "ascendant1", "ascendant2")
+        expected_op = "lea" if string_field else "mov"
+        if (op, offset) != (expected_op, offsets[name]):
+            errors.append(f"WriteProperties 字段 {name}：实机 {op} +{offset:#x}，期望 {expected_op} +{offsets[name]:#x}")
+
+    # 用 getter 独立确认两个计数各自的含义。Item 内副本起点随构建动态取得。
+    replica = code("?GetItemReplicaInfo@Item@GAME@@UEBAXAEAUItemReplicaInfo@2@@Z", 0x40)
+    base = next((int(m[1], 16) for i in replica if i.mnemonic == "lea" and
+                 (m := re.fullmatch(r"rdx, \[rcx \+ (0x[0-9a-f]+)\]", i.op_str))), None)
+    if base is None:
+        errors.append("GetItemReplicaInfo 未能定位 Item 内的副本，无法核对重掷计数")
+        return
+    for getter, name in (("GetAffixRerolls", "gameAffixRerolls"), ("GetSeedRerolls", "gameSeedRerolls")):
+        body = code(f"?{getter}@Item@GAME@@QEBAIXZ", 16)
+        expected = f"eax, dword ptr [rcx + {base + offsets[name]:#x}]"
+        if not body or body[0].mnemonic != "mov" or body[0].op_str != expected:
+            errors.append(f"Item::{getter} 与 Replica::{name} 不符：实机 {body[0].op_str if body else '缺失'}，期望 {expected}")
+    if len(errors) == start_errors:
+        print(f"  [OK] ItemReplicaInfo::WriteProperties 全部 {len(actual)} 个持久字段和两种重掷计数偏移一致")
+
+
 def check_binary_abi_invariants(game_img: PEImage, eng_img: PEImage, layout: dict, errors: list, warnings: list,
                                 strict: bool = False):
     skipped = []
@@ -1011,8 +1084,25 @@ def check_binary_abi_invariants(game_img: PEImage, eng_img: PEImage, layout: dic
         if not found_asc_pet:
             errors.append(f"ItemAscendantBonus 偏移漂移：AddAscendantBonus 调用链未匹配 {asc_pet_off}")
             pet_ok = False
-    if pet_ok:
-        print(f"  [OK] 宠物门控与飞升宠物偏移 ({pet_off}/{asc_off}->{asc_pet_off}) 与 version_spec.h 一致")
+    # 两次取址必须紧邻 Merge 调用，避免把无关的栈变量偏移误认成 AttributePak。
+    pet_create = game_img.exports.get("?CreateItemPetBonus@ItemEquipment@GAME@@AEAAXAEBV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@M@Z")
+    merge = game_img.exports.get("?Merge@AttributePak@GAME@@QEAAXAEAV12@@Z")
+    pak_offset = layout.get("kPetBonusAttrPak")
+    pak_ok = False
+    if pet_create and merge and pak_offset is not None:
+        body = disasm_list(game_img, pet_create[0], 0x300)
+        for index, ins in enumerate(body):
+            if index < 2 or ins.mnemonic != "call" or ins.op_str != hex(game_img.image_base + merge[0]):
+                continue
+            args = [re.fullmatch(r"(rcx|rdx), \[(?!rsp\b)\w+ \+ (0x[0-9a-f]+|\d+)\]", i.op_str)
+                    for i in body[index - 2:index] if i.mnemonic == "lea"]
+            if {m[1] for m in args if m and int(m[2], 0) == pak_offset} == {"rcx", "rdx"}:
+                pak_ok = True
+                break
+    if not pak_ok:
+        report_uncertain("CreateItemPetBonus 调用 AttributePak::Merge 时无法确认 kPetBonusAttrPak 偏移")
+    elif pet_ok:
+        print(f"  [OK] 宠物门控、飞升宠物 ({pet_off}/{asc_off}->{asc_pet_off}) 与 AttributePak (+{pak_offset:#x}) 偏移一致")
 
     # 9. AttributePak、CombatAttribute* 虚表槽位 + Engine.dll 具名 Actor::Detach 验证
     vt_checks = [

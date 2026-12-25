@@ -19,6 +19,28 @@ void check(bool ok, const char* message) {
     std::_Exit(1);
 }
 
+static void testTransferSacks() {
+    auto& a = game::api();
+    const auto saved = a;
+    a.getPlayerTransfer = [](void* engine) { return static_cast<MsvcVectorView<void*>*>(engine); };
+    a.findNextPosition = [](const void*, const void*, void*, bool checkReserved) { return !checkReserved; };
+    int pages[3] = {}, item = 0;
+    void* sacks[] = {&pages[0], &pages[1], &pages[2]};
+    MsvcVectorView<void*> transfer{sacks, sacks + 3, sacks + 3};
+    float rect[4] = {};
+    size_t page = 0, count = 0;
+    check(game::ports::intakeSack(&transfer) == sacks[2], "共享仓库末页入库");
+    check(game::ports::findReturnPosition(&transfer, &item, rect, &page, &count) == sacks[1] &&
+          page == 2 && count == 3, "取回只查倒数第二页，按原版跳过预约矩形");
+    transfer.end = sacks + 1;
+    check(game::ports::returnTargetSack(&transfer, &page, &count) == sacks[0] &&
+          page == 1 && count == 1, "单页仓库取回");
+    transfer.capEnd = sacks;
+    check(!game::ports::intakeSack(&transfer) && !game::ports::returnTargetSack(&transfer),
+          "拒绝读取越过容量的游戏页向量");
+    a = saved;
+}
+
 static void testRecovery(const std::string& root) {
     static int engine;
     g_engine = &engine;
@@ -83,13 +105,24 @@ static void testRecovery(const std::string& root) {
     check(!lib::contains(x.id) && lib::contains(1) && groundPickupState() == PickupState::Ready,
           "结案前重新核对，仅删除真正的 X");
 
-    a.getReplica = [](const void*, void* out) {
-        auto& rep = *static_cast<Replica*>(out);
-        writeMsvcString(rep.baseRecord, "test.dbr");
-        rep.stackSize = 1;
+    a.getReplica = [](const void*, Replica* rep) {
+        writeMsvcString(rep->baseRecord, "test.dbr");
+        rep->stackSize = 1;
+        rep->gameAffixRerolls = 2;
+        rep->gameSeedRerolls = 5;
+        rep->enchantmentLevel = 3;
+        rep->enchantmentSeed = 41;
     };
     ItemRecord record;
     check(!readCaptureRecord(&engine, record) && record.baseRecord == "test.dbr", "Mod 未知时拒绝捕获");
+    check(record.seedRerolls == 2 && record.affixRerolls == 5 &&
+          record.enchantmentLevel == 3 && record.enchantmentSeed == 41, "读取原生副本时保留旧档的重掷与附魔字段映射");
+    ScopedReplica rebuilt;
+    check(tryBuildItemReplica(record, rebuilt.rep) && rebuilt.rep.gameAffixRerolls == 2 &&
+          rebuilt.rep.gameSeedRerolls == 5, "取回时两种重掷计数原位往返");
+    std::swap(record.seedRerolls, record.affixRerolls);
+    check(!game::ports::verifyReconstructedItem(&engine, record), "重掷计数互换时拒绝交付");
+    std::swap(record.seedRerolls, record.affixRerolls);
     record.stackSize = 4;
     check(!game::ports::verifyReconstructedItem(&engine, record), "拒绝把四件还原成一件");
     record.stackSize = 1;
@@ -689,6 +722,7 @@ static void testGraphics() {
 
 int main(int argc, char** argv) {
     check(argc == 2, "必须提供空的临时测试目录");
+    testTransferSacks();
     testStorage(argv[1]);
     testRecovery(argv[1]);
     testFilter();

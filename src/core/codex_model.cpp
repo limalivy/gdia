@@ -559,6 +559,9 @@ std::string canonical(std::string_view value) {
         if (c == '\\') c = '/';
         if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
     }
+    // 测试服 GDX3 的部分技能引用带数据库根前缀，ARZ 索引仍从 records/ 开始。
+    if (starts(result, "/database/records/") && recordPath(result))
+        result.erase(0, std::string_view("/database/").size());
     return result;
 }
 

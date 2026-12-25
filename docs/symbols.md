@@ -27,10 +27,10 @@ GDIB 优先用 **Game.dll / Engine.dll 的导出修饰名**（MSVC mangled name�
 
 ```cpp
 // src/game/abi/version_spec.h
-// 已适配版本：1.3.1.2（x64，Steam build 26655545）
+// 已适配版本：1.3.1.2（x64，Steam build 27562863）
 inline constexpr KnownModule kKnownModules[] = {
-    {"Game.dll", 11383296ULL, 0x6AF774A6u},
-    {"Engine.dll", 4486656ULL, 0x6AF7742Eu},
+    {"Game.dll", 11393536ULL, 0x6B289AE8u},
+    {"Engine.dll", 4486656ULL, 0x6B289A69u},
 };
 
 // src/game/symbols.cpp
@@ -67,6 +67,23 @@ const SymDef kSymbols[] = {
 3. **主虚表锚点与二进制偏移校验**：以 `??_7ItemEquipment@GAME@@6BObject@1@@` 为锚点自动发现并校验全部 `Item` 族主虚表（当前 71 个类）的 `RTTI=0`、`GetBitmapName=134`、`GetUIDisplayText=139`、`GetItemReplicaInfo=178` 一致性与无 ICF 碰撞；读取 `src/game/abi/version_spec.h` 全部 27 项 `GameLayout` 常量并通过 Capstone 反汇编校验：`ItemReplicaInfo` 最高偏移（`0x188` / `sizeof 0x190`）、`RemoveInventoryItemConfigCmd` 分配尺寸（`0x18`）、`LocalizationManager::GetLocalizationPath` 隐式 `sret`、`RTTI_ClassInfo::parent`（`+0x10`）、L1 样式覆写偏移（4 品质字段 + 双特效槽，确认已消除 `+0xB88` 写入）、4 组属性累加器栈尺寸、`ItemEquipment::ContributeRacialBonusDamage` + `HasRelic`/`HasEnchantment`、宠物门控与飞升宠物偏移（`0x13A0`/`0x1568->0x5B8`）、`Engine.dll!Actor::Detach`、12 个 `AttributePak`/`CombatAttribute` 虚槽及 `CharAttributeVal::AddToAccumulator` 1-based level 守卫。
 
 ---
+
+### Steam 测试服与正式服同版本时的核对方法
+
+`develop_test` 针对 Steam `playtest` 构建 **27562863**。`Engine::GetVersion` 返回 `v1.3.1.2 (x64)`，与正式服构建 26655545 一致。测试服的 `Game.dll` 增加了 10,240 字节，`Engine.dll` 长度未变，两个模块的 PE 时间戳都变了。安装时同时核对构建号和两个模块指纹，禁止混用。
+
+以下以正式服代码登记的接口为基线。测试服仍提供 GDIB 使用的 75 个 Game 导出、21 个 Engine 导出和 14 个 Steam 云存档入口。即使修饰名仍在，更新时也要确认调用方和数据含义。
+
+| 链路 | 构建 27562863 的核对依据 |
+| --- | --- |
+| 共享仓库 | `GetPlayerTransfer` 返回页指针向量的引用。`GetTransferSack` 从同一向量按 8 字节取页。两种 `AddItemToTransfer` 仍分别调用按坐标和按物品指针的 `InventorySack::AddItem`。自动寻位时原版向 `FindNextPosition` 传入 `checkReserved=false`。 |
+| 副本与取回 | `ItemReplicaInfo` 大小仍为 `0x190`。`WriteProperties` 写出 10 个字符串和 8 个整数。`InitializeItem` 调用 `AddRelic` 时使用完成度和镶嵌种子，调用 `AddEnchantment` 时依次使用等级和附魔种子。`AddAscendantBonus` 使用第一条飞升记录和物品种子，副本保留两条飞升记录。 |
+| 重掷与旧档 | 从 `GetItemReplicaInfo` 推导副本起点，再分别核对 `GetAffixRerolls` 和 `GetSeedRerolls`。原生词缀计数位于 `+0x17C`，对应旧档 `seedRerolls`。原生种子计数位于 `+0x180`，对应旧档 `affixRerolls`。这两个历史名称与原生含义相反，入库和重建必须对称。 |
+| 图标和文本 | 71 个物品类主虚表的贴图名、显示文本和副本槽位分别为 134、139、178。`GameTextLine` 构造函数在 `+8` 初始化宽串，在 `+0x28`、`+0x30`、`+0x38` 写入处理标志、图标和缩放。`GetItemTextClass` 默认返回 3。 |
+| 过滤与宠物 | 品质、双特效槽和四组属性累加器沿用现有布局。`CreateItemPetBonus` 在调用 `AttributePak::Merge` 前，从两个宠物加成对象分别取 `+0x28`。双稀有和特绿双稀有的掉落分类仍为 16、17。 |
+| 图鉴 | GDX3 的部分 `modifiedSkillName` 以 `/database/records/` 开头，查索引时须与 `records/` 对齐。中文缺词仅补在本体及资料片的英文回退层，保留 Mod、官方中文和社区包覆盖顺序。 |
+
+`-RequireGame` 会读取 `Engine::GetVersion` 引用的字符串，并把 `WriteProperties` 的字段顺序、传参方式及两个重掷 getter 与 `msvc_abi.h` 内的偏移断言比对。用 `./build.ps1 -Test -CodexGameDir <游戏目录>` 额外核对本机 ARZ 和 ARC 的图鉴数据及中英文覆盖。仓库交付、拾取和画面效果仍需在游戏中验证。
 
 ## 2. 第一步：取新版本的指纹
 

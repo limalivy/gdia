@@ -76,7 +76,9 @@ struct GameTextLineW {   // sizeof == 64
 };
 static_assert(sizeof(GameTextLineW) == 64, "GameTextLine 布局不对");
 static_assert(offsetof(GameTextLineW, text) == 8, "GameTextLine.text 偏移");
+static_assert(offsetof(GameTextLineW, needsProcessing) == 0x28, "GameTextLine.needsProcessing 偏移");
 static_assert(offsetof(GameTextLineW, leadingIcon) == 48, "GameTextLine.leadingIcon 偏移");
+static_assert(offsetof(GameTextLineW, iconScale) == 0x38, "GameTextLine.iconScale 偏移");
 
 // ItemEquipment::ContributeRacialBonusDamage 输出缓冲（+0x00 绝对伤害，+0x04 百分比伤害，预留尾部防扩展）
 struct RacialBonusDamageOut {
@@ -107,17 +109,14 @@ struct Replica {   // sizeof == 0x190
     MsvcString ascendant1;
     MsvcString ascendant2;
     uint32_t var1;       // 镶嵌物完成度 / 碎片数（materiaCombines，供 AddRelic 使用）
-    // 1.3.1.2 物理布局为 +0x164 1字节标志 + 3B 对齐 + +0x168 8B 运行态值（非持久字段）；
-    // 保留字段名 velocity[3]（12B）与既有 GSV 序列化及结构体断言兼容。
-    float velocity[3];
+    // operator= 在 +0x164 复制一个标志，在 +0x168 复制 8 字节。按原始字节保留运行态数据。
+    uint8_t runtimeData[12];
     uint32_t owner;
     uint32_t unknownDropData;
     uint32_t stackSize;
-    // 历史兼容说明（不可互换物理偏移或 GSV 位图映射）：
-    // Game.dll 1.3.1.2 中 GetAffixRerolls 读 +0x17C、GetSeedRerolls 读 +0x180，
-    // GDIB 既有存档与 IAGD 导入链路均沿用同一物理偏移映射，保持无损往返。
-    uint32_t seedRerolls;    // 物理偏移 +0x17C（游戏实际对应 GetAffixRerolls）
-    uint32_t affixRerolls;   // 物理偏移 +0x180（游戏实际对应 GetSeedRerolls）
+    // 原生字段按 Item 的 getter 命名。历史 GSV / IAGD 字段名与游戏相反，读写时保留原有物理映射。
+    uint32_t gameAffixRerolls;
+    uint32_t gameSeedRerolls;
     uint32_t unknownFoa1;
     uint32_t unknownFoa2;
 };
@@ -135,14 +134,19 @@ static_assert(offsetof(Replica, relicBonus) == 0x0B0, "offset relicBonus");
 static_assert(offsetof(Replica, relicSeed) == 0x0D0, "offset relicSeed");
 static_assert(offsetof(Replica, enchantmentRecord) == 0x0D8, "offset enchantmentRecord");
 static_assert(offsetof(Replica, enchantmentLevel) == 0x0F8, "offset enchantmentLevel");
+static_assert(offsetof(Replica, enchantmentSeed) == 0x0FC, "offset enchantmentSeed");
 static_assert(offsetof(Replica, transmuteRecord) == 0x100, "offset transmuteRecord");
 static_assert(offsetof(Replica, ascendant1) == 0x120, "offset ascendant1");
 static_assert(offsetof(Replica, ascendant2) == 0x140, "offset ascendant2");
 static_assert(offsetof(Replica, var1) == 0x160, "offset var1");
-static_assert(offsetof(Replica, velocity) == 0x164, "offset velocity");
+static_assert(offsetof(Replica, runtimeData) == 0x164, "offset runtimeData");
+static_assert(sizeof(Replica::runtimeData) == sizeof(ItemRecord::velocity), "运行态数据必须能按原字节往返");
 static_assert(offsetof(Replica, owner) == 0x170, "offset owner");
+static_assert(offsetof(Replica, unknownDropData) == 0x174, "offset unknownDropData");
 static_assert(offsetof(Replica, stackSize) == 0x178, "offset stackSize");
-static_assert(offsetof(Replica, seedRerolls) == 0x17C, "offset seedRerolls");
+static_assert(offsetof(Replica, gameAffixRerolls) == 0x17C, "offset gameAffixRerolls");
+static_assert(offsetof(Replica, gameSeedRerolls) == 0x180, "offset gameSeedRerolls");
+static_assert(offsetof(Replica, unknownFoa1) == 0x184, "offset unknownFoa1");
 static_assert(offsetof(Replica, unknownFoa2) == 0x188, "offset unknownFoa2");
 
 // 与 MSVC 2019/2022 STL _Allocate<16> / _Deallocate<16> 字节级等价（共享动态 UCRT 堆）。
@@ -292,8 +296,8 @@ inline bool tryBuildItemReplica(const ItemRecord& r, Replica& rep) {
     rep.id = 0;
     rep.stackSize = 1;
     rep.seed = r.seed;
-    rep.seedRerolls = r.seedRerolls;
-    rep.affixRerolls = r.affixRerolls;
+    rep.gameAffixRerolls = r.seedRerolls;
+    rep.gameSeedRerolls = r.affixRerolls;
     rep.relicSeed = r.relicSeed;
     rep.enchantmentLevel = r.enchantmentLevel;
     rep.enchantmentSeed = r.enchantmentSeed;

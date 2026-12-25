@@ -69,6 +69,12 @@ static_assert(
     "IDXGISwapChain1::Present1 必须包含 UINT SyncInterval + UINT PresentFlags + const DXGI_PRESENT_PARAMETERS*");
 
 // api.h 关键函数指针契约（防误改参数个数或隐式 sret 丢失）
+static_assert(std::is_same_v<gdia::GetReplicaFn, void (*)(const void*, gdia::Replica*)>,
+              "GetItemReplicaInfo 必须写入完整的原生副本");
+static_assert(std::is_same_v<gdia::CreateItemFn, void* (*)(const gdia::Replica*)>,
+              "CreateItem 是静态方法，首参为只读副本");
+static_assert(std::is_same_v<gdia::GetPlayerTransferFn, gdia::MsvcVectorView<void*>* (*)(void*)>,
+              "GetPlayerTransfer 返回仓库页指针向量的引用");
 static_assert(std::is_same<gdia::GetModNameFn, const void* (*)(const void*)>::value,
               "GetModNameFn 应接收 const GameInfo* 并返回 const std::string*");
 static_assert(std::is_same<gdia::LocMgrInstanceFn, void* (*)()>::value,
@@ -99,10 +105,10 @@ static_assert(
     std::is_same<gdia::ActorDetachFn, void (*)(void*, void*)>::value,
     "ActorDetachFn 签名不匹配");
 static_assert(
-    std::is_same<gdia::GetDisplayTextFn, void (*)(const void*, const void*, void*, bool)>::value,
+    std::is_same<gdia::GetDisplayTextFn, void (*)(const void*, const void*, gdia::MsvcGameTextVector*, bool)>::value,
     "GetDisplayTextFn 签名不匹配");
 static_assert(
-    std::is_same<gdia::GetBitmapNameFn, void (*)(const void*, void*)>::value,
+    std::is_same<gdia::GetBitmapNameFn, void (*)(const void*, gdia::MsvcString*)>::value,
     "GetBitmapNameFn 签名不匹配");
 
 // ---- 2) MSVC SSO 与分配器测试（含长串改短串回归测试）
@@ -277,8 +283,8 @@ void testMsvcStringSsoAndAlloc() {
     CHECK(built.enchantmentLevel == 3u);
     CHECK(built.enchantmentSeed == 0x66778899u);
     CHECK(built.var1 == 4u);
-    CHECK(built.seedRerolls == 2u);
-    CHECK(built.affixRerolls == 5u);
+    CHECK(built.gameAffixRerolls == 2u);
+    CHECK(built.gameSeedRerolls == 5u);
     CHECK(readMsvcString(built.baseRecord) == longPath);
     CHECK(readMsvcString(built.materiaRecord) == rec.materiaRecord);
     CHECK(readMsvcString(built.enchantmentRecord) == rec.enchantmentRecord);

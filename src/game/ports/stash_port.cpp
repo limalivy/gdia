@@ -13,7 +13,7 @@ StashSacksView transferSacks(void* engine) {
     StashSacksView out{};
     const auto& a = game::api();
     if (!engine || !a.getPlayerTransfer) return out;
-    const auto* vec = static_cast<const MsvcVectorView<void*>*>(a.getPlayerTransfer(engine));
+    const auto* vec = a.getPlayerTransfer(engine);
     if (!vec) return out;
     size_t n = 0;
     if (!vec->valid(64, n) || n == 0) return out;
@@ -91,12 +91,13 @@ bool readItemReplica(const void* item, ItemRecord& r) {
     r.enchantmentLevel = rep.enchantmentLevel;
     r.enchantmentSeed = rep.enchantmentSeed;
     r.var1 = rep.var1;
-    memcpy(r.velocity, rep.velocity, sizeof(r.velocity));
+    memcpy(r.velocity, rep.runtimeData, sizeof(r.velocity));
     r.owner = rep.owner;
     r.unknownDropData = rep.unknownDropData;
     r.stackSize = rep.stackSize;
-    r.seedRerolls = rep.seedRerolls;
-    r.affixRerolls = rep.affixRerolls;
+    // 与 tryBuildItemReplica 对称，保持既有 GSV / IAGD 的物理字段顺序。
+    r.seedRerolls = rep.gameAffixRerolls;
+    r.affixRerolls = rep.gameSeedRerolls;
     r.unknownFoa1 = rep.unknownFoa1;
     r.unknownFoa2 = rep.unknownFoa2;
     return true;
@@ -138,8 +139,7 @@ std::string readBitmapName(void* item) {
     if (!vt || !vt[slot]) return {};
     MsvcString nm;
     initMsvcString(nm);
-    using NameFn = void (*)(void*, MsvcString*);
-    reinterpret_cast<NameFn>(vt[slot])(item, &nm);
+    reinterpret_cast<GetBitmapNameFn>(vt[slot])(item, &nm);
     std::string out;
     const bool ok = tryReadMsvcString(nm, out);
     freeMsvcString(nm);
@@ -165,8 +165,7 @@ void fillDisplayText(void* engine, void* item, ItemRecord& r, bool quiet,
     MsvcGameTextVector* vec = scratchVec ? scratchVec : &localVec;
     clearGameTextVector(*vec);
 
-    using DisplayFn = void (*)(void*, void*, void*, bool);
-    reinterpret_cast<DisplayFn>(vt[slot])(item, character, vec, true);
+    reinterpret_cast<GetDisplayTextFn>(vt[slot])(item, character, vec, true);
 
     size_t n = 0;
     if (!vec->valid(4096, n) || n == 0) {

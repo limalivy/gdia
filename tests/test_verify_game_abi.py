@@ -2,12 +2,13 @@
 """
 verify-game-abi.py 的离线反例与回归测试（由 build.ps1 -Test 自动运行）。
 
-覆盖以下 5 类关键失败模式，防止检查器自身静默放过错误：
+覆盖以下 6 类场景，防止检查器自身静默放过错误：
 1. 参数类型错配：Update(void*, int -> float)、LocMgrGetPathFn 漏 sret、多参 sret 签名解析、Present1 漏参；
 2. 严格模式拦截：--offline 与 --require-game 互斥、--require-game 缺少 Capstone 时必须失败；
 3. 主虚表锚点与逐类检查：ItemEquipment 锚点/代表类缺项且 RTTI 槽为空时必须失败，ICF 多槽命中必须失败；
 4. 缺失导出韧性：缺失可选/必需导出时反汇编检查不得抛 KeyError，且继续执行其余独立检查；
-5. 真实仓库基线：--offline 在当前仓库必须通过（0 失败）。
+5. 同版本不同构建：显示版本不符、副本内部字段次序或重掷 getter 漂移必须失败；
+6. 真实仓库基线：--offline 在当前仓库必须通过（0 失败）。
 """
 
 import importlib.util
@@ -16,6 +17,8 @@ import shutil
 import struct
 import sys
 import tempfile
+from types import SimpleNamespace
+from unittest.mock import patch
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 VERIFIER_PATH = os.path.join(REPO, "tools", "verify-game-abi.py")
@@ -218,10 +221,54 @@ def test_counterexample_missing_export_resilience(v):
     print("  [PASS] 反例 4：缺失导出不引发 KeyError，保留跳过汇总并继续执行其余独立反汇编检查")
 
 
+def test_playtest_fields(v):
+    # 合成反汇编结果，让无 Capstone、无游戏的 CI 也能测试字段匹配逻辑。
+    img = FakePEImage()
+    img.add_export("?GetVersion@Engine@GAME@@SAPEBDXZ", 0x1000)
+    img.add_export("?WriteProperties@ItemReplicaInfo@GAME@@QEBAXAEAVCheckedWriter@2@@Z", 0x2000)
+    img.add_export("?GetItemReplicaInfo@Item@GAME@@UEBAXAEAUItemReplicaInfo@2@@Z", 0x3000)
+    img.add_export("?GetAffixRerolls@Item@GAME@@QEBAIXZ", 0x4000)
+    img.add_export("?GetSeedRerolls@Item@GAME@@QEBAIXZ", 0x5000)
+    img.cstr_rva = lambda rva: "v1.2.3.4 (x64)" if rva == 0x20000 else None
+
+    def ins(op, operands):
+        return SimpleNamespace(mnemonic=op, op_str=operands, size=7)
+
+    fields = [8, 0x28, 0x48, 0x70, 0x100, 0x68, 0x90, 0xB0, 0xD0, 0xD8, 0xF8, 0xFC,
+              0x120, 0x140, 0x160, 0x178, 0x180, 0x17C]
+    strings = {8, 0x28, 0x48, 0x70, 0x100, 0x90, 0xB0, 0xD8, 0x120, 0x140}
+    writes = [ins("lea", f"rdx, [rbx + {off:#x}]") if off in strings else
+              ins("mov", f"edx, dword ptr [rbx + {off:#x}]") for off in fields]
+    functions = {
+        0x1000: [ins("lea", "rax, [rip + 0x1eff9]"), ins("ret", "")],
+        0x2000: writes,
+        0x3000: [ins("lea", "rdx, [rcx + 0x400]")],
+        0x4000: [ins("mov", "eax, dword ptr [rcx + 0x57c]")],
+        0x5000: [ins("mov", "eax, dword ptr [rcx + 0x580]")],
+    }
+    with patch.object(v, "disasm_list", lambda img, rva, size: functions[rva]):
+        errs = []
+        v.check_display_version(img, "1.2.3.4", errs)
+        v.check_replica_fields(img, REPO, errs)
+        assert not errs, errs
+        v.check_display_version(img, "1.2.3.5", errs)
+        assert any("GetVersion" in e for e in errs), errs
+        writes[10], writes[11] = writes[11], writes[10]
+        functions[0x4000], functions[0x5000] = functions[0x5000], functions[0x4000]
+        v.check_replica_fields(img, REPO, errs)
+        for field in ("enchantmentLevel", "enchantmentSeed", "GetAffixRerolls", "GetSeedRerolls"):
+            assert any(field in e for e in errs), f"未发现 {field} 错位: {errs}"
+        del img.exports["?WriteProperties@ItemReplicaInfo@GAME@@QEBAXAEAVCheckedWriter@2@@Z"]
+        errs = []
+        v.check_replica_fields(img, REPO, errs)
+        assert any("WriteProperties" in e for e in errs), errs
+    print("  [PASS] 反例 5：显示版本不符、附魔字段互换、重掷 getter 错位和写出接口缺失均被拦截")
+
+
 def test_clean_repo_offline(v):
     rc = v.main(["--repo", REPO, "--offline"])
     assert rc == 0, "当前仓库离线 ABI 契约校验必须通过"
-    print("  [PASS] 基线 5：当前仓库 --offline 校验返回 0")
+    print("  [PASS] 基线 6：当前仓库 --offline 校验返回 0")
 
 
 def main():
@@ -230,8 +277,9 @@ def main():
     test_counterexample_strict_mode(v)
     test_counterexample_vtable_missing_and_icf(v)
     test_counterexample_missing_export_resilience(v)
+    test_playtest_fields(v)
     test_clean_repo_offline(v)
-    print("verify-game-abi 反例与回归测试全部通过（5/5）")
+    print("verify-game-abi 反例与回归测试全部通过（6/6）")
     return 0
 
 
