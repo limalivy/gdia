@@ -10,6 +10,9 @@ extern bool g_visible;    // 面板实际可见（由 session 状态机决定）
 extern HWND g_hwnd;
 extern WNDPROC g_origWndProc;
 
+// 诊断：由 Update 线程周期性调用，报告 Present/drawFrame 是否还在推进。
+void logDiagnosticsHeartbeat();
+
 // 客户区坐标是否落在面板矩形内（input.cpp）
 bool pointInPanel(int x, int y);
 

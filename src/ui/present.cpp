@@ -80,6 +80,19 @@ WNDPROC g_origWndProc = nullptr;
 static std::atomic<HWND> g_boundHwnd{nullptr};
 static std::atomic<DWORD> g_boundWinTid{0};
 
+// 诊断：Present/drawFrame 是否还活着，以及最后一次走到哪里。只在 Present/Update 线程读写。
+static std::atomic<ULONGLONG> g_diagLastPresentMs{0};
+static std::atomic<ULONGLONG> g_diagLastDrawMs{0};
+static std::atomic<unsigned long long> g_diagPresentCalls{0};
+static std::atomic<unsigned long long> g_diagDrawCalls{0};
+
+static bool diagThrottled(ULONGLONG& lastMs, ULONGLONG intervalMs) {
+    const ULONGLONG now = GetTickCount64();
+    if (lastMs != 0 && now - lastMs < intervalMs) return false;
+    lastMs = now;
+    return true;
+}
+
 static void releaseTarget() {
     g_captureReady.store(false, std::memory_order_release);
     if (g_rtv) { g_rtv->Release(); g_rtv = nullptr; }
@@ -339,12 +352,21 @@ static void renderOverlayDrawData(ImDrawData* data) {
 }
 
 static void drawFrame(IDXGISwapChain* sc) {
+    const ULONGLONG diagNow = GetTickCount64();
+    g_diagLastDrawMs.store(diagNow, std::memory_order_relaxed);
+    g_diagDrawCalls.fetch_add(1, std::memory_order_relaxed);
     const auto frameStarted = PerfClock::now();
     if (sc) {
         BOOL fs = FALSE;
         if (SUCCEEDED(sc->GetFullscreenState(&fs, nullptr))) g_exclusiveFs = fs ? 1 : 0;
     }
-    if (!g_ready || g_disabled) return;
+    if (!g_ready || g_disabled) {
+        static ULONGLONG lastSkip = 0;
+        if (diagThrottled(lastSkip, 5000))
+            logf("DIAG drawFrame 早退 阶段=ready disabled=%d ready=%d sc=%p frame=%u",
+                 g_disabled ? 1 : 0, g_ready ? 1 : 0, (void*)sc, g_frame);
+        return;
+    }
     const HRESULT targetHr = ensureTarget(sc);
     if (FAILED(targetHr)) {
         const HRESULT dr = g_device->GetDeviceRemovedReason();
@@ -352,14 +374,25 @@ static void drawFrame(IDXGISwapChain* sc) {
             disableOverlay("后缓冲不可用", FAILED(dr) ? dr : targetHr);
         else
             suspendPanel("后缓冲不可用");  // 下一次 Present 即使缓冲身份相同也会重试
+        static ULONGLONG lastTargetFail = 0;
+        if (diagThrottled(lastTargetFail, 2000))
+            logf("DIAG drawFrame 早退 阶段=后缓冲 hr=0x%08lX device_reason=0x%08lX sc=%p frame=%u visible=%d",
+                 (unsigned long)targetHr, (unsigned long)dr, (void*)sc, g_frame, g_visible ? 1 : 0);
         return;
     }
 
     DXGI_SWAP_CHAIN_DESC bd = {};
-    if (FAILED(sc->GetDesc(&bd)) || bd.OutputWindow != g_hwnd ||
+    const HRESULT descHr = sc->GetDesc(&bd);
+    if (FAILED(descHr) || bd.OutputWindow != g_hwnd ||
         !bd.BufferDesc.Width || !bd.BufferDesc.Height) {
         releaseTarget();
         suspendPanel("交换链窗口或尺寸无效");
+        static ULONGLONG lastDescFail = 0;
+        if (diagThrottled(lastDescFail, 2000))
+            logf("DIAG drawFrame 早退 阶段=交换链描述 desc_hr=0x%08lX window=%p game_hwnd=%p size=%ux%u sc=%p frame=%u visible=%d",
+                 (unsigned long)descHr, (void*)bd.OutputWindow, (void*)g_hwnd,
+                 (unsigned)bd.BufferDesc.Width, (unsigned)bd.BufferDesc.Height,
+                 (void*)sc, g_frame, g_visible ? 1 : 0);
         return;
     }
     // 后端的 NewFrame 会忽略着色器创建失败。在处理输入前确认资源，失败后下一帧重试。
@@ -368,6 +401,11 @@ static void drawFrame(IDXGISwapChain* sc) {
             ImGui_ImplDX11_InvalidateDeviceObjects();
             releaseTarget();
             suspendPanel("绘制资源创建失败");
+            static ULONGLONG lastObjectFail = 0;
+            if (diagThrottled(lastObjectFail, 2000))
+                logf("DIAG drawFrame 早退 阶段=绘制资源重建 sc=%p frame=%u visible=%d device_reason=0x%08lX",
+                     (void*)sc, g_frame, g_visible ? 1 : 0,
+                     (unsigned long)g_device->GetDeviceRemovedReason());
             return;
         }
         g_dxObjectsReady = true;
@@ -387,7 +425,20 @@ static void drawFrame(IDXGISwapChain* sc) {
         {
             static bool f8Held = false;
             const bool down = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
-            if (f8Pressed(f8Held, down, GetForegroundWindow() == g_hwnd) && w.playerAlive && !w.refreshBusy) {
+            const bool foreground = GetForegroundWindow() == g_hwnd;
+            const bool wasHeld = f8Held;
+            const bool edge = f8Pressed(f8Held, down, foreground);
+            if (!wasHeld && down) {
+                if (!foreground) {
+                    logf("DIAG F8 被忽略 原因=不在前台 foreground=%p game_hwnd=%p",
+                         (void*)GetForegroundWindow(), (void*)g_hwnd);
+                } else if (!w.playerAlive) {
+                    logf("DIAG F8 被忽略 原因=世界未就绪 frame=%u", g_frame);
+                } else if (w.refreshBusy) {
+                    logf("DIAG F8 被忽略 原因=刷新缓存进行中 frame=%u", g_frame);
+                }
+            }
+            if (edge && w.playerAlive && !w.refreshBusy) {
                 if (w.stashOpen) {
                     logf("F8 被忽略：共享仓库打开中（面板保持关闭）");
                 } else {
@@ -410,6 +461,10 @@ static void drawFrame(IDXGISwapChain* sc) {
 
         // 面板切换时清除上一轮残留的按键和输入法组合。
         if (wasVisible != g_visible) {
+            logf("DIAG 面板可见性切换 %d→%d wanted=%d world=%d stash=%d refresh=%d foreground=%d frame=%u",
+                 wasVisible ? 1 : 0, g_visible ? 1 : 0, s.wanted ? 1 : 0,
+                 w.playerAlive ? 1 : 0, w.stashOpen ? 1 : 0, w.refreshBusy ? 1 : 0,
+                 GetForegroundWindow() == g_hwnd ? 1 : 0, g_frame);
             input::resetPanel(g_hwnd, g_visible ? "打开" : "收起");
             if (!g_visible) {
                 onPanelHidden();
@@ -470,6 +525,17 @@ static void drawFrame(IDXGISwapChain* sc) {
     ImGui::Render();
 
     renderOverlayDrawData(ImGui::GetDrawData());
+    {
+        static bool lastDrawnVisible = false;
+        if (lastDrawnVisible != g_visible) {
+            const ImDrawData* dd = ImGui::GetDrawData();
+            logf("DIAG 绘制帧 visible=%d vtx=%d idx=%d cmd_lists=%d panel=(%ld,%ld)-(%ld,%ld) frame=%u",
+                 g_visible ? 1 : 0, dd ? dd->TotalVtxCount : 0, dd ? dd->TotalIdxCount : 0,
+                 dd ? dd->CmdListsCount : 0, (long)g_panelRect.left, (long)g_panelRect.top,
+                 (long)g_panelRect.right, (long)g_panelRect.bottom, g_frame);
+            lastDrawnVisible = g_visible;
+        }
+    }
 
     const HRESULT dr = g_device->GetDeviceRemovedReason();
     if (dr != S_OK) {
@@ -497,30 +563,82 @@ static void drawFrame(IDXGISwapChain* sc) {
 // ---------------------------------------------------------------- 钩子
 
 static void beforePresent(IDXGISwapChain* sc, bool& isBoundOut) {
-    if (static_cast<DWORD>(g_updateTid) != GetCurrentThreadId()) return;
+    const ULONGLONG diagNow = GetTickCount64();
+    g_diagLastPresentMs.store(diagNow, std::memory_order_relaxed);
+    g_diagPresentCalls.fetch_add(1, std::memory_order_relaxed);
+    const DWORD presentTid = GetCurrentThreadId();
+    if (static_cast<DWORD>(g_updateTid) != presentTid) {
+        static ULONGLONG lastTidFail = 0;
+        if (diagThrottled(lastTidFail, 5000))
+            logf("DIAG Present 早退 阶段=线程不匹配 present_tid=%lu update_tid=%lu sc=%p",
+                 (unsigned long)presentTid, (unsigned long)g_updateTid, (void*)sc);
+        return;
+    }
     if (!g_disabled && !g_ready && GetTickCount64() >= g_nextInitTry) initGraphics(sc);
     if (g_ready && sc && sc != g_swapChain) {
         // 交换链整体替换时仅接受同一游戏窗口、同一设备的有效新链。
         DXGI_SWAP_CHAIN_DESC desc = {};
-        if (SUCCEEDED(sc->GetDesc(&desc)) && desc.OutputWindow == g_hwnd &&
+        const HRESULT descHr = sc->GetDesc(&desc);
+        IDXGISwapChain* oldSc = g_swapChain;
+        bool accepted = false;
+        bool sameDevice = false;
+        HRESULT getDeviceHr = E_FAIL;
+        HRESULT oldDeviceReason = S_OK;
+        if (SUCCEEDED(descHr) && desc.OutputWindow == g_hwnd &&
             desc.BufferDesc.Width >= 64 && desc.BufferDesc.Height >= 64) {
             ID3D11Device* device = nullptr;
-            if (SUCCEEDED(sc->GetDevice(IID_ID3D11Device, (void**)&device)) && device) {
-                const bool sameDevice = device == g_device;
+            getDeviceHr = sc->GetDevice(IID_ID3D11Device, (void**)&device);
+            if (SUCCEEDED(getDeviceHr) && device) {
+                sameDevice = device == g_device;
                 device->Release();
                 if (!sameDevice) {
                     // 同一窗口也可能有其他设备的辅助链，只有原设备确实丢失才永久停用。
-                    const HRESULT reason = g_device->GetDeviceRemovedReason();
-                    if (FAILED(reason)) disableOverlay("原设备已丢失", reason);
-                    return;
+                    oldDeviceReason = g_device->GetDeviceRemovedReason();
+                    if (FAILED(oldDeviceReason)) disableOverlay("原设备已丢失", oldDeviceReason);
+                } else {
+                    releaseTarget();
+                    g_swapChain = sc;
+                    accepted = true;
                 }
-                releaseTarget();
-                g_swapChain = sc;
             }
+        }
+        if (accepted) {
+            logf("DIAG 已重绑交换链 sc=%p old_sc=%p window=%p size=%ux%u device=%p frame=%u",
+                 (void*)sc, (void*)oldSc, (void*)desc.OutputWindow,
+                 (unsigned)desc.BufferDesc.Width, (unsigned)desc.BufferDesc.Height,
+                 (void*)g_device, g_frame);
+        } else {
+            static ULONGLONG lastUnboundLog = 0;
+            if (diagThrottled(lastUnboundLog, 5000))
+                logf("DIAG Present 未绑定 sc=%p bound_sc=%p desc_hr=0x%08lX window=%p game_hwnd=%p size=%ux%u get_device_hr=0x%08lX same_device=%d old_device_reason=0x%08lX",
+                     (void*)sc, (void*)g_swapChain, (unsigned long)descHr,
+                     (void*)desc.OutputWindow, (void*)g_hwnd, (unsigned)desc.BufferDesc.Width,
+                     (unsigned)desc.BufferDesc.Height, (unsigned long)getDeviceHr,
+                     sameDevice ? 1 : 0, (unsigned long)oldDeviceReason);
         }
     }
     isBoundOut = (sc != nullptr && sc == g_swapChain);
     if (isBoundOut && g_ready && !g_disabled) drawFrame(sc);
+}
+
+void logDiagnosticsHeartbeat() {
+    if (!g_ready || g_disabled) return;
+    const ULONGLONG now = GetTickCount64();
+    const ULONGLONG lastPresent = g_diagLastPresentMs.load(std::memory_order_relaxed);
+    const ULONGLONG lastDraw = g_diagLastDrawMs.load(std::memory_order_relaxed);
+    const ULONGLONG silentPresent = lastPresent == 0 ? now : now - lastPresent;
+    const ULONGLONG silentDraw = lastDraw == 0 ? now : now - lastDraw;
+    if (silentPresent < 3000 && silentDraw < 3000) return;
+    static ULONGLONG lastHeartbeat = 0;
+    if (lastHeartbeat != 0 && now - lastHeartbeat < 10000) return;
+    lastHeartbeat = now;
+    logf("DIAG 心跳 停滞=%d ready=%d disabled=%d visible=%d 距Present=%llums 距drawFrame=%llums Present次数=%llu drawFrame次数=%llu frame=%u window=%p",
+         (silentPresent >= 3000 || silentDraw >= 3000) ? 1 : 0, g_ready ? 1 : 0,
+         g_disabled ? 1 : 0, g_visible ? 1 : 0, (unsigned long long)silentPresent,
+         (unsigned long long)silentDraw,
+         (unsigned long long)g_diagPresentCalls.load(std::memory_order_relaxed),
+         (unsigned long long)g_diagDrawCalls.load(std::memory_order_relaxed),
+         g_frame, (void*)g_hwnd);
 }
 
 static void afterPresent(bool isBound, HRESULT hr, const char* what) {
@@ -528,6 +646,10 @@ static void afterPresent(bool isBound, HRESULT hr, const char* what) {
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
         disableOverlay(what, hr);
     } else if (hr != S_OK) {
+        static ULONGLONG lastPresentFail = 0;
+        if (diagThrottled(lastPresentFail, 5000))
+            logf("DIAG Present 返回非 S_OK hr=0x%08lX 路径=%s visible=%d frame=%u",
+                 (unsigned long)hr, what, g_visible ? 1 : 0, g_frame);
         suspendPanel("呈现未成功");
     } else {
         g_captureReady.store(g_ready && g_origWndProc && g_dxObjectsReady && g_bb && g_rtv,

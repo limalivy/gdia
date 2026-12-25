@@ -21,6 +21,7 @@
 #include "game/symbols.h"
 #include "gdia.h"
 #include "ui/input_gate.h"
+#include "ui/internal.h"
 
 namespace gdia {
 // 跳板：MinHook 填，钩子里调原函数
@@ -97,6 +98,7 @@ static bool hkAddItemDrop(void* sack, void* item, bool findPosition, bool skipSo
 
 static void hkUpdate(void* engine, int unk) {
     app::onGameFrame(engine);
+    overlay::logDiagnosticsHeartbeat();
     o_update(engine, unk);
 }
 
