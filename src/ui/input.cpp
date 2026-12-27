@@ -3,13 +3,18 @@
 
 #include <windows.h>
 
+#include <atomic>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <string>
 
+#include "MinHook.h"
 #include "imgui.h"
 #include "imgui_internal.h"
 
 #include "gdia.h"
+#include "ui/dinput_filter.h"
 #include "ui/ime.h"
 #include "ui/input_gate.h"
 #include "ui/internal.h"
@@ -67,6 +72,12 @@ namespace input {
 namespace {
 
 LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (g_ready && isGameMessageContext(hwnd)) {
+        if (!g_visible && ime::isFullscreenSuppressed()) {
+            LRESULT imeOut = 0;
+            if (ime::handleSuppressedMessage(hwnd, msg, wp, lp, g_origWndProc, imeOut)) return imeOut;
+        }
+    }
     if (g_ready && g_visible && isGameMessageContext(hwnd)) {
         // 输入法消息先交给 ime（它自己决定是否消费）
         LRESULT imeOut = 0;
@@ -105,6 +116,250 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 WNDPROC install(HWND hwnd) {
     return (WNDPROC)SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)wndProc);
+}
+
+namespace {
+
+// Windows 标准 DirectInput 8A COM 定义（自 DirectX 8 起冻结不变，不依赖任何游戏符号或 SDK 头文件）
+constexpr DWORD kDirectInputVersion = 0x0800;
+constexpr GUID kIidDirectInput8A = {
+    0xBF798030, 0x483A, 0x4DA2, {0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00}};
+constexpr GUID kGuidSysMouse = {
+    0x6F1D2B60, 0xD5A0, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
+constexpr GUID kGuidSysKeyboard = {
+    0x6F1D2B61, 0xD5A0, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
+
+constexpr int kDiSlotRelease = 2;
+constexpr int kDiSlotCreateDevice = 3;
+constexpr int kDiDevSlotGetDeviceState = 9;  // +0x48
+constexpr int kDiDevSlotGetDeviceData = 10;  // +0x50
+constexpr HRESULT kDiBufferOverflow = 1;     // DI_BUFFEROVERFLOW
+
+using DirectInput8CreateFn = HRESULT(WINAPI*)(HINSTANCE, DWORD, REFIID, void**, void*);
+using ComReleaseFn = ULONG(WINAPI*)(void*);
+using DiCreateDeviceFn = HRESULT(WINAPI*)(void*, REFGUID, void**, void*);
+using DiGetDeviceStateFn = HRESULT(WINAPI*)(void*, DWORD, LPVOID);
+using DiGetDeviceDataFn = HRESULT(WINAPI*)(void*, DWORD, LPVOID, LPDWORD, DWORD);
+
+DiGetDeviceStateFn o_diGetDeviceState = nullptr;
+DiGetDeviceDataFn o_diGetDeviceData = nullptr;
+DiGetDeviceStateFn o_diKbdGetDeviceState = nullptr;
+DiGetDeviceDataFn o_diKbdGetDeviceData = nullptr;
+std::atomic<void*> g_diMouseDev{nullptr};
+std::atomic<void*> g_diKbdDev{nullptr};
+std::atomic<bool> g_diInstalled{false};
+dinput::FilterState g_diFilter;
+
+// 校验目标地址位于某个已加载 PE 模块的可执行页（兼容原生 dinput8.dll 与 Steam Overlay 等包装层）
+bool addrInValidExecModule(const void* addr, char* modNameOut, size_t cap) {
+    if (modNameOut && cap > 0) modNameOut[0] = '\0';
+    if (!addr) return false;
+    MEMORY_BASIC_INFORMATION mbi = {};
+    if (!VirtualQuery(addr, &mbi, sizeof(mbi))) return false;
+    if (mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_GUARD) != 0) return false;
+    const DWORD prot = mbi.Protect & 0xFF;
+    if (prot != PAGE_EXECUTE && prot != PAGE_EXECUTE_READ && prot != PAGE_EXECUTE_READWRITE &&
+        prot != PAGE_EXECUTE_WRITECOPY) {
+        return false;
+    }
+    const unsigned char b = *static_cast<const unsigned char*>(addr);
+    if (b == 0x00 || b == 0xCC) return false;
+    HMODULE owner = nullptr;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            static_cast<LPCSTR>(addr), &owner) ||
+        !owner || (void*)owner != mbi.AllocationBase) {
+        return false;
+    }
+    if (modNameOut && cap > 0) {
+        char path[MAX_PATH] = {};
+        if (GetModuleFileNameA(owner, path, MAX_PATH) > 0) {
+            const char* base = std::strrchr(path, '\\');
+            base = base ? (base + 1) : path;
+            std::snprintf(modNameOut, cap, "%s", base);
+        }
+    }
+    return true;
+}
+
+// 实时判定指针是否位于盒子面板或弹窗上，避免快速移入面板即刻点击产生 1 帧漏点
+bool shouldBlockDiMouseNow() {
+    if (!g_ready || !g_visible || !g_panelVisible) return false;
+    if (g_panelBlockInput != 0) return true;
+    if (g_hwnd) {
+        POINT pt = {};
+        if (GetCursorPos(&pt) && ScreenToClient(g_hwnd, &pt) && pointInPanel(pt.x, pt.y)) return true;
+    }
+    return false;
+}
+
+bool shouldBlockDiKeyboardNow() {
+    if (!g_ready || !g_visible || !g_panelVisible) return false;
+    return g_panelBlockKeyboard != 0 || shouldBlockDiMouseNow();
+}
+
+HRESULT WINAPI hkDiGetDeviceStateCommon(DiGetDeviceStateFn orig, void* dev, DWORD cbData, LPVOID lpvData) {
+    if (cbData == 16 || cbData == 20)
+        g_diMouseDev.store(dev, std::memory_order_relaxed);
+    else if (cbData == 256)
+        g_diKbdDev.store(dev, std::memory_order_relaxed);
+
+    const HRESULT hr = orig(dev, cbData, lpvData);
+    if (FAILED(hr) || !lpvData) return hr;
+
+    if (cbData == 16 || cbData == 20) {
+        dinput::FilterState::filterMouseState(cbData, lpvData, shouldBlockDiMouseNow());
+    } else if (cbData == 256) {
+        dinput::FilterState::filterKeyboardState(cbData, lpvData, g_ready && g_visible && g_panelVisible,
+                                                 shouldBlockDiKeyboardNow());
+    }
+    return hr;
+}
+
+HRESULT WINAPI hkDiGetDeviceState(void* dev, DWORD cbData, LPVOID lpvData) {
+    return hkDiGetDeviceStateCommon(o_diGetDeviceState, dev, cbData, lpvData);
+}
+
+HRESULT WINAPI hkDiKbdGetDeviceState(void* dev, DWORD cbData, LPVOID lpvData) {
+    return hkDiGetDeviceStateCommon(o_diKbdGetDeviceState, dev, cbData, lpvData);
+}
+
+HRESULT WINAPI hkDiGetDeviceDataCommon(DiGetDeviceDataFn orig, void* dev, DWORD cbObjectData, LPVOID rgdod,
+                                       LPDWORD pdwInOut, DWORD dwFlags) {
+    // 始终先调用原函数排空 DirectInput 驱动缓冲，防止关闭面板后积压点击瞬间回放
+    const HRESULT hr = orig(dev, cbObjectData, rgdod, pdwInOut, dwFlags);
+    if (FAILED(hr) || !pdwInOut || cbObjectData != sizeof(dinput::ObjectData)) return hr;
+
+    const DWORD count = *pdwInOut;
+    const bool peek = (dwFlags & dinput::kDigddPeek) != 0;
+    auto* items = static_cast<dinput::ObjectData*>(rgdod);
+
+    if (dev == g_diMouseDev.load(std::memory_order_relaxed)) {
+        const bool blockMouse = shouldBlockDiMouseNow();
+        if (items && count > 0) {
+            *pdwInOut = g_diFilter.filterMouseData(items, count, blockMouse, peek);
+        }
+        if (blockMouse && hr == kDiBufferOverflow) return S_OK;
+    } else if (dev == g_diKbdDev.load(std::memory_order_relaxed)) {
+        const bool visible = g_ready && g_visible && g_panelVisible;
+        const bool blockKbd = shouldBlockDiKeyboardNow();
+        if (items && count > 0) {
+            *pdwInOut = g_diFilter.filterKeyboardData(items, count, visible, blockKbd, peek);
+        }
+        if (blockKbd && hr == kDiBufferOverflow) return S_OK;
+    }
+    return hr;
+}
+
+HRESULT WINAPI hkDiGetDeviceData(void* dev, DWORD cbObjectData, LPVOID rgdod, LPDWORD pdwInOut, DWORD dwFlags) {
+    return hkDiGetDeviceDataCommon(o_diGetDeviceData, dev, cbObjectData, rgdod, pdwInOut, dwFlags);
+}
+
+HRESULT WINAPI hkDiKbdGetDeviceData(void* dev, DWORD cbObjectData, LPVOID rgdod, LPDWORD pdwInOut, DWORD dwFlags) {
+    return hkDiGetDeviceDataCommon(o_diKbdGetDeviceData, dev, cbObjectData, rgdod, pdwInOut, dwFlags);
+}
+
+void releaseCom(void* obj) {
+    if (!obj) return;
+    void** vt = *reinterpret_cast<void***>(obj);
+    reinterpret_cast<ComReleaseFn>(vt[kDiSlotRelease])(obj);
+}
+
+}  // namespace
+
+bool installDirectInputHooks() {
+    if (g_diInstalled.load(std::memory_order_acquire)) return true;
+
+    HMODULE dinput8 = GetModuleHandleA("dinput8.dll");
+    if (!dinput8) {
+        logf("WARN DINPUT8 未加载，跳过 DirectInput 输入拦截（鼠标点击可能穿透）");
+        return false;
+    }
+    auto createFn = reinterpret_cast<DirectInput8CreateFn>(GetProcAddress(dinput8, "DirectInput8Create"));
+    if (!createFn) {
+        logf("WARN 找不到 dinput8.dll!DirectInput8Create，跳过 DirectInput 输入拦截");
+        return false;
+    }
+
+    void* di = nullptr;
+    HRESULT hr = createFn(GetModuleHandleW(nullptr), kDirectInputVersion, kIidDirectInput8A, &di, nullptr);
+    if (FAILED(hr) || !di) {
+        logf("WARN DirectInput8Create 失败 hr=0x%08lX，跳过 DirectInput 输入拦截", (unsigned long)hr);
+        return false;
+    }
+
+    void** diVt = *reinterpret_cast<void***>(di);
+    auto createDev = reinterpret_cast<DiCreateDeviceFn>(diVt[kDiSlotCreateDevice]);
+    void* mouseDev = nullptr;
+    void* kbdDev = nullptr;
+    const HRESULT hrMouse = createDev(di, kGuidSysMouse, &mouseDev, nullptr);
+    const HRESULT hrKbd = createDev(di, kGuidSysKeyboard, &kbdDev, nullptr);
+
+    void* targetState = nullptr;
+    void* targetData = nullptr;
+    if (SUCCEEDED(hrMouse) && mouseDev) {
+        void** vt = *reinterpret_cast<void***>(mouseDev);
+        targetState = vt[kDiDevSlotGetDeviceState];
+        targetData = vt[kDiDevSlotGetDeviceData];
+    }
+    void* kbdState = nullptr;
+    void* kbdData = nullptr;
+    if (SUCCEEDED(hrKbd) && kbdDev) {
+        void** kvt = *reinterpret_cast<void***>(kbdDev);
+        kbdState = kvt[kDiDevSlotGetDeviceState];
+        kbdData = kvt[kDiDevSlotGetDeviceData];
+    }
+    const bool sameKbdVtable = (kbdState == targetState && kbdData == targetData);
+
+    releaseCom(kbdDev);
+    releaseCom(mouseDev);
+    releaseCom(di);
+
+    char modState[64] = {};
+    char modData[64] = {};
+    if (!addrInValidExecModule(targetState, modState, sizeof(modState)) ||
+        !addrInValidExecModule(targetData, modData, sizeof(modData))) {
+        logf("WARN DirectInput8 虚表槽位校验未通过（state=%p data=%p），放弃挂载", targetState, targetData);
+        return false;
+    }
+
+    auto hookPair = [](void* fnState, void* fnData, void* detState, void* detData, void** origState,
+                       void** origData) -> bool {
+        const MH_STATUS c1 = MH_CreateHook(fnState, detState, origState);
+        const MH_STATUS c2 = MH_CreateHook(fnData, detData, origData);
+        if (c1 != MH_OK || c2 != MH_OK) {
+            if (c1 == MH_OK) MH_RemoveHook(fnState);
+            if (c2 == MH_OK) MH_RemoveHook(fnData);
+            return false;
+        }
+        const MH_STATUS e1 = MH_EnableHook(fnState);
+        const MH_STATUS e2 = MH_EnableHook(fnData);
+        if ((e1 != MH_OK && e1 != MH_ERROR_ENABLED) || (e2 != MH_OK && e2 != MH_ERROR_ENABLED)) {
+            MH_DisableHook(fnState);
+            MH_DisableHook(fnData);
+            MH_RemoveHook(fnState);
+            MH_RemoveHook(fnData);
+            return false;
+        }
+        return true;
+    };
+
+    if (!hookPair(targetState, targetData, (void*)hkDiGetDeviceState, (void*)hkDiGetDeviceData,
+                  (void**)&o_diGetDeviceState, (void**)&o_diGetDeviceData)) {
+        logf("WARN DirectInput8 MinHook 挂载失败（%s!%p / %s!%p）", modState, targetState, modData, targetData);
+        return false;
+    }
+
+    bool kbdHooked = sameKbdVtable;
+    if (!sameKbdVtable && kbdState && kbdData && addrInValidExecModule(kbdState, nullptr, 0) &&
+        addrInValidExecModule(kbdData, nullptr, 0)) {
+        kbdHooked = hookPair(kbdState, kbdData, (void*)hkDiKbdGetDeviceState, (void*)hkDiKbdGetDeviceData,
+                             (void**)&o_diKbdGetDeviceState, (void**)&o_diKbdGetDeviceData);
+    }
+
+    g_diInstalled.store(true, std::memory_order_release);
+    logf("DINPUT8 输入拦截就绪（state=%s!%p data=%s!%p 键鼠共享虚表=%d 键盘拦截=%d）",
+         modState, targetState, modData, targetData, sameKbdVtable ? 1 : 0, kbdHooked ? 1 : 0);
+    return true;
 }
 
 }  // namespace input

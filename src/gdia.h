@@ -81,7 +81,7 @@ long refreshTotal();    // 本次总件数
 long refreshFailed();   // 上一次重建失败的件数
 void requestRefresh();  // 面板点击 → 游戏线程分帧执行
 
-// 面板挡住鼠标/键盘：渲染线程每帧更新，游戏线程的 GetAsyncKeyState / PeekMessageA 钩子读它
+// 面板挡住鼠标/键盘：渲染线程每帧更新，游戏线程的 PeekMessageA 与 DirectInput 钩子读它
 extern volatile long g_panelBlockInput;
 extern volatile long g_panelBlockKeyboard;
 extern volatile long g_worldAlive;  // 角色是否已进入世界（选人/主菜单为 0）

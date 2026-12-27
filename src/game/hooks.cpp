@@ -1,4 +1,4 @@
-// 游戏钩子（极简 7 目标版）：AddItem 两个重载、每帧 Update、输入过滤与 2 钩子地面直存。
+// 游戏钩子（极简 6 目标版）：AddItem 两个重载、每帧 Update、消息队列输入过滤与 2 钩子地面直存。
 // 钩子里只做“最短路径”：判定 + 转交 ports/bridge/app，不在钩子里写业务。
 #include <windows.h>
 
@@ -79,33 +79,7 @@ static void hkUpdate(void* engine, int unk) {
     o_update(engine, unk);
 }
 
-static GetAsyncKeyStateFn o_getAsyncKeyState = nullptr;
 static PeekMessageAFn o_peekMessageA = nullptr;
-
-static SHORT WINAPI hkGetAsyncKeyState(int vk) {
-    if (g_panelVisible && vk == VK_ESCAPE) {
-        static std::atomic<bool> prevEscDown{false};
-        const bool down = o_getAsyncKeyState ? ((o_getAsyncKeyState(vk) & 0x8000) != 0) : false;
-        const bool wasDown = prevEscDown.exchange(down, std::memory_order_acq_rel);
-        if (down && !wasDown && !o_peekMessageA) {
-            overlay::inputGate().requestEscape();
-        }
-        return 0;
-    }
-    if (g_panelBlockInput) {
-        switch (vk) {
-            case VK_LBUTTON:
-            case VK_RBUTTON:
-            case VK_MBUTTON:
-            case VK_XBUTTON1:
-            case VK_XBUTTON2:
-                return 0;
-            default:
-                break;
-        }
-    }
-    return o_getAsyncKeyState(vk);
-}
 
 static bool isMouseMessage(UINT m) { return m >= WM_MOUSEFIRST && m <= WM_MOUSELAST; }
 
@@ -176,7 +150,6 @@ bool installHooks() {
     };
     game::HookSpec optionalHooks[] = {
         {"PeekMessageA", (void*)a.peekMessageA, (void*)hkPeekMessageA, (void**)&o_peekMessageA},
-        {"GetAsyncKeyState", (void*)a.getAsyncKeyState, (void*)hkGetAsyncKeyState, (void**)&o_getAsyncKeyState},
     };
     const bool pickupReady = game::groundPickupSymbolsReady();
     if (!pickupReady) logf("地面拾取直存不可用：原版接口不完整");
@@ -232,7 +205,7 @@ bool installHooks() {
     if (r.atomicGroupEnabled) logf("地面拾取直存钩子已就绪（2 钩子进包前直存，无 pickup.pending）");
     else if (pickupReady) logf("地面拾取直存不可用：原子钩子组挂钩失败并已撤销");
 
-    logf("必需钩子已启用：AddItem=%d AddItemDrop=%d Update=%d（共 7 个 MinHook 目标）",
+    logf("必需钩子已启用：AddItem=%d AddItemDrop=%d Update=%d（共 6 个 MinHook 目标）",
          requiredHooks[0].enabled ? 1 : 0, requiredHooks[1].enabled ? 1 : 0,
          requiredHooks[2].enabled ? 1 : 0);
     return true;

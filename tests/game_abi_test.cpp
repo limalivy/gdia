@@ -307,7 +307,7 @@ void testSymbolTableInvariants() {
     size_t count = 0;
     const SymDef* table = symbolTable(&count);
     CHECK(table != nullptr);
-    CHECK(count == 25);  // 极简 Vault-Only：23 游戏/引擎 + 2 user32 = 25
+    CHECK(count == 24);  // 极简 Vault-Only：23 游戏/引擎 + 1 user32 = 24
 
     std::set<std::pair<std::string, std::string>> seenNames;
     std::set<void**> seenSlots;
@@ -346,6 +346,7 @@ void testSymbolTableInvariants() {
         CHECK(std::strcmp(s.name, "?PauseGameTime@GAME@@YAXXZ") != 0);
         CHECK(std::strcmp(s.name, "?UnpauseGameTime@GAME@@YAXXZ") != 0);
         CHECK(std::strcmp(s.name, "?IsGameTimePaused@GAME@@YA_NXZ") != 0);
+        CHECK(std::strcmp(s.name, "GetAsyncKeyState") != 0);
 
         if (std::strcmp(s.name, "??_7ItemEquipment@GAME@@6BObject@1@@") == 0) {
             hasIeVtable = true;
@@ -356,7 +357,7 @@ void testSymbolTableInvariants() {
         }
     }
     CHECK(hasIeVtable && hasGiveItemToChar);
-    CHECK(requiredCount == 13);  // 11 Game.dll 核心 + 2 user32（Engine.dll 全部可选降级）
+    CHECK(requiredCount == 12);  // 11 Game.dll 核心 + 1 user32（Engine.dll 全部可选降级）
     CHECK(dataCount == 2);  // gEngine + vtableItemEquipment
 
     // findUniqueSlotInVtable：唯一命中、ICF 多槽碰撞拒绝、越界与空指针保护

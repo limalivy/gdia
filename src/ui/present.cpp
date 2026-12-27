@@ -88,12 +88,13 @@ bool isGameMessageContext(HWND msgHwnd) {
 }
 
 // 设备丢失后永久停手，但必须把面板留下的输入门控清干净：否则输入会被
-// hkGetAsyncKeyState / hkPeekMessageA 继续吞掉，玩家无法正常操作游戏。
+// hkPeekMessageA / DirectInput 钩子继续吞掉，玩家无法正常操作游戏。
 static void disableOverlay(const char* why, HRESULT hr) {
     if (g_disabled) return;
     logf("OVERLAY 设备丢失 0x%08lX → 永久停手（%s）", (unsigned long)hr, why);
     g_disabled = true;
     g_ready = false;
+    ime::syncFullscreenSuppression(g_hwnd, false);
     suspendPanel(why);
     releaseTarget();
     g_boundHwnd.store(nullptr, std::memory_order_release);
@@ -389,17 +390,24 @@ static void drawFrame(IDXGISwapChain* sc) {
         }
     }
 
+    if (!storeDir().empty()) ime::initExclusiveFsSuppressPref(storeDir());
+    ime::syncFullscreenSuppression(
+        g_hwnd,
+        ime::shouldSuppressInExclusiveFullscreen(g_exclusiveFs != 0, g_worldAlive != 0, g_visible,
+                                                 ime::exclusiveFsSuppressEnabled()));
+
     if (storeInitialized()) {
         loadIconsOnce();
         if (SUCCEEDED(g_device->GetDeviceRemovedReason())) icons::pump(g_device);
     }
 
-    // 指针是否在面板上 → 决定是否屏蔽游戏鼠标
+    // 指针是否在面板上（含弹窗/下拉框）→ 决定是否屏蔽游戏鼠标
     if (g_hwnd && g_visible) {
         POINT pt = {};
         if (GetCursorPos(&pt)) {
             ScreenToClient(g_hwnd, &pt);
-            const long want = pointInPanel(pt.x, pt.y) ? 1 : 0;
+            const ImGuiIO& prevIo = ImGui::GetIO();
+            const long want = (pointInPanel(pt.x, pt.y) || prevIo.WantCaptureMouse || popupOpen()) ? 1 : 0;
             if (want != g_panelBlockInput) {
                 g_panelBlockInput = want;
                 logf("指针%s面板 → 游戏鼠标%s", want ? "在" : "离开", want ? "屏蔽" : "恢复");
@@ -430,9 +438,10 @@ static void drawFrame(IDXGISwapChain* sc) {
         drawPanel(&g_visible);
         const bool hadPopupAfter = popupOpen();
         finishEscape(wasIme, escapeOwned, hadPopupAfter);
-        // 键盘拦截与鼠标位置解耦：输入框/弹窗/IME 活跃期间即使鼠标移出面板，按键仍不穿透给游戏
+        // 键盘与弹窗鼠标拦截与主面板矩形解耦：输入框/弹窗/下拉框活跃期间按键与弹窗点击均不穿透给游戏
         const ImGuiIO& io = ImGui::GetIO();
         g_panelBlockKeyboard = (io.WantCaptureKeyboard || io.WantTextInput || ime::active() || hadPopupAfter) ? 1 : 0;
+        if (io.WantCaptureMouse || hadPopupAfter) g_panelBlockInput = 1;
     } else {
         (void)inputGate().consumeEscape();
         g_panelBlockKeyboard = 0;
@@ -655,6 +664,7 @@ void install() {
     ctx->Release();
     dev->Release();
     DestroyWindow(hwnd);
+    if (installed) input::installDirectInputHooks();
     logf(installed ? "OVERLAY 钩子就绪" : "OVERLAY 必需钩子安装失败，关闭绘制与新捕获");
 }
 

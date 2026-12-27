@@ -2,6 +2,8 @@
 #include "game/bridge.cpp"
 #include "game/hooks.cpp"
 #include "ui/panel.cpp"
+#include "platform/panel_prefs.h"
+#include "ui/dinput_filter.h"
 #include "ui/present.cpp"
 #include "game/api.h"
 #include "game/abi/msvc_abi.h"
@@ -531,6 +533,76 @@ static void testGraphics() {
     DestroyWindow(window);
 }
 
+static void testDirectInputFilter() {
+    using namespace gdia::overlay::dinput;
+    FilterState st;
+
+    // 1) 鼠标状态缓冲：面板屏蔽时清零，放行时保留
+    uint8_t mouseState[20]{};
+    mouseState[8] = 0x78;   // lZ 滚轮
+    mouseState[12] = 0x80;  // 左键按下
+    FilterState::filterMouseState(sizeof(mouseState), mouseState, false);
+    check(mouseState[12] == 0x80 && mouseState[8] == 0x78, "未屏蔽时保留鼠标状态");
+    FilterState::filterMouseState(sizeof(mouseState), mouseState, true);
+    check(mouseState[12] == 0 && mouseState[8] == 0, "屏蔽时清零 DIMOUSESTATE2 按键与滚轮");
+
+    // 2) 面板内左键按下 + 滚轮全部吞掉；随后移出面板才松手，孤立抬起也一并吞掉
+    ObjectData evs[3]{};
+    evs[0].dwOfs = kDimofsButton0; evs[0].dwData = 0x80;  // 左键按下
+    evs[1].dwOfs = kDimofsZ;       evs[1].dwData = 120;   // 滚轮
+    evs[2].dwOfs = kDimofsButton0; evs[2].dwData = 0x00;  // 面板内抬起
+    check(st.filterMouseData(evs, 2, true, true) == 0 && st.swallowedMouseButtons == 0,
+          "DIGDD_PEEK 不修改内部吞键状态");
+    check(st.filterMouseData(evs, 2, true, false) == 0 && st.swallowedMouseButtons == 1,
+          "面板内吞掉左键按下与滚轮");
+    // 移出面板后收到抬起
+    check(st.filterMouseData(&evs[2], 1, false, false) == 0 && st.swallowedMouseButtons == 0,
+          "面板内按下的键移出面板松开不补发孤立抬起");
+
+    // 3) 面板外按住左键跑动、拖进面板才松手 → 必须放行抬起，防止人物卡移动
+    ObjectData dragUp{};
+    dragUp.dwOfs = kDimofsButton0; dragUp.dwData = 0x00;
+    check(st.filterMouseData(&dragUp, 1, true, false) == 1,
+          "面板外按下拖入面板松手时放行抬起事件");
+
+    // 4) 键盘状态与事件：搜索打字全屏蔽，面板仅打开未聚焦键盘时仍单独屏蔽 ESC
+    uint8_t kbdState[256]{};
+    kbdState[kDikEscape] = 0x80;
+    kbdState[0x17] = 0x80;  // 'I' 背包键
+    FilterState::filterKeyboardState(sizeof(kbdState), kbdState, true, false);
+    check(kbdState[kDikEscape] == 0 && kbdState[0x17] == 0x80, "面板可见但未拦键盘时仅清除 ESC");
+    FilterState::filterKeyboardState(sizeof(kbdState), kbdState, true, true);
+    check(kbdState[0x17] == 0, "拦键盘时清零全部扫描码");
+
+    ObjectData kEvs[3]{};
+    kEvs[0].dwOfs = 0x17; kEvs[0].dwData = 0x80;  // 面板内按 'I'
+    kEvs[1].dwOfs = kDikEscape; kEvs[1].dwData = 0x80;  // ESC 按下
+    kEvs[2].dwOfs = 0x1E; kEvs[2].dwData = 0x00;  // 面板打开前按住 'A' 的抬起
+    check(st.filterKeyboardData(kEvs, 3, true, true, false) == 1 && kEvs[0].dwOfs == 0x1E,
+          "拦键盘时吞掉面板内按键与 ESC，但放行先前按住键的抬起");
+}
+
+static void testExclusiveFsImePrefs(const char* workDir) {
+    using namespace gdia::overlay::ime;
+    // 1) 纯判定条件：仅在 全屏独占 + 进世界 + 面板关闭 + 开关开启 时生效
+    check(shouldSuppressInExclusiveFullscreen(true, true, false, true), "独占全屏+进世界+关面板+开关开 应生效");
+    check(!shouldSuppressInExclusiveFullscreen(false, true, false, true), "窗口/无边框模式不生效");
+    check(!shouldSuppressInExclusiveFullscreen(true, false, false, true), "主菜单/选人界面不生效");
+    check(!shouldSuppressInExclusiveFullscreen(true, true, true, true), "盒子面板打开时不生效（需保留中文搜索）");
+    check(!shouldSuppressInExclusiveFullscreen(true, true, false, false), "设置开关关闭时不生效");
+
+    // 2) panel.ini 持久化：缺失默认开、写入 0 关、写入 1 开，且不破坏其他节
+    const std::string dir = std::string(workDir) + "\\ime_prefs_test";
+    CreateDirectoryA(dir.c_str(), nullptr);
+    check(gdia::platform::loadExclusiveFsImeSuppressPref(dir), "缺省 panel.ini 默认开启独占全屏防切出");
+    check(gdia::platform::saveGroundPickupPref(dir, true), "写入地面拾取设置");
+    check(gdia::platform::saveExclusiveFsImeSuppressPref(dir, false), "保存关闭独占全屏防切出");
+    check(!gdia::platform::loadExclusiveFsImeSuppressPref(dir), "读取到显式关闭");
+    check(gdia::platform::loadGroundPickupPref(dir), "不影响已有地面拾取设置");
+    check(gdia::platform::saveExclusiveFsImeSuppressPref(dir, true), "保存重新开启");
+    check(gdia::platform::loadExclusiveFsImeSuppressPref(dir), "读取到重新开启");
+}
+
 int main(int argc, char** argv) {
     check(argc == 2, "必须提供空的临时测试目录");
     testStorage(argv[1]);
@@ -541,6 +613,8 @@ int main(int argc, char** argv) {
     testGridTooltip();
     testDelete();
     testGraphics();
+    testDirectInputFilter();
+    testExclusiveFsImePrefs(argv[1]);
     storeShutdown();
     puts("存档、取回、拾取恢复、ImGui 删除和 WARP 渲染回归通过");
     return 0;

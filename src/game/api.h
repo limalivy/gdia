@@ -27,7 +27,6 @@ typedef bool (*IsHardcoreFn)(const void* player);
 typedef void (*GetDisplayTextFn)(const void* item, const void* character, MsvcGameTextVector* outVec, bool flag);
 typedef void (*GiveItemToCharacterFn)(void* player, void* item, bool skipSound, bool flag);
 typedef BOOL(WINAPI* PeekMessageAFn)(LPMSG, HWND, UINT, UINT, UINT);
-typedef SHORT(WINAPI* GetAsyncKeyStateFn)(int);
 
 namespace game {
 
@@ -67,7 +66,6 @@ struct Api {
 
     // ---- 输入
     PeekMessageAFn peekMessageA = nullptr;
-    GetAsyncKeyStateFn getAsyncKeyState = nullptr;
 };
 
 inline Api& api() {

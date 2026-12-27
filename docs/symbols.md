@@ -1,18 +1,18 @@
 # 游戏更新后：符号定位与 ABI 维护手册
 
 > 适用对象：给 GDIB（原名 GDIA）做版本验证与适配的维护者（或 agent）。
-> 目标：游戏更新后，用一条命令核对全部 25 个导出符号、主虚表槽位与公共交换结构偏移；若小热修 ABI 未变可直接继续运行，若大版本签名或结构变更则快速修复。
+> 目标：游戏更新后，用一条命令核对全部 24 个导出符号、主虚表槽位与公共交换结构偏移；若小热修 ABI 未变可直接继续运行，若大版本签名或结构变更则快速修复。
 
 ---
 
 ## 0. 架构概览（Vault-Only 极简零偏移版）
 
-GDIB 仅依赖 **25 个公开导出符号**（17 `Game.dll` + 6 `Engine.dll` + 2 `user32.dll`）与 **7 个 MinHook 目标**，**零游戏内部成员偏移、零栈命令对象 ABI、零硬编码 RVA**。
+GDIB 仅依赖 **24 个公开导出符号**（17 `Game.dll` + 6 `Engine.dll` + 1 `user32.dll`）与 **6 个核心/消息 MinHook 目标**（另在 UI 层挂钩系统 `dinput8.dll` COM 虚表，零游戏符号依赖），**零游戏内部成员偏移、零栈命令对象 ABI、零硬编码 RVA**。
 
 - [game-version.json](../game-version.json)：记录参考基线版本与模块元数据（仅供发布打包命名与校验参考，运行期**不再**按 PE 大小/时间戳强阻断）。
 - `src/game/abi/version_spec.h`：仅保留 `kItemVtableProbeMax = 200` 与 4 个能力位（`CapCoreVault`、`CapDisplayText`、`CapObjectLifecycle`、`CapGroundPickup`）。
 - `src/game/abi/msvc_abi.h`：`ItemReplicaInfo`（`0x190`）、`GameTextLineW`（`64 B`）、`GuardedReplica`（128 B 尾部哨兵）与 MSVC 字符串/向量安全读写封装。
-- `src/game/symbols.cpp`：集中登记全部 25 项 `kSymbols`（`rva` 恒为 `0`），并在初始化阶段从 `ItemEquipment` 主虚表 O(1) 求取 `GetUIDisplayText` 槽位。
+- `src/game/symbols.cpp`：集中登记全部 24 项 `kSymbols`（`rva` 恒为 `0`），并在初始化阶段从 `ItemEquipment` 主虚表 O(1) 求取 `GetUIDisplayText` 槽位。
 - 运行期三层安全防线：`preflight()` 必需导出与节区校验 → `GuardedReplica` / `GameTextLineW` 读写校验 → 进世界一次性活体自检（盐袋 + 前缀 + 附魔）；任一层异常自动切入只读保护（`abiReadOnlyLock()`）并弹出游戏内红色警告与 Windows 托盘气泡。
 
 ---
@@ -39,11 +39,11 @@ GDIB 仅依赖 **25 个公开导出符号**（17 `Game.dll` + 6 `Engine.dll` + 2
 
 ---
 
-## 2. 完整符号清单（25 项）与 7 个 MinHook
+## 2. 完整符号清单（24 项）与 6 个 MinHook
 
-全部 25 项符号登记在 `src/game/symbols.cpp` 的 `kSymbols` 中（`rva` 恒为 `0`），按 `required` 分为 **13 项必需**与 **12 项可选**（其中全部 6 项 `Engine.dll` 符号均为可选）：
+全部 24 项符号登记在 `src/game/symbols.cpp` 的 `kSymbols` 中（`rva` 恒为 `0`），按 `required` 分为 **12 项必需**与 **12 项可选**（其中全部 6 项 `Engine.dll` 符号均为可选）：
 
-### 2.1 必需符号（13 项：11 `Game.dll` + 2 `user32.dll`）
+### 2.1 必需符号（12 项：11 `Game.dll` + 1 `user32.dll`）
 
 | # | 模块 | 符号 | 作用 | 钩子 |
 |---|---|---|---|---|
@@ -59,7 +59,6 @@ GDIB 仅依赖 **25 个公开导出符号**（17 `Game.dll` + 6 `Engine.dll` + 2
 | 10 | `Game.dll` | `?AddItem@InventorySack@GAME@@QEAA_NPEAVItem@2@_N1@Z` | 拖放放入仓库（捕获钩子） | **必需 Hook #2** |
 | 11 | `Game.dll` | `?Update@GameEngine@GAME@@QEAAXH@Z` | 游戏主线程每帧调度点 | **必需 Hook #3** |
 | 12 | `user32.dll` | `PeekMessageA` | 面板打开时拦截消息队列输入 | 可选 Hook #4 |
-| 13 | `user32.dll` | `GetAsyncKeyState` | 面板打开时拦截游戏轮询按键 | 可选 Hook #5 |
 
 ### 2.2 可选符号（12 项：6 `Game.dll` + 6 `Engine.dll`，按能力位独立降级）
 
@@ -75,8 +74,8 @@ GDIB 仅依赖 **25 个公开导出符号**（17 `Game.dll` + 6 `Engine.dll` + 2
 | Mod 身份 | `Engine.dll` | `?GetGameInfo@Engine@GAME@@QEAAPEAVGameInfo@2@XZ` | 获取当前 `GameInfo*` | 同上 |
 | Mod 身份 | `Engine.dll` | `?GetModName@GameInfo@GAME@@QEBAAEBV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@XZ` | 读取活跃 Mod 名称（隔离与资源热载） | 拒收新捕获防跨 Mod 污染 |
 | `CapGroundPickup` | `Engine.dll` | `?GetIsSinglePlayer@GameInfo@GAME@@QEBA_NXZ` | 确认单人会话（联机自动走原版拾取） | 停用地面拾取直存 |
-| `CapGroundPickup` | `Game.dll` | `?Execute@CharPickUpConfigCmd@GAME@@UEAAXXZ` | **原子 Hook #6**：标记地面拾取作用域 | 整组回滚，停用地面拾取 |
-| `CapGroundPickup` | `Game.dll` | `?GiveItemToCharacter@Player@GAME@@UEAAXPEAVItem@2@_N1@Z` | **原子 Hook #7**：进包前拦截直存 | 同上 |
+| `CapGroundPickup` | `Game.dll` | `?Execute@CharPickUpConfigCmd@GAME@@UEAAXXZ` | **原子 Hook #5**：标记地面拾取作用域 | 整组回滚，停用地面拾取 |
+| `CapGroundPickup` | `Game.dll` | `?GiveItemToCharacter@Player@GAME@@UEAAXPEAVItem@2@_N1@Z` | **原子 Hook #6**：进包前拦截直存 | 同上 |
 
 > **已彻底移除的历史耦合**：所有图鉴/过滤符号与 27 项内部偏移、`PauseGameTime`/`UnpauseGameTime`/`IsGameTimePaused` 及音频暂停、`RemoveInventoryItemConfigCmd` 栈命令 ABI、`World::RemoveEntity`/`ControllerPlayer::GiveItemToPlayer`、`GetBitmapName` 虚表探测、`RenderTexture` 256 B 盲扫、`InventorySack::GetInventory` 红黑树遍历、`kKnownModules` PE 大小/时间戳强阻断。
 

@@ -1,6 +1,6 @@
 # GDIB 架构与运行机制
 
-面向维护者（产品已由 GDIA 升级为 GDIB，源码内部 C++ 命名空间仍保留 `gdia`）。当前架构聚焦**装备仓库核心能力（Vault-Only）**，采用 **25 项导出符号 + 7 个 MinHook + 零游戏内部成员偏移 + 零栈命令 ABI** 的极简耦合设计。玩家操作见 [README](README.md)，构建、验证与必须遵守的约束见 [AGENTS](AGENTS.md)。
+面向维护者（产品已由 GDIA 升级为 GDIB，源码内部 C++ 命名空间仍保留 `gdia`）。当前架构聚焦**装备仓库核心能力（Vault-Only）**，采用 **24 项导出符号 + 6 个游戏/消息 MinHook（另含系统 `dinput8` COM 虚表拦截）+ 零游戏内部成员偏移 + 零栈命令 ABI** 的极简耦合设计。玩家操作见 [README](README.md)，构建、验证与必须遵守的约束见 [AGENTS](AGENTS.md)。
 
 ## 运行结构
 
@@ -11,7 +11,7 @@ GDIB 由 x64 `d3dcompiler_43.dll` 代理和 `GDIB.dll` 组成。代理随 Grim D
 | `app` | 初始化、同进程防混装、异步托盘告警、共享状态、游戏线程每帧调度 | `main.cpp`、`frame.cpp`、`state.cpp` |
 | `game/abi` | 公共 ABI 常量与能力位（SSOT）、MSVC 字符串/副本/文本行布局与 128 B 哨兵 | `abi/version_spec.h`、`abi/msvc_abi.h` |
 | `game/ports` | 按业务能力划分的游戏边界门面（对象生命周期 / 世界状态 / 仓库与自检） | `ports/object_lifecycle.cpp`、`world_port.cpp`、`stash_port.cpp` |
-| `game` | 25 项符号表、7 钩子安装计划与回滚、仓库与地面拾取用例编排 | `api.h`、`symbols.cpp`、`hook_plan.h`、`hooks.cpp`、`bridge.cpp` |
+| `game` | 24 项符号表、6 钩子安装计划与回滚、仓库与地面拾取用例编排 | `api.h`、`symbols.cpp`、`hook_plan.h`、`hooks.cpp`、`bridge.cpp` |
 | `core` | 库存、不可变快照、取回队列、拼音与属性筛选/对比、会话判断和存储端口 | `library.cpp`、`panel_model.cpp`、`query.cpp`、`compare.cpp`、`pinyin.cpp`、`session.cpp`、`store_port.h` |
 | `platform` | GSV2/WAL v2 主档、SQLite schema v2、Steam Cloud 自动版本化扫描、UTF-8 工具、Mod 感知 ARZ/ARC 与纯 ARC LRU 图标 | `store.cpp`、`steam_cloud.cpp`、`win_utf8.h`、`arc.cpp`、`arz.cpp`、`icons.cpp` |
 | `ui` | 交换链绘制、ImGui 面板、统一输入门控、IMM32 底部候选栏与悬浮提示 | `present.cpp`、`panel.cpp`、`input.cpp`、`input_gate.h`、`ime.cpp`、`toast.cpp` |
@@ -60,7 +60,7 @@ GDIB 由 x64 `d3dcompiler_43.dll` 代理和 `GDIB.dll` 组成。代理随 Grim D
 
 由于已移除按 PE 文件大小/时间戳的强阻断，GDIB 通过三层防护确保小热修自动兼容、大版本结构漂移绝不静默写坏存档：
 
-1. **启动预检与能力分层**：`preflight()` 核对 13 项必需符号（11 `Game.dll` + 2 `user32.dll`）的存在性与节区属性，缺失或必需钩子安装失败时立即回滚停用并弹出非侵入式 Windows 托盘气泡；全部 6 项 `Engine.dll` 符号与 6 项 `Game.dll` 可选符号均按 `Capability` 独立降级。`steam_api64.dll` 通过内存 PE 导出表前缀自动扫描匹配 `SteamAPI_SteamRemoteStorage_v*` / `SteamUser_v*` / `SteamUtils_v*`。
+1. **启动预检与能力分层**：`preflight()` 核对 12 项必需符号（11 `Game.dll` + 1 `user32.dll`）的存在性与节区属性，缺失或必需钩子安装失败时立即回滚停用并弹出非侵入式 Windows 托盘气泡；全部 6 项 `Engine.dll` 符号与 6 项 `Game.dll` 可选符号均按 `Capability` 独立降级。`steam_api64.dll` 通过内存 PE 导出表前缀自动扫描匹配 `SteamAPI_SteamRemoteStorage_v*` / `SteamUser_v*` / `SteamUtils_v*`。
 2. **结构读写哨兵**：
    - `readItemReplica()` 使用 `GuardedReplica`（尾部 128 B 哨兵）接收 `GetItemReplicaInfo` 写回，配合 `VirtualQuery` 内存范围校验的 `tryReadMsvcString`；一旦哨兵被覆写或任一字符串指针/容量异常，立即锁存 `replicaLayoutMismatch()`。
    - `fillDisplayText()` 对 `mem::vector<GameTextLineW>` 逐行校验指针范围与 `MsvcWString` 布局；发现异常立即锁存 `displayTextLayoutMismatch()`。
@@ -92,7 +92,7 @@ GDIB 由 x64 `d3dcompiler_43.dll` 代理和 `GDIB.dll` 组成。代理随 Grim D
 
 - 游戏窗口在前台、角色已进入世界、共享仓库关闭且不在刷新缓存时响应 F8。后台只更新按键状态，按住 F8 切回游戏需松开再按。进入和离开世界使用连续 30 帧防抖确认。
 - **不暂停游戏世界时间**：GDIB 不直接读写游戏的 `transfer.gst` 存档文件，共享仓库打开时面板自动收起互斥，因此已移除 `PauseGameTime` / `UnpauseGameTime` / `IsGameTimePaused` 及音频暂停逻辑，彻底规避联机暂停与异常卡暂停风险。
-- 面板打开时，窗口过程与 `PeekMessageA` / `GetAsyncKeyState` 统一经 `ui/input_gate.h`（`overlay::InputGate`）裁决 ImGui 输入拦截、ESC 逐层消费（IME 组合 → 弹窗 → 主面板）与按键状态。游戏保留原生光标。
+- 面板打开时，窗口过程、`PeekMessageA` 与系统 **`dinput8.dll` COM 虚表（`IDirectInputDevice8A::GetDeviceState` / `GetDeviceData`，零游戏符号依赖）** 统一经 `ui/input_gate.h` 与 `ui/dinput_filter.h` 裁决 ImGui 输入拦截、ESC 逐层消费（IME 组合 → 弹窗 → 主面板）与键鼠事件过滤：始终先调用原函数排空 DirectInput 驱动缓冲，再按面板区域/弹窗/键盘焦点清除状态并保持按下/抬起对称性，避免关面板后积压回放或拖入松手卡移动。游戏保留原生光标。
 - 游戏可能在场景切换后重新设置窗口过程。队列处理会补 `TranslateMessage`，文本输入路径妥善处理 ANSI/DBCS 字符并提交给 ImGui，避免把汉字直接截成单字节。
 
 ### 中文输入法
@@ -102,6 +102,7 @@ GDIB 由 x64 `d3dcompiler_43.dll` 代理和 `GDIB.dll` 组成。代理随 Grim D
 1. 在 `WM_IME_SETCONTEXT` 清除系统组合窗和候选窗的显示标志，处理 `WM_IME_STARTCOMPOSITION`。
 2. 读取 `GCS_COMPSTR`、`GCS_RESULTSTR` 和 `ImmGetCandidateListW`（按 `dwPageStart`/`dwPageSize` 正确支持候选词翻页），提交文本并在面板底部动态渲染候选栏。
 3. 面板收起或失焦时取消残留组合并清空候选、组合计时与未完成字节。结果串提交后短时按字符核对回显，新的按键结束抑制。
+4. **独占全屏面板外防切出保护**（`panel.ini` `[IME] SuppressInExclusiveFullscreen`，默认开，齿轮设置可开关）：仅当游戏处于独占全屏（`exclusive=1`）、已进入角色世界且盒子面板关闭时，调用标准 IMM32 `ImmAssociateContext(hwnd, nullptr)` 暂挂窗口输入法上下文并清除 `WM_IME_SETCONTEXT` 系统 UI 标志，防止战斗按键触发中文候选窗把游戏顶出全屏；按 F8 打开面板、切回窗口/无边框、退回主菜单或覆盖层停用时立即恢复原 `HIMC`。
 
 早期移动或隐藏系统 IME 窗口的方案曾造成系统级死锁。TSF 路线曾完成上下文和锁初始化，但输入法未调用预期的文本存储接口。维护时沿用 IMM32 通道。
 

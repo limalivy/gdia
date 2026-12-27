@@ -13,6 +13,8 @@
 
 #include "imgui.h"
 
+#include "gdia.h"
+#include "platform/panel_prefs.h"
 #include "platform/win_utf8.h"
 #include "ui/internal.h"
 
@@ -25,6 +27,14 @@ namespace {
 std::wstring g_comp;
 std::vector<std::wstring> g_cands;
 int g_candSel = 0;
+
+// 独占全屏防输入法切出保护状态（只在窗口/渲染线程读写）
+std::string g_prefsDir;
+bool g_prefsLoaded = false;
+bool g_exclusiveFsSuppress = true;  // 默认开启（仅控制全屏独占模式）
+bool g_fsSuppressed = false;
+HWND g_fsSuppressedHwnd = nullptr;
+HIMC g_savedImc = nullptr;
 
 std::string w2u(const std::wstring& w) {
     return platform::win_utf8::toUtf8(w);
@@ -101,6 +111,69 @@ void reset(HWND hwnd) {
 
 bool active() {
     return !g_comp.empty() || !g_cands.empty();
+}
+
+void initExclusiveFsSuppressPref(const std::string& dir) {
+    if (g_prefsLoaded || dir.empty()) return;
+    g_prefsDir = dir;
+    g_exclusiveFsSuppress = platform::loadExclusiveFsImeSuppressPref(dir);
+    g_prefsLoaded = true;
+    logf("IME 独占全屏防切出设置：%s", g_exclusiveFsSuppress ? "开" : "关");
+}
+
+bool exclusiveFsSuppressEnabled() {
+    return g_exclusiveFsSuppress;
+}
+
+bool setExclusiveFsSuppressEnabled(bool enabled) {
+    g_exclusiveFsSuppress = enabled;
+    logf("IME 独占全屏防切出设置已切换：%s", enabled ? "开" : "关");
+    if (g_prefsDir.empty()) return false;
+    return platform::saveExclusiveFsImeSuppressPref(g_prefsDir, enabled);
+}
+
+bool isFullscreenSuppressed() {
+    return g_fsSuppressed;
+}
+
+void syncFullscreenSuppression(HWND hwnd, bool shouldSuppress) {
+    if (shouldSuppress) {
+        if (!hwnd) return;
+        if (g_fsSuppressed && g_fsSuppressedHwnd == hwnd) return;
+        if (g_fsSuppressed && g_fsSuppressedHwnd && g_fsSuppressedHwnd != hwnd) {
+            ::ImmAssociateContext(g_fsSuppressedHwnd, g_savedImc);
+            g_fsSuppressed = false;
+            g_fsSuppressedHwnd = nullptr;
+            g_savedImc = nullptr;
+        }
+        reset(hwnd);
+        g_savedImc = ::ImmAssociateContext(hwnd, nullptr);
+        g_fsSuppressed = true;
+        g_fsSuppressedHwnd = hwnd;
+        logf("IME 独占全屏防切出保护已生效（已暂挂窗口输入法上下文 himc=%p）", (void*)g_savedImc);
+        return;
+    }
+    if (!g_fsSuppressed) return;
+    HWND target = g_fsSuppressedHwnd ? g_fsSuppressedHwnd : hwnd;
+    if (target) ::ImmAssociateContext(target, g_savedImc);
+    g_fsSuppressed = false;
+    g_fsSuppressedHwnd = nullptr;
+    g_savedImc = nullptr;
+    logf("IME 独占全屏防切出保护已解除（已恢复窗口输入法上下文）");
+}
+
+bool handleSuppressedMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, WNDPROC orig, LRESULT& out) {
+    if (msg == WM_IME_SETCONTEXT) {
+        const LPARAM masked = lp & ~(LPARAM)(ISC_SHOWUICOMPOSITIONWINDOW | ISC_SHOWUIALLCANDIDATEWINDOW);
+        out = CallWindowProcW(orig, hwnd, msg, wp, masked);
+        return true;
+    }
+    if (msg == WM_IME_STARTCOMPOSITION || msg == WM_IME_COMPOSITION || msg == WM_IME_ENDCOMPOSITION ||
+        msg == WM_IME_NOTIFY) {
+        out = 1;
+        return true;
+    }
+    return false;
 }
 
 bool handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, WNDPROC orig, LRESULT& out) {

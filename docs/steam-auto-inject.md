@@ -248,4 +248,4 @@ t4  exe 入口 → 游戏初始化 → 第一帧 → 钩子/面板全部就位
 > [!NOTE]
 > **现行版本演进说明**：
 > 1. 代理 DLL 已从 `winmm.dll`（180 导出）迁移为 `d3dcompiler_43.dll`（17 导出，由 `Direct3D11.dll` 静态导入，采用 x64 纯汇编尾跳桩转发含 11 参 `D3DCompile` 在内的全部导出），与 DPYes（`winmm.dll`）、ReShade（`dxgi.dll`/`d3d11.dll`）及常见 ASI Loader 完全错开。注：选择代理目标时必须核对 Windows 内核 `\KnownDlls` 对象目录而非仅看注册表——`psapi.dll` 等会作为传递依赖进入内核 `\KnownDlls`，无法从应用目录加载。
-> 2. 已移除按 PE 文件大小与时间戳的强阻断以及 `Engine.dll` 必需导出限制，改为「13 项必需导出与节区校验 + 12 项可选符号 `Capability` 独立降级 + `GuardedReplica` 128 B 尾部哨兵 + 进世界一次性活体自检」三层防护；触发异常时立即停用或锁存统一只读保护并弹出托盘/游戏内告警。详见[运行期 ABI 自保护与进世界活体自检](../DESIGN.md#运行期-abi-自保护与进世界活体自检)与[符号维护手册](symbols.md)。
+> 2. 已移除按 PE 文件大小与时间戳的强阻断以及 `Engine.dll` 必需导出限制，改为「12 项必需导出与节区校验 + 12 项可选符号 `Capability` 独立降级 + `GuardedReplica` 128 B 尾部哨兵 + 进世界一次性活体自检」三层防护；触发异常时立即停用或锁存统一只读保护并弹出托盘/游戏内告警。详见[运行期 ABI 自保护与进世界活体自检](../DESIGN.md#运行期-abi-自保护与进世界活体自检)与[符号维护手册](symbols.md)。

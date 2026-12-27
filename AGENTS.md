@@ -13,7 +13,7 @@
 | 位置 | 职责 |
 | --- | --- |
 | `src/app/` | 初始化、共享状态、异步托盘不兼容告警、游戏线程每帧调度 |
-| `src/game/` | 游戏 ABI 单一事实源（`abi/version_spec.h`、`abi/msvc_abi.h`）、边界门面（`ports/{object_lifecycle,world_port,stash_port}`）、25 项符号解析、7 个 MinHook 钩子与仓库编排（`bridge.cpp`） |
+| `src/game/` | 游戏 ABI 单一事实源（`abi/version_spec.h`、`abi/msvc_abi.h`）、边界门面（`ports/{object_lifecycle,world_port,stash_port}`）、24 项符号解析、6 个 MinHook 钩子与仓库编排（`bridge.cpp`） |
 | `src/core/` | 库存、不可变只读快照、拼音与属性筛选、属性对比、会话状态和存储端口 |
 | `src/platform/` | GSV2/WAL v2、SQLite schema v2、Steam Cloud（版本化接口自动扫描）、日志、游戏资源（ARZ/ARC）和按需 LRU 图标 |
 | `src/ui/` | D3D11 画面、ImGui 面板、统一输入门控、IMM32 底部候选栏和悬浮提示 |

@@ -1602,6 +1602,23 @@ static void drawGroundPickupOption(bool busy) {
     }
 }
 
+static void drawExclusiveFsImeOption() {
+    static bool saveFailed = false;
+    bool enabled = overlay::ime::exclusiveFsSuppressEnabled();
+    if (ImGui::Checkbox("全屏独占下防输入法切出", &enabled)) {
+        saveFailed = !overlay::ime::setExclusiveFsSuppressEnabled(enabled);
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("仅在游戏处于全屏独占模式且盒子面板关闭时生效：\n"
+                          "进世界后临时禁用窗口输入法，防止按键弹出中文候选窗把游戏顶出全屏。\n"
+                          "按 F8 打开盒子时自动恢复中文搜索；窗口模式、无边框与主菜单不受影响。");
+    }
+    if (saveFailed) {
+        ImGui::TextColored(panelStyle::color(panelStyle::danger),
+                           "输入法保护设置保存失败，本次仍生效。\n下次启动时请检查开关。");
+    }
+}
+
 enum class ToolbarIcon { Sort, List, Grid, Settings };
 
 static bool toolbarIcon(ToolbarIcon icon, const char* id, const char* hint, bool active = false, ImU32 dot = 0) {
@@ -1738,6 +1755,7 @@ static void drawSettings(bool busy, size_t total, size_t limit) {
     if (g_returned > 0) ImGui::TextDisabled("本次取回 %ld 件", g_returned);
     ImGui::Separator();
     drawGroundPickupOption(busy);
+    drawExclusiveFsImeOption();
     ImGui::BeginDisabled(busy);
     if (ImGui::Button("刷新缓存")) {
         requestRefresh();
