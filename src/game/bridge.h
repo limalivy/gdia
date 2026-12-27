@@ -11,6 +11,10 @@ bool tryCapture(void* sack, void* item);
 bool canObserveGroundPickup();
 // 地面拾取进包前拦截：写入成功返回 true（跳过进包，待命令返回后回收对象）；失败返回 false（原样进背包）
 bool tryCaptureGroundPickup(void* player, void* item);
+// 有限功能地面装备过滤：命中规则返回 true 强制显示；否则返回 false 交回游戏自带过滤器
+bool shouldForceShowGroundItem(const void* item);
+// 进出世界切换时清空地面对象元数据与决策缓存
+void onWorldAliveChanged(bool alive);
 size_t sackCount();
 
 // 每帧由 Update 钩子推进的用例（都在游戏线程，单帧内完成）

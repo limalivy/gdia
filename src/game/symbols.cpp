@@ -1,6 +1,6 @@
 // 符号表 + 预检 + ItemEquipment 主虚表初始化定位（Vault-Only 极简零偏移版）。
-// 共 24 个符号（23 游戏/引擎 + 1 user32），零内部偏移、零栈命令对象 ABI、零 PE 指纹强阻断；
-// GetUIDisplayText、ObjectManager、地面拾取均为独立可降级能力。
+// 共 26 个符号（25 游戏/引擎 + 1 user32），零内部偏移、零栈命令对象 ABI、零 PE 指纹强阻断；
+// GetUIDisplayText、ObjectManager、地面拾取、地面装备过滤均为独立可降级能力。
 #include "game/symbols.h"
 
 #include <atomic>
@@ -98,7 +98,7 @@ bool vtableRangeReadable(HMODULE mod, const void* vt, int slots) {
 }  // namespace
 
 // 符号表：rva 恒为 0（严禁硬编码跨版本过期 RVA 兜底）；required = 缺了就不注入。
-// 共 24 项（23 游戏/引擎 + 1 user32），零游戏内部成员偏移、零栈命令对象 ABI、不暂停游戏世界时间。
+// 共 26 项（25 游戏/引擎 + 1 user32），零游戏内部成员偏移、零栈命令对象 ABI、不暂停游戏世界时间。
 static const SymDef kSymbols[] = {
     // ---- 核心捕获 / 取回（11 项必需 + 2 项可选只读）
     {"Game.dll", "?GetItemReplicaInfo@Item@GAME@@UEBAXAEAUItemReplicaInfo@2@@Z",
@@ -150,6 +150,11 @@ static const SymDef kSymbols[] = {
     {"Engine.dll", "?DestroyObjectEx@ObjectManager@GAME@@QEAAXPEAVObject@2@PEBDH@Z", 0, false,
      (void**)&api().destroyObjectEx},
 
+    // ---- 有限功能地面装备过滤（仅 2 符号，可选降级，缺失时仅停用过滤不影响核心仓库）
+    {"Engine.dll", "?GetObjectId@Object@GAME@@QEBAIXZ", 0, false, (void**)&api().getObjectId},
+    {"Game.dll", "?PassLootFilter@Item@GAME@@QEBA_NW4ItemIgnore@InGameUIActorCapture@2@@Z", 0, false,
+     (void**)&api().passLootFilter},
+
     // ---- 输入：与游戏版本无关，但需确认可挂钩
     {"user32.dll", "PeekMessageA", 0, true, (void**)&api().peekMessageA},
 };
@@ -176,6 +181,11 @@ bool groundPickupSymbolsReady() {
            a.executePickup && a.giveItemToCharacter && a.getObjectManager && a.destroyObjectEx;
 }
 
+bool lootFilterSymbolsReady() {
+    const auto& a = api();
+    return a.getObjectId && a.passLootFilter && a.getReplica && a.isSoulbound;
+}
+
 uint32_t capabilities() {
     const auto& a = api();
     uint32_t caps = abi::CapNone;
@@ -187,6 +197,7 @@ uint32_t capabilities() {
     if (displayTextSlot() >= 0) caps |= abi::CapDisplayText;
     if (a.getObjectManager && a.destroyObjectEx) caps |= abi::CapObjectLifecycle;
     if (groundPickupSymbolsReady()) caps |= abi::CapGroundPickup;
+    if (lootFilterSymbolsReady()) caps |= abi::CapLootFilter;
     caps &= ~g_disabledCapsForTest.load(std::memory_order_acquire);
     return caps;
 }

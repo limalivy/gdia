@@ -9,6 +9,7 @@
 #include "core/item.h"
 #include "core/compare.h"
 #include "core/library.h"
+#include "core/loot_filter.h"
 #include "core/panel_model.h"
 #include "core/pinyin.h"
 #include "core/query.h"
@@ -847,6 +848,171 @@ static void testPinyin() {
     CHECK(matches("火焰 Sword", "sword"));
 }
 
+static void testLootFilter() {
+    using namespace gdia::loot_filter;
+
+    // 1) 配置默认、钳制与空规则短路
+    Config def;
+    CHECK(!def.enabled && def.maxOwnedToShow == 5);
+    CHECK(!def.showMonsterInfrequent && def.showEpic && def.showLegendary);
+    CHECK(def.miAffixMode == AffixMatchMode::BaseAndAffixes);
+    CHECK(def.forceShowUniqueAffix && def.forceShowAscendant);
+    CHECK(!hasAnyActiveRule(def) && !needsVaultCounts(def));
+
+    Config bad = def;
+    bad.enabled = true;
+    bad.maxOwnedToShow = 0;
+    CHECK(sanitizeConfig(bad).maxOwnedToShow == kMinOwnedThreshold);
+    bad.maxOwnedToShow = 999;
+    CHECK(sanitizeConfig(bad).maxOwnedToShow == kMaxOwnedThreshold);
+
+    Config emptyRule = def;
+    emptyRule.enabled = true;
+    emptyRule.showMonsterInfrequent = false;
+    emptyRule.showEpic = false;
+    emptyRule.showLegendary = false;
+    emptyRule.forceShowUniqueAffix = false;
+    emptyRule.forceShowAscendant = false;
+    CHECK(!hasAnyActiveRule(emptyRule));
+    emptyRule.forceShowAscendant = true;
+    CHECK(hasAnyActiveRule(emptyRule) && !needsVaultCounts(emptyRule));
+
+    // 2) 底材分类与地面元数据筛选（破损/非装备/绑定/堆叠/白黄普通绿短路不存串）
+    CHECK(classifyBaseRecord("Rare") == BaseRarity::MonsterInfrequent);
+    CHECK(classifyBaseRecord("Epic") == BaseRarity::Epic);
+    CHECK(classifyBaseRecord("Legendary") == BaseRarity::Legendary);
+    CHECK(classifyBaseRecord("Common") == BaseRarity::Other);
+    CHECK(classifyBaseRecord("Magical") == BaseRarity::Other);
+    CHECK(classifyBaseRecord("Broken") == BaseRarity::Other);
+
+    gdia::ItemRecord probe;
+    probe.baseRecord = "Records\\Items\\GearWeapons\\Swords1h\\A01_Sword.dbr";
+    probe.stackSize = 1;
+    CHECK(!buildGroundItemMeta(probe, false, false, "Legendary").eligible);  // 非装备
+    CHECK(!buildGroundItemMeta(probe, true, true, "Legendary").eligible);    // 灵魂绑定
+    CHECK(!buildGroundItemMeta(probe, true, false, "Broken").eligible);      // 破损灰装
+    CHECK(!buildGroundItemMeta(probe, true, false, "Common").eligible);      // 白装/普通绿装无特殊词缀
+    probe.stackSize = 2;
+    CHECK(!buildGroundItemMeta(probe, true, false, "Legendary").eligible);   // 可堆叠
+    probe.stackSize = 1;
+
+    // 普通底材若带 FoA 飞升词缀：OR 强制显示仍可命中
+    gdia::ItemRecord ascCommon = probe;
+    ascCommon.ascendant1 = "records/items/lootaffixes/ascended/test_asc01.dbr";
+    const GroundItemMeta ascCommonMeta = buildGroundItemMeta(ascCommon, true, false, "Common");
+    CHECK(ascCommonMeta.eligible && ascCommonMeta.rarity == BaseRarity::Other && ascCommonMeta.hasAscendant);
+
+    // 3) 仓库计数索引：特绿（仅底材 vs 底材+词缀）、史诗、传奇、SC/HC、Mod、非 Available 排除
+    const std::string kMiBase = "records/items/gearweapons/swords1h/b001_mi_sword.dbr";
+    const std::string kEpicBase = "records/items/geartorso/c001_epic_chest.dbr";
+    const std::string kLegBase = "records/items/gearhead/d001_leg_helm.dbr";
+    const std::string kCommonBase = "records/items/gearweapons/swords1h/a001_white.dbr";
+
+    auto classify = [&](const std::string& p) -> std::string_view {
+        const std::string n = normalizeRecord(p);
+        if (n == kMiBase) return "Rare";
+        if (n == kEpicBase) return "Epic";
+        if (n == kLegBase) return "Legendary";
+        return "Common";
+    };
+
+    auto makeRec = [](uint32_t id, std::string base, std::string pfx, std::string sfx,
+                      bool hc = false, std::string mod = {},
+                      gdia::ReturnState st = gdia::ReturnState::Available) {
+        auto r = std::make_shared<gdia::ItemRecord>();
+        r->id = id;
+        r->baseRecord = std::move(base);
+        r->prefixRecord = std::move(pfx);
+        r->suffixRecord = std::move(sfx);
+        r->hardcore = hc;
+        r->mod = std::move(mod);
+        r->returnState = st;
+        return r;
+    };
+
+    gdia::ItemList items;
+    // 特绿：同底材 2 件不同词缀（SC 原版），外加 1 件 HC、1 件 Mod、1 件 Queued、1 件普通绿装
+    items.push_back(makeRec(1, kMiBase, "pfx/a.dbr", "sfx/1.dbr"));
+    items.push_back(makeRec(2, kMiBase, "pfx/b.dbr", "sfx/2.dbr"));
+    items.push_back(makeRec(3, kMiBase, "pfx/a.dbr", "sfx/1.dbr", true));
+    items.push_back(makeRec(4, kMiBase, "pfx/a.dbr", "sfx/1.dbr", false, "custom_mod"));
+    items.push_back(makeRec(5, kMiBase, "pfx/a.dbr", "sfx/1.dbr", false, "", gdia::ReturnState::Queued));
+    items.push_back(makeRec(6, kCommonBase, "pfx/rare_x.dbr", ""));
+    // 史诗：2 件（其中 1 件带大写反斜杠，验证规范化合并计数）
+    items.push_back(makeRec(7, kEpicBase, "", ""));
+    items.push_back(makeRec(8, "Records\\Items\\GearTorso\\C001_Epic_Chest.dbr", "", ""));
+    // 传奇：5 件（已达默认阈值 5）
+    for (uint32_t i = 0; i < 5; ++i) items.push_back(makeRec(10 + i, kLegBase, "", ""));
+
+    VaultCountIndex idx;
+    idx.rebuild(items, 1, false, "", classify);
+    CHECK(idx.matches(1, false, "") && !idx.matches(2, false, "") && !idx.matches(1, true, ""));
+    CHECK(idx.indexedItemCount() == 9);  // 2 特绿 + 2 史诗 + 5 传奇（跳过 HC/Mod/Queued/普通底材）
+
+    Config cfg;
+    cfg.enabled = true;
+    cfg.maxOwnedToShow = 2;
+    cfg.showMonsterInfrequent = true;
+    cfg.showEpic = true;
+    cfg.showLegendary = true;
+    cfg.miAffixMode = AffixMatchMode::BaseOnly;
+    cfg.forceShowUniqueAffix = false;
+    cfg.forceShowAscendant = false;
+
+    gdia::ItemRecord dropMi;
+    dropMi.baseRecord = kMiBase;
+    dropMi.prefixRecord = "pfx/a.dbr";
+    dropMi.suffixRecord = "sfx/1.dbr";
+    dropMi.stackSize = 1;
+    const GroundItemMeta miMeta = buildGroundItemMeta(dropMi, true, false, "Rare");
+    // 仅底材模式：仓库已有 2 件同底材特绿，不小于 2 → 不强制显示
+    CHECK(idx.countFor(miMeta, cfg) == 2 && !shouldForceShow(miMeta, cfg, idx));
+    // 底材+词缀模式：仓库仅 1 件 (pfx/a + sfx/1)，小于 2 → 强制显示
+    cfg.miAffixMode = AffixMatchMode::BaseAndAffixes;
+    CHECK(idx.countFor(miMeta, cfg) == 1 && shouldForceShow(miMeta, cfg, idx));
+
+    // 史诗 2 件：阈值 2 不显示，阈值 3 显示
+    gdia::ItemRecord dropEpic;
+    dropEpic.baseRecord = kEpicBase;
+    dropEpic.stackSize = 1;
+    const GroundItemMeta epicMeta = buildGroundItemMeta(dropEpic, true, false, "Epic");
+    CHECK(!shouldForceShow(epicMeta, cfg, idx));
+    cfg.maxOwnedToShow = 3;
+    CHECK(shouldForceShow(epicMeta, cfg, idx));
+
+    // 传奇 5 件：阈值 5 不显示，但带蓝/紫专属词缀或飞升词缀时 OR 强制显示
+    cfg.maxOwnedToShow = 5;
+    gdia::ItemRecord dropLeg;
+    dropLeg.baseRecord = kLegBase;
+    dropLeg.stackSize = 1;
+    const GroundItemMeta legMeta = buildGroundItemMeta(dropLeg, true, false, "Legendary");
+    CHECK(!shouldForceShow(legMeta, cfg, idx));
+
+    gdia::ItemRecord dropLegUniq = dropLeg;
+    dropLegUniq.prefixRecord = "records/items/lootaffixes/prefixunique/d002_eyeofdominion_01.dbr";
+    const GroundItemMeta legUniqMeta = buildGroundItemMeta(dropLegUniq, true, false, "Legendary");
+    CHECK(legUniqMeta.hasUniqueAffix && !shouldForceShow(legUniqMeta, cfg, idx));
+    cfg.forceShowUniqueAffix = true;
+    CHECK(shouldForceShow(legUniqMeta, cfg, idx));  // 即使 5 >= 5 也因专属词缀 OR 放行
+
+    cfg.forceShowAscendant = true;
+    CHECK(shouldForceShow(ascCommonMeta, cfg, idx));  // 飞升词缀跨品级 OR 放行
+
+    // 4) L1 两级缓存：epoch 切换仅清决策表，保留静态 L1-Meta；超限自动清理
+    GroundFilterCache cache;
+    FilterEpoch ep1{1, 1, false, ""};
+    FilterEpoch ep2{2, 1, false, ""};
+    cache.putMeta(1001, legMeta);
+    cache.putDecision(1001, ep1, true);
+    bool cachedVal = false;
+    CHECK(cache.tryGetDecision(1001, ep1, cachedVal) && cachedVal);
+    CHECK(!cache.tryGetDecision(1001, ep2, cachedVal));  // epoch 变化后决策失效
+    CHECK(cache.findMeta(1001) != nullptr);              // 静态 L1-Meta 仍保留
+    CHECK(!cache.tryGetDecision(0, ep2, cachedVal));     // oid==0 不入缓存
+    for (uint32_t i = 1; i <= kMaxCachedGroundObjects + 5; ++i) cache.putMeta(i, legMeta);
+    CHECK(cache.metaSize() <= kMaxCachedGroundObjects);
+}
+
 int main() {
     testText();
     testQuery();
@@ -862,6 +1028,7 @@ int main() {
     testStatusLabels();
     testReplica();
     testSession();
+    testLootFilter();
     std::printf("core 测试：%d 通过，%d 失败\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

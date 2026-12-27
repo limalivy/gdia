@@ -26,6 +26,8 @@ typedef void* (*GetMainPlayerFn)(const void* engine);
 typedef bool (*IsHardcoreFn)(const void* player);
 typedef void (*GetDisplayTextFn)(const void* item, const void* character, MsvcGameTextVector* outVec, bool flag);
 typedef void (*GiveItemToCharacterFn)(void* player, void* item, bool skipSound, bool flag);
+typedef uint32_t (*GetObjectIdFn)(const void* obj);
+typedef bool (*PassLootFilterFn)(const void* item, int ignoreMode);
 typedef BOOL(WINAPI* PeekMessageAFn)(LPMSG, HWND, UINT, UINT, UINT);
 
 namespace game {
@@ -63,6 +65,10 @@ struct Api {
     // ---- Engine.dll：ObjectManager 托管生命周期
     void* (*getObjectManager)() = nullptr;
     void (*destroyObjectEx)(void* objectManager, void* object, const char* file, int line) = nullptr;
+
+    // ---- 有限功能地面装备过滤（可选降级：2 符号）
+    GetObjectIdFn getObjectId = nullptr;
+    PassLootFilterFn passLootFilter = nullptr;
 
     // ---- 输入
     PeekMessageAFn peekMessageA = nullptr;

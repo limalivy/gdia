@@ -75,6 +75,12 @@ static std::atomic<bool> g_deleteFailed{false};
 static GameCloudState g_activeCloudMode = GameCloudState::Unknown;
 static bool g_cloudModePaused = false;
 static std::atomic<bool> g_groundPickupEnabled{false};
+static std::atomic<bool> g_lootFilterActive{false};
+static std::atomic<uint64_t> g_lootFilterConfigVersion{1};
+static std::mutex g_lootFilterMu;
+static loot_filter::Config g_lootFilterCfg;
+static loot_filter::VaultCountIndex g_lootFilterCounts;
+static loot_filter::GroundFilterCache g_lootFilterCache;
 
 static uint64_t itemContentSignature(const ItemRecord& r) {
     uint64_t h = 14695981039346656037ULL;
@@ -332,6 +338,21 @@ void initStore(GameCloudState gameCloudState) {
     // 首次拾取可能早于打开面板，初始化时就恢复本机开关。
     g_groundPickupEnabled.store(platform::loadGroundPickupPref(g_storeDir));
     logf("地面拾取自动入库设置：%s", groundPickupEnabled() ? "开" : "关");
+    {
+        const loot_filter::Config loadedCfg = platform::loadLootFilterPref(g_storeDir);
+        std::lock_guard<std::mutex> lk(g_lootFilterMu);
+        g_lootFilterCfg = loadedCfg;
+        g_lootFilterCounts.clear();
+        g_lootFilterCache.clearAll();
+        g_lootFilterConfigVersion.fetch_add(1, std::memory_order_release);
+        g_lootFilterActive.store(loot_filter::hasAnyActiveRule(loadedCfg), std::memory_order_release);
+        logf("地面装备过滤设置：%s（阈值<%d 特绿=%d/%s 史诗=%d 传奇=%d 专属=%d 飞升=%d）",
+             loadedCfg.enabled ? "开" : "关", loadedCfg.maxOwnedToShow,
+             loadedCfg.showMonsterInfrequent ? 1 : 0,
+             loadedCfg.miAffixMode == loot_filter::AffixMatchMode::BaseOnly ? "仅底材" : "底材+词缀",
+             loadedCfg.showEpic ? 1 : 0, loadedCfg.showLegendary ? 1 : 0,
+             loadedCfg.forceShowUniqueAffix ? 1 : 0, loadedCfg.forceShowAscendant ? 1 : 0);
+    }
     logPerfMem("initStore.total", perfMs(PerfClock::now() - totalStarted));
     g_storeInitialized.store(true, std::memory_order_release);
 }
@@ -552,6 +573,96 @@ bool setGroundPickupEnabled(bool enabled) {
     if (platform::saveGroundPickupPref(g_storeDir, enabled)) return true;
     logf("地面拾取自动入库设置保存失败，本次游戏仍为%s", enabled ? "开" : "关");
     return false;
+}
+
+loot_filter::Config lootFilterConfig() {
+    std::lock_guard<std::mutex> lk(g_lootFilterMu);
+    return g_lootFilterCfg;
+}
+
+bool setLootFilterConfig(const loot_filter::Config& rawCfg) {
+    const loot_filter::Config cfg = loot_filter::sanitizeConfig(rawCfg);
+    {
+        std::lock_guard<std::mutex> lk(g_lootFilterMu);
+        g_lootFilterCfg = cfg;
+        g_lootFilterCache.clearDecisions();
+        g_lootFilterConfigVersion.fetch_add(1, std::memory_order_release);
+        g_lootFilterActive.store(loot_filter::hasAnyActiveRule(cfg), std::memory_order_release);
+    }
+    if (platform::saveLootFilterPref(g_storeDir, cfg)) return true;
+    logf("地面装备过滤设置保存失败，本次游戏仍按新配置生效");
+    return false;
+}
+
+void onWorldAliveChanged(bool /*alive*/) {
+    std::lock_guard<std::mutex> lk(g_lootFilterMu);
+    g_lootFilterCache.clearAll();
+}
+
+bool shouldForceShowGroundItem(const void* item) {
+    if (!item || !g_lootFilterActive.load(std::memory_order_acquire)) return false;
+    if (!g_storeInitialized.load(std::memory_order_acquire) || !g_worldAlive) return false;
+    if (game::ports::abiReadOnlyLock() || !arz::isOpen()) return false;
+
+    const uint32_t oid = game::ports::objectIdOf(item);
+    std::lock_guard<std::mutex> lk(g_lootFilterMu);
+    const loot_filter::Config cfg = g_lootFilterCfg;
+    if (!loot_filter::hasAnyActiveRule(cfg)) return false;
+
+    loot_filter::FilterEpoch epoch;
+    epoch.libVersion = lib::version();
+    epoch.configVersion = g_lootFilterConfigVersion.load(std::memory_order_acquire);
+    epoch.hardcore = (g_hardcore != 0);
+    epoch.mod = arz::activeMod();
+
+    bool cachedShow = false;
+    if (g_lootFilterCache.tryGetDecision(oid, epoch, cachedShow)) return cachedShow;
+
+    loot_filter::GroundItemMeta localMeta;
+    const loot_filter::GroundItemMeta* meta = g_lootFilterCache.findMeta(oid);
+    if (!meta) {
+        const bool soulbound = game::ports::isItemSoulbound(item);
+        if (soulbound) {
+            localMeta = {};
+        } else {
+            ItemRecord probe;
+            if (!game::ports::readItemReplica(item, probe)) {
+                // ABI 结构自保护刚触发时不写缓存，立即放行交回原版
+                if (game::ports::abiReadOnlyLock()) return false;
+                localMeta = {};
+            } else {
+                const bool isEq = arz::isEquipmentClass(arz::classOf(probe.baseRecord));
+                const bool dbrSb = isEq && arz::isSoulboundInDbr(probe.baseRecord);
+                const std::string_view baseCls = isEq ? arz::classificationOf(probe.baseRecord) : std::string_view{};
+                localMeta = loot_filter::buildGroundItemMeta(probe, isEq, soulbound || dbrSb, baseCls);
+            }
+        }
+        if (oid != 0) {
+            meta = &g_lootFilterCache.putMeta(oid, std::move(localMeta));
+        } else {
+            meta = &localMeta;
+        }
+    }
+
+    if (!meta->eligible) {
+        g_lootFilterCache.putDecision(oid, epoch, false);
+        return false;
+    }
+
+    if (loot_filter::needsVaultCounts(cfg) &&
+        !g_lootFilterCounts.matches(epoch.libVersion, epoch.hardcore, epoch.mod)) {
+        uint64_t snapVer = 0;
+        const auto snap = lib::snapshot(&snapVer);
+        if (snap) {
+            g_lootFilterCounts.rebuild(*snap, snapVer, epoch.hardcore, epoch.mod,
+                                       [](const std::string& path) { return arz::classificationOf(path); });
+            epoch.libVersion = snapVer;
+        }
+    }
+
+    const bool show = loot_filter::shouldForceShow(*meta, cfg, g_lootFilterCounts);
+    g_lootFilterCache.putDecision(oid, epoch, show);
+    return show;
 }
 
 // ---------------------------------------------------------------- 托管临时对象（委托 game::ports）
@@ -1485,6 +1596,9 @@ void syncActiveModResources() {
             arz::close();
             logf("ARZ 新来源加载失败，已停用旧来源并等待重试");
         }
+        std::lock_guard<std::mutex> lk(g_lootFilterMu);
+        g_lootFilterCache.clearAll();
+        g_lootFilterCounts.clear();
     }
     if (arc::activeMod() != mod) {
         icons::requestModReload(mod);

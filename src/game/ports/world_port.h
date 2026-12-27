@@ -1,6 +1,7 @@
 #pragma once
 // 游戏世界、角色模式、云开关与 Mod 身份门面（Vault-Only 精简版）。
 
+#include <cstdint>
 #include <string>
 
 #include "platform/store_control.h"
@@ -13,6 +14,8 @@ int currentMode(void* engine);
 bool isTransferOpen(void* engine, bool* knownOut = nullptr);
 GameCloudState queryCloudStorage(void* engine);
 bool isSinglePlayer();
+// 获取引擎对象唯一 ID（Engine.dll!Object::GetObjectId），接口缺失或对象为空返回 0。
+uint32_t objectIdOf(const void* object);
 
 // 读取当前 GameInfo::GetModName：成功返回 true（原版游戏 outMod 为空串），接口缺失或读取异常返回 false。
 bool queryActiveModName(std::string& outMod);

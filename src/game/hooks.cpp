@@ -1,4 +1,4 @@
-// 游戏钩子（极简 6 目标版）：AddItem 两个重载、每帧 Update、消息队列输入过滤与 2 钩子地面直存。
+// 游戏钩子（极简 7 目标版）：AddItem 两个重载、每帧 Update、消息队列输入过滤、2 钩子地面直存与可选地面装备过滤。
 // 钩子里只做“最短路径”：判定 + 转交 ports/bridge/app，不在钩子里写业务。
 #include <windows.h>
 
@@ -24,7 +24,9 @@ static AddItemDropFn o_addItemDrop = nullptr;
 static UpdateFn o_update = nullptr;
 static void (*o_executePickup)(void*) = nullptr;
 static GiveItemToCharacterFn o_giveItemToCharacter = nullptr;
+static PassLootFilterFn o_passLootFilter = nullptr;
 static std::atomic<bool> g_groundPickupAvailable{false};
+static std::atomic<bool> g_lootFilterAvailable{false};
 
 // 单人地面拾取作用域：
 // CharPickUpConfigCmd::Execute 内部依次执行 Item::OnPickup → World::RemoveEntity →
@@ -39,6 +41,14 @@ struct GroundPickupScope {
 static thread_local GroundPickupScope* g_groundPickup = nullptr;
 
 bool groundPickupAvailable() { return g_groundPickupAvailable.load(); }
+bool lootFilterAvailable() { return g_lootFilterAvailable.load(); }
+
+// 有限功能地面装备过滤钩子：仅在正常显示模式（ignoreMode == 0）下先走 GDIB，
+// 命中规则强制返回 true，否则一律交回原版 Item::PassLootFilter（保留 Alt 显全/全隐藏快捷键等原生行为）。
+static bool hkPassLootFilter(const void* item, int ignoreMode) {
+    if (ignoreMode == 0 && item && shouldForceShowGroundItem(item)) return true;
+    return o_passLootFilter(item, ignoreMode);
+}
 
 static void hkExecutePickup(void* command) {
     GroundPickupScope scope;
@@ -148,8 +158,12 @@ bool installHooks() {
         {"AddItemDrop", (void*)a.addItemDrop, (void*)hkAddItemDrop, (void**)&o_addItemDrop},
         {"Update", (void*)a.update, (void*)hkUpdate, (void**)&o_update},
     };
+    const bool lootFilterReady = game::lootFilterSymbolsReady();
+    if (!lootFilterReady) logf("地面装备过滤不可用：原版接口不完整");
     game::HookSpec optionalHooks[] = {
         {"PeekMessageA", (void*)a.peekMessageA, (void*)hkPeekMessageA, (void**)&o_peekMessageA},
+        {"Item::PassLootFilter", lootFilterReady ? (void*)a.passLootFilter : nullptr, (void*)hkPassLootFilter,
+         (void**)&o_passLootFilter},
     };
     const bool pickupReady = game::groundPickupSymbolsReady();
     if (!pickupReady) logf("地面拾取直存不可用：原版接口不完整");
@@ -184,6 +198,7 @@ bool installHooks() {
     }
     if (!r.requiredOk) {
         g_groundPickupAvailable.store(false);
+        g_lootFilterAvailable.store(false);
         logf("FATAL 必需钩子安装或启用失败（batch=%d），已全量回滚（rolledBack=%d）",
              r.batchEnableStatus, r.rolledBack ? 1 : 0);
         return false;
@@ -205,9 +220,14 @@ bool installHooks() {
     if (r.atomicGroupEnabled) logf("地面拾取直存钩子已就绪（2 钩子进包前直存，无 pickup.pending）");
     else if (pickupReady) logf("地面拾取直存不可用：原子钩子组挂钩失败并已撤销");
 
-    logf("必需钩子已启用：AddItem=%d AddItemDrop=%d Update=%d（共 6 个 MinHook 目标）",
+    const bool lootFilterEnabled = lootFilterReady && optionalHooks[1].enabled;
+    g_lootFilterAvailable.store(lootFilterEnabled);
+    if (lootFilterEnabled) logf("地面装备过滤钩子已就绪（Object::GetObjectId + Item::PassLootFilter）");
+    else if (lootFilterReady) logf("地面装备过滤不可用：Item::PassLootFilter 挂钩失败");
+
+    logf("必需钩子已启用：AddItem=%d AddItemDrop=%d Update=%d LootFilter=%d（最多 7 个 MinHook 目标）",
          requiredHooks[0].enabled ? 1 : 0, requiredHooks[1].enabled ? 1 : 0,
-         requiredHooks[2].enabled ? 1 : 0);
+         requiredHooks[2].enabled ? 1 : 0, lootFilterEnabled ? 1 : 0);
     return true;
 }
 

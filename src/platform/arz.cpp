@@ -58,6 +58,7 @@ struct Loc {
 std::vector<std::unique_ptr<Db>> g_dbs;
 std::unordered_map<std::string, Loc> g_records;
 std::unordered_map<std::string, std::string> g_itemClasses;
+std::unordered_map<std::string, std::string> g_itemClassifications;
 std::string g_activeMod;
 
 // 1.3.1.2 的 GameEngine::GetGameTextStyleName 所用的 gameengine.dbr 字段顺序。
@@ -226,6 +227,7 @@ void close() {
     g_textStyles = {};
     g_textStylesLoaded = false;
     g_itemClasses.clear();
+    g_itemClassifications.clear();
     g_activeMod.clear();
     g_dbs.clear();
     g_records.clear();
@@ -360,6 +362,14 @@ std::string_view classOf(const std::string& recordPath) {
     const auto cached = g_itemClasses.find(norm);
     if (cached != g_itemClasses.end()) return cached->second;
     return g_itemClasses.emplace(norm, stringFieldOf(norm, "Class")).first->second;
+}
+
+std::string_view classificationOf(const std::string& recordPath) {
+    if (!isOpen()) return {};
+    const std::string norm = normalizeRecordPath(recordPath);
+    const auto cached = g_itemClassifications.find(norm);
+    if (cached != g_itemClassifications.end()) return cached->second;
+    return g_itemClassifications.emplace(norm, stringFieldOf(norm, "itemClassification")).first->second;
 }
 
 bool isEquipmentClass(std::string_view cls) {

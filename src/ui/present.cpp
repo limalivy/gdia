@@ -376,7 +376,7 @@ static void drawFrame(IDXGISwapChain* sc) {
         const bool wasWanted = s.wanted;
         s = session::step(s, w, toggle, close);
         if (toggle) logf("F8 → 面板意图=%s", s.wanted ? "开" : "关");
-        if (close && !w.refreshBusy && wasWanted) logf("ESC → 收起面板（游戏菜单不弹出）");
+        if (close && !w.refreshBusy && wasWanted) logf("收起面板（ESC / 关闭按钮）");
 
         const bool wasVisible = g_visible;
         g_visible = s.visible;

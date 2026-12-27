@@ -20,6 +20,7 @@ enum Capability : uint32_t {
     CapDisplayText     = 1u << 1,  // 物品本地化文本（可选降级，ItemEquipment 主表定位）
     CapObjectLifecycle = 1u << 2,  // Engine ObjectManager 托管回收
     CapGroundPickup    = 1u << 3,  // 单人地面拾取直存入库（2 钩子无 pickup.pending）
+    CapLootFilter      = 1u << 4,  // 有限功能地面装备过滤（Object::GetObjectId + Item::PassLootFilter）
 };
 
 }  // namespace gdia::game::abi

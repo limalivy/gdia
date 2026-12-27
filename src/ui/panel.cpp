@@ -31,6 +31,7 @@
 #include "platform/panel_prefs.h"
 #include "platform/store_control.h"
 #include "ui/ime.h"
+#include "ui/input_gate.h"
 #include "ui/panel_style.h"
 
 namespace gdia {
@@ -1624,7 +1625,121 @@ static void drawExclusiveFsImeOption() {
     }
 }
 
-enum class ToolbarIcon { Sort, List, Grid, Settings };
+static void drawLootFilterOption(bool busy) {
+    static bool saveFailed = false;
+    const bool available = lootFilterAvailable();
+    const bool usable = available && storeInitialized() && !storeIssue();
+    loot_filter::Config cfg = lootFilterConfig();
+    bool changed = false;
+
+    ImGui::BeginDisabled(!usable || busy);
+    if (ImGui::Checkbox("启用地面装备过滤", &cfg.enabled)) changed = true;
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip(available
+                              ? "按当前模式与当前 Mod 的仓库件数及特殊词缀，放行满足条件的地面装备显示。"
+                              : "当前游戏的地面过滤接口不可用。");
+    }
+
+    ImGui::BeginDisabled(!usable || busy || !cfg.enabled);
+    ImGui::Indent(12.0f);
+
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("仓库少于");
+    ImGui::SameLine();
+    char thresholdPreview[16];
+    snprintf(thresholdPreview, sizeof(thresholdPreview), "%d", cfg.maxOwnedToShow);
+    ImGui::SetNextItemWidth(84.0f);
+    if (ImGui::BeginCombo("##loot_filter_max", thresholdPreview)) {
+        g_modalOpen = true;
+        for (int n = loot_filter::kMinOwnedThreshold; n <= loot_filter::kMaxOwnedThreshold; ++n) {
+            char label[16];
+            snprintf(label, sizeof(label), "%d", n);
+            const bool selected = (cfg.maxOwnedToShow == n);
+            if (ImGui::Selectable(label, selected)) {
+                cfg.maxOwnedToShow = n;
+                changed = true;
+            }
+            if (selected) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::SameLine();
+    ImGui::TextUnformatted("件时显示");
+
+    std::string rarityPreview;
+    auto appendName = [&](const char* name) {
+        if (!rarityPreview.empty()) rarityPreview += "、";
+        rarityPreview += name;
+    };
+    if (cfg.showMonsterInfrequent) appendName("特绿");
+    if (cfg.showEpic) appendName("史诗");
+    if (cfg.showLegendary) appendName("传奇");
+    if (rarityPreview.empty()) rarityPreview = "未选择品质";
+
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("生效品质");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(176.0f);
+    if (ImGui::BeginCombo("##loot_filter_rarities", rarityPreview.c_str())) {
+        g_modalOpen = true;
+        ImGui::PushStyleColor(ImGuiCol_CheckMark, colorForClass(5));
+        if (ImGui::Checkbox("特绿", &cfg.showMonsterInfrequent)) changed = true;
+        ImGui::PopStyleColor();
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!cfg.showMonsterInfrequent);
+        int miMode = (cfg.miAffixMode == loot_filter::AffixMatchMode::BaseOnly) ? 0 : 1;
+        if (ImGui::RadioButton("仅底材", &miMode, 0)) {
+            cfg.miAffixMode = loot_filter::AffixMatchMode::BaseOnly;
+            changed = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::RadioButton("底材+词缀", &miMode, 1)) {
+            cfg.miAffixMode = loot_filter::AffixMatchMode::BaseAndAffixes;
+            changed = true;
+        }
+        ImGui::EndDisabled();
+
+        ImGui::PushStyleColor(ImGuiCol_CheckMark, colorForClass(6));
+        if (ImGui::Checkbox("史诗", &cfg.showEpic)) changed = true;
+        ImGui::PopStyleColor();
+
+        ImGui::PushStyleColor(ImGuiCol_CheckMark, colorForClass(7));
+        if (ImGui::Checkbox("传奇", &cfg.showLegendary)) changed = true;
+        ImGui::PopStyleColor();
+
+        ImGui::EndCombo();
+    }
+
+    if (ImGui::Checkbox("蓝/紫专属词缀强制显示", &cfg.forceShowUniqueAffix)) changed = true;
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("统治之眼、装饰护肩、旋涡石等带隐藏随机词缀的蓝/紫装强制显示（与「少于 X 件」为或关系）。");
+    }
+
+    if (ImGui::Checkbox("飞升词缀强制显示", &cfg.forceShowAscendant)) changed = true;
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("带 FoA 飞升词缀的装备强制显示（与「少于 X 件」为或关系）。");
+    }
+
+    ImGui::Unindent(12.0f);
+    ImGui::EndDisabled();
+
+    ImGui::PushTextWrapPos(ImGui::GetCursorPos().x + 280.0f);
+    ImGui::TextDisabled("提示：命中过滤规则强制显示，否则由游戏内过滤器判断");
+    ImGui::PopTextWrapPos();
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("若要隐藏仓库已满 X 件的装备，请在游戏内过滤器取消勾选对应品质。\n"
+                          "注意：游戏内勾选「稀有」会连带放行特绿，勾选「总是显示独特/双绿」也会放行对应装备。");
+    }
+
+    if (changed) saveFailed = !setLootFilterConfig(cfg);
+    if (saveFailed) {
+        ImGui::TextColored(panelStyle::color(panelStyle::danger),
+                           "地面过滤设置保存失败，本次仍生效。\n下次启动时请检查开关。");
+    }
+}
+
+enum class ToolbarIcon { Sort, List, Grid, Settings, Close };
 
 static bool toolbarIcon(ToolbarIcon icon, const char* id, const char* hint, bool active = false, ImU32 dot = 0) {
     const float size = ImGui::GetFrameHeight();
@@ -1659,6 +1774,10 @@ static bool toolbarIcon(ToolbarIcon icon, const char* id, const char* hint, bool
             const float x = std::cos(angle), y = std::sin(angle);
             line(5 * x, 5 * y, 7 * x, 7 * y);
         }
+        break;
+    case ToolbarIcon::Close:
+        line(-6, -6, 6, 6);
+        line(6, -6, -6, 6);
         break;
     }
     if (dot) draw->AddCircleFilled(point(11, 11), 2.0f * scale, ImGui::GetColorU32(dot));
@@ -1761,6 +1880,9 @@ static void drawSettings(bool busy, size_t total, size_t limit) {
     ImGui::Separator();
     drawGroundPickupOption(busy);
     drawExclusiveFsImeOption();
+    ImGui::Separator();
+    drawLootFilterOption(busy);
+    ImGui::Separator();
     ImGui::BeginDisabled(busy);
     if (ImGui::Button("刷新缓存")) {
         requestRefresh();
@@ -1792,7 +1914,7 @@ static void drawToolbar(bool hardcore, bool busy, size_t total, size_t limit) {
     const float gap = ImGui::GetStyle().ItemSpacing.x;
     const float padding = ImGui::GetStyle().FramePadding.x * 2.0f;
     const float icon = ImGui::GetFrameHeight();
-    const float iconsWidth = 3 * icon + 2 * gap;
+    const float iconsWidth = 4 * icon + 3 * gap;
     const float modeWidth = ImGui::CalcTextSize(mode).x + 14.0f;
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(mode);
@@ -1901,9 +2023,18 @@ static void drawToolbar(bool hardcore, bool busy, size_t total, size_t limit) {
                     g_grid ? "切换为列表" : "切换为缩略图")) setGridView(!g_grid);
     ImGui::EndDisabled();
     ImGui::SameLine();
-    const ImU32 settingsDot = groundPickupEnabled() ? IM_COL32(104, 201, 138, 255) : dataChanged() ? panelStyle::goldHot : 0;
+    const ImU32 settingsDot =
+        (groundPickupEnabled() || lootFilterConfig().enabled) ? IM_COL32(104, 201, 138, 255)
+        : dataChanged()                                       ? panelStyle::goldHot
+                                                              : 0;
     if (toolbarIcon(ToolbarIcon::Settings, "##settings", "设置", false, settingsDot)) ImGui::OpenPopup("设置##toolbar");
     drawSettings(busy, total, limit);
+    ImGui::SameLine();
+    ImGui::BeginDisabled(busy);
+    if (toolbarIcon(ToolbarIcon::Close, "##close", "关闭（ESC / F8）")) {
+        inputGate().requestClosePanel();
+    }
+    ImGui::EndDisabled();
     ImGui::EndChild();
 }
 

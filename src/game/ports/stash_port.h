@@ -42,6 +42,7 @@ SelfTestResult runStartupSelfTest(void* engine);
 
 // 装备入库准入：基于 ARZ Class 判定为装备/遗物、非堆叠且非灵魂绑定（零内部偏移）
 bool canArchiveItem(const void* item);
+bool isItemSoulbound(const void* item);
 
 // 严格读取物品副本与等级（哨兵越界或任一字符串布局损坏立即返回 false，杜绝 G07 静默丢词缀）
 bool readItemReplica(const void* item, ItemRecord& outRecord);

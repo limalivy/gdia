@@ -67,6 +67,7 @@ void onGameFrame(void* engine) {
     if (alive != g_worldAlive) {
         g_worldAlive = alive;
         worldJustEntered = (alive != 0);
+        onWorldAliveChanged(alive != 0);
         logf("世界%s → 面板%s", alive ? "已加载" : "已退出", alive ? "可用" : "不可用（自动收起）");
     }
 

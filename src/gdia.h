@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "core/item.h"
+#include "core/loot_filter.h"
 #include "platform/log.h"
 #include "platform/store_control.h"
 
@@ -70,6 +71,10 @@ void requestDelete(uint32_t id);
 bool groundPickupAvailable();
 bool groundPickupEnabled();
 bool setGroundPickupEnabled(bool enabled);  // 立即生效，返回本机偏好是否保存成功
+
+bool lootFilterAvailable();
+loot_filter::Config lootFilterConfig();
+bool setLootFilterConfig(const loot_filter::Config& cfg);  // 立即生效，返回本机偏好是否保存成功
 
 // ---- 游戏数据指纹 / 缓存重建（面板「刷新缓存」）
 // 库里的名称和属性行是捕获那一刻游戏生成的快照；ARZ 或 Text_*.arc 变了就得重建。

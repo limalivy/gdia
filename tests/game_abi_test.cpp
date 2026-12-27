@@ -19,6 +19,7 @@
 #include "game/hook_plan.h"
 #include "game/ports/object_lifecycle.h"
 #include "game/ports/stash_port.h"
+#include "game/ports/world_port.h"
 #include "game/symbols.h"
 #include "gdia.h"
 #include "platform/arz.h"
@@ -88,6 +89,10 @@ static_assert(
 static_assert(
     std::is_same<gdia::GiveItemToCharacterFn, void (*)(void*, void*, bool, bool)>::value,
     "GiveItemToCharacterFn 签名不匹配");
+static_assert(std::is_same<gdia::GetObjectIdFn, uint32_t (*)(const void*)>::value,
+              "GetObjectIdFn 签名不匹配");
+static_assert(std::is_same<gdia::PassLootFilterFn, bool (*)(const void*, int)>::value,
+              "PassLootFilterFn 签名不匹配");
 
 // ---- 2) MSVC SSO、分配器与 GuardedReplica 哨兵测试
 void testMsvcStringSsoAndAlloc() {
@@ -308,7 +313,7 @@ void testSymbolTableInvariants() {
     size_t count = 0;
     const SymDef* table = symbolTable(&count);
     CHECK(table != nullptr);
-    CHECK(count == 24);  // 极简 Vault-Only：23 游戏/引擎 + 1 user32 = 24
+    CHECK(count == 26);  // 极简 Vault-Only + 2 符号有限过滤：25 游戏/引擎 + 1 user32 = 26
 
     std::set<std::pair<std::string, std::string>> seenNames;
     std::set<void**> seenSlots;
@@ -316,6 +321,8 @@ void testSymbolTableInvariants() {
     size_t dataCount = 0;
     bool hasIeVtable = false;
     bool hasGiveItemToChar = false;
+    bool hasGetObjectId = false;
+    bool hasPassLootFilter = false;
 
     for (size_t i = 0; i < count; ++i) {
         const SymDef& s = table[i];
@@ -356,8 +363,16 @@ void testSymbolTableInvariants() {
         if (std::strcmp(s.name, "?GiveItemToCharacter@Player@GAME@@UEAAXPEAVItem@2@_N1@Z") == 0) {
             hasGiveItemToChar = true;
         }
+        if (std::strcmp(s.name, "?GetObjectId@Object@GAME@@QEBAIXZ") == 0) {
+            hasGetObjectId = true;
+            CHECK(std::strcmp(s.module, "Engine.dll") == 0 && !s.required && !s.data);
+        }
+        if (std::strcmp(s.name, "?PassLootFilter@Item@GAME@@QEBA_NW4ItemIgnore@InGameUIActorCapture@2@@Z") == 0) {
+            hasPassLootFilter = true;
+            CHECK(std::strcmp(s.module, "Game.dll") == 0 && !s.required && !s.data);
+        }
     }
-    CHECK(hasIeVtable && hasGiveItemToChar);
+    CHECK(hasIeVtable && hasGiveItemToChar && hasGetObjectId && hasPassLootFilter);
     CHECK(requiredCount == 12);  // 11 Game.dll 核心 + 1 user32（Engine.dll 全部可选降级）
     CHECK(dataCount == 2);  // gEngine + vtableItemEquipment
 
@@ -1019,6 +1034,55 @@ void testStartupCanarySelfTest() {
     api() = savedApi;
 }
 
+// ---- 9) 有限地面装备过滤：符号就绪判定、CapLootFilter 独立降级与端口空指针保护
+void testLootFilterReadinessAndPorts() {
+    using namespace gdia::game;
+    Api saved = api();
+    api() = Api{};
+    CHECK(!lootFilterSymbolsReady());
+    CHECK(!hasCapability(abi::CapLootFilter));
+
+    auto sentinel = [](uintptr_t n) { return reinterpret_cast<void*>(0x20000 + n * 0x10); };
+    void** slots[4] = {
+        (void**)&api().getObjectId,
+        (void**)&api().passLootFilter,
+        (void**)&api().getReplica,
+        (void**)&api().isSoulbound,
+    };
+    for (size_t i = 0; i < 4; ++i) *slots[i] = sentinel(i + 1);
+    CHECK(lootFilterSymbolsReady());
+    CHECK(hasCapability(abi::CapLootFilter));
+
+    for (size_t i = 0; i < 4; ++i) {
+        void* orig = *slots[i];
+        *slots[i] = nullptr;
+        CHECK(!lootFilterSymbolsReady());
+        CHECK(!hasCapability(abi::CapLootFilter));
+        *slots[i] = orig;
+    }
+
+    setDisabledCapabilitiesForTest(abi::CapLootFilter);
+    CHECK(!hasCapability(abi::CapLootFilter));
+    setDisabledCapabilitiesForTest(0);
+    CHECK(hasCapability(abi::CapLootFilter));
+
+    // objectIdOf 与 isItemSoulbound 门面校验
+    api().getObjectId = nullptr;
+    api().isSoulbound = nullptr;
+    int fakeItem = 7;
+    CHECK(ports::objectIdOf(&fakeItem) == 0);
+    CHECK(ports::objectIdOf(nullptr) == 0);
+    CHECK(!ports::isItemSoulbound(&fakeItem));
+    api().getObjectId = [](const void* obj) -> uint32_t { return obj ? 0x123456u : 0u; };
+    api().isSoulbound = [](const void* obj) -> bool { return obj != nullptr; };
+    CHECK(ports::objectIdOf(&fakeItem) == 0x123456u);
+    CHECK(ports::objectIdOf(nullptr) == 0u);
+    CHECK(ports::isItemSoulbound(&fakeItem));
+    CHECK(!ports::isItemSoulbound(nullptr));
+
+    api() = saved;
+}
+
 }  // namespace
 
 int main() {
@@ -1029,6 +1093,7 @@ int main() {
     testDxgiPresent1Forwarding();
     testHookInstallPlanRecoveryAndRollback();
     testStartupCanarySelfTest();
+    testLootFilterReadinessAndPorts();
 
     std::printf("游戏 ABI 离线测试完成：通过 %d 项，失败 %d 项\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

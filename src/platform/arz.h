@@ -20,6 +20,9 @@ const std::string& activeMod();
 // 装备分类用的 Class 字段。返回值在资源库关闭前有效。
 std::string_view classOf(const std::string& recordPath);
 
+// 底材品级用的 itemClassification 字段（如 Rare / Epic / Legendary / Common / Broken）。
+std::string_view classificationOf(const std::string& recordPath);
+
 // 零内部偏移入库准入判定：仅接受可装备类（护甲/饰品/武器/盾副手/遗物）。
 bool isEquipmentClass(std::string_view cls);
 

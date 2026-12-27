@@ -180,6 +180,11 @@ bool readItemReplica(const void* item, ItemRecord& r) {
     return true;
 }
 
+bool isItemSoulbound(const void* item) {
+    const auto& a = game::api();
+    return item && a.isSoulbound && a.isSoulbound(item);
+}
+
 bool canArchiveItem(const void* item) {
     const auto& a = game::api();
     if (!item || !a.isSoulbound || !a.getReplica) return false;

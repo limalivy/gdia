@@ -41,6 +41,11 @@ bool isSinglePlayer() {
     return info && a.isSinglePlayer(info);
 }
 
+uint32_t objectIdOf(const void* object) {
+    const auto& a = game::api();
+    return (object && a.getObjectId) ? a.getObjectId(object) : 0u;
+}
+
 bool queryActiveModName(std::string& outMod) {
     outMod.clear();
     const auto& a = game::api();

@@ -36,6 +36,7 @@ bool hasCapability(uint32_t capMask);
 void setDisabledCapabilitiesForTest(uint32_t mask);
 
 bool groundPickupSymbolsReady();
+bool lootFilterSymbolsReady();
 
 // 初始化阶段从 ItemEquipment 主虚表求得的 GetUIDisplayText 槽位（-1 = 不可用，降级跳过描述生成）；
 // 运行期 O(1) 无扫描，调用时通过传入物品自己的主虚表动态分派。

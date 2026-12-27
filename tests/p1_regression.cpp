@@ -708,6 +708,235 @@ static void testExclusiveFsImePrefs(const char* workDir) {
     check(gdia::platform::loadExclusiveFsImeSuppressPref(dir), "读取到重新开启");
 }
 
+static void writeSyntheticArz(const std::string& path,
+                              const std::vector<std::tuple<std::string, std::string, std::string>>& recs) {
+    // 合成最小合法 ARZ v3（单字面量块 LZ4），用于离线端到端测试 arz::classificationOf 与过滤钩子
+    std::vector<std::string> strings;
+    auto intern = [&](const std::string& s) -> uint32_t {
+        for (size_t i = 0; i < strings.size(); ++i)
+            if (strings[i] == s) return static_cast<uint32_t>(i);
+        strings.push_back(s);
+        return static_cast<uint32_t>(strings.size() - 1);
+    };
+    const uint32_t kClassKey = intern("Class");
+    const uint32_t kClassifKey = intern("itemClassification");
+
+    auto appendU16 = [](std::vector<uint8_t>& buf, uint16_t v) {
+        buf.push_back(static_cast<uint8_t>(v & 0xFF));
+        buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+    };
+    auto appendU32 = [](std::vector<uint8_t>& buf, uint32_t v) {
+        for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFF));
+    };
+
+    std::vector<uint8_t> payloadData;
+    struct RecMeta { uint32_t nameIdx, off, compSz, uncompSz; };
+    std::vector<RecMeta> metas;
+    for (const auto& [recName, cls, classif] : recs) {
+        const uint32_t nameIdx = intern(recName);
+        const uint32_t clsIdx = intern(cls);
+        const uint32_t classifIdx = intern(classif);
+        std::vector<uint8_t> raw;
+        appendU16(raw, 2); appendU16(raw, 1); appendU32(raw, kClassKey); appendU32(raw, clsIdx);
+        appendU16(raw, 2); appendU16(raw, 1); appendU32(raw, kClassifKey); appendU32(raw, classifIdx);
+        // raw 固定 24 字节，单字面量块 LZ4：token=0xF0, extra=24-15=9, 后接 24 字节字面量
+        std::vector<uint8_t> lz4;
+        lz4.push_back(0xF0);
+        lz4.push_back(static_cast<uint8_t>(raw.size() - 15));
+        lz4.insert(lz4.end(), raw.begin(), raw.end());
+        metas.push_back({nameIdx, static_cast<uint32_t>(payloadData.size()),
+                         static_cast<uint32_t>(lz4.size()), static_cast<uint32_t>(raw.size())});
+        payloadData.insert(payloadData.end(), lz4.begin(), lz4.end());
+    }
+
+    std::vector<uint8_t> recTable;
+    for (const auto& m : metas) {
+        appendU32(recTable, m.nameIdx);
+        appendU32(recTable, 0);  // typeLen = 0
+        appendU32(recTable, m.off);
+        appendU32(recTable, m.compSz);
+        appendU32(recTable, m.uncompSz);
+        appendU32(recTable, 0); appendU32(recTable, 0);  // filetime
+    }
+
+    std::vector<uint8_t> strTable;
+    appendU32(strTable, static_cast<uint32_t>(strings.size()));
+    for (const auto& s : strings) {
+        appendU32(strTable, static_cast<uint32_t>(s.size()));
+        strTable.insert(strTable.end(), s.begin(), s.end());
+    }
+
+    const uint32_t recStart = 24u + static_cast<uint32_t>(payloadData.size());
+    const uint32_t strStart = recStart + static_cast<uint32_t>(recTable.size());
+    std::vector<uint8_t> file;
+    appendU16(file, 2); appendU16(file, 3);
+    appendU32(file, recStart);
+    appendU32(file, static_cast<uint32_t>(recTable.size()));
+    appendU32(file, static_cast<uint32_t>(metas.size()));
+    appendU32(file, strStart);
+    appendU32(file, static_cast<uint32_t>(strTable.size()));
+    file.insert(file.end(), payloadData.begin(), payloadData.end());
+    file.insert(file.end(), recTable.begin(), recTable.end());
+    file.insert(file.end(), strTable.begin(), strTable.end());
+
+    FILE* f = fopen(path.c_str(), "wb");
+    check(f != nullptr, "创建合成 database.arz");
+    check(fwrite(file.data(), 1, file.size(), f) == file.size(), "写入合成 database.arz");
+    fclose(f);
+}
+
+static void testLootFilterPrefsAndHook(const char* workDir) {
+    // 1) panel.ini [LootFilter] 持久化、默认值与边界钳制
+    const std::string dir = std::string(workDir) + "\\loot_filter_test";
+    CreateDirectoryA(dir.c_str(), nullptr);
+    const auto def = gdia::platform::loadLootFilterPref(dir);
+    check(!def.enabled && def.maxOwnedToShow == 5 && !def.showMonsterInfrequent &&
+              def.showEpic && def.showLegendary &&
+              def.miAffixMode == loot_filter::AffixMatchMode::BaseAndAffixes &&
+              def.forceShowUniqueAffix && def.forceShowAscendant,
+          "缺省地面过滤配置符合默认约定");
+
+    loot_filter::Config custom = def;
+    custom.enabled = true;
+    custom.maxOwnedToShow = 12;
+    custom.showMonsterInfrequent = true;
+    custom.showEpic = false;
+    custom.showLegendary = true;
+    custom.miAffixMode = loot_filter::AffixMatchMode::BaseOnly;
+    custom.forceShowUniqueAffix = false;
+    custom.forceShowAscendant = true;
+    check(gdia::platform::saveLootFilterPref(dir, custom), "保存地面过滤配置");
+    const auto loaded = gdia::platform::loadLootFilterPref(dir);
+    check(loaded.enabled && loaded.maxOwnedToShow == 12 && loaded.showMonsterInfrequent &&
+              !loaded.showEpic && loaded.showLegendary &&
+              loaded.miAffixMode == loot_filter::AffixMatchMode::BaseOnly &&
+              !loaded.forceShowUniqueAffix && loaded.forceShowAscendant,
+          "读取地面过滤配置一致");
+
+    // 越界值写盘兜底
+    WritePrivateProfileStringW(L"LootFilter", L"MaxOwnedToShow", L"999",
+                               platform::pathToWide(platform::panelPrefsPath(dir)).c_str());
+    check(gdia::platform::loadLootFilterPref(dir).maxOwnedToShow == loot_filter::kMaxOwnedThreshold,
+          "超出上界的阈值应钳制到 100");
+
+    // 2) 端到端 hkPassLootFilter：OR 语义、ignoreMode 保护、L1-Meta 复用与 ABI 只读透传
+    const std::string fakeGameDir = dir + "\\game";
+    const std::string fakeDbDir = fakeGameDir + "\\database";
+    CreateDirectoryA(fakeGameDir.c_str(), nullptr);
+    CreateDirectoryA(fakeDbDir.c_str(), nullptr);
+    const std::string kMi = "records/items/gearweapons/swords1h/b001_mi.dbr";
+    const std::string kLeg = "records/items/gearhead/d001_leg.dbr";
+    const std::string kWhite = "records/items/gearweapons/swords1h/a001_white.dbr";
+    writeSyntheticArz(fakeDbDir + "\\database.arz", {
+        {kMi, "WeaponMelee_Sword", "Rare"},
+        {kLeg, "ArmorProtective_Head", "Legendary"},
+        {kWhite, "WeaponMelee_Sword", "Common"},
+    });
+    check(arz::openAll(fakeGameDir, ""), "打开合成 ARZ");
+    check(arz::classificationOf(kMi) == "Rare" && arz::classificationOf(kLeg) == "Legendary",
+          "ARZ 正确读取 itemClassification");
+
+    struct FakeDrop {
+        uint32_t oid;
+        std::string base;
+        std::string pfx;
+        std::string sfx;
+        std::string asc1;
+    };
+    static int s_replicaCalls = 0;
+    static int s_origFilterCalls = 0;
+    static bool s_origFilterRet = false;
+    s_replicaCalls = 0;
+    s_origFilterCalls = 0;
+    s_origFilterRet = false;
+
+    const auto savedApi = game::api();
+    const auto savedOrigPlf = o_passLootFilter;
+    auto& a = game::api();
+    a.getObjectId = [](const void* obj) -> uint32_t { return obj ? static_cast<const FakeDrop*>(obj)->oid : 0u; };
+    a.isSoulbound = [](const void*) -> bool { return false; };
+    a.getReplica = [](const void* obj, Replica* out) {
+        ++s_replicaCalls;
+        const auto* d = static_cast<const FakeDrop*>(obj);
+        writeMsvcString(out->baseRecord, d->base);
+        writeMsvcString(out->prefixRecord, d->pfx);
+        writeMsvcString(out->suffixRecord, d->sfx);
+        writeMsvcString(out->ascendant1, d->asc1);
+        out->stackSize = 1;
+    };
+    o_passLootFilter = [](const void*, int) -> bool {
+        ++s_origFilterCalls;
+        return s_origFilterRet;
+    };
+
+    // 仓库放入 1 件 kLeg（当前库已有之前测试数据，但 baseRecord 唯一不冲突）
+    g_storeDir = dir;
+    g_hardcore = 0;
+    g_worldAlive = 1;
+    g_storeInitialized = true;
+    game::ports::resetAbiGuardsForTest();
+    ItemRecord ownedLeg;
+    ownedLeg.baseRecord = kLeg;
+    ownedLeg.stackSize = 1;
+    check(lib::add(ownedLeg, "test"), "向测试库写入 1 件传奇装备");
+
+    loot_filter::Config fcfg;
+    fcfg.enabled = true;
+    fcfg.maxOwnedToShow = 1;
+    fcfg.showMonsterInfrequent = false;
+    fcfg.showEpic = false;
+    fcfg.showLegendary = true;
+    fcfg.forceShowUniqueAffix = false;
+    fcfg.forceShowAscendant = true;
+    check(setLootFilterConfig(fcfg), "启用地面过滤配置");
+
+    FakeDrop dLeg{5001, kLeg, "", "", ""};
+    FakeDrop dWhite{5002, kWhite, "", "", ""};
+    FakeDrop dAsc{5003, kLeg, "", "", "records/items/lootaffixes/ascended/a1.dbr"};
+
+    // 仓库已有 1 件且阈值=1：未命中 GDIB，交回游戏内过滤器（原版返回 false → 隐藏，返回 true → 显示）
+    s_origFilterRet = false;
+    check(!hkPassLootFilter(&dLeg, 0) && s_origFilterCalls == 1 && s_replicaCalls == 1,
+          "已满阈值交回原版过滤器（原版隐藏则隐藏）");
+    s_origFilterRet = true;
+    check(hkPassLootFilter(&dLeg, 0) && s_origFilterCalls == 2 && s_replicaCalls == 1,
+          "L1-Decision 命中不重复读 Replica，且交回原版过滤器（原版显示则显示）");
+
+    // 提高阈值到 2：epoch 变更后立刻强制显示（不再调原版，也不重复调 GetItemReplicaInfo，复用 L1-Meta！）
+    fcfg.maxOwnedToShow = 2;
+    check(setLootFilterConfig(fcfg), "调整阈值到 2");
+    s_origFilterRet = false;
+    check(hkPassLootFilter(&dLeg, 0) && s_origFilterCalls == 2 && s_replicaCalls == 1,
+          "提高阈值后命中 GDIB 强制显示，且复用 L1-Meta 不重读 Replica");
+
+    // ignoreMode != 0（如全隐藏快捷键 3 / Alt 1）：必须透传原版
+    check(!hkPassLootFilter(&dLeg, 3) && s_origFilterCalls == 3,
+          "ignoreMode=3（全隐藏快捷键）必须直接透传原版");
+
+    // 白装只读一次 Replica，后续永不重读且始终交回原版
+    check(!hkPassLootFilter(&dWhite, 0) && s_replicaCalls == 2, "白装首次识别为不命中并交回原版");
+    check(!hkPassLootFilter(&dWhite, 0) && s_replicaCalls == 2, "白装后续命中缓存不再读 Replica");
+
+    // 飞升词缀在阈值已满时 OR 强制显示
+    fcfg.maxOwnedToShow = 1;
+    check(setLootFilterConfig(fcfg), "阈值恢复 1");
+    check(hkPassLootFilter(&dAsc, 0), "飞升词缀无视已满阈值 OR 强制显示");
+
+    // 切世界清空 L1-Meta，再读才会重新触发 GetItemReplicaInfo
+    onWorldAliveChanged(false);
+    g_worldAlive = 1;
+    const int beforeReload = s_replicaCalls;
+    check(hkPassLootFilter(&dAsc, 0) && s_replicaCalls == beforeReload + 1,
+          "切世界后 L1-Meta 应清空并重新解析");
+
+    // 还原全局测试状态
+    fcfg.enabled = false;
+    setLootFilterConfig(fcfg);
+    arz::close();
+    o_passLootFilter = savedOrigPlf;
+    game::api() = savedApi;
+}
+
 int main(int argc, char** argv) {
     check(argc == 2, "必须提供空的临时测试目录");
     testStorage(argv[1]);
@@ -720,6 +949,7 @@ int main(int argc, char** argv) {
     testGraphics();
     testDirectInputFilter();
     testExclusiveFsImePrefs(argv[1]);
+    testLootFilterPrefsAndHook(argv[1]);
     storeShutdown();
     puts("存档、取回、拾取恢复、ImGui 删除和 WARP 渲染回归通过");
     return 0;
