@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 
 #include "MinHook.h"
@@ -133,13 +134,38 @@ constexpr int kDiSlotRelease = 2;
 constexpr int kDiSlotCreateDevice = 3;
 constexpr int kDiDevSlotGetDeviceState = 9;  // +0x48
 constexpr int kDiDevSlotGetDeviceData = 10;  // +0x50
+constexpr int kDiDevSlotGetDeviceInfo = 15;  // +0x78
 constexpr HRESULT kDiBufferOverflow = 1;     // DI_BUFFEROVERFLOW
+constexpr DWORD kDi8DevTypeMouse = 0x12;     // DI8DEVTYPE_MOUSE
+constexpr DWORD kDi8DevTypeKeyboard = 0x13;  // DI8DEVTYPE_KEYBOARD
+
+// 与 Windows <dinput.h> 的 DIDEVICEINSTANCEA 完全一致（自 DirectX 8 起冻结为 580 字节）
+struct DiDeviceInstanceA {
+    DWORD dwSize;
+    GUID guidInstance;
+    GUID guidProduct;
+    DWORD dwDevType;
+    char tszInstanceName[260];
+    char tszProductName[260];
+    GUID guidFFDriver;
+    WORD wUsagePage;
+    WORD wUsage;
+};
+static_assert(sizeof(DiDeviceInstanceA) == 580, "DIDEVICEINSTANCEA 必须为 580 字节");
 
 using DirectInput8CreateFn = HRESULT(WINAPI*)(HINSTANCE, DWORD, REFIID, void**, void*);
 using ComReleaseFn = ULONG(WINAPI*)(void*);
 using DiCreateDeviceFn = HRESULT(WINAPI*)(void*, REFGUID, void**, void*);
 using DiGetDeviceStateFn = HRESULT(WINAPI*)(void*, DWORD, LPVOID);
 using DiGetDeviceDataFn = HRESULT(WINAPI*)(void*, DWORD, LPVOID, LPDWORD, DWORD);
+using DiGetDeviceInfoFn = HRESULT(WINAPI*)(void*, DiDeviceInstanceA*);
+
+enum class DiDevKind : uint8_t { Unknown = 0, Mouse = 1, Keyboard = 2, Other = 3 };
+
+struct DiDevEntry {
+    void* dev = nullptr;
+    DiDevKind kind = DiDevKind::Unknown;
+};
 
 DiGetDeviceStateFn o_diGetDeviceState = nullptr;
 DiGetDeviceDataFn o_diGetDeviceData = nullptr;
@@ -148,6 +174,9 @@ DiGetDeviceDataFn o_diKbdGetDeviceData = nullptr;
 std::atomic<void*> g_diMouseDev{nullptr};
 std::atomic<void*> g_diKbdDev{nullptr};
 std::atomic<bool> g_diInstalled{false};
+std::mutex g_diMu;
+DiDevEntry g_diDevTable[16]{};
+size_t g_diDevNextSlot = 0;
 dinput::FilterState g_diFilter;
 
 // 校验目标地址位于某个已加载 PE 模块的可执行页（兼容原生 dinput8.dll 与 Steam Overlay 等包装层）
@@ -197,20 +226,77 @@ bool shouldBlockDiKeyboardNow() {
     return g_panelBlockKeyboard != 0 || shouldBlockDiMouseNow();
 }
 
-HRESULT WINAPI hkDiGetDeviceStateCommon(DiGetDeviceStateFn orig, void* dev, DWORD cbData, LPVOID lpvData) {
-    if (cbData == 16 || cbData == 20)
-        g_diMouseDev.store(dev, std::memory_order_relaxed);
-    else if (cbData == 256)
-        g_diKbdDev.store(dev, std::memory_order_relaxed);
+void registerDiDeviceLocked(void* dev, DiDevKind kind) {
+    if (!dev || kind == DiDevKind::Unknown) return;
+    if (kind == DiDevKind::Mouse) g_diMouseDev.store(dev, std::memory_order_relaxed);
+    else if (kind == DiDevKind::Keyboard) g_diKbdDev.store(dev, std::memory_order_relaxed);
+    for (auto& e : g_diDevTable) {
+        if (e.dev == dev) {
+            e.kind = kind;
+            return;
+        }
+    }
+    for (auto& e : g_diDevTable) {
+        if (!e.dev) {
+            e.dev = dev;
+            e.kind = kind;
+            return;
+        }
+    }
+    g_diDevTable[g_diDevNextSlot % 16] = {dev, kind};
+    ++g_diDevNextSlot;
+}
 
+DiDevKind lookupDiDeviceLocked(void* dev) {
+    if (!dev) return DiDevKind::Unknown;
+    for (const auto& e : g_diDevTable) {
+        if (e.dev == dev) return e.kind;
+    }
+    if (dev == g_diMouseDev.load(std::memory_order_relaxed)) return DiDevKind::Mouse;
+    if (dev == g_diKbdDev.load(std::memory_order_relaxed)) return DiDevKind::Keyboard;
+    return DiDevKind::Unknown;
+}
+
+bool ptrReadable(const void* p, size_t bytes) {
+    if (!p || bytes == 0 || reinterpret_cast<uintptr_t>(p) < 0x10000u) return false;
+    MEMORY_BASIC_INFORMATION mbi = {};
+    if (!VirtualQuery(p, &mbi, sizeof(mbi))) return false;
+    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
+    const uintptr_t end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+    return end >= reinterpret_cast<uintptr_t>(p) + bytes;
+}
+
+// I01：设备首次只走 GetDeviceData（尚未调 GetDeviceState）时，通过标准 COM slot 15 GetDeviceInfo 鉴别类型，
+// 仅识别鼠标/键盘，其余手柄等设备标记 Other 绝不误拦。
+DiDevKind probeDiDeviceKind(void* dev) {
+    if (!ptrReadable(dev, sizeof(void*))) return DiDevKind::Unknown;
+    void** vt = *reinterpret_cast<void***>(dev);
+    if (!ptrReadable(vt, (kDiDevSlotGetDeviceInfo + 1) * sizeof(void*))) return DiDevKind::Unknown;
+    void* infoFn = vt[kDiDevSlotGetDeviceInfo];
+    if (!addrInValidExecModule(infoFn, nullptr, 0)) return DiDevKind::Unknown;
+    DiDeviceInstanceA inst = {};
+    inst.dwSize = sizeof(inst);
+    const HRESULT hr = reinterpret_cast<DiGetDeviceInfoFn>(infoFn)(dev, &inst);
+    if (FAILED(hr)) return DiDevKind::Unknown;
+    const DWORD mainType = inst.dwDevType & 0xFFu;
+    if (mainType == kDi8DevTypeMouse) return DiDevKind::Mouse;
+    if (mainType == kDi8DevTypeKeyboard) return DiDevKind::Keyboard;
+    return DiDevKind::Other;
+}
+
+HRESULT WINAPI hkDiGetDeviceStateCommon(DiGetDeviceStateFn orig, void* dev, DWORD cbData, LPVOID lpvData) {
     const HRESULT hr = orig(dev, cbData, lpvData);
     if (FAILED(hr) || !lpvData) return hr;
 
+    // I01：仅在原函数成功返回后按 cbData 登记设备身份
+    std::lock_guard<std::mutex> lk(g_diMu);
     if (cbData == 16 || cbData == 20) {
-        dinput::FilterState::filterMouseState(cbData, lpvData, shouldBlockDiMouseNow());
+        registerDiDeviceLocked(dev, DiDevKind::Mouse);
+        g_diFilter.filterMouseState(cbData, lpvData, shouldBlockDiMouseNow());
     } else if (cbData == 256) {
-        dinput::FilterState::filterKeyboardState(cbData, lpvData, g_ready && g_visible && g_panelVisible,
-                                                 shouldBlockDiKeyboardNow());
+        registerDiDeviceLocked(dev, DiDevKind::Keyboard);
+        g_diFilter.filterKeyboardState(cbData, lpvData, g_ready && g_visible && g_panelVisible,
+                                       shouldBlockDiKeyboardNow());
     }
     return hr;
 }
@@ -224,22 +310,37 @@ HRESULT WINAPI hkDiKbdGetDeviceState(void* dev, DWORD cbData, LPVOID lpvData) {
 }
 
 HRESULT WINAPI hkDiGetDeviceDataCommon(DiGetDeviceDataFn orig, void* dev, DWORD cbObjectData, LPVOID rgdod,
-                                       LPDWORD pdwInOut, DWORD dwFlags) {
+                                       LPDWORD pdwInOut, DWORD dwFlags, DiDevKind hintKind = DiDevKind::Unknown) {
     // 始终先调用原函数排空 DirectInput 驱动缓冲，防止关闭面板后积压点击瞬间回放
     const HRESULT hr = orig(dev, cbObjectData, rgdod, pdwInOut, dwFlags);
     if (FAILED(hr) || !pdwInOut || cbObjectData != sizeof(dinput::ObjectData)) return hr;
+
+    DiDevKind kind = DiDevKind::Unknown;
+    {
+        std::lock_guard<std::mutex> lk(g_diMu);
+        kind = lookupDiDeviceLocked(dev);
+    }
+    if (kind == DiDevKind::Unknown) {
+        kind = probeDiDeviceKind(dev);
+        if (kind == DiDevKind::Unknown && hintKind != DiDevKind::Unknown) kind = hintKind;
+        if (kind != DiDevKind::Unknown) {
+            std::lock_guard<std::mutex> lk(g_diMu);
+            registerDiDeviceLocked(dev, kind);
+        }
+    }
 
     const DWORD count = *pdwInOut;
     const bool peek = (dwFlags & dinput::kDigddPeek) != 0;
     auto* items = static_cast<dinput::ObjectData*>(rgdod);
 
-    if (dev == g_diMouseDev.load(std::memory_order_relaxed)) {
+    std::lock_guard<std::mutex> lk(g_diMu);
+    if (kind == DiDevKind::Mouse) {
         const bool blockMouse = shouldBlockDiMouseNow();
         if (items && count > 0) {
             *pdwInOut = g_diFilter.filterMouseData(items, count, blockMouse, peek);
         }
         if (blockMouse && hr == kDiBufferOverflow) return S_OK;
-    } else if (dev == g_diKbdDev.load(std::memory_order_relaxed)) {
+    } else if (kind == DiDevKind::Keyboard) {
         const bool visible = g_ready && g_visible && g_panelVisible;
         const bool blockKbd = shouldBlockDiKeyboardNow();
         if (items && count > 0) {
@@ -255,7 +356,8 @@ HRESULT WINAPI hkDiGetDeviceData(void* dev, DWORD cbObjectData, LPVOID rgdod, LP
 }
 
 HRESULT WINAPI hkDiKbdGetDeviceData(void* dev, DWORD cbObjectData, LPVOID rgdod, LPDWORD pdwInOut, DWORD dwFlags) {
-    return hkDiGetDeviceDataCommon(o_diKbdGetDeviceData, dev, cbObjectData, rgdod, pdwInOut, dwFlags);
+    return hkDiGetDeviceDataCommon(o_diKbdGetDeviceData, dev, cbObjectData, rgdod, pdwInOut, dwFlags,
+                                   DiDevKind::Keyboard);
 }
 
 void releaseCom(void* obj) {
@@ -343,18 +445,33 @@ bool installDirectInputHooks() {
         return true;
     };
 
+    auto hookOne = [](void* fn, void* detour, void** orig) -> bool {
+        const MH_STATUS c = MH_CreateHook(fn, detour, orig);
+        if (c != MH_OK) return false;
+        const MH_STATUS e = MH_EnableHook(fn);
+        if (e != MH_OK && e != MH_ERROR_ENABLED) {
+            MH_RemoveHook(fn);
+            return false;
+        }
+        return true;
+    };
+
     if (!hookPair(targetState, targetData, (void*)hkDiGetDeviceState, (void*)hkDiGetDeviceData,
                   (void**)&o_diGetDeviceState, (void**)&o_diGetDeviceData)) {
         logf("WARN DirectInput8 MinHook 挂载失败（%s!%p / %s!%p）", modState, targetState, modData, targetData);
         return false;
     }
 
-    bool kbdHooked = sameKbdVtable;
-    if (!sameKbdVtable && kbdState && kbdData && addrInValidExecModule(kbdState, nullptr, 0) &&
-        addrInValidExecModule(kbdData, nullptr, 0)) {
-        kbdHooked = hookPair(kbdState, kbdData, (void*)hkDiKbdGetDeviceState, (void*)hkDiKbdGetDeviceData,
-                             (void**)&o_diKbdGetDeviceState, (void**)&o_diKbdGetDeviceData);
+    // I01：独立检查键鼠各自方法地址，兼容只共享 GetDeviceState 或只共享 GetDeviceData 的封装层
+    bool kbdStateHooked = (kbdState == targetState);
+    bool kbdDataHooked = (kbdData == targetData);
+    if (!kbdStateHooked && kbdState && addrInValidExecModule(kbdState, nullptr, 0)) {
+        kbdStateHooked = hookOne(kbdState, (void*)hkDiKbdGetDeviceState, (void**)&o_diKbdGetDeviceState);
     }
+    if (!kbdDataHooked && kbdData && addrInValidExecModule(kbdData, nullptr, 0)) {
+        kbdDataHooked = hookOne(kbdData, (void*)hkDiKbdGetDeviceData, (void**)&o_diKbdGetDeviceData);
+    }
+    const bool kbdHooked = kbdStateHooked && kbdDataHooked;
 
     g_diInstalled.store(true, std::memory_order_release);
     logf("DINPUT8 输入拦截就绪（state=%s!%p data=%s!%p 键鼠共享虚表=%d 键盘拦截=%d）",

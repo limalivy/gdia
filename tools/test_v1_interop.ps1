@@ -393,7 +393,10 @@ try {
     Assert-True (-not (Test-Path (Join-Path $fakeGame 'x64\psapi.dll'))) "I8: 自动清理旧版 GDIB psapi.dll"
     Assert-True ([IO.File]::ReadAllText((Join-Path $fakeLocal 'GDIA\items.gsv')) -eq 'legacy-user-data') "I8: 安装不动旧 GDIA 数据"
 
-    # 第三方 winmm.dll（如 DPYes）必须与 d3dcompiler_43.dll 完整共存、绝不被误删
+    # 第三方 winmm.dll（如 DPYes 或仅提及 GDIA.dll 的兼容插件）必须与 d3dcompiler_43.dll 完整共存、绝不被误删（D02）
+    [IO.File]::WriteAllText((Join-Path $fakeGame 'x64\winmm.dll'), 'THIRD_PARTY_DPYES_MENTIONS_GDIA.dll')
+    & (Join-Path $root 'tools\install_proxy.ps1') -GameDir $fakeGame 3>$null | Out-Null
+    Assert-True ([IO.File]::ReadAllText((Join-Path $fakeGame 'x64\winmm.dll')) -eq 'THIRD_PARTY_DPYES_MENTIONS_GDIA.dll') "I8: 安装保留仅含 GDIA.dll 文本的第三方 winmm.dll"
     [IO.File]::WriteAllText((Join-Path $fakeGame 'x64\winmm.dll'), 'THIRD_PARTY_DPYES')
     & (Join-Path $root 'tools\install_proxy.ps1') -GameDir $fakeGame | Out-Null
     Assert-True ([IO.File]::ReadAllText((Join-Path $fakeGame 'x64\winmm.dll')) -eq 'THIRD_PARTY_DPYES') "I8: 安装保留第三方 winmm.dll"

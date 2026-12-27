@@ -21,6 +21,7 @@ std::atomic<uint64_t> g_version{0};
 std::atomic<uint64_t> g_generation{0};
 std::atomic<size_t> g_count{0};
 std::atomic<size_t> g_maxItems{kMaxItems};
+std::atomic<size_t> g_descIndexFailed{0};
 std::shared_ptr<const ItemList> g_published;
 uint64_t g_publishedVersion = 0;   // g_published 对应的版本（持 g_mutex 写）
 
@@ -92,6 +93,7 @@ InitResult init(const std::string& dir) {
     g_pending.clear();
     g_published.reset();
     g_records.clear();
+    g_descIndexFailed.store(0, std::memory_order_release);
     InitResult r;
     r.storeOk = storeInit(dir);
     std::vector<ItemRecord> loaded;
@@ -107,6 +109,7 @@ InitResult init(const std::string& dir) {
     }
     r.loaded = g_records.size();
     g_count.store(g_records.size(), std::memory_order_release);
+    g_descIndexFailed.store(0, std::memory_order_release);
     g_generation.fetch_add(1, std::memory_order_release);
     bumpLocked();
     return r;
@@ -182,8 +185,10 @@ bool add(ItemRecord& r, const std::string& stamp) {
     r.returnState = ReturnState::Available;
     const uint32_t id = storeAppend(r);   // 写块 + 分配 id（r.id 被回填）
     if (id == 0) return false;
-    // 描述是派生数据：写失败不回滚本体（刷新缓存可重建），但要让启动时能发现缺口
-    descUpsert(r, stamp);
+    // 描述是派生数据：写失败不回滚本体（刷新缓存可重建），同时登记缺口计数供面板提示用户（C05）
+    if (!descUpsert(r, stamp)) {
+        g_descIndexFailed.fetch_add(1, std::memory_order_acq_rel);
+    }
     auto ptr = std::make_shared<const ItemRecord>(r);
     {
         std::lock_guard<std::mutex> lock(g_mutex);
@@ -208,6 +213,7 @@ void replaceAll(std::vector<ItemRecord> items, std::string& descStampOut) {
     g_pending.clear();
     g_published.reset();
     g_records.clear();
+    g_descIndexFailed.store(0, std::memory_order_release);
     g_records.reserve(items.size());
     for (auto& item : items) {
         item.returnState = ReturnState::Available;
@@ -315,6 +321,9 @@ bool pendingContains(uint32_t id) {
         if (v == id) return true;
     return false;
 }
+
+size_t descIndexFailedCount() { return g_descIndexFailed.load(std::memory_order_acquire); }
+void clearDescIndexFailed() { g_descIndexFailed.store(0, std::memory_order_release); }
 
 }  // namespace lib
 }  // namespace gdia

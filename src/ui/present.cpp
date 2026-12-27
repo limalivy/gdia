@@ -71,6 +71,8 @@ static void releaseTarget() {
 
 static void suspendPanel(const char* reason) {
     g_captureReady.store(false, std::memory_order_release);
+    // I03：非永久渲染失败暂停绘制时同步解除独占全屏 IME 暂挂，恢复正常帧后再按当前状态重新决策
+    ime::syncFullscreenSuppression(g_hwnd, false);
     if (g_visible || g_panelVisible || g_panelBlockInput || g_panelBlockKeyboard) {
         logf("FOCUS 暂停绘制并重置输入 原因=%s", reason);
         input::resetPanel(g_hwnd, reason);

@@ -146,6 +146,80 @@ static void testRecovery(const std::string& root) {
     g_refreshMod = "other";
     const auto skipped = g_refreshPerf.skipped;
     check(refreshOne(now.id) && g_refreshPerf.skipped == skipped + 1, "其他来源记录不进入造物流程");
+
+    // R01 + R02 回归：操作中途触发 ABI 只读保护立即停提交、停造物；暂停条件下立清残留 g_pendingItem
+    {
+        static int r01Created = 0;
+        static int r01Recycled = 0;
+        r01Created = 0;
+        r01Recycled = 0;
+        gdia::GetDisplayTextFn badDisplayFn = [](const void*, const void*, MsvcGameTextVector* v, bool) {
+            static gdia::GameTextLineW dummy{};
+            v->begin = &dummy;
+            v->end = nullptr;
+        };
+        static void* badSlots[] = {reinterpret_cast<void*>(badDisplayFn)};
+        static void** badFakeItem = badSlots;
+        auto savedApi = a;
+        const int savedSlot = game::displayTextSlot();
+        a.getModName = [](const void*) -> const void* {
+            static MsvcString emptyMod;
+            initMsvcString(emptyMod);
+            return &emptyMod;
+        };
+        a.getReplica = [](const void*, Replica* out) {
+            writeMsvcString(out->baseRecord, "records/items/test/r01.dbr");
+            out->stackSize = 1;
+        };
+        a.destroyObjectEx = [](void*, void*, const char*, int) { ++r01Recycled; };
+        a.createItem = [](const Replica*) -> void* { ++r01Created; return &badFakeItem; };
+        game::setDisplayTextSlotForTest(0);
+        game::ports::resetAbiGuardsForTest();
+        g_worldAlive = 1;
+        const size_t countBefore = lib::count();
+        const size_t walBefore = storeWalRecordCount();
+        check(!captureItem(&badFakeItem), "R01: 捕获中途触发 ABI 保护必须放弃提交");
+        check(game::ports::abiReadOnlyLock() && lib::count() == countBefore &&
+              storeWalRecordCount() == walBefore && r01Recycled == 0,
+              "R01: 触发保护后 WAL/库存均不变且不回收原物品");
+
+        // R01 刷新：两件待刷新，第 1 件触发保护后不得再为第 2 件 CreateItem
+        game::ports::resetAbiGuardsForTest();
+        ItemRecord r1 = now;
+        r1.id = 0;
+        r1.mod.clear();
+        ItemRecord r2 = r1;
+        check(lib::add(r1, "A") && lib::add(r2, "A"), "R01: 准备两件待刷新装备");
+        g_refreshMod.clear();
+        g_refreshIds = {r1.id, r2.id};
+        g_refreshIdx = 0;
+        g_refreshDone = 0;
+        g_refreshFailed = 0;
+        g_refreshTotal = 2;
+        g_refreshBusy = 1;
+        stepRefresh();
+        while (g_refreshBusy) stepRefresh();
+        check(game::ports::abiReadOnlyLock() && r01Created == 1,
+              "R01: 刷新第 1 件触发 ABI 保护后立即停批，禁止继续造物");
+
+        // R02：即使模式切换/关仓/离世同时发生，processInserts 必须在任何提前返回前清理残留临时物品
+        game::ports::resetAbiGuardsForTest();
+        g_pendingItem = &badFakeItem;
+        g_pendingItemId = r1.id;
+        g_pendingItemPlayer = &engine;
+        g_stashOpen = 0;
+        g_worldAlive = 0;
+        a.getCloudStorage = [](const void*) { return true; };  // 模式变化使 storeModeUnchanged()==false
+        processInserts();
+        check(g_pendingItem == nullptr, "R02: 模式变化与离世并存时立即清理未交付临时物品，绝不滞留");
+
+        game::setDisplayTextSlotForTest(savedSlot);
+        game::ports::resetAbiGuardsForTest();
+        a = savedApi;
+        g_worldAlive = 1;
+        g_stashOpen = 1;
+        g_storeIssue.store(nullptr, std::memory_order_release);
+    }
 }
 
 static void testSearchFocus(bool compact) {
@@ -537,16 +611,34 @@ static void testDirectInputFilter() {
     using namespace gdia::overlay::dinput;
     FilterState st;
 
-    // 1) 鼠标状态缓冲：面板屏蔽时清零，放行时保留
+    // 1) 鼠标状态缓冲：面板屏蔽时清零，放行时保留；面板内按住未松手时关面板仍持续屏蔽直至物理松开（I02）
     uint8_t mouseState[20]{};
     mouseState[8] = 0x78;   // lZ 滚轮
     mouseState[12] = 0x80;  // 左键按下
-    FilterState::filterMouseState(sizeof(mouseState), mouseState, false);
+    st.filterMouseState(sizeof(mouseState), mouseState, false);
     check(mouseState[12] == 0x80 && mouseState[8] == 0x78, "未屏蔽时保留鼠标状态");
-    FilterState::filterMouseState(sizeof(mouseState), mouseState, true);
+    st.filterMouseState(sizeof(mouseState), mouseState, true);
     check(mouseState[12] == 0 && mouseState[8] == 0, "屏蔽时清零 DIMOUSESTATE2 按键与滚轮");
+    mouseState[12] = 0x80;
+    st.filterMouseState(sizeof(mouseState), mouseState, false);
+    check(mouseState[12] == 0, "面板内按住鼠标键未松手就关面板时仍屏蔽");
+    mouseState[12] = 0x00;
+    st.filterMouseState(sizeof(mouseState), mouseState, false);
+    mouseState[12] = 0x80;
+    st.filterMouseState(sizeof(mouseState), mouseState, false);
+    check(mouseState[12] == 0x80, "物理松手后再次按下恢复放行");
 
-    // 2) 面板内左键按下 + 滚轮全部吞掉；随后移出面板才松手，孤立抬起也一并吞掉
+    // 2) 面板内同批 {Down, Up} PEEK 与消费完全一致（I02）
+    ObjectData clickPair[2]{};
+    clickPair[0].dwOfs = kDimofsButton0; clickPair[0].dwData = 0x80;
+    clickPair[1].dwOfs = kDimofsButton0; clickPair[1].dwData = 0x00;
+    ObjectData peekCopy[2] = {clickPair[0], clickPair[1]};
+    check(st.filterMouseData(peekCopy, 2, true, true) == 0 && st.swallowedMouseButtons == 0,
+          "同批按下+抬起 DIGDD_PEEK 返回 0 且不修改内部吞键状态");
+    check(st.filterMouseData(clickPair, 2, true, false) == 0 && st.swallowedMouseButtons == 0,
+          "同批按下+抬起正式消费与 PEEK 完全一致");
+
+    // 3) 面板内左键按下 + 滚轮全部吞掉；随后移出面板才松手，孤立抬起也一并吞掉
     ObjectData evs[3]{};
     evs[0].dwOfs = kDimofsButton0; evs[0].dwData = 0x80;  // 左键按下
     evs[1].dwOfs = kDimofsZ;       evs[1].dwData = 120;   // 滚轮
@@ -559,19 +651,32 @@ static void testDirectInputFilter() {
     check(st.filterMouseData(&evs[2], 1, false, false) == 0 && st.swallowedMouseButtons == 0,
           "面板内按下的键移出面板松开不补发孤立抬起");
 
-    // 3) 面板外按住左键跑动、拖进面板才松手 → 必须放行抬起，防止人物卡移动
+    // 4) 面板外按住左键跑动、拖进面板才松手 → 必须放行抬起，防止人物卡移动
     ObjectData dragUp{};
     dragUp.dwOfs = kDimofsButton0; dragUp.dwData = 0x00;
     check(st.filterMouseData(&dragUp, 1, true, false) == 1,
           "面板外按下拖入面板松手时放行抬起事件");
 
-    // 4) 键盘状态与事件：搜索打字全屏蔽，面板仅打开未聚焦键盘时仍单独屏蔽 ESC
+    // 5) 键盘状态与事件：搜索打字全屏蔽；长按 ESC 关面板后在物理松开前不得穿透（I02）
+    st.reset();
     uint8_t kbdState[256]{};
     kbdState[kDikEscape] = 0x80;
     kbdState[0x17] = 0x80;  // 'I' 背包键
-    FilterState::filterKeyboardState(sizeof(kbdState), kbdState, true, false);
+    st.filterKeyboardState(sizeof(kbdState), kbdState, true, false);
     check(kbdState[kDikEscape] == 0 && kbdState[0x17] == 0x80, "面板可见但未拦键盘时仅清除 ESC");
-    FilterState::filterKeyboardState(sizeof(kbdState), kbdState, true, true);
+    // 关闭面板瞬间物理 ESC 仍按住：必须继续清零
+    kbdState[kDikEscape] = 0x80;
+    st.filterKeyboardState(sizeof(kbdState), kbdState, false, false);
+    check(kbdState[kDikEscape] == 0, "关面板时仍长按 ESC 不得穿透给游戏");
+    // 物理松开后再按恢复放行
+    kbdState[kDikEscape] = 0x00;
+    st.filterKeyboardState(sizeof(kbdState), kbdState, false, false);
+    kbdState[kDikEscape] = 0x80;
+    st.filterKeyboardState(sizeof(kbdState), kbdState, false, false);
+    check(kbdState[kDikEscape] == 0x80, "ESC 物理松开后再按恢复放行");
+
+    kbdState[0x17] = 0x80;
+    st.filterKeyboardState(sizeof(kbdState), kbdState, true, true);
     check(kbdState[0x17] == 0, "拦键盘时清零全部扫描码");
 
     ObjectData kEvs[3]{};

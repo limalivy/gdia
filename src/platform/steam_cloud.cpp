@@ -80,6 +80,9 @@ Fn loadVersioned(HMODULE module, const char* prefix) {
 Status connect(uint64_t& account) {
     account = 0;
     g_storage = nullptr;
+    g_timestamp = nullptr;
+    g_beginBatch = nullptr;
+    g_endBatch = nullptr;
     // 复用游戏已经初始化的会话。Steam 初始化、回调和关闭仍由游戏负责。
     HMODULE steam = GetModuleHandleW(L"steam_api64.dll");
     if (!steam) return Status::Unavailable;
@@ -94,10 +97,14 @@ Status connect(uint64_t& account) {
     g_size = load<FileSize>(steam, "SteamAPI_ISteamRemoteStorage_GetFileSize");
     g_read = load<FileRead>(steam, "SteamAPI_ISteamRemoteStorage_FileRead");
     g_write = load<FileWrite>(steam, "SteamAPI_ISteamRemoteStorage_FileWrite");
-    // 可选增强接口：缺失时自动降级（时间戳返回 0，批处理为空操作）。
+    // 可选增强接口：缺失时自动降级（时间戳返回 0；批写起止接口必须成对存在才启用，防止单边失配，D03）。
     g_timestamp = load<FileTimestamp>(steam, "SteamAPI_ISteamRemoteStorage_GetFileTimestamp");
     g_beginBatch = load<BatchFn>(steam, "SteamAPI_ISteamRemoteStorage_BeginFileWriteBatch");
     g_endBatch = load<BatchFn>(steam, "SteamAPI_ISteamRemoteStorage_EndFileWriteBatch");
+    if (!g_beginBatch || !g_endBatch) {
+        g_beginBatch = nullptr;
+        g_endBatch = nullptr;
+    }
     if (!getStorage || !getUser || !getUtils || !getSteamId || !getAppId ||
         !g_accountEnabled || !g_appEnabled || !g_exists || !g_size || !g_read || !g_write) {
         return Status::Unavailable;
@@ -145,8 +152,8 @@ int64_t fileTimestamp(const char* name) {
     return ts > 0 ? ts : 0;
 }
 
-bool beginBatch() { return g_storage && (!g_beginBatch || g_beginBatch(g_storage)); }
+bool beginBatch() { return g_storage && g_beginBatch && g_endBatch && g_beginBatch(g_storage); }
 
-bool endBatch() { return g_storage && (!g_endBatch || g_endBatch(g_storage)); }
+bool endBatch() { return g_storage && g_beginBatch && g_endBatch && g_endBatch(g_storage); }
 
 }  // namespace gdia::steam_cloud

@@ -600,7 +600,11 @@ static bool readCaptureRecord(void* item, ItemRecord& r) {
     const auto replicaRead = PerfClock::now();
     r.bitmapName = offlineBitmapName(r);
     const auto bitmapRead = PerfClock::now();
-    game::ports::fillDisplayText(g_engine, item, r);
+    const auto dtStatus = game::ports::fillDisplayText(g_engine, item, r);
+    if (dtStatus == game::ports::DisplayTextStatus::LayoutMismatch || game::ports::abiReadOnlyLock()) {
+        logf("CAPTURE 中止：操作中途触发 ABI 只读保护，装备留在游戏不提交也不回收");
+        return false;
+    }
     r.name = text::displayName(r);
     logf("PERF CAPTURE 读取 itemId=%u mod=\"%s\" 行=%zu 副本=%.3fms 贴图名=%.3fms 文本=%.3fms",
          r.itemId, r.mod.empty() ? "(原版)" : r.mod.c_str(), r.lines.size(),
@@ -779,6 +783,10 @@ void processStoreConflictResolution() {
             }
         }
         if (runAction) {
+            if (game::ports::abiReadOnlyLock()) {
+                syncUnifiedConflictState(true, "当前处于 ABI 只读保护模式，已禁止修改或切换存档。");
+                return;
+            }
             if (!storeModeUnchanged()) {
                 syncUnifiedConflictState(true, "云存档设置已变更，请先返回主菜单完成切换后再操作。");
                 return;
@@ -881,6 +889,14 @@ static void discardPendingItem(const char* reason) {
 }
 
 void processInserts() {
+    // R02：先执行会话退出/切换保护清理，绝不因暂停条件早于清理导致未交付临时 Item* 滞留到下一个世界
+    void* curPlayer = g_engine ? game::ports::mainPlayer(g_engine) : nullptr;
+    if (g_pendingItem &&
+        (!g_engine || !g_stashOpen || !curPlayer || g_worldAlive == 0 ||
+         g_pendingItemPlayer != curPlayer || !storeModeUnchanged() ||
+         !storeWritable() || game::ports::abiReadOnlyLock() || refreshBusy())) {
+        discardPendingItem("会话退出、仓库关闭或当前状态暂停回填");
+    }
     if (!g_engine || !storeModeUnchanged()) return;
     if (g_pendingRemoval) {
         // P0-01：补交前严格核对原库模式、vaultId 与装备内容校验值，绝不误删异库同号装备
@@ -925,7 +941,6 @@ void processInserts() {
         }
         return;
     }
-    void* curPlayer = game::ports::mainPlayer(g_engine);
     if (!curPlayer || g_worldAlive == 0) {
         discardPendingItem("角色未就绪或已离开世界");
         return;
@@ -1005,32 +1020,23 @@ void processInserts() {
             continue;
         }
 
-        void* item = g_pendingItem;
-        if (!item) {
-            logf("INSERT[1/4] 开始：id=%u base=%s stackSize=1", id, r.baseRecord.c_str());
-            game::ports::ManagedItem created = game::ports::createTempItem(r);
-            logf("INSERT[2/4] CreateItem -> %p", created.get());
-            if (!created) {
-                logf("INSERT 失败：CreateItem 返回空或 Replica 构造失败");
-                lib::pendingDrop(id);
-                discardPendingItem("CreateItem 失败");
-                g_insertRetryAtMs = now + 1000;
-                break;
-            }
-            // G07：交付游戏前回读副本核对核心身份字段，严防残缺词缀装备写入仓库后删除原记录
-            if (!game::ports::verifyReconstructedItem(created.get(), r)) {
-                logf("INSERT 失败：重建物品回读校验不一致 id=%u，已回收并保留库存记录", id);
-                lib::pendingDrop(id);
-                g_insertRetryAtMs = now + 1000;
-                break;
-            }
-            item = created.release();
-            g_pendingItem = item;
-            g_pendingItemPlayer = curPlayer;
-            g_pendingItemId = id;
-            g_pendingItemVaultId = curVaultId;
-            g_pendingItemContentSig = itemSig;
+        logf("INSERT[1/4] 开始：id=%u base=%s stackSize=1", id, r.baseRecord.c_str());
+        game::ports::ManagedItem created = game::ports::createTempItem(r);
+        logf("INSERT[2/4] CreateItem -> %p", created.get());
+        if (!created) {
+            logf("INSERT 失败：CreateItem 返回空或 Replica 构造失败");
+            lib::pendingDrop(id);
+            g_insertRetryAtMs = now + 1000;
+            break;
         }
+        // G07：交付游戏前回读副本核对核心身份字段，严防残缺词缀装备写入仓库后删除原记录
+        if (!game::ports::verifyReconstructedItem(created.get(), r)) {
+            logf("INSERT 失败：重建物品回读校验不一致 id=%u，已回收并保留库存记录", id);
+            lib::pendingDrop(id);
+            g_insertRetryAtMs = now + 1000;
+            break;
+        }
+        void* item = created.get();
 
         float pos[4] = {0, 0, 0, 0};
         size_t page = 0, pages = 0;
@@ -1067,7 +1073,7 @@ void processInserts() {
                 overlay::showAlertToast("共享仓库取货页已满", detail, 4000);
             }
             g_insertRetryAtMs = now + 200;
-            break;
+            break;  // created 析构自动交还 ObjectManager，绝不跨帧/跨世界滞留 Item*（R02）
         }
 
         if (!storeBeginReturn(id)) {
@@ -1085,19 +1091,15 @@ void processInserts() {
             if (!storeWritable()) g_storeIssue.store("取回记录暂未清理，请重启游戏");
             if (now - g_lastInsertFailLogMs > 10000) {
                 g_lastInsertFailLogMs = now;
-                logf("INSERT 失败：AddItem 拒绝，物品留在库里（复用同一 Item*）");
+                logf("INSERT 失败：AddItem 拒绝，物品留在库里（临时对象当帧已回收）");
             }
             g_insertRetryAtMs = now + 1000;
             break;
         }
         if (!skipSound) g_lastInsertSoundMs = now;
 
-        // 已经交给游戏，清掉缓存（对象归游戏所有）
-        g_pendingItem = nullptr;
-        g_pendingItemPlayer = nullptr;
-        g_pendingItemId = 0;
-        g_pendingItemVaultId = 0;
-        g_pendingItemContentSig = 0;
+        // 已经交给游戏，转移所有权（对象归游戏所有）
+        created.release();
 
         lib::markReturned(id);
         InterlockedIncrement(&g_returned);
@@ -1190,6 +1192,7 @@ static void logRefreshProgress(const char* phase) {
 
 static void finishRefreshState(bool stampUpdated) {
     lib::clearAllLines();
+    if (stampUpdated) lib::clearDescIndexFailed();
     g_refreshPendingStamp.clear();
     g_refreshPendingCount = 0;
     g_refreshWriting = 0;
@@ -1225,9 +1228,15 @@ static bool refreshOne(uint32_t id) {
     }
     ++g_refreshPerf.created;
     const auto textStarted = PerfClock::now();
-    game::ports::fillDisplayText(g_engine, item.get(), record, true, &g_refreshTextVec);
+    const auto dtStatus = game::ports::fillDisplayText(g_engine, item.get(), record, true, &g_refreshTextVec);
     const auto textDone = PerfClock::now();
     g_refreshPerf.text += textDone - textStarted;
+    if (dtStatus == game::ports::DisplayTextStatus::LayoutMismatch || game::ports::abiReadOnlyLock()) {
+        const auto recycleStarted = PerfClock::now();
+        if (item.reset()) ++g_refreshPerf.recycled;
+        g_refreshPerf.recycle += PerfClock::now() - recycleStarted;
+        return false;
+    }
     record.level = game::ports::readItemLevel(item.get());   // level 属于描述，跟着一起刷新
     record.bitmapName = offlineBitmapName(record);
 
@@ -1330,7 +1339,7 @@ void stepRefresh() {
     PerfClock::duration duration{};
     while (g_refreshIdx < g_refreshIds.size()) {
         if (!refreshOne(g_refreshIds[g_refreshIdx])) {
-            if (!game::ports::canCreateManagedItem()) {
+            if (!game::ports::canCreateManagedItem() || game::ports::abiReadOnlyLock()) {
                 g_refreshFailed += g_refreshIds.size() - g_refreshIdx;
                 g_refreshIdx = g_refreshIds.size();
                 break;
@@ -1358,6 +1367,11 @@ void stepRefresh() {
     logRefreshProgress("文本生成结束");
 
     g_refreshFailedLast = g_refreshFailed;
+    if (game::ports::abiReadOnlyLock()) {
+        logf("REFRESH 中止：刷新过程中触发 ABI 只读保护，不发布新缓存或指纹");
+        finishRefreshState(false);
+        return;
+    }
     const auto sourceNow = currentDataStamp();
     if (g_refreshFailed < g_refreshTotal && g_refreshSourceStamp == sourceNow) {
         // 整库重建描述缓存交由后台线程异步执行（临时文件 + 原子替换），主线程不卡顿；
@@ -1444,7 +1458,7 @@ bool tryCapture(void* sack, void* item) {
     const LONG mainTid = InterlockedCompareExchange(&g_updateTid, 0, 0);
     if (mainTid != 0 && static_cast<DWORD>(mainTid) != GetCurrentThreadId()) return false;
     if (!g_worldAlive || !game::ports::isTransferOpen(g_engine)) return false;
-    if (!storeModeUnchanged() || !storeWritable() || game::ports::abiReadOnlyLock()) return false;
+    if (refreshBusy() || !storeModeUnchanged() || !storeWritable() || game::ports::abiReadOnlyLock()) return false;
     if (sack != intakeSack()) return false;
     if (!canArchiveItem(item)) return false;
     if (lib::isFull()) {

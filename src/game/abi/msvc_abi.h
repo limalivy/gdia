@@ -154,12 +154,39 @@ inline void* msvcAllocate(size_t bytes) {
     return malloc(bytes);
 }
 
+// 读/释放来自游戏的跨模块指针前先校验内存页可读，防止大版本中间插字段把整数误作堆指针解引用/free 导致崩溃。
+inline bool isReadableMemoryRange(const void* ptr, size_t bytes) {
+    if (!ptr || bytes == 0) return false;
+    uintptr_t cur = reinterpret_cast<uintptr_t>(ptr);
+    if (cur < 0x10000u) return false;  // 拦截空指针偏移或小整数误解释为指针
+    size_t remaining = bytes;
+    while (remaining > 0) {
+        MEMORY_BASIC_INFORMATION mbi = {};
+        if (!VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof(mbi))) return false;
+        if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
+        const DWORD prot = mbi.Protect & 0xFFu;
+        const bool readable = (prot == PAGE_READONLY || prot == PAGE_READWRITE || prot == PAGE_WRITECOPY ||
+                               prot == PAGE_EXECUTE_READ || prot == PAGE_EXECUTE_READWRITE ||
+                               prot == PAGE_EXECUTE_WRITECOPY);
+        if (!readable) return false;
+        const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (regionEnd <= cur) return false;
+        const size_t avail = static_cast<size_t>(regionEnd - cur);
+        if (avail >= remaining) return true;
+        cur = regionEnd;
+        remaining -= avail;
+    }
+    return true;
+}
+
 inline void msvcDeallocate(void* ptr, size_t bytes) {
     if (!ptr) return;
     if (bytes >= 0x1000) {
         const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
-        if ((addr & 0x1Fu) != 0) return;
-        void* raw = *reinterpret_cast<void* const*>(addr - sizeof(void*));
+        if ((addr & 0x1Fu) != 0 || addr < 0x10000u + sizeof(void*)) return;
+        const void* metaPtr = reinterpret_cast<const void*>(addr - sizeof(void*));
+        if (!isReadableMemoryRange(metaPtr, sizeof(void*))) return;
+        void* raw = *reinterpret_cast<void* const*>(metaPtr);
         const uintptr_t rawAddr = reinterpret_cast<uintptr_t>(raw);
         if (!raw || rawAddr >= addr) return;
         const uintptr_t delta = addr - rawAddr;
@@ -189,31 +216,6 @@ inline void initReplica(Replica& rep) {
     initMsvcString(rep.ascendant2);
 }
 
-// 读/释放来自游戏的跨模块指针前先校验内存页可读，防止大版本中间插字段把整数误作堆指针解引用/free 导致崩溃。
-inline bool isReadableMemoryRange(const void* ptr, size_t bytes) {
-    if (!ptr || bytes == 0) return false;
-    uintptr_t cur = reinterpret_cast<uintptr_t>(ptr);
-    if (cur < 0x10000u) return false;  // 拦截空指针偏移或小整数误解释为指针
-    size_t remaining = bytes;
-    while (remaining > 0) {
-        MEMORY_BASIC_INFORMATION mbi = {};
-        if (!VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof(mbi))) return false;
-        if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
-        const DWORD prot = mbi.Protect & 0xFFu;
-        const bool readable = (prot == PAGE_READONLY || prot == PAGE_READWRITE || prot == PAGE_WRITECOPY ||
-                               prot == PAGE_EXECUTE_READ || prot == PAGE_EXECUTE_READWRITE ||
-                               prot == PAGE_EXECUTE_WRITECOPY);
-        if (!readable) return false;
-        const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-        if (regionEnd <= cur) return false;
-        const size_t avail = static_cast<size_t>(regionEnd - cur);
-        if (avail >= remaining) return true;
-        cur = regionEnd;
-        remaining -= avail;
-    }
-    return true;
-}
-
 // 严格读取 MSVC std::string：区分“合法空串（true, empty）”与“布局损坏/超长/不可读堆指针（false）”
 inline bool tryReadMsvcString(const MsvcString& s, std::string& out, size_t maxLen = 16384) {
     out.clear();
@@ -233,6 +235,15 @@ inline bool tryReadMsvcString(const MsvcString& s, std::string& out, size_t maxL
 inline std::string readMsvcString(const MsvcString& s) {
     std::string out;
     return tryReadMsvcString(s, out) ? out : std::string();
+}
+
+// 轻量校验 MSVC std::wstring 结构布局是否可信（用于释放前验证尾部超限行，不做编码转换）
+inline bool isValidMsvcWStringLayout(const MsvcWString& s, size_t maxLen = 8192) {
+    if (s.size > maxLen) return false;
+    if (s.cap < 8) return s.size <= 7 && s.size <= s.cap;
+    if (s.size > s.cap || s.cap >= (1u << 20)) return false;
+    if (s.size == 0) return true;
+    return s.ptr && isReadableMemoryRange(s.ptr, s.size * sizeof(wchar_t));
 }
 
 // 严格读取 MSVC std::wstring（UTF-16 → UTF-8）：校验 SSO/堆指针页可读性，拦截 GameTextLine 布局错位
@@ -359,6 +370,7 @@ struct GuardedReplica {
 
     Replica rep;
     uint64_t canary[kCanaryWords];
+    bool armed = true;
 
     static constexpr uint64_t canaryWord(size_t i) {
         return kCanarySeed ^ (static_cast<uint64_t>(i + 1) * kCanaryStep);
@@ -368,7 +380,11 @@ struct GuardedReplica {
         initReplica(rep);
         for (size_t i = 0; i < kCanaryWords; ++i) canary[i] = canaryWord(i);
     }
-    ~GuardedReplica() { freeReplica(rep); }
+    // 布局/哨兵校验失败时由调用方 disarm() 解除释放，宁可泄漏少量异常内存也绝不按旧布局误 free（R03）
+    void disarm() { armed = false; }
+    ~GuardedReplica() {
+        if (armed) freeReplica(rep);
+    }
     bool canaryIntact() const {
         for (size_t i = 0; i < kCanaryWords; ++i) {
             if (canary[i] != canaryWord(i)) return false;

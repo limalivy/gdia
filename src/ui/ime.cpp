@@ -141,7 +141,7 @@ void syncFullscreenSuppression(HWND hwnd, bool shouldSuppress) {
         if (!hwnd) return;
         if (g_fsSuppressed && g_fsSuppressedHwnd == hwnd) return;
         if (g_fsSuppressed && g_fsSuppressedHwnd && g_fsSuppressedHwnd != hwnd) {
-            ::ImmAssociateContext(g_fsSuppressedHwnd, g_savedImc);
+            if (::IsWindow(g_fsSuppressedHwnd)) ::ImmAssociateContext(g_fsSuppressedHwnd, g_savedImc);
             g_fsSuppressed = false;
             g_fsSuppressedHwnd = nullptr;
             g_savedImc = nullptr;
@@ -155,7 +155,7 @@ void syncFullscreenSuppression(HWND hwnd, bool shouldSuppress) {
     }
     if (!g_fsSuppressed) return;
     HWND target = g_fsSuppressedHwnd ? g_fsSuppressedHwnd : hwnd;
-    if (target) ::ImmAssociateContext(target, g_savedImc);
+    if (target && ::IsWindow(target)) ::ImmAssociateContext(target, g_savedImc);
     g_fsSuppressed = false;
     g_fsSuppressedHwnd = nullptr;
     g_savedImc = nullptr;

@@ -13,8 +13,17 @@ std::string_view typeLabelOf(const ItemRecord& it, std::string_view recordClass)
 
 inline std::string_view typeLabelOf(const ItemRecord& it) { return typeLabelOf(it, {}); }
 
+// 共享数字与区间解析辅助（筛选与属性对比复用同一套规则，C04）：
+// 支持千分位逗号（1,050）、负值/正号、小数、以及 %/空格/-/~ 分隔的区间（10% - 20%、69-113）。
+size_t readNumber(const std::string& s, size_t pos);
+size_t rangeSecondStart(const std::string& s, size_t firstEnd);
+void removeRollHint(std::string& s);
+bool readValue(const std::string& s, size_t pos, size_t length, double& value);
+
 // 从一行属性文本里取出“当前数值/数值区间”。
 //   "69-113 物理伤害"          → [69, 113]
+//   "1,050 生命"               → [1050, 1050]
+//   "10% - 20% 火焰伤害"       → [10, 20]
 //   "+134% 流血伤害 [131-151]" → [134, 134]（中括号是浮动范围提示，不算当前值）
 //   "-20% 火焰抗性"            → [-20, -20]
 //   "每秒攻击 1.93 次"          → [1.93, 1.93]

@@ -17,6 +17,7 @@
 #include "game/abi/msvc_abi.h"
 #include "game/api.h"
 #include "game/hook_plan.h"
+#include "game/ports/object_lifecycle.h"
 #include "game/ports/stash_port.h"
 #include "game/symbols.h"
 #include "gdia.h"
@@ -966,6 +967,50 @@ void testStartupCanarySelfTest() {
         const SelfTestResult r = runStartupSelfTest(&engineTok, samples);
         CHECK(!r.ok && abiReadOnlyLock() && selfTestFailed());
         CHECK(env.created == 1 && env.destroyed == 1);
+    }
+
+    // 8.10 R03 回归：超过 400 行且第 401 行宽串布局异常时锁存 LayoutMismatch 且放弃释放
+    resetEnv();
+    {
+        static GameTextLineW tailBadLines[402];
+        for (auto& l : tailBadLines) {
+            std::memset(&l, 0, sizeof(l));
+            l.textClass = 19;
+            l.text.cap = 7;
+            l.text.size = 1;
+            l.text.buf[0] = L'x';
+        }
+        // 第 401 行（索引 400）写入非法堆指针与超限 cap，若未校验即进入 free 会异常
+        tailBadLines[400].text.ptr = reinterpret_cast<wchar_t*>(0x1234);
+        tailBadLines[400].text.size = 10;
+        tailBadLines[400].text.cap = 32;
+
+        static GetDisplayTextFn tailBadFn = [](const void*, const void*, MsvcGameTextVector* vec, bool) {
+            vec->begin = tailBadLines;
+            vec->end = tailBadLines + 402;
+            vec->capEnd = tailBadLines + 402;
+        };
+        void* badVt[1] = {reinterpret_cast<void*>(tailBadFn)};
+        struct { void** vt; } fakeObj{badVt};
+        setDisplayTextSlotForTest(0);
+        ItemRecord rec{};
+        MsvcGameTextVector scratch{};
+        const auto st = fillDisplayText(&engineTok, &fakeObj, rec, true, &scratch);
+        CHECK(st == DisplayTextStatus::LayoutMismatch && displayTextLayoutMismatch() && abiReadOnlyLock());
+        CHECK(scratch.begin == nullptr && scratch.end == nullptr && scratch.capEnd == nullptr);
+        CHECK(!canCreateManagedItem());  // R01：ABI 只读锁存后禁止继续造物
+    }
+
+    // 8.11 R03 回归：GuardedReplica 布局校验失败时 disarm()，析构不按旧布局释放伪指针
+    resetEnv();
+    {
+        api().getReplica = [](const void*, Replica* out) {
+            out->baseRecord.ptr = reinterpret_cast<char*>(0x20000);
+            out->baseRecord.size = 100;
+            out->baseRecord.cap = 200;  // 不可读页指针 → strOk 失败并 disarm()
+        };
+        ItemRecord outRec{};
+        CHECK(!readItemReplica(&engineTok, outRec) && replicaLayoutMismatch() && abiReadOnlyLock());
     }
 
     setIncompatibleNotifier(nullptr);

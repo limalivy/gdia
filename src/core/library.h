@@ -52,6 +52,9 @@ bool updateDisplay(uint32_t id, uint32_t level, std::string name, std::vector<Te
 // 后台落盘完成后释放常驻内存里的属性行，详情改为按需从 SQLite 读取
 void clearAllLines();
 void bumpVersion();
+// C05：记录增量索引写入失败件数（装备本体已保存，面板据此提示用户刷新缓存重建索引）
+size_t descIndexFailedCount();
+void clearDescIndexFailed();
 
 // ---- 取回队列（去重，先进先出）
 bool enqueueInsert(uint32_t id);

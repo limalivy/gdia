@@ -129,6 +129,7 @@ bool readItemReplica(const void* item, ItemRecord& r) {
     Replica& rep = guarded.rep;
     a.getReplica(item, &rep);
     if (!guarded.canaryIntact()) {
+        guarded.disarm();
         if (!g_replicaLayoutMismatch.exchange(true, std::memory_order_acq_rel)) {
             logf("FATAL 检测到游戏 ItemReplicaInfo 结构扩容（128B 尾部哨兵被覆写），已自动切换只读保护模式");
             overlay::showAlertToast("检测到新版游戏装备结构变化",
@@ -152,6 +153,7 @@ bool readItemReplica(const void* item, ItemRecord& r) {
         tryReadMsvcString(rep.ascendant1, r.ascendant1) &&
         tryReadMsvcString(rep.ascendant2, r.ascendant2);
     if (!strOk) {
+        guarded.disarm();
         if (!g_replicaLayoutMismatch.exchange(true, std::memory_order_acq_rel)) {
             logf("FATAL 检测到 ItemReplicaInfo 字段布局异常（字符串指针/容量校验失败），已自动切换只读保护模式");
             overlay::showAlertToast("检测到新版游戏装备结构异常",
@@ -218,24 +220,29 @@ bool verifyReconstructedItem(const void* item, const ItemRecord& expected) {
            actual.affixRerolls == expected.affixRerolls;
 }
 
-void fillDisplayText(void* engine, void* item, ItemRecord& r, bool quiet,
-                     MsvcGameTextVector* scratchVec) {
+DisplayTextStatus fillDisplayText(void* engine, void* item, ItemRecord& r, bool quiet,
+                                  MsvcGameTextVector* scratchVec) {
     void* character = mainPlayer(engine);
     if (!item || !character) {
         if (!quiet) logf("display-text: 没有角色/引擎，跳过");
-        return;
+        return DisplayTextStatus::Unavailable;
     }
-    if (displayTextLayoutMismatch() || !game::hasCapability(abi::CapDisplayText)) {
+    if (displayTextLayoutMismatch()) {
+        if (!quiet) logf("display-text: 描述结构布局已锁存只读，跳过");
+        return DisplayTextStatus::LayoutMismatch;
+    }
+    if (!game::hasCapability(abi::CapDisplayText)) {
         if (!quiet) logf("display-text: 展示文本能力已降级，跳过");
-        return;
+        return DisplayTextStatus::Unavailable;
     }
     const int slot = game::displayTextSlot();
     if (slot < 0) {
         if (!quiet) logf("display-text: 未解析到 GetUIDisplayText 主虚表槽位");
-        return;
+        return DisplayTextStatus::Unavailable;
     }
     void** vt = *static_cast<void***>(item);
-    if (!vt || !isReadableMemoryRange(vt + slot, sizeof(void*)) || !vt[slot]) return;
+    if (!vt || !isReadableMemoryRange(vt + slot, sizeof(void*)) || !vt[slot])
+        return DisplayTextStatus::Unavailable;
 
     MsvcGameTextVector localVec = {};
     MsvcGameTextVector* vec = scratchVec ? scratchVec : &localVec;
@@ -257,13 +264,13 @@ void fillDisplayText(void* engine, void* item, ItemRecord& r, bool quiet,
                 "GDIB 检测到描述结构变化（已切换只读）",
                 "检测到游戏 GameTextLine 展示结构已变更，仓库已自动锁定只读以保护存档（请更新 GDIB）。");
         }
-        return;
+        return DisplayTextStatus::LayoutMismatch;
     }
     if (n == 0) {
         if (scratchVec) clearGameTextVector(*vec);
         else freeGameTextVector(*vec);
         if (!quiet) logf("display-text: 游戏返回 0 行");
-        return;
+        return DisplayTextStatus::Ok;
     }
     const size_t limit = (n > 400) ? 400 : n;
     decltype(r.lines) parsed;
@@ -282,14 +289,30 @@ void fillDisplayText(void* engine, void* item, ItemRecord& r, bool quiet,
                     "GDIB 检测到描述结构变化（已切换只读）",
                     "检测到游戏 GameTextLine 字段布局不兼容，仓库已自动锁定只读以保护存档（请更新 GDIB）。");
             }
-            return;
+            return DisplayTextStatus::LayoutMismatch;
         }
         if (!text.empty()) parsed.push_back({line->textClass, std::move(text)});
+    }
+    // R03：释放前同样校验超出展示上限 [limit, n) 的尾部元素布局，避免未验证尾部进入 free
+    for (size_t i = limit; i < n; ++i) {
+        if (!isValidMsvcWStringLayout(vec->begin[i].text)) {
+            *vec = {};
+            if (!g_displayTextLayoutMismatch.exchange(true, std::memory_order_acq_rel)) {
+                logf("FATAL 检测到 GameTextLine 尾部行 #%zu 宽串布局异常，仓库已自动切换为只读保护模式", i);
+                overlay::showAlertToast("检测到新版游戏描述结构变化",
+                                        "仓库已自动切换为只读保护模式（仍可浏览与搜索，请升级盒子）", 8000);
+                notifyIncompatibleAlert(
+                    "GDIB 检测到描述结构变化（已切换只读）",
+                    "检测到游戏 GameTextLine 字段布局不兼容，仓库已自动锁定只读以保护存档（请更新 GDIB）。");
+            }
+            return DisplayTextStatus::LayoutMismatch;
+        }
     }
     for (auto& pl : parsed) r.lines.push_back(std::move(pl));
     if (scratchVec) clearGameTextVector(*vec);
     else freeGameTextVector(*vec);
     if (!quiet) logf("display-text: 生成 %zu 行", r.lines.size());
+    return DisplayTextStatus::Ok;
 }
 
 SelfTestResult runStartupSelfTest(void* engine, const arz::SelfTestSamples& samples) {

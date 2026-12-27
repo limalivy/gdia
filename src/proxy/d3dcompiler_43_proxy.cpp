@@ -29,7 +29,8 @@ namespace {
 
 LONG g_selfState = 0;
 std::atomic<HMODULE> g_real{nullptr};
-LONG g_realState = 0;
+LONG g_realState = 0;  // 0=未加载，1=加载中，2=已完成（成功或失败）
+std::atomic<bool> g_resolveFailed{false};
 
 void logLine(const char* text) {
     wchar_t dir[MAX_PATH] = {};
@@ -52,6 +53,7 @@ void logLine(const char* text) {
 // 注意：转发函数可能在任意线程首次调用，此处禁止写文件日志。
 HMODULE realD3DCompiler() {
     if (HMODULE cached = g_real.load(std::memory_order_acquire)) return cached;
+    if (InterlockedCompareExchange(&g_realState, 2, 2) == 2) return nullptr;
     if (InterlockedCompareExchange(&g_realState, 1, 0) == 0) {
         HMODULE loaded = nullptr;
         wchar_t dir[MAX_PATH] = {};
@@ -66,7 +68,7 @@ HMODULE realD3DCompiler() {
         return loaded;
     }
     for (int i = 0; i < 3000; ++i) {
-        if (InterlockedCompareExchange(&g_realState, 2, 2) != 1) break;
+        if (InterlockedCompareExchange(&g_realState, 2, 2) == 2) break;
         Sleep(1);
     }
     return g_real.load(std::memory_order_acquire);
@@ -150,6 +152,9 @@ DWORD WINAPI loaderThread(LPVOID param) {
     std::snprintf(buf, sizeof(buf), "[proxy] LoadLibrary %s module=%p err=%lu", mod ? "ok" : "FAILED",
                   (void*)mod, mod ? 0UL : GetLastError());
     logLine(buf);
+    if (g_resolveFailed.load(std::memory_order_acquire)) {
+        logLine("[proxy] WARN System32\\d3dcompiler_43.dll forward export resolution failed (returned E_FAIL)");
+    }
     return 0;
 }
 
@@ -163,6 +168,7 @@ extern "C" void* gdibResolveD3DCompilerExport(void** slot, const char* name) {
         fn = (void*)GetProcAddress(m, name);
     }
     if (fn) __atomic_store_n(slot, fn, __ATOMIC_RELEASE);
+    else g_resolveFailed.store(true, std::memory_order_release);
     SetLastError(savedErr);
     return fn;
 }
@@ -197,7 +203,7 @@ extern "C" void* gdibResolveD3DCompilerExport(void** slot, const char* name) {
             "1:\n\t"                                                                               \
             "jmp rax\n\t"                                                                          \
             "2:\n\t"                                                                               \
-            "xor eax, eax\n\t"                                                                     \
+            "mov eax, 0x80004005\n\t"                                                              \
             "ret\n\t"                                                                              \
             :                                                                                      \
             : "i"(&g_slot_##name), "i"(g_name_##name));                                            \

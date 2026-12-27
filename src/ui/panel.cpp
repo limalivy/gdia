@@ -552,6 +552,7 @@ struct QueryWorkerState {
     uint64_t doneSeq = 0;
     uint64_t doneVer = 0;
     bool hasDone = false;
+    bool doneOk = true;
     bool doneHasTypes = false;
     bool doneGrouped = false;
     int doneMode = -1;
@@ -628,14 +629,17 @@ static void ensureQueryWorkerStarted() {
             g_qWorker.doneSeq = seq;
             g_qWorker.doneVer = ver;
             g_qWorker.hasDone = true;
+            g_qWorker.doneOk = ok;
             g_qWorker.doneHasTypes = gotTypes;
             g_qWorker.doneGrouped = grouped;
             g_qWorker.doneMode = params.hardcore ? 1 : 0;
             g_qWorker.doneModeCount = ok ? res.modeCount : typesModeCount;
             g_qWorker.doneMs = ms;
             if (gotTypes) g_qWorker.doneTypes = std::move(types);
-            g_qWorker.doneMatchedCount = matchedCount;
-            g_qWorker.doneGroups = std::move(groups);
+            if (ok) {
+                g_qWorker.doneMatchedCount = matchedCount;
+                g_qWorker.doneGroups = std::move(groups);
+            }
         }
     }).detach();
 }
@@ -657,6 +661,7 @@ static void submitSqlQuery(const DescQueryParams& params, uint64_t ver, bool nee
 // 面板侧查询与渲染缓存
 static FilterKey g_lastFilter = {};
 static bool g_hasLastFilter = false;
+static bool g_queryFailed = false;
 static bool g_debouncePending = false;
 static uint64_t g_debounceDueMs = 0;
 static uint64_t g_submittedSeq = 0;
@@ -1964,44 +1969,51 @@ void drawPanel(bool* visible) {
         if (g_qWorker.hasDone && g_qWorker.doneSeq != g_appliedSeq) {
             g_appliedSeq = g_qWorker.doneSeq;
             g_appliedVer = g_qWorker.doneVer;
-            g_appliedGrouped = g_qWorker.doneGrouped;
-            if (g_qWorker.doneHasTypes) {
-                g_types = std::move(g_qWorker.doneTypes);
-                g_typesMode = g_qWorker.doneMode;
-            }
-            g_modeCount = g_qWorker.doneModeCount;
-            g_matchedCount = g_qWorker.doneMatchedCount;
-            g_groups = std::move(g_qWorker.doneGroups);
-            g_qWorker.hasDone = false;
-            invalidatePageCache();
-
-            g_selectedInMatches = false;
-            if (g_selected > 0) {
-                const uint32_t target = g_selected;
-                for (uint32_t id : g_matchedIds) {
-                    if (id == target) {
-                        g_selectedInMatches = true;
-                        break;
-                    }
+            if (!g_qWorker.doneOk) {
+                // C05：查询失败时不以空分组覆盖上一次同模式有效列表，明确标示查询异常供重试
+                g_queryFailed = true;
+                g_qWorker.hasDone = false;
+            } else {
+                g_queryFailed = false;
+                g_appliedGrouped = g_qWorker.doneGrouped;
+                if (g_qWorker.doneHasTypes) {
+                    g_types = std::move(g_qWorker.doneTypes);
+                    g_typesMode = g_qWorker.doneMode;
                 }
-                if (!g_selectedInMatches && g_appliedGrouped) {
-                    for (const auto& [repId, members] : g_groups.members) {
-                        if (std::find(members.begin(), members.end(), target) != members.end()) {
-                            g_selected = repId;
+                g_modeCount = g_qWorker.doneModeCount;
+                g_matchedCount = g_qWorker.doneMatchedCount;
+                g_groups = std::move(g_qWorker.doneGroups);
+                g_qWorker.hasDone = false;
+                invalidatePageCache();
+
+                g_selectedInMatches = false;
+                if (g_selected > 0) {
+                    const uint32_t target = g_selected;
+                    for (uint32_t id : g_matchedIds) {
+                        if (id == target) {
                             g_selectedInMatches = true;
                             break;
                         }
                     }
+                    if (!g_selectedInMatches && g_appliedGrouped) {
+                        for (const auto& [repId, members] : g_groups.members) {
+                            if (std::find(members.begin(), members.end(), target) != members.end()) {
+                                g_selected = repId;
+                                g_selectedInMatches = true;
+                                break;
+                            }
+                        }
+                    }
                 }
-            }
-            if (!g_selectedInMatches && !g_matchedIds.empty()) {
-                g_selected = g_matchedIds.front();
-                g_selectedInMatches = true;
-            }
-            if (g_qWorker.doneMs >= 8.0 || versionChanged) {
-                logf("PERF UI SQLite查询 v=%llu seq=%llu 匹配=%zu/%zu 用时=%.3fms",
-                     (unsigned long long)g_appliedVer, (unsigned long long)g_appliedSeq,
-                     g_matchedIds.size(), g_modeCount, g_qWorker.doneMs);
+                if (!g_selectedInMatches && !g_matchedIds.empty()) {
+                    g_selected = g_matchedIds.front();
+                    g_selectedInMatches = true;
+                }
+                if (g_qWorker.doneMs >= 8.0 || versionChanged) {
+                    logf("PERF UI SQLite查询 v=%llu seq=%llu 匹配=%zu/%zu 用时=%.3fms",
+                         (unsigned long long)g_appliedVer, (unsigned long long)g_appliedSeq,
+                         g_matchedIds.size(), g_modeCount, g_qWorker.doneMs);
+                }
             }
         }
     }
@@ -2035,6 +2047,30 @@ void drawPanel(bool* visible) {
     }
     drawStoreLegacyGuard(busy);
     drawImportNotice();
+    if (g_queryFailed) {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(panelStyle::color(panelStyle::danger),
+                           "装备索引查询失败（缓存文件可能被占用或损坏），当前列表可能不完整。");
+        ImGui::SameLine();
+        if (ImGui::SmallButton("重试查询##sqlretry")) {
+            g_queryFailed = false;
+            g_hasLastFilter = false;
+        }
+        if (!busy) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("刷新缓存##sqlrefresh")) requestRefresh();
+        }
+    }
+    const size_t failedIdx = lib::descIndexFailedCount();
+    if (failedIdx > 0) {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(panelStyle::color(panelStyle::goldHot),
+                           "有 %zu 件新装备的检索索引写入失败（装备本体已保存），刷新缓存可补齐。", failedIdx);
+        if (!busy) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("刷新缓存##idxretry")) requestRefresh();
+        }
+    }
     if (deletion == DeleteStatus::Failed)
         ImGui::TextColored(panelStyle::color(panelStyle::danger), "删除装备失败，详情见盒子日志。");
     if (refreshFailed() > 0)

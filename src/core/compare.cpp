@@ -1,10 +1,10 @@
 #include "core/compare.h"
 
 #include <algorithm>
-#include <charconv>
 #include <cmath>
 #include <string_view>
 
+#include "core/query.h"
 #include "core/text.h"
 
 namespace gdia {
@@ -31,83 +31,19 @@ std::string cleanStat(const std::string& raw) {
     return out;
 }
 
+using query::rangeSecondStart;
+using query::readNumber;
+using query::readValue;
+using query::removeRollHint;
+
 bool isDigit(char c) { return c >= '0' && c <= '9'; }
-
-// 从 pos 起读一个数字（含千分位逗号与小数），返回字符数；读不到返回 0
-size_t readNumber(const std::string& s, size_t pos) {
-    size_t i = pos;
-    if (i < s.size() && (s[i] == '-' || s[i] == '+')) ++i;
-    size_t digits = 0;
-    while (i < s.size() && isDigit(s[i])) { ++i; ++digits; }
-    // 支持千分位逗号（如 1,050 / 12,345.5），要求逗号后紧跟 3 位数字且不再连着第 4 位数字
-    while (digits > 0 && i + 3 < s.size() && s[i] == ',' &&
-           isDigit(s[i + 1]) && isDigit(s[i + 2]) && isDigit(s[i + 3]) &&
-           (i + 4 >= s.size() || !isDigit(s[i + 4]))) {
-        i += 4;
-        digits += 3;
-    }
-    if (i < s.size() && s[i] == '.') {
-        ++i;
-        while (i < s.size() && isDigit(s[i])) { ++i; ++digits; }
-    }
-    return digits ? (i - pos) : 0;
-}
-
 size_t skipSpaces(const std::string& s, size_t pos) {
     while (pos < s.size() && s[pos] == ' ') ++pos;
     return pos;
 }
-
 size_t skipPercent(const std::string& s, size_t pos) {
     pos = skipSpaces(s, pos);
     return pos < s.size() && s[pos] == '%' ? skipSpaces(s, pos + 1) : pos;
-}
-
-size_t rangeSecondStart(const std::string& s, size_t firstEnd) {
-    const size_t sep = skipPercent(s, firstEnd);
-    if (sep == s.size() || (s[sep] != '-' && s[sep] != '~')) return std::string::npos;
-    const size_t second = skipSpaces(s, sep + 1);
-    return readNumber(s, second) ? second : std::string::npos;
-}
-
-// 剥离行内任意位置的浮动区间提示 [lo-hi] / [lo~hi]，保留非数值技能括号（如 [冰弹]）
-void removeRollHint(std::string& s) {
-    size_t pos = 0;
-    while (pos < s.size()) {
-        const size_t open = s.find('[', pos);
-        if (open == std::string::npos) break;
-        const size_t close = s.find(']', open + 1);
-        if (close == std::string::npos) break;
-        const size_t first = skipSpaces(s, open + 1);
-        const size_t length = readNumber(s, first);
-        if (length) {
-            const size_t second = rangeSecondStart(s, first + length);
-            if (second != std::string::npos &&
-                skipPercent(s, second + readNumber(s, second)) == close) {
-                size_t eraseFrom = open;
-                while (eraseFrom > 0 && s[eraseFrom - 1] == ' ') --eraseFrom;
-                s.erase(eraseFrom, close - eraseFrom + 1);
-                pos = eraseFrom;
-                continue;
-            }
-        }
-        pos = close + 1;
-    }
-}
-
-bool readValue(const std::string& s, size_t pos, size_t length, double& value) {
-    char buf[64];
-    size_t outLen = 0;
-    for (size_t i = 0; i < length; ++i) {
-        const char c = s[pos + i];
-        if (c == ',' || c == '+') continue;
-        if (outLen + 1 >= sizeof(buf)) return false;
-        buf[outLen++] = c;
-    }
-    if (outLen == 0) return false;
-    buf[outLen] = '\0';
-    auto res = std::from_chars(buf, buf + outLen, value);
-    return res.ec == std::errc{} && res.ptr == buf + outLen && std::isfinite(value);
 }
 
 bool isDurationTail(const std::string& t, size_t from) {

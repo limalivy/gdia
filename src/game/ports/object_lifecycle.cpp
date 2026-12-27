@@ -2,6 +2,7 @@
 
 #include "game/abi/msvc_abi.h"
 #include "game/api.h"
+#include "game/ports/stash_port.h"
 #include "game/symbols.h"
 #include "gdia.h"
 #include <atomic>
@@ -13,7 +14,7 @@ static std::atomic<bool> g_recycleFailed{false};
 
 bool canCreateManagedItem() {
     const auto& a = game::api();
-    return !g_recycleFailed.load() && game::hasCapability(abi::CapObjectLifecycle) &&
+    return !g_recycleFailed.load() && !abiReadOnlyLock() && game::hasCapability(abi::CapObjectLifecycle) &&
            a.createItem && a.getObjectManager && a.destroyObjectEx && a.getObjectManager();
 }
 

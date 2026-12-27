@@ -21,6 +21,7 @@ namespace {
 std::vector<gdia::ItemRecord> g_fakeStored;
 uint32_t g_fakeNextId = 1;
 bool g_fakeRemoveFails = false;
+bool g_fakeDescUpsertFails = false;
 }
 
 // 库存用内存存储替身，验证状态通知时不打开玩家数据文件。
@@ -37,7 +38,7 @@ bool storeRemove(uint32_t id) {
     return true;
 }
 bool descFill(std::vector<ItemRecord>&, std::string& stamp) { stamp = "offline"; return true; }
-bool descUpsert(const ItemRecord&, const std::string&) { return true; }
+bool descUpsert(const ItemRecord&, const std::string&) { return !g_fakeDescUpsertFails; }
 bool descDelete(uint32_t) { return true; }
 }
 
@@ -127,11 +128,29 @@ void testQuery() {
     double lo = 0, hi = 0;
 
     CHECK(parseLineValue("69-113 物理伤害", lo, hi) && almostEqual(lo, 69) && almostEqual(hi, 113));
+    CHECK(parseLineValue("1,050 生命", lo, hi) && almostEqual(lo, 1050) && almostEqual(hi, 1050));
+    CHECK(parseLineValue("10% - 20% 火焰伤害", lo, hi) && almostEqual(lo, 10) && almostEqual(hi, 20));
+    CHECK(parseLineValue("+12,345.5 ~ 15,000.5 伤害", lo, hi) && almostEqual(lo, 12345.5) && almostEqual(hi, 15000.5));
+    CHECK(parseLineValue("[冰弹] +45% 冰霜伤害 [40-50]", lo, hi) && almostEqual(lo, 45) && almostEqual(hi, 45));
     CHECK(parseLineValue("+134% 流血伤害 [131-151]", lo, hi) && almostEqual(lo, 134) && almostEqual(hi, 134));
     CHECK(parseLineValue("-20% 火焰抗性", lo, hi) && almostEqual(lo, -20) && almostEqual(hi, -20));
     CHECK(parseLineValue("每秒攻击 1.93 次", lo, hi) && almostEqual(lo, 1.93) && almostEqual(hi, 1.93));
     CHECK(parseLineValue("需要玩家等级：90", lo, hi) && almostEqual(lo, 90) && almostEqual(hi, 90));
     CHECK(!parseLineValue("没有数字", lo, hi));
+
+    // C05：descUpsert 失败时主库仍成功但登记索引缺口计数
+    {
+        g_fakeStored.clear();
+        g_fakeNextId = 1;
+        g_fakeDescUpsertFails = true;
+        gdia::lib::init("offline-c05");
+        gdia::ItemRecord item;
+        item.baseRecord = "records/items/gearaccessories/rings/c05.dbr";
+        CHECK(gdia::lib::add(item, "s1") && gdia::lib::descIndexFailedCount() == 1);
+        gdia::lib::clearDescIndexFailed();
+        CHECK(gdia::lib::descIndexFailedCount() == 0);
+        g_fakeDescUpsertFails = false;
+    }
 
     gdia::ItemRecord r;
     r.baseRecord = "records/items/gearweapons/swords1h/d001_sword.dbr";

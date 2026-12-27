@@ -50,8 +50,14 @@ uint32_t readItemLevel(const void* item);
 // 核对 CreateItem 重建出的物品与源记录核心身份字段一致（G07 交付前复核）
 bool verifyReconstructedItem(const void* item, const ItemRecord& expected);
 
+enum class DisplayTextStatus {
+    Ok,
+    Unavailable,
+    LayoutMismatch,
+};
+
 // 使用初始化阶段在 ItemEquipment 主虚表求得的 GetUIDisplayText 槽位动态分派
-void fillDisplayText(void* engine, void* item, ItemRecord& record, bool quiet = false,
-                     MsvcGameTextVector* scratchVec = nullptr);
+DisplayTextStatus fillDisplayText(void* engine, void* item, ItemRecord& record, bool quiet = false,
+                                  MsvcGameTextVector* scratchVec = nullptr);
 
 }  // namespace gdia::game::ports

@@ -110,7 +110,15 @@ std::string makeHistory(const ItemRecord& replacement) {
     std::vector<uint8_t> raw;
     check(encodeCompactPayload(replacement, raw), "编码同号历史装备");
     const auto bytes = buildGsv2Snapshot({{1, raw}}, 2, storeVaultId(), g_generation, generateRandom64());
+    StoreVaultSummary sum{};
+    sum.valid = true;
+    sum.totalCount = 1;
+    sum.normalCount = replacement.hardcore ? 0 : 1;
+    sum.hardcoreCount = replacement.hardcore ? 1 : 0;
+    sum.vaultId = storeVaultId();
+    sum.generation = g_generation;
+    sum.nextId = 2;
     std::string id;
-    check(archiveHistorySnapshot("test", "同号历史", bytes, {}, StoreVaultSummary{}, id), "创建同库历史");
+    check(archiveHistorySnapshot("test", "同号历史", bytes, {}, sum, id), "创建同库历史");
     return id;
 }
