@@ -10,7 +10,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $gdibTestExe = Join-Path $root 'build\gdib_steam_store_tests.exe'
 $sqliteObj   = Join-Path $root '.build\obj\sqlite3_ts1.o'
-$winmmDll    = Join-Path $root 'build\winmm.dll'
+$proxyDll    = Join-Path $root 'build\d3dcompiler_43.dll'
 $gdibDll     = Join-Path $root 'build\GDIB.dll'
 
 if (-not (Test-Path -LiteralPath $gdibTestExe)) { throw "缺少 $gdibTestExe，请先运行 .\build.ps1 -Test" }
@@ -304,8 +304,8 @@ $r = Parse-KV (& $gdibTestExe --interop $c3 $gdib3 $gdia3 local $accA open)
 Assert-True ($r.OPENED -eq '1' -and $r.WRITABLE -eq '1' -and $r.COUNT -eq '2') "I3: GDIB 重启仍完整可见 2 件"
 Write-Host "[I3] PASS"
 
-# ---------- I4: 真实 v1 pickup.pending → 绝不自动合入，人工核对后永不复现 ----------
-Write-Host "[I4] 真实 v1 pickup.pending 防复制核对流程"
+# ---------- I4: 真实 v1 pickup.pending → 绝不自动合入，旧原件保持只读且不阻塞 GDIB ----------
+Write-Host "[I4] 真实 v1 pickup.pending 隔离与防复制验证"
 $d4 = Join-Path $work 'i4'
 $c4 = Join-Path $d4 'cloud'; $gdia4 = Join-Path $d4 'GDIA'; $gdib4 = Join-Path $d4 'GDIB'
 New-Item -ItemType Directory -Force -Path $c4, $gdia4, $gdib4 | Out-Null
@@ -313,11 +313,11 @@ New-Item -ItemType Directory -Force -Path $c4, $gdia4, $gdib4 | Out-Null
 $r = Parse-KV (& $v1Exe $c4 $gdia4 steam $accA stage_pickup)
 Assert-True ($r.STAGED -eq '1' -and $r.COUNT -eq '1') "I4: 线上 v1 落盘真实 pickup.pending"
 $r = Parse-KV (& $gdibTestExe --interop $c4 $gdib4 $gdia4 steam $accA open)
-Assert-True ($r.COUNT -eq '1' -and $r.PICKUP -eq '1') "I4: GDIB 迁移绝不自动合入（仅 1 件），pickup.pending 待人工核对"
-$r = Parse-KV (& $gdibTestExe --interop $c4 $gdib4 $gdia4 steam $accA clear_pickup)
-Assert-True ($r.CLEAR_PICKUP -eq '1' -and $r.PICKUP -eq '0') "I4: 核对后清理并记录 pickup.handled"
+Assert-True ($r.OPENED -eq '1' -and $r.WRITABLE -eq '1' -and $r.COUNT -eq '1') "I4: GDIB 迁移绝不自动合入旧 pickup.pending（仅 1 件且正常可写）"
+Assert-True (Test-Path (Join-Path $gdia4 "steam\$accA\pickup.pending")) "I4: 旧目录 pickup.pending 原件保持只读未删除"
+Assert-True (-not (Test-Path (Join-Path $gdib4 "steam\$accA\pickup.pending"))) "I4: GDIB 目录不再复制生成废弃 pickup.pending"
 $r = Parse-KV (& $gdibTestExe --interop $c4 $gdib4 $gdia4 steam $accA open)
-Assert-True ($r.COUNT -eq '1' -and $r.PICKUP -eq '0') "I4: 重启后绝不重复导入旧目录残留 pickup.pending"
+Assert-True ($r.COUNT -eq '1' -and $r.WRITABLE -eq '1') "I4: 重启后仍只含 1 件，绝不重复导入旧目录残留 pickup.pending"
 Write-Host "[I4] PASS"
 
 # ---------- I5: 真实 v1 return.pending → 暂缓迁移锁定只读 ----------
@@ -358,18 +358,18 @@ $r = Parse-KV (& $gdibTestExe --interop $c6b $gdib6 $gdia6 unknown $accA open)
 Assert-True ($r.OPENED -eq '0' -and $r.WRITABLE -eq '0') "I6: 游戏云接口 Unknown 时暂停写入不回落本地"
 Write-Host "[I6] PASS"
 
-# ---------- I7: winmm.dll 180 导出数与 GDIB 归属标识校验 ----------
-Write-Host "[I7] winmm.dll 180 导出与 GDIB 归属标识校验"
-Assert-True (Test-Path -LiteralPath $winmmDll) "I7: build\winmm.dll 存在"
-$dump = (& $Objdump -p $winmmDll | Out-String)
+# ---------- I7: d3dcompiler_43.dll 17 导出数与 GDIB 归属标识校验 ----------
+Write-Host "[I7] d3dcompiler_43.dll 17 导出与 GDIB 归属标识校验"
+Assert-True (Test-Path -LiteralPath $proxyDll) "I7: build\d3dcompiler_43.dll 存在"
+$dump = (& $Objdump -p $proxyDll | Out-String)
 $eatMatch  = [regex]::Match($dump, 'Export Address Table\s+([0-9a-fA-F]{8})')
 $nameMatch = [regex]::Match($dump, '\[Name Pointer/Ordinal\] Table\s+([0-9a-fA-F]{8})')
-Assert-True ($eatMatch.Success -and $nameMatch.Success) "I7: 解析 winmm.dll PE 导出表头"
+Assert-True ($eatMatch.Success -and $nameMatch.Success) "I7: 解析 d3dcompiler_43.dll PE 导出表头"
 $eatCount  = [Convert]::ToInt32($eatMatch.Groups[1].Value, 16)
 $nameCount = [Convert]::ToInt32($nameMatch.Groups[1].Value, 16)
-Assert-True ($eatCount -eq 180 -and $nameCount -eq 180) "I7: winmm.dll 导出数必须严格等于 180（实际 EAT=$eatCount Name=$nameCount）"
-$winmmAscii = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($winmmDll))
-Assert-True ($winmmAscii.Contains('GDIB_WINMM_PROXY_V1')) "I7: winmm.dll 包含 GDIB_WINMM_PROXY_V1 归属标识"
+Assert-True ($eatCount -eq 17 -and $nameCount -eq 17) "I7: d3dcompiler_43.dll 导出数必须严格等于 17（实际 EAT=$eatCount Name=$nameCount）"
+$proxyAscii = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($proxyDll))
+Assert-True ($proxyAscii.Contains('GDIB_D3DCOMPILER43_PROXY_V1')) "I7: d3dcompiler_43.dll 包含 GDIB_D3DCOMPILER43_PROXY_V1 归属标识"
 Write-Host "[I7] PASS（EAT=$eatCount，Name=$nameCount，归属标识完整）"
 
 # ---------- I8: install_proxy.ps1 离线安装/归属保护/卸载生命周期演练 ----------
@@ -380,30 +380,42 @@ $fakeLocal = Join-Path $d8 'LocalAppData'
 New-Item -ItemType Directory -Force -Path (Join-Path $fakeGame 'x64'), (Join-Path $fakeLocal 'GDIA') | Out-Null
 [IO.File]::WriteAllText((Join-Path $fakeGame 'x64\Grim Dawn.exe'), 'synthetic-launch-target')
 [IO.File]::WriteAllText((Join-Path $fakeLocal 'GDIA\items.gsv'), 'legacy-user-data')
+# 模拟存在旧版 GDIB 的 winmm.dll 与 psapi.dll：安装新 d3dcompiler_43.dll 后应全部自动清理
+[IO.File]::WriteAllText((Join-Path $fakeGame 'x64\winmm.dll'), 'GDIB_WINMM_PROXY_V1')
+[IO.File]::WriteAllText((Join-Path $fakeGame 'x64\psapi.dll'), 'GDIB_PSAPI_PROXY_V1')
 $savedLocalApp = $env:LOCALAPPDATA
 try {
     $env:LOCALAPPDATA = $fakeLocal
     & (Join-Path $root 'tools\install_proxy.ps1') -GameDir $fakeGame | Out-Null
     Assert-True (Test-Path (Join-Path $fakeLocal 'GDIB\GDIB.dll')) "I8: 已安装 GDIB.dll"
-    Assert-True (Test-Path (Join-Path $fakeGame 'x64\winmm.dll')) "I8: 已安装 winmm.dll"
+    Assert-True (Test-Path (Join-Path $fakeGame 'x64\d3dcompiler_43.dll')) "I8: 已安装 d3dcompiler_43.dll"
+    Assert-True (-not (Test-Path (Join-Path $fakeGame 'x64\winmm.dll'))) "I8: 自动清理旧版 GDIB winmm.dll"
+    Assert-True (-not (Test-Path (Join-Path $fakeGame 'x64\psapi.dll'))) "I8: 自动清理旧版 GDIB psapi.dll"
     Assert-True ([IO.File]::ReadAllText((Join-Path $fakeLocal 'GDIA\items.gsv')) -eq 'legacy-user-data') "I8: 安装不动旧 GDIA 数据"
 
-    # 替换为第三方 winmm.dll 后跑 -Uninstall：必须保留第三方 winmm.dll，仅删 GDIB.dll
-    [IO.File]::WriteAllText((Join-Path $fakeGame 'x64\winmm.dll'), 'THIRD_PARTY_PROXY')
+    # 第三方 winmm.dll（如 DPYes）必须与 d3dcompiler_43.dll 完整共存、绝不被误删
+    [IO.File]::WriteAllText((Join-Path $fakeGame 'x64\winmm.dll'), 'THIRD_PARTY_DPYES')
+    & (Join-Path $root 'tools\install_proxy.ps1') -GameDir $fakeGame | Out-Null
+    Assert-True ([IO.File]::ReadAllText((Join-Path $fakeGame 'x64\winmm.dll')) -eq 'THIRD_PARTY_DPYES') "I8: 安装保留第三方 winmm.dll"
+
+    # 替换为第三方 d3dcompiler_43.dll 后跑 -Uninstall：必须保留第三方代理，仅删 GDIB.dll
+    [IO.File]::WriteAllText((Join-Path $fakeGame 'x64\d3dcompiler_43.dll'), 'THIRD_PARTY_PROXY')
     & (Join-Path $root 'tools\install_proxy.ps1') -Uninstall -GameDir $fakeGame 3>$null | Out-Null
-    Assert-True ([IO.File]::ReadAllText((Join-Path $fakeGame 'x64\winmm.dll')) -eq 'THIRD_PARTY_PROXY') "I8: 卸载不误删第三方 winmm.dll"
+    Assert-True ([IO.File]::ReadAllText((Join-Path $fakeGame 'x64\d3dcompiler_43.dll')) -eq 'THIRD_PARTY_PROXY') "I8: 卸载不误删第三方 d3dcompiler_43.dll"
+    Assert-True ([IO.File]::ReadAllText((Join-Path $fakeGame 'x64\winmm.dll')) -eq 'THIRD_PARTY_DPYES') "I8: 卸载不误删第三方 winmm.dll"
     Assert-True (-not (Test-Path (Join-Path $fakeLocal 'GDIB\GDIB.dll'))) "I8: 卸载移除了 GDIB.dll"
 
     $thirdPartyRejected = $false
     try { & (Join-Path $root 'tools\install_proxy.ps1') -GameDir $fakeGame | Out-Null }
     catch { $thirdPartyRejected = $_.Exception.Message -like '*第三方代理*' }
     Assert-True $thirdPartyRejected 'I8: 安装前拒绝覆盖第三方代理'
-    Remove-Item -LiteralPath (Join-Path $fakeGame 'x64\winmm.dll')
+    Remove-Item -LiteralPath (Join-Path $fakeGame 'x64\d3dcompiler_43.dll')
 
     & (Join-Path $root 'tools\install_proxy.ps1') -GameDir $fakeGame | Out-Null
     & (Join-Path $root 'tools\install_proxy.ps1') -Uninstall -GameDir $fakeGame | Out-Null
-    Assert-True (-not (Test-Path (Join-Path $fakeGame 'x64\winmm.dll'))) "I8: 正常卸载移除 GDIB 代理"
+    Assert-True (-not (Test-Path (Join-Path $fakeGame 'x64\d3dcompiler_43.dll'))) "I8: 正常卸载移除 GDIB 代理"
     Assert-True (-not (Test-Path (Join-Path $fakeLocal 'GDIB\GDIB.dll'))) "I8: 正常卸载移除 GDIB.dll"
+    Assert-True ([IO.File]::ReadAllText((Join-Path $fakeGame 'x64\winmm.dll')) -eq 'THIRD_PARTY_DPYES') "I8: 正常卸载依然保留第三方 winmm.dll"
     Assert-True ([IO.File]::ReadAllText((Join-Path $fakeLocal 'GDIA\items.gsv')) -eq 'legacy-user-data') "I8: 卸载保留旧 GDIA 数据"
 } finally {
     $env:LOCALAPPDATA = $savedLocalApp

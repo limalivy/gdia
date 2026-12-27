@@ -40,9 +40,7 @@ struct ItemRecord {
     bool hardcore = false;                            // 专家模式（HC），捕获时按当前角色写
 
     uint32_t seed = 0, relicSeed = 0, enchantmentLevel = 0, enchantmentSeed = 0, var1 = 0;
-    float velocity[3] = {0, 0, 0};
-    uint32_t owner = 0, unknownDropData = 0, stackSize = 0, seedRerolls = 0, affixRerolls = 0;
-    uint32_t unknownFoa1 = 0, unknownFoa2 = 0;
+    uint32_t stackSize = 0, seedRerolls = 0, affixRerolls = 0;
 };
 
 // 不可变装备句柄与快照列表：UI 快照只拷贝指针数组，避免 50 万件整库深拷贝。

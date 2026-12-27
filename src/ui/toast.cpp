@@ -43,16 +43,6 @@ void showFor(unsigned long long ms) {
     g_state.detail = "F8 打开恐怖黎明装备盒子（游戏内、共享仓库关闭时可用）";
 }
 
-void showAlert(const char* title, const char* detail, unsigned long long ms) {
-    if (!ms || !title || !title[0]) return;
-    std::lock_guard<std::mutex> lock(g_mutex);
-    g_state.kind = Kind::Alert;
-    g_state.startMs = GetTickCount64();
-    g_state.durationMs = ms;
-    g_state.title = title;
-    g_state.detail = detail ? detail : "";
-}
-
 void cancel() {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_state.kind = Kind::None;
@@ -116,7 +106,13 @@ void drawIfDue(long exclusiveFs) {
 }  // namespace toast
 
 void showAlertToast(const char* title, const char* detail, unsigned long long ms) {
-    toast::showAlert(title, detail, ms);
+    if (!ms || !title || !title[0]) return;
+    std::lock_guard<std::mutex> lock(toast::g_mutex);
+    toast::g_state.kind = toast::Kind::Alert;
+    toast::g_state.startMs = GetTickCount64();
+    toast::g_state.durationMs = ms;
+    toast::g_state.title = title;
+    toast::g_state.detail = detail ? detail : "";
 }
 
 }  // namespace overlay

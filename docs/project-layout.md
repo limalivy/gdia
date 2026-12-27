@@ -1,6 +1,6 @@
 # 项目根目录与迁移说明
 
-> 本文记录仓库目录结构迁移时的实测快照（仓库根目录名保留 `gdia/`）。产品现已由 GDIA 升级为 **GDIB**，现行部署与存档路径以 [README](../README.md) 和 [AGENTS](../AGENTS.md) 为准。
+> 本文记录仓库目录结构迁移时的实测快照（仓库根目录名保留 `gdia/`）。产品现已由 GDIA 升级为 **GDIB** 并演进为聚焦装备仓库的 Vault-Only 架构（`src/game/ports/` 仅保留 3 个边界门面、`tools/` 精简为 15 个活跃维护脚本），现行部署、架构与存档路径以 [README](../README.md)、[DESIGN](../DESIGN.md) 和 [AGENTS](../AGENTS.md) 为准。
 
 项目根目录与 Git 根目录统一为仓库根目录：
 

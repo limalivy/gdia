@@ -11,10 +11,8 @@ namespace gdia::game::ports {
 // 将未交付给游戏世界/仓库的托管对象交还 Engine.dll ObjectManager 延迟销毁队列。
 bool recycleObject(void* obj);
 bool canCreateManagedItem();
-uint32_t pendingDeletedCount();
-void drainDeletedObjects(uint32_t maxCount);
 
-// 全项目唯一的临时游戏物品 RAII 句柄（合并原 bridge::TempItem 与 filter_runtime::ScopedTempItem）。
+// 全项目唯一的临时游戏物品 RAII 句柄。
 class ManagedItem {
 public:
     ManagedItem() = default;
@@ -55,7 +53,7 @@ private:
     void* item_ = nullptr;
 };
 
-// 从 ItemRecord 构建临时物品；bareOnly=true 时剥离镶嵌物与附魔用于裸装属性对比。
-ManagedItem createTempItem(const ItemRecord& record, bool bareOnly = false);
+// 从 ItemRecord 构建托管临时物品（退出作用域自动交还 ObjectManager::DestroyObjectEx）。
+ManagedItem createTempItem(const ItemRecord& record);
 
 }  // namespace gdia::game::ports

@@ -1,5 +1,5 @@
 #pragma once
-// 游戏世界、角色模式、云开关、Mod 身份、语言快照与暂停/音频控制门面。
+// 游戏世界、角色模式、云开关与 Mod 身份门面（Vault-Only 精简版）。
 
 #include <string>
 
@@ -17,8 +17,5 @@ bool isSinglePlayer();
 // 读取当前 GameInfo::GetModName：成功返回 true（原版游戏 outMod 为空串），接口缺失或读取异常返回 false。
 bool queryActiveModName(std::string& outMod);
 std::string activeModName();
-
-// 主线程快照 Engine.dll::LocalizationManager 语言名与路径（内部封装 sret 生命周期）。
-bool queryRuntimeLanguage(std::string& outRawName, std::string& outLocPath);
 
 }  // namespace gdia::game::ports

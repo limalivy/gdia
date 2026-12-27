@@ -8,13 +8,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
-
-#include <objbase.h>
 
 #include "core/library.h"
 #include "core/query.h"
@@ -22,15 +19,12 @@
 #include "core/text.h"
 #include "game/hooks.h"
 #include "game/ports/object_lifecycle.h"
-#include "game/ports/pickup_port.h"
 #include "game/ports/stash_port.h"
 #include "game/ports/world_port.h"
 #include "game/symbols.h"
 #include "gdia.h"
 #include "platform/arc.h"
 #include "platform/arz.h"
-#include "platform/codex_store.h"
-#include "platform/filter_service.h"
 #include "platform/icons.h"
 #include "platform/panel_prefs.h"
 #include "platform/paths.h"
@@ -44,21 +38,19 @@ static std::string_view bridgeItemTypeLabel(const ItemRecord& item) {
     return query::typeLabelOf(item, arz::classOf(item.baseRecord));
 }
 
+static std::string offlineBitmapName(const ItemRecord& item) {
+    if (!arz::isOpen()) return {};
+    if (!item.transmuteRecord.empty()) {
+        std::string bmp = arz::bitmapOf(item.transmuteRecord);
+        if (!bmp.empty()) return bmp;
+    }
+    return arz::bitmapOf(item.baseRecord);
+}
+
 static bool g_inserting = false;   // 取回时抑制捕获（见 processInserts）
 static std::atomic<bool> g_storeInitialized{false};
 static std::atomic<const char*> g_storeIssue{nullptr};
 static char g_unsupportedMsg[192] = "";
-static std::atomic<bool> g_conflictActive{false};
-static std::atomic<size_t> g_conflictAddCount{0};
-static std::atomic<size_t> g_conflictRemoveCount{0};
-static std::atomic<int> g_conflictResolution{0};   // 1=抢救 WAL 新增，-1=放弃冲突 WAL
-static std::atomic<bool> g_conflictFailed{false};
-static std::atomic<bool> g_rescueActive{false};
-static std::atomic<size_t> g_rescueCount{0};
-static std::atomic<int> g_rescueDamaged{0};
-static std::atomic<bool> g_rescueAnchorUnverified{false};
-static std::atomic<bool> g_rescuePending{false};
-static std::atomic<bool> g_rescueFailed{false};
 static std::mutex g_legacyGuardMu;
 static StoreLegacyGuardView g_legacyGuardView;
 static std::atomic<bool> g_legacyRelockPending{false};
@@ -83,13 +75,6 @@ static std::atomic<bool> g_deleteFailed{false};
 static GameCloudState g_activeCloudMode = GameCloudState::Unknown;
 static bool g_cloudModePaused = false;
 static std::atomic<bool> g_groundPickupEnabled{false};
-static std::atomic<PickupState> g_pickupState{PickupState::Ready};
-static std::atomic<uint32_t> g_pickupStoredId{0};
-static std::atomic<int> g_pickupResolution{0};
-static ItemRecord g_pickupRecord;
-static uint64_t g_pickupRetryMs = 0;
-static uint64_t g_pickupVaultId = 0;
-static GameCloudState g_pickupCloudMode = GameCloudState::Unknown;
 
 static uint64_t itemContentSignature(const ItemRecord& r) {
     uint64_t h = 14695981039346656037ULL;
@@ -128,26 +113,6 @@ static uint64_t itemContentSignature(const ItemRecord& r) {
     return h ? h : 1ULL;
 }
 
-static void resetPickupRecoveryMemory() {
-    g_pickupState.store(PickupState::Ready);
-    g_pickupStoredId.store(0);
-    g_pickupResolution.store(0);
-    g_pickupRecord = {};
-    g_pickupRetryMs = 0;
-    g_pickupVaultId = 0;
-    g_pickupCloudMode = GameCloudState::Unknown;
-}
-
-// 测试开关（%LOCALAPPDATA%\GDIB 下的标记文件），initStore 时读取
-static bool g_forceTest = false;            // autotest.txt：忽略"仓库打开"门槛
-#ifdef GDIB_ENABLE_TEST_FLAGS
-static bool g_iconProbe = false;            // icon_probe.txt：用合成物品验证图标路径
-#endif
-static bool g_refreshTest = false;          // refresh_test.txt：进世界后自动触发一次重建
-static bool g_refreshTestFired = false;
-static bool g_autoRequested = false;
-static uint64_t g_startMs = 0;
-
 }  // namespace
 
 static void discardPendingItem(const char* reason);
@@ -177,17 +142,10 @@ static void bumpDataVersion() { lib::bumpVersion(); }
 static std::string g_dataStampSaved;     // 库里的文本对应的指纹（data_stamp 内容）
 static std::string g_dataStampCurrent;   // 当前游戏数据的最近指纹（启动与每 2 秒更新，入库复用）
 static volatile int g_dataChanged = 0;   // 磁盘数据 ≠ 库文本 → 面板提示「刷新缓存」
-// 图鉴浏览可自由切换来源。运行时只接受当前世界和语言对应的索引。
 static std::string currentDataStamp() {
     std::string mod;
-    if (!game::ports::queryActiveModName(mod)) {
-        filter_svc::setRuntimeCatalogStamp({});
-        return {};
-    }
-    const auto stamp = codex::runtimeCatalogStamp(mod);
-    if (filter_svc::setRuntimeCatalogStamp(stamp))
-        filter_svc::loadCodexIndexFromPath(g_storeDir + "\\codex.db");
-    return stamp;
+    if (!game::ports::queryActiveModName(mod)) return {};
+    return "mod|" + mod + "\n" + platform::buildDataStamp();
 }
 static unsigned long long g_stampNextMs = 0;
 void pollDataStamp() {
@@ -206,47 +164,7 @@ void pollDataStamp() {
 }
 
 static void ensureDir(const std::string& dir) { platform::win_utf8::ensureDirUtf8(dir); }
-#ifdef GDIB_ENABLE_TEST_FLAGS
-static bool fileExistsUtf8(const std::string& path) { return platform::win_utf8::fileExistsUtf8(path); }
-#endif
-static void deleteFileUtf8(const std::string& path) { (void)platform::win_utf8::deleteFileUtf8(path); }
 static std::string readLocalAppDataUtf8() { return platform::win_utf8::readEnvUtf8(L"LOCALAPPDATA"); }
-
-// 同一库恢复不同快照后，数值 ID 可能已分配给另一件装备。只接受唯一且内容一致的拾取记录。
-static bool bindPickupRecord() {
-    uint32_t found = 0;
-    const auto items = lib::snapshot(nullptr);
-    for (const auto& ptr : *items) {
-        if (!ptr || ptr->cloudId != g_pickupRecord.cloudId) continue;
-        if (found || ptr->stackSize != g_pickupRecord.stackSize ||
-            itemContentSignature(*ptr) != itemContentSignature(g_pickupRecord)) {
-            logf("地面拾取凭据重复或内容不符，保留恢复文件，暂停结案");
-            g_pickupStoredId.store(0);
-            g_pickupState.store(PickupState::Unreadable);
-            return false;
-        }
-        found = ptr->id;
-    }
-    g_pickupStoredId.store(found);
-    return true;
-}
-
-static void loadPickupRecovery() {
-    resetPickupRecoveryMemory();
-    const PickupFile file = storeReadPickup(g_pickupRecord);
-    if (file == PickupFile::Missing) return;
-    g_pickupVaultId = storeVaultId();
-    g_pickupCloudMode = g_activeCloudMode;
-    if (file == PickupFile::Unreadable) {
-        g_pickupState.store(PickupState::Unreadable);
-        logf("地面拾取待核对文件无法读取，已保留 pickup.pending");
-        return;
-    }
-    if (!bindPickupRecord()) return;
-    g_pickupState.store(PickupState::Review);
-    logf("地面拾取待核对：%s %s 库内 id=%u", g_pickupRecord.hardcore ? "专家" : "普通",
-         g_pickupRecord.baseRecord.c_str(), g_pickupStoredId.load());
-}
 
 static void syncLegacyGuardView(bool failed = false) {
     const LegacyGuardInfo info = storeLegacyGuardInfo();
@@ -258,43 +176,6 @@ static void syncLegacyGuardView(bool failed = false) {
     g_legacyGuardView.addedCount = info.addedCount;
     g_legacyGuardView.missingCount = info.missingCount;
     g_legacyGuardView.backupPath = info.backupPath;
-}
-
-static std::string resolvePreviewDisplayName(const StoreItemPreview& item) {
-    if (item.baseRecord.empty()) return item.displayName;
-    std::string base = filter_svc::localizedEntryName(item.baseRecord, "");
-    std::string pre = item.prefixRecord.empty() ? std::string() : filter_svc::localizedEntryName(item.prefixRecord, "");
-    std::string suf = item.suffixRecord.empty() ? std::string() : filter_svc::localizedEntryName(item.suffixRecord, "");
-    if (!base.empty()) {
-        std::string out;
-        if (!pre.empty()) out += pre + " ";
-        out += base;
-        if (!suf.empty()) out += " " + suf;
-        return out;
-    }
-    return item.displayName;
-}
-
-static void enrichPreviewList(std::vector<StoreItemPreview>& list) {
-    for (auto& p : list) {
-        const std::string loc = resolvePreviewDisplayName(p);
-        if (!loc.empty()) p.displayName = loc;
-    }
-}
-
-static void enrichConflictReportNames(StoreConflictReport& report) {
-    enrichPreviewList(report.sideA.lastItems);
-    enrichPreviewList(report.sideB.lastItems);
-    enrichPreviewList(report.diff.onlyInAPreview);
-    enrichPreviewList(report.diff.onlyInBPreview);
-    enrichPreviewList(report.diff.sameIdDiffPreview);
-    if (report.pendingReturn.active && !report.pendingReturn.baseRecord.empty()) {
-        StoreItemPreview tmp{};
-        tmp.baseRecord = report.pendingReturn.baseRecord;
-        tmp.displayName = report.pendingReturn.displayName;
-        const std::string loc = resolvePreviewDisplayName(tmp);
-        if (!loc.empty()) report.pendingReturn.displayName = loc;
-    }
 }
 
 static void refreshStoreIssueFromState() {
@@ -350,7 +231,6 @@ static void refreshStoreIssueFromState() {
 
 static void syncUnifiedConflictState(bool failed = false, const std::string& failReason = {}) {
     StoreConflictReport rep = storeConflictReport();
-    if (rep.active) enrichConflictReportNames(rep);
     {
         std::lock_guard<std::mutex> lk(g_unifiedMu);
         g_unifiedUiState.report = std::move(rep);
@@ -359,20 +239,6 @@ static void syncUnifiedConflictState(bool failed = false, const std::string& fai
         g_unifiedUiState.failReason = failReason;
         g_unifiedUiState.activeHistoryId.clear();
     }
-    const WalConflictInfo conflict = storeWalConflict();
-    g_conflictActive.store(conflict.active, std::memory_order_release);
-    g_conflictAddCount.store(conflict.addCount, std::memory_order_relaxed);
-    g_conflictRemoveCount.store(conflict.removeCount, std::memory_order_relaxed);
-    g_conflictResolution.store(0, std::memory_order_relaxed);
-    g_conflictFailed.store(false, std::memory_order_relaxed);
-
-    const StoreRescueInfo rescue = storeRescueInfo();
-    g_rescueActive.store(rescue.active, std::memory_order_release);
-    g_rescueCount.store(rescue.rescuedCount, std::memory_order_relaxed);
-    g_rescueDamaged.store(rescue.damagedFrames, std::memory_order_relaxed);
-    g_rescueAnchorUnverified.store(rescue.anchorUnverified, std::memory_order_relaxed);
-    g_rescuePending.store(false, std::memory_order_relaxed);
-    g_rescueFailed.store(false, std::memory_order_relaxed);
     refreshStoreIssueFromState();
 }
 
@@ -402,8 +268,6 @@ void initStore(GameCloudState gameCloudState) {
     const auto tPrepare = PerfClock::now();
     const std::string cacheDir = prepareStore(g_storeDir, gameCloudState, legacyGdiaDir);
     logPerfMem("initStore.prepareStore", perfMs(PerfClock::now() - tPrepare));
-    ensureDir(cacheDir + "\\icons");
-    icons::init(cacheDir);
 
     // 提前打开 ARZ（叠加当前活跃 Mod）并注入类型解析器，使描述索引、过滤器与面板 100% 一致
     const std::string activeMod = game::ports::activeModName();
@@ -423,12 +287,6 @@ void initStore(GameCloudState gameCloudState) {
     // 装备本体（GSV2 + WAL v2）+ 描述缓存（SQLite schema=2，可重建）：都由 core::lib 打开
     const auto tLibInit = PerfClock::now();
     const lib::InitResult loaded = lib::init(cacheDir);
-    filter_svc::init(g_storeDir);
-    codex::setOnCatalogReady([](const std::string& dbPath, uint64_t epoch) {
-        filter_svc::refreshCodexIndexIfNeeded(dbPath, epoch);
-    });
-    currentDataStamp();
-    filter_svc::syncStashCounts();
     {
         char extra[128] = {};
         snprintf(extra, sizeof(extra), "loaded=%zu storeOk=%d", loaded.loaded, loaded.storeOk ? 1 : 0);
@@ -436,46 +294,9 @@ void initStore(GameCloudState gameCloudState) {
     }
     const std::string& descStamp = loaded.descStamp;
     if (const uint32_t id = storeInterruptedReturn()) lib::markReturned(id);
-    resetPickupRecoveryMemory();
-    if (loaded.storeOk) loadPickupRecovery();
     g_legacyRelockPending.store(false, std::memory_order_relaxed);
     syncLegacyGuardView(false);
     syncUnifiedConflictState(false);
-
-    g_startMs = GetTickCount64();
-#ifdef GDIB_ENABLE_TEST_FLAGS
-    // store_test.txt：自检 items.gsv 的追加 / 读回 / 删除（仅测试构建生效）
-    if (!storeUsesSteam() && fileExistsUtf8(g_storeDir + "\\store_test.txt")) {
-        ItemRecord probe;
-        probe.timeMs = wallClockTimeMs();
-        probe.level = 84;
-        probe.baseRecord = "records/items/selftest/base.dbr";
-        probe.prefixRecord = "records/items/lootaffixes/prefix/selftest_a.dbr";
-        probe.seed = 0x12345678u;
-        probe.relicSeed = 7;
-        probe.stackSize = 3;
-        probe.mod = "selftest-mod";
-        const uint32_t id = storeAppend(probe);
-        std::vector<ItemRecord> back;
-        storeLoadAll(back);
-        bool same = false;
-        for (const auto& x : back) {
-            if (x.id == id && x.seed == probe.seed && x.relicSeed == probe.relicSeed &&
-                x.stackSize == probe.stackSize && x.baseRecord == probe.baseRecord &&
-                x.prefixRecord == probe.prefixRecord && x.mod == probe.mod) {
-                same = true;
-                break;
-            }
-        }
-        const bool removed = storeRemove(id);
-        logf("[自检] items.gsv 追加/读回/删除：id=%u 一致=%d 删除=%d", id, same ? 1 : 0,
-             removed ? 1 : 0);
-        deleteFileUtf8(g_storeDir + "\\store_test.txt");
-    }
-    g_forceTest = fileExistsUtf8(g_storeDir + "\\autotest.txt");
-    g_iconProbe = fileExistsUtf8(g_storeDir + "\\icon_probe.txt");
-    g_refreshTest = fileExistsUtf8(g_storeDir + "\\refresh_test.txt");
-#endif
 
     // 数据指纹：以描述缓存里记的为准，缺库/不一致都提示刷新
     // 游戏根目录由 platform::gameRoot() 惰性解析
@@ -506,9 +327,8 @@ void initStore(GameCloudState gameCloudState) {
     lib::countByMode(nNormal, nHard);
     logf("库存模式：普通 %zu 件 / 专家 %zu 件", nNormal, nHard);
 
-    logf("store: %s，已载入 %zu 件（本体 %s / 描述 %s），自动测试=%s", g_storeDir.c_str(),
-         loaded.loaded, storePath().c_str(), descStamp.empty() ? "缺失" : "就绪",
-         g_forceTest ? "开（忽略仓库打开门槛）" : "关");
+    logf("store: %s，已载入 %zu 件（本体 %s / 描述 %s）", g_storeDir.c_str(),
+         loaded.loaded, storePath().c_str(), descStamp.empty() ? "缺失" : "就绪");
     // 首次拾取可能早于打开面板，初始化时就恢复本机开关。
     g_groundPickupEnabled.store(platform::loadGroundPickupPref(g_storeDir));
     logf("地面拾取自动入库设置：%s", groundPickupEnabled() ? "开" : "关");
@@ -517,41 +337,11 @@ void initStore(GameCloudState gameCloudState) {
 }
 
 bool storeInitialized() { return g_storeInitialized.load(std::memory_order_acquire); }
-const char* storeIssue() { return g_storeIssue.load(std::memory_order_acquire); }
-
-StoreConflictView storeConflictView() {
-    StoreConflictView view;
-    view.active = g_conflictActive.load(std::memory_order_acquire);
-    view.pending = g_conflictResolution.load(std::memory_order_acquire) != 0;
-    view.failed = g_conflictFailed.load(std::memory_order_acquire);
-    view.addCount = g_conflictAddCount.load(std::memory_order_relaxed);
-    view.removeCount = g_conflictRemoveCount.load(std::memory_order_relaxed);
-    return view;
-}
-
-void requestStoreConflictResolution(bool rescueAdds) {
-    if (!g_conflictActive.load(std::memory_order_acquire)) return;
-    int idle = 0;
-    if (g_conflictResolution.compare_exchange_strong(idle, rescueAdds ? 1 : -1))
-        g_conflictFailed.store(false, std::memory_order_release);
-}
-
-StoreRescueView storeRescueView() {
-    StoreRescueView view;
-    view.active = g_rescueActive.load(std::memory_order_acquire);
-    view.pending = g_rescuePending.load(std::memory_order_acquire);
-    view.failed = g_rescueFailed.load(std::memory_order_acquire);
-    view.rescuedCount = g_rescueCount.load(std::memory_order_relaxed);
-    view.damagedFrames = g_rescueDamaged.load(std::memory_order_relaxed);
-    view.anchorUnverified = g_rescueAnchorUnverified.load(std::memory_order_relaxed);
-    return view;
-}
-
-void requestStoreRescueConfirm() {
-    if (!g_rescueActive.load(std::memory_order_acquire)) return;
-    bool idle = false;
-    if (g_rescuePending.compare_exchange_strong(idle, true))
-        g_rescueFailed.store(false, std::memory_order_release);
+const char* storeIssue() {
+    if (game::ports::abiReadOnlyLock()) {
+        return "检测到新版游戏装备结构或接口不兼容，仓库已自动切换为只读保护模式（仍可浏览与搜索，请升级盒子）";
+    }
+    return g_storeIssue.load(std::memory_order_acquire);
 }
 
 StoreLegacyGuardView storeLegacyGuardView() {
@@ -727,20 +517,17 @@ void processCloudModeSync() {
         std::lock_guard<std::mutex> lk(g_unifiedMu);
         busyAction = g_unifiedUiState.pending || g_unifiedActionRequested;
     }
-    const PickupState pState = g_pickupState.load();
-    const bool pickupInFlight = (pState == PickupState::Saving || pState == PickupState::Cleaning);
-    if (refreshBusy() || g_deleteRequest.load() != 0 || busyAction || pickupInFlight)
+    if (refreshBusy() || g_deleteRequest.load() != 0 || busyAction)
         return;
 
     logf("STEAM 主菜单检测到游戏云存档开关切换（%s → %s），开始自动热切换装备库",
          g_activeCloudMode == GameCloudState::Enabled ? "开" : "关",
          cur == GameCloudState::Enabled ? "开" : "关");
-    // P0-01 / P1-03 / P1-08：切库前释放未交付临时对象并清空原库内存重试与拾取状态；
-    // 原库磁盘上的 return.pending / pickup.pending 完整保留在原目录，切回或重启后按原库结案。
+    // P0-01 / P1-03：切库前释放未交付临时对象并清空原库内存重试；
+    // 原库磁盘上的 return.pending 完整保留在原目录，切回或重启后按原库结案。
     discardPendingItem("切换装备库");
     while (lib::pendingCount()) lib::pendingPop();  // 仅取消未交付队列，不触碰已交付凭据
     clearPendingRemoval("切换装备库（原库 return.pending 已保留）");
-    resetPickupRecoveryMemory();
     if (storeWritable() && storeNeedsCheckpoint()) {
         storeCheckpointIfNeeded();
     }
@@ -766,14 +553,9 @@ bool setGroundPickupEnabled(bool enabled) {
     logf("地面拾取自动入库设置保存失败，本次游戏仍为%s", enabled ? "开" : "关");
     return false;
 }
-PickupState groundPickupState() { return g_pickupState.load(); }
-bool groundPickupRecordLocked(uint32_t id) { return id && id == g_pickupStoredId.load(); }
-void requestGroundPickupResolution(bool restore) { g_pickupResolution.store(restore ? 1 : -1); }
 
 // ---------------------------------------------------------------- 托管临时对象（委托 game::ports）
 static bool destroyTempItem(void* item) { return game::ports::recycleObject(item); }
-static uint32_t pendingDeletedObjects() { return game::ports::pendingDeletedCount(); }
-static void drainDeletedObjects(uint32_t maxCount) { game::ports::drainDeletedObjects(maxCount); }
 
 static bool canArchiveItem(void* item) { return game::ports::canCreateManagedItem() && game::ports::canArchiveItem(item); }
 
@@ -816,7 +598,7 @@ static bool readCaptureRecord(void* item, ItemRecord& r) {
     }
 
     const auto replicaRead = PerfClock::now();
-    r.bitmapName = game::ports::readBitmapName(item);
+    r.bitmapName = offlineBitmapName(r);
     const auto bitmapRead = PerfClock::now();
     game::ports::fillDisplayText(g_engine, item, r);
     r.name = text::displayName(r);
@@ -866,129 +648,34 @@ static bool captureItem(void* item) {
     return true;
 }
 
-// ---------------------------------------------------------------- 地面拾取转存
+// ---------------------------------------------------------------- 地面拾取直存（进包前拦截，无 pickup.pending）
 bool canObserveGroundPickup() {
     return overlay::captureReady() && groundPickupAvailable() && groundPickupEnabled() &&
+           !game::ports::abiReadOnlyLock() &&
            static_cast<DWORD>(InterlockedCompareExchange(&g_updateTid, 0, 0)) == GetCurrentThreadId() &&
-           g_engine && g_worldAlive && groundPickupState() == PickupState::Ready && !refreshBusy() &&
+           g_engine && g_worldAlive && !refreshBusy() &&
            game::ports::isSinglePlayer() && storeModeUnchanged() && storeWritable();
 }
 
-static void finishPickupCommit() {
-    if (groundPickupState() == PickupState::Saving) {
-        if (!saveCapturedRecord(g_pickupRecord, "地面拾取")) {
-            if (lib::isFull()) notifyLibraryFull("地面拾取恢复");
-            logf("地面拾取：正式入库失败，保留恢复副本并等待补交");
-            return;
-        }
-        const auto& r = g_pickupRecord;
-        g_pickupStoredId.store(r.id);
-        InterlockedIncrement(&g_captured);
-        logf("CAPTURE 地面拾取 id=%u itemId=%u mode=%s mod=\"%s\" base=%s", r.id, r.itemId,
-             r.hardcore ? "专家" : "普通", r.mod.empty() ? "(原版)" : r.mod.c_str(), r.baseRecord.c_str());
-        g_pickupState.store(PickupState::Cleaning);
-    }
-    if (!storeClearPickup()) {
-        logf("地面拾取：暂未清理恢复副本，将重试");
-        return;
-    }
-    g_pickupStoredId.store(0);
-    g_pickupRecord = {};
-    g_pickupState.store(PickupState::Ready);
-}
-
-void tryCaptureGroundPickup(void* player, void* item, uint32_t itemId) {
-    if (!canObserveGroundPickup()) return;
-    if (!player || !item || !itemId || player != game::ports::mainPlayer(g_engine) ||
-        !game::ports::characterHasItem(player, itemId) ||
-        game::ports::isEntityInWorld(item) || game::ports::objectIdOf(item) != itemId || !canArchiveItem(item)) return;
+bool tryCaptureGroundPickup(void* player, void* item) {
+    if (!canObserveGroundPickup()) return false;
+    if (!player || !item || player != game::ports::mainPlayer(g_engine) || !canArchiveItem(item)) return false;
     if (lib::isFull()) {
         notifyLibraryFull("地面拾取");
-        return;
+        return false;
     }
 
     ItemRecord record;
-    if (!readCaptureRecord(item, record)) return;
-    GUID guid = {};
-    wchar_t tag[39] = {};
-    if (FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(guid, tag, 39)) return;
-    record.cloudId = "pickup:" + std::string(tag, tag + 38);
-    const uint32_t playerId = game::ports::objectIdOf(player);
-    if (!playerId) return;
-    if (!storeStagePickup(record)) {
-        logf("地面拾取：恢复副本写入失败，装备留在角色身上 itemId=%u", itemId);
-        return;
+    if (!readCaptureRecord(item, record)) return false;
+    if (!saveCapturedRecord(record, "地面拾取")) {
+        logf("CAPTURE 地面拾取：存储写入失败，装备退回角色背包");
+        return false;
     }
-    g_pickupRecord = std::move(record);
-    g_pickupVaultId = storeVaultId();
-    g_pickupCloudMode = g_activeCloudMode;
-    logf("地面拾取恢复副本已保存 itemId=%u mode=%s name=%s base=%s seed=%u", itemId,
-         g_pickupRecord.hardcore ? "专家" : "普通", g_pickupRecord.name.c_str(),
-         g_pickupRecord.baseRecord.c_str(), g_pickupRecord.seed);
-    g_pickupRetryMs = GetTickCount64();
-
-    // 同一游戏线程，仍在这次拾取调用内。只有确认当前角色拥有原件才执行原版命令。
-    if (player != game::ports::mainPlayer(g_engine) || !game::ports::characterHasItem(player, itemId)) {
-        g_pickupState.store(PickupState::Review);
-        logf("地面拾取：原件归属有变化，留待核对 itemId=%u", itemId);
-        return;
-    }
-    game::ports::removeCharacterItem(playerId, itemId);
-    if (player != game::ports::mainPlayer(g_engine) || game::ports::characterHasItem(player, itemId)) {
-        g_pickupState.store(PickupState::Review);
-        logf("地面拾取：原版移除未确认，留待核对 itemId=%u", itemId);
-        return;
-    }
-    g_pickupState.store(PickupState::Saving);
-    finishPickupCommit();
-}
-
-void processGroundPickupRecovery() {
-    const PickupState state = groundPickupState();
-    if (state == PickupState::Ready || state == PickupState::Unreadable) return;
-    if (!storeModeUnchanged() || !storeWritable() || refreshBusy()) return;
-    // P1-08：防止切库后旧内存状态误操作新库
-    if (g_pickupCloudMode != g_activeCloudMode || g_pickupVaultId != storeVaultId()) {
-        logf("地面拾取恢复检测到当前库身份已变更，已丢弃内存旧状态并保留原库 pickup.pending");
-        resetPickupRecoveryMemory();
-        return;
-    }
-    if (state == PickupState::Review) {
-        if (currentMode() < 0) return;
-        const int resolution = g_pickupResolution.exchange(0);
-        if (!resolution) return;
-        // 结案前重新核对，绝不按之前快照的缓存 ID 删除或跳过入库。
-        if (!bindPickupRecord()) return;
-        const uint32_t storedId = g_pickupStoredId.load();
-        if (resolution < 0 && storedId) {
-            if (!lib::remove(storedId)) {
-                logf("地面拾取：撤销入库失败，仍待核对 id=%u", storedId);
-                return;
-            }
-            icons::onRemoved(storedId);
-            g_pickupStoredId.store(0);
-        }
-        if (resolution > 0 && !storedId) {
-            // 重启后副本只有装备本体，复用原版物品生成接口恢复派生显示信息；临时对象离域交还 ObjectManager 回收。
-            auto& record = g_pickupRecord;
-            if (record.name.empty()) {
-                game::ports::ManagedItem item = game::ports::createTempItem(record);
-                if (item) {
-                    record.level = game::ports::readItemLevel(item.get());
-                    record.bitmapName = game::ports::readBitmapName(item.get());
-                    game::ports::fillDisplayText(g_engine, item.get(), record, true);
-                }
-                record.name = text::displayName(record);
-            }
-            g_pickupState.store(PickupState::Saving);
-        } else {
-            g_pickupState.store(PickupState::Cleaning);
-        }
-    } else if (GetTickCount64() - g_pickupRetryMs < 5000) {
-        return;
-    }
-    g_pickupRetryMs = GetTickCount64();
-    finishPickupCommit();
+    InterlockedIncrement(&g_captured);
+    logf("CAPTURE 地面拾取 id=%u itemId=%u mode=%s mod=\"%s\" base=%s", record.id, record.itemId,
+         record.hardcore ? "专家" : "普通", record.mod.empty() ? "(原版)" : record.mod.c_str(),
+         record.baseRecord.c_str());
+    return true;
 }
 
 void processDelete() {
@@ -998,12 +685,11 @@ void processDelete() {
     ItemRecord item;
     const int mode = currentMode();
     const bool deleted = g_deleteGeneration == lib::generation() && mode >= 0 && storeModeUnchanged() && storeWritable() &&
-                         !groundPickupRecordLocked(id) && lib::read(id, item) &&
+                         !game::ports::abiReadOnlyLock() && lib::read(id, item) &&
                          itemContentSignature(item) == g_deleteSignature &&
                          item.hardcore == (mode == 1) && item.returnState == ReturnState::Available &&
                          lib::remove(id);
     if (deleted) {
-        icons::onRemoved(id);
         logf("已删除装备 id=%u", id);
     } else {
         logf("删除装备失败 id=%u", id);
@@ -1058,14 +744,12 @@ void processStoreConflictResolution() {
         }
         if (needList) {
             auto entries = storeListHistory();
-            for (auto& e : entries) enrichPreviewList(e.summary.lastItems);
             std::lock_guard<std::mutex> lk(g_unifiedMu);
             g_historyCache = std::move(entries);
         }
         if (needCompare && !compareId.empty()) {
             StoreConflictReport rep;
             const bool ok = storeBuildHistoryCompare(compareId, rep);
-            if (ok) enrichConflictReportNames(rep);
             std::lock_guard<std::mutex> lk(g_unifiedMu);
             if (compareSeq == g_historyRequestSeq && compareId == g_historyCompareId) {
                 g_unifiedUiState = {};
@@ -1099,17 +783,13 @@ void processStoreConflictResolution() {
                 syncUnifiedConflictState(true, "云存档设置已变更，请先返回主菜单完成切换后再操作。");
                 return;
             }
-            if (groundPickupState() == PickupState::Saving || groundPickupState() == PickupState::Cleaning) {
-                syncUnifiedConflictState(true, "请等待地面拾取入库或清理完成后再处理存档。");
-                return;
-            }
             std::vector<ItemRecord> newItems;
             const bool ok = histId.empty()
                                 ? storeResolveConflict(action, newItems)
                                 : storeApplyHistoryAction(histId, action, newItems);
-        const bool cleanupOnly = !ok && action == StoreConflictAction::ResolvePendingRemove &&
-                                 storeConflictReport().pendingReturn.cleanupOnly;
-        if (!ok && !cleanupOnly) {
+            const bool cleanupOnly = !ok && action == StoreConflictAction::ResolvePendingRemove &&
+                                     storeConflictReport().pendingReturn.cleanupOnly;
+            if (!ok && !cleanupOnly) {
                 syncUnifiedConflictState(true, "操作失败，请检查日志、Steam 云状态或先结案待核对取回。");
                 return;
             }
@@ -1118,28 +798,18 @@ void processStoreConflictResolution() {
             clearPendingRemoval("装备库已替换");
             std::string descStamp;
             lib::replaceAll(std::move(newItems), descStamp);
-            if (groundPickupState() == PickupState::Review) {
-                g_pickupResolution.store(0);
-                if (g_pickupVaultId == storeVaultId()) bindPickupRecord();
-                else resetPickupRecoveryMemory();  // 保留原库凭据，禁止把决定带到另一库
-        } else if (groundPickupState() == PickupState::Ready && storeWritable()) {
-            // 云主档缺失时初始化曾跳过恢复。开放取回/删除前，重新核对本库的磁盘凭据。
-            loadPickupRecovery();
-        }
             if (g_dataStampCurrent.empty() && !platform::gameRoot().empty())
                 g_dataStampCurrent = currentDataStamp();
             g_dataChanged = (lib::count() > 0 && (descStamp.empty() || descStamp != g_dataStampCurrent)) ? 1 : 0;
-            filter_svc::syncStashCounts();
             auto entries = storeListHistory();
-            for (auto& e : entries) enrichPreviewList(e.summary.lastItems);
             {
                 std::lock_guard<std::mutex> lk(g_unifiedMu);
                 g_historyCache = std::move(entries);
             }
-        if (cleanupOnly) {
-            syncUnifiedConflictState(true, "装备已移除，请重试清理取回凭据。");
-            return;
-        }
+            if (cleanupOnly) {
+                syncUnifiedConflictState(true, "装备已移除，请重试清理取回凭据。");
+                return;
+            }
             syncUnifiedConflictState(false);
             overlay::showAlertToast("存档处理已完成",
                                     g_dataChanged ? "已切换/更新装备库，如需完整属性可点击「刷新缓存」"
@@ -1153,77 +823,11 @@ void processStoreConflictResolution() {
         const bool ok = storeModeUnchanged() && storeRelockLegacyTombstone();
         g_legacyRelockPending.store(false, std::memory_order_release);
         syncLegacyGuardView(!ok);
-        return;
     }
-    if (g_rescuePending.load(std::memory_order_acquire)) {
-        if (!storeModeUnchanged() || !storeConfirmRescue()) {
-            g_rescueFailed.store(true, std::memory_order_release);
-            g_rescuePending.store(false, std::memory_order_release);
-            return;
-        }
-        g_rescueActive.store(false, std::memory_order_release);
-        g_rescueCount.store(0, std::memory_order_relaxed);
-        g_rescueDamaged.store(0, std::memory_order_relaxed);
-        g_rescueAnchorUnverified.store(false, std::memory_order_relaxed);
-        g_rescueFailed.store(false, std::memory_order_release);
-        g_rescuePending.store(false, std::memory_order_release);
-        g_storeIssue.store(storeWritable() ? nullptr
-                                           : (storeUsesSteam() ? "Steam 装备库暂不可写，请检查日志" : "本地装备库暂不可写"),
-                           std::memory_order_release);
-        return;
-    }
-    const int action = g_conflictResolution.load(std::memory_order_acquire);
-    if (!action) return;
-    if (!storeModeUnchanged()) {
-        g_conflictResolution.store(0, std::memory_order_release);
-        g_conflictFailed.store(true, std::memory_order_release);
-        return;
-    }
-
-    std::vector<ItemRecord> rescued;
-    const bool ok = storeResolveWalConflict(action > 0, rescued);
-    if (!ok) {
-        g_conflictFailed.store(true, std::memory_order_release);
-        g_conflictResolution.store(0, std::memory_order_release);
-        return;
-    }
-
-    if (!rescued.empty()) {
-        // 小批量抢救直接生成显示文本与贴图名；大批量先按 DBR 名称入库并提示刷新缓存，避免卡主线程。
-        const bool canGenText = rescued.size() <= 32 && g_engine && game::ports::mainPlayer(g_engine) != nullptr;
-        for (auto& record : rescued) {
-            if (canGenText) {
-                game::ports::ManagedItem item = game::ports::createTempItem(record);
-                if (item) {
-                    record.level = game::ports::readItemLevel(item.get());
-                    record.bitmapName = game::ports::readBitmapName(item.get());
-                    game::ports::fillDisplayText(g_engine, item.get(), record, true);
-                }
-            }
-            record.name = text::displayName(record);
-        }
-        if (g_dataStampCurrent.empty() && !platform::gameRoot().empty())
-            g_dataStampCurrent = currentDataStamp();
-        lib::addRescued(rescued, g_dataStampCurrent);
-        if (!canGenText) {
-            g_dataChanged = 1;
-            logf("WAL 冲突抢救 %zu 件装备，请点「刷新缓存」补齐属性文本", rescued.size());
-        }
-    }
-
-    g_conflictActive.store(false, std::memory_order_release);
-    g_conflictAddCount.store(0, std::memory_order_relaxed);
-    g_conflictRemoveCount.store(0, std::memory_order_relaxed);
-    g_conflictFailed.store(false, std::memory_order_release);
-    g_conflictResolution.store(0, std::memory_order_release);
-    g_storeIssue.store(storeWritable() ? nullptr
-                                       : (storeUsesSteam() ? "Steam 装备库暂不可写，请检查日志" : "本地装备库暂不可写"),
-                       std::memory_order_release);
 }
 
 void processStoreCheckpoint() {
     if (!storeInitialized() || g_stashOpen || refreshBusy()) return;
-    if (groundPickupState() == PickupState::Saving) return;
     if (!storeModeUnchanged() || !storeNeedsCheckpoint()) return;
     static uint64_t nextRetryMs = 0;
     const uint64_t now = GetTickCount64();
@@ -1296,7 +900,6 @@ void processInserts() {
         g_removalRetryAtMs = now + 5000;
         const uint32_t pendingId = g_pendingRemoval.id;
         if (lib::remove(pendingId)) {
-            icons::onRemoved(pendingId);
             logf("STORE 已补交取回 id=%u", pendingId);
             g_pendingRemoval.clear();
             g_removalRetryAtMs = 0;
@@ -1305,9 +908,9 @@ void processInserts() {
         }
         return;
     }
-    if (!storeWritable()) return;
+    if (!storeWritable() || game::ports::abiReadOnlyLock()) return;
     if (refreshBusy()) return;   // 重建期间不取回：库和面板列表都在改写中
-    if (!g_stashOpen && !g_forceTest) {
+    if (!g_stashOpen) {
         // 仓库关闭后立即归还临时对象并重置满仓退避与提示标记（G03：绝不跨仓库/世界会话保留 Item*）
         discardPendingItem("共享仓库已关闭");
         g_insertRetryAtMs = 0;
@@ -1340,17 +943,13 @@ void processInserts() {
     int insertedThisFrame = 0;
 
     while (insertedThisFrame < kMaxItemsPerFrame) {
-        if (!storeWritable() || g_pendingRemoval || (!g_stashOpen && !g_forceTest)) break;
+        if (!storeWritable() || game::ports::abiReadOnlyLock() || g_pendingRemoval || !g_stashOpen) break;
         const uint64_t now = GetTickCount64();
 
         uint32_t id = 0;
         if (!lib::pendingFront(id)) {
             discardPendingItem("队列已空");
             g_fullToastShown = false;
-            break;
-        }
-        if (groundPickupRecordLocked(id)) {
-            g_insertRetryAtMs = now + 1000;
             break;
         }
         if (g_pendingItemId != id) {
@@ -1519,7 +1118,6 @@ void processInserts() {
             g_insertRetryAtMs = now + 1000;
             break;
         }
-        icons::onRemoved(id);   // 删 .icon + 排队释放 GPU 纹理（唯一出口）
         g_fullToastShown = false;   // 成功回填了一件：如果后面还有件放不下，允许再提醒一次
         logf("INSERT ok id=%u base=%s item=%p sack=%p", id, r.baseRecord.c_str(), item, sack);
         ++insertedThisFrame;
@@ -1539,7 +1137,7 @@ void processInserts() {
 // 遵循「谁托管、谁回收」：临时 Item* 读完文本和等级后立刻经 TempItem 交还 Engine.dll 的
 // ObjectManager::DestroyObjectEx，并在每帧预算内按需排空待销毁队列；同时复用并释放
 // GetUIDisplayText 的 mem::vector<GameTextLine> 缓冲。详见 DESIGN.md「游戏对象生命周期」。
-// 全流程在游戏线程分帧跑：刷新期间面板全屏锁定且游戏已暂停，每帧给约 42ms 预算（贴近
+// 全流程在游戏线程分帧跑：刷新期间面板全屏锁定，每帧给约 42ms 预算（贴近
 // 3 个 60Hz VSync 周期），既保持进度条与窗口流畅响应，又大幅减少空等垂直同步的时间浪费。
 static volatile long g_refreshReq = 0;
 static volatile long g_refreshBusy = 0;
@@ -1557,7 +1155,7 @@ static size_t g_refreshPendingCount = 0;
 static MsvcGameTextVector g_refreshTextVec = {};
 
 struct RefreshPerf {
-    PerfClock::duration read{}, replica{}, create{}, text{}, recycle{}, drain{}, update{}, longestFrame{};
+    PerfClock::duration read{}, create{}, text{}, recycle{}, update{}, longestFrame{};
     unsigned long long nextSampleMs = 0;
     size_t frames = 0;
     size_t created = 0;
@@ -1575,19 +1173,33 @@ static void logRefreshMemory(const char* phase) {
         return;
     }
     constexpr double mib = 1024.0 * 1024.0;
-    logf("PERF REFRESH 内存 %s 进度=%ld/%ld 用时=%llums 私有=%.1fMiB 工作集=%.1fMiB 待销毁=%u",
+    logf("PERF REFRESH 内存 %s 进度=%ld/%ld 用时=%llums 私有=%.1fMiB 工作集=%.1fMiB",
          phase, g_refreshDone, g_refreshTotal, GetTickCount64() - g_refreshStartMs,
-         mem.PrivateUsage / mib, mem.WorkingSetSize / mib, pendingDeletedObjects());
+         mem.PrivateUsage / mib, mem.WorkingSetSize / mib);
 }
 
 static void logRefreshProgress(const char* phase) {
     const auto& p = g_refreshPerf;
     logf("PERF REFRESH %s 进度=%ld/%ld 已创建=%zu 已交还=%zu 文本行=%zu 失败=%ld 跳过=%zu "
-         "帧数=%zu 最慢批次=%.3fms 累计读取=%.3fms 副本=%.3fms 造物=%.3fms 文本=%.3fms 交还=%.3fms 排空=%.3fms 更新记录=%.3fms",
+         "帧数=%zu 最慢批次=%.3fms 累计读取=%.3fms 造物=%.3fms 文本=%.3fms 交还=%.3fms 更新记录=%.3fms",
          phase, g_refreshDone, g_refreshTotal, p.created, p.recycled, p.lines, g_refreshFailed, p.skipped,
-         p.frames, perfMs(p.longestFrame), perfMs(p.read), perfMs(p.replica), perfMs(p.create),
-         perfMs(p.text), perfMs(p.recycle), perfMs(p.drain), perfMs(p.update));
+         p.frames, perfMs(p.longestFrame), perfMs(p.read), perfMs(p.create),
+         perfMs(p.text), perfMs(p.recycle), perfMs(p.update));
     logRefreshMemory(phase);
+}
+
+static void finishRefreshState(bool stampUpdated) {
+    lib::clearAllLines();
+    g_refreshPendingStamp.clear();
+    g_refreshPendingCount = 0;
+    g_refreshWriting = 0;
+    g_refreshBusy = 0;
+    bumpDataVersion();
+    logf("REFRESH 结束：%ld 件，失败 %ld，用时 %llu ms（%s）", g_refreshTotal, g_refreshFailed,
+         GetTickCount64() - g_refreshStartMs, stampUpdated ? "指纹已更新" : "指纹未更新");
+    g_refreshIds.clear();
+    g_refreshIdx = 0;
+    logRefreshMemory("结束");
 }
 
 // 重建一件：保留原 id / timeMs（选中/固定/排序都不会乱），只换文本。
@@ -1615,10 +1227,9 @@ static bool refreshOne(uint32_t id) {
     const auto textStarted = PerfClock::now();
     game::ports::fillDisplayText(g_engine, item.get(), record, true, &g_refreshTextVec);
     const auto textDone = PerfClock::now();
-    g_refreshPerf.update += textStarted - created;
     g_refreshPerf.text += textDone - textStarted;
     record.level = game::ports::readItemLevel(item.get());   // level 属于描述，跟着一起刷新
-    record.bitmapName = game::ports::readBitmapName(item.get());
+    record.bitmapName = offlineBitmapName(record);
 
     const auto recycleStarted = PerfClock::now();
     if (item.reset()) ++g_refreshPerf.recycled;
@@ -1641,8 +1252,9 @@ static bool refreshOne(uint32_t id) {
 void startRefresh() {
     if (!g_refreshReq || g_refreshBusy) return;
     g_refreshReq = 0;
-    if (!game::hasCapability(game::abi::CapCoreVault) || !game::ports::mainPlayer(g_engine)) {
-        logf("REFRESH 跳过：还没进世界或核心接口未就绪");
+    if (!game::hasCapability(game::abi::CapCoreVault) || !game::hasCapability(game::abi::CapDisplayText) ||
+        game::ports::abiReadOnlyLock() || !game::ports::mainPlayer(g_engine)) {
+        logf("REFRESH 跳过：还没进世界或处于 ABI 只读保护模式");
         return;
     }
     if (!game::ports::canCreateManagedItem()) {
@@ -1651,10 +1263,6 @@ void startRefresh() {
     }
     if (lib::count() == 0) {
         logf("REFRESH 跳过：库里没有装备");
-        return;
-    }
-    if (!game::ports::mainPlayer(g_engine)) {
-        logf("REFRESH 跳过：尚未进入角色世界");
         return;
     }
 
@@ -1699,18 +1307,7 @@ void stepRefresh() {
                 logf("REFRESH 后台描述库重建失败，保持旧缓存");
             }
             // 落盘完成后释放常驻内存里的全部属性行，详情走 SQLite 按需点查
-            lib::clearAllLines();
-            g_refreshPendingStamp.clear();
-            g_refreshPendingCount = 0;
-            g_refreshWriting = 0;
-            g_refreshBusy = 0;
-            bumpDataVersion();
-            logf("REFRESH 结束：%ld 件，失败 %ld，用时 %llu ms（%s）", g_refreshTotal, g_refreshFailed,
-                 GetTickCount64() - g_refreshStartMs,
-                 stampUpdated ? "指纹已更新" : "指纹未更新");
-            g_refreshIds.clear();
-            g_refreshIdx = 0;
-            logRefreshMemory("结束");
+            finishRefreshState(stampUpdated);
         }
         return;
     }
@@ -1728,7 +1325,7 @@ void stepRefresh() {
     }
 
     const auto started = PerfClock::now();
-    // 面板锁定且世界已暂停时拉高单帧预算，避免单件 ~2ms 在 2ms 预算下每帧只做 1~2 件并空等 VSync。
+    // 面板锁定期间拉高单帧预算，避免单件 ~2ms 在 2ms 预算下每帧只做 1~2 件并空等 VSync。
     constexpr auto kFrameBudget = std::chrono::milliseconds(42);
     PerfClock::duration duration{};
     while (g_refreshIdx < g_refreshIds.size()) {
@@ -1742,19 +1339,8 @@ void stepRefresh() {
         }
         g_refreshIdx++;
         g_refreshDone++;
-        // 单件装备析构会再级联产生 3~7 个子对象；待销毁队列偏高时在帧预算内随手排空，控住峰值内存。
-        if (pendingDeletedObjects() >= 128 && (PerfClock::now() - started) < kFrameBudget) {
-            const auto drainStarted = PerfClock::now();
-            drainDeletedObjects(128);
-            g_refreshPerf.drain += PerfClock::now() - drainStarted;
-        }
         duration = PerfClock::now() - started;
-        if (duration >= kFrameBudget) break;   // 每帧预算约 42ms（约 20 FPS 刷新进度条）
-    }
-    if (pendingDeletedObjects() >= 256) {
-        const auto drainStarted = PerfClock::now();
-        drainDeletedObjects(128);
-        g_refreshPerf.drain += PerfClock::now() - drainStarted;
+        if (duration >= kFrameBudget) break;   // 每帧预算约 42ms（引擎每帧自动排空 ObjectManager 待销毁队列）
     }
     ++g_refreshPerf.frames;
     g_refreshPerf.longestFrame = (std::max)(g_refreshPerf.longestFrame, duration);
@@ -1767,14 +1353,8 @@ void stepRefresh() {
         return;
     }
 
-    // 释放复用文本缓冲，并在受控时间窗内把尾部待销毁对象及其级联子对象尽量排空。
+    // 释放复用文本缓冲（ObjectManager 延迟销毁队列交由引擎自身后续帧回收）
     freeGameTextVector(g_refreshTextVec);
-    const auto finalDrainStarted = PerfClock::now();
-    for (int round = 0; round < 16 && pendingDeletedObjects() > 0; ++round) {
-        drainDeletedObjects(512);
-        if (PerfClock::now() - finalDrainStarted >= std::chrono::milliseconds(80)) break;
-    }
-    g_refreshPerf.drain += PerfClock::now() - finalDrainStarted;
     logRefreshProgress("文本生成结束");
 
     g_refreshFailedLast = g_refreshFailed;
@@ -1808,83 +1388,22 @@ void stepRefresh() {
         } else {
             logf("REFRESH 描述库重建失败，保持旧缓存");
         }
-        lib::clearAllLines();
-        g_refreshBusy = 0;
-        bumpDataVersion();
-        logf("REFRESH 结束：%ld 件，失败 %ld，用时 %llu ms（%s）", g_refreshTotal, g_refreshFailed,
-             GetTickCount64() - g_refreshStartMs,
-             stampUpdated ? "指纹已更新" : "指纹未更新");
-        g_refreshIds.clear();
-        g_refreshIdx = 0;
-        logRefreshMemory("结束");
+        finishRefreshState(stampUpdated);
         return;
     }
 
-    lib::clearAllLines();
-    g_refreshBusy = 0;
-    bumpDataVersion();
-    logf("REFRESH 结束：%ld 件，失败 %ld，用时 %llu ms（指纹未更新）", g_refreshTotal, g_refreshFailed,
-         GetTickCount64() - g_refreshStartMs);
-    g_refreshIds.clear();
-    g_refreshIdx = 0;
-    logRefreshMemory("结束");
+    finishRefreshState(false);
 }
 
-// 图标自测：用 CreateItem 造一件临时物品，走真实的 GetBitmap→RenderTexture→SRV 路径。
-// 全程在游戏线程，探测完成后经 TempItem 交还 ObjectManager 回收。
-#ifdef GDIB_ENABLE_TEST_FLAGS
-static bool g_probeTriedMenu = false;
-static bool g_probeTriedWorld = false;
-#endif
-
-void runIconProbe() {
-#ifdef GDIB_ENABLE_TEST_FLAGS
-    if (!g_iconProbe || !g_engine) return;
-    const bool alive = game::ports::mainPlayer(g_engine) != nullptr;
-    if (alive ? g_probeTriedWorld : g_probeTriedMenu) return;
-    if (alive) g_probeTriedWorld = true;
-    else g_probeTriedMenu = true;
-    logf("ICON 探测：引擎=%p 世界=%s（纯 ARC 贴图路径，零 RenderTexture 扫描）", g_engine, alive ? "已加载" : "未加载");
-
-    ItemRecord r;
-    {
-        const std::vector<uint32_t> all = lib::ids();
-        if (all.empty()) {
-            logf("ICON 探测：库里没有物品，跳过");
-            return;
-        }
-        if (!lib::read(all.front(), r)) return;
-    }
-    game::ports::ManagedItem item = game::ports::createTempItem(r);
-    if (!item) return;
-    const std::string bmp = game::ports::readBitmapName(item.get());
-    logf("ICON 探测：GetBitmapName=\"%s\" arc命中=%d", bmp.c_str(),
-         (!bmp.empty() && arc::isOpen() && !arc::resolve(bmp).empty()) ? 1 : 0);
-    if (alive) {
-        ItemRecord tmp = r;
-        tmp.lines.clear();
-        game::ports::fillDisplayText(g_engine, item.get(), tmp);
-        logf("ICON 探测：合成物品的文本 = %zu 行", tmp.lines.size());
-    }
-    const bool recycled = item.reset();
-    logf("ICON 探测：完成（%s）", recycled ? "临时物品已交还 ObjectManager 回收" : "回收接口缺失，降级保留");
-#endif
-}
 // ---------------------------------------------------------------- 面板接口
 std::string storeDir() { return g_storeDir; }
 
-std::vector<ItemRecord> snapshot() { return lib::all(); }
-
 uint64_t dataVersion() { return lib::version(); }
-
-std::shared_ptr<const ItemList> snapshotShared(uint64_t* version) {
-    return lib::snapshot(version);
-}
 
 size_t libraryMaxItems() { return lib::maxItems(); }
 
 void requestInsert(uint32_t id) {
-    if (storeIssue() || groundPickupRecordLocked(id) || g_deleteRequest.load() == id) return;
+    if (storeIssue() || g_deleteRequest.load() == id) return;
     if (!lib::enqueueInsert(id)) return;
     logf("请求取回 id=%u（队列 %zu）", id, lib::pendingCount());
 }
@@ -1897,7 +1416,7 @@ DeleteStatus deleteStatus() {
 }
 
 void requestDelete(uint32_t id) {
-    if (!id || storeIssue() || groundPickupRecordLocked(id)) return;
+    if (!id || storeIssue()) return;
     ItemRecord item;
     if (g_deleteRequest.load() || !lib::read(id, item)) return;
     g_deleteGeneration = lib::generation();
@@ -1925,9 +1444,9 @@ bool tryCapture(void* sack, void* item) {
     const LONG mainTid = InterlockedCompareExchange(&g_updateTid, 0, 0);
     if (mainTid != 0 && static_cast<DWORD>(mainTid) != GetCurrentThreadId()) return false;
     if (!g_worldAlive || !game::ports::isTransferOpen(g_engine)) return false;
-    if (!storeModeUnchanged() || !storeWritable()) return false;
+    if (!storeModeUnchanged() || !storeWritable() || game::ports::abiReadOnlyLock()) return false;
     if (sack != intakeSack()) return false;
-    if (groundPickupState() == PickupState::Saving || !canArchiveItem(item)) return false;
+    if (!canArchiveItem(item)) return false;
     if (lib::isFull()) {
         notifyLibraryFull("共享仓库");
         return false;
@@ -1936,15 +1455,6 @@ bool tryCapture(void* sack, void* item) {
 }
 
 size_t sackCount() { return transferSackCount(); }
-
-// 仅在游戏主线程调用：快照 Engine.dll::LocalizationManager 当前生效的语言名与路径，
-// 交给后台图鉴工作线程以纯文件 I/O 方式读取，确保跨线程安全且不阻塞渲染帧。
-void syncRuntimeLanguage() {
-    std::string rawName;
-    std::string locPath;
-    if (!game::ports::queryRuntimeLanguage(rawName, locPath)) return;
-    codex::setRuntimeLanguage(std::move(rawName), std::move(locPath));
-}
 
 // 仅在游戏主线程定期调用：检测活跃 Mod 变化，按统一覆盖顺序同步重载 ARZ 与通知渲染线程重载 Mod ARC。
 void syncActiveModResources() {
@@ -1967,35 +1477,19 @@ void syncActiveModResources() {
     }
 }
 
-// 测试开关：autotest.txt 存在时，进世界 6 秒后自动取回第一件（无人值守验证）
-void runAutoRequest() {
-    if (!g_forceTest || g_autoRequested || (GetTickCount64() - g_startMs) <= 6000) return;
-    g_autoRequested = true;
-    const int mode = currentMode();
-    const std::vector<uint32_t> all = lib::ids();
-    uint32_t firstId = 0;
-    for (uint32_t id : all) {
-        ItemRecord r;
-        if (groundPickupRecordLocked(id) || !lib::read(id, r)) continue;
-        if (mode >= 0 && r.hardcore != (mode == 1)) continue;   // 只取当前模式的
-        firstId = id;
-        break;
-    }
-    if (firstId) {
-        logf("[自动测试] 直接请求取回 id=%u（不经过面板点击，模式=%s）", firstId, modeName(mode));
-        lib::enqueueInsert(firstId);
-    } else {
-        logf("[自动测试] 当前模式库里没有物品，跳过");
-    }
-}
+void runStartupSelfTestIfNeeded() {
+    static bool s_passedOnce = false;
+    static std::string s_passedMod;
+    if (!g_engine || !g_worldAlive || !storeInitialized()) return;
+    if (game::ports::abiReadOnlyLock()) return;
+    if (!arz::isOpen()) return;
+    const std::string& curMod = arz::activeMod();
+    if (s_passedOnce && s_passedMod == curMod) return;
 
-// refresh_test.txt 存在时，进世界 6 秒后自动触发一次「刷新缓存」
-void runRefreshTest(bool worldAlive) {
-    if (!g_refreshTest || g_refreshTestFired || !worldAlive) return;
-    if ((GetTickCount64() - g_startMs) <= 6000) return;
-    g_refreshTestFired = true;
-    deleteFileUtf8(g_storeDir + "\\refresh_test.txt");
-    logf("[自动测试] 触发「刷新缓存」");
-    requestRefresh();
+    const auto res = game::ports::runStartupSelfTest(g_engine);
+    if (res.ok) {
+        s_passedOnce = true;
+        s_passedMod = curMod;
+    }
 }
 }  // namespace gdia

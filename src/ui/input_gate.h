@@ -46,7 +46,6 @@ struct InputGate {
 
     void resetAll() {
         g_panelVisible = 0;
-        g_wantPause = 0;
         g_panelBlockInput = 0;
         g_panelBlockKeyboard = 0;
         InterlockedExchange(&g_requestClosePanel, 0);

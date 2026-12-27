@@ -33,7 +33,6 @@ struct Toc {
 
 struct Archive {
     FILE* f = nullptr;
-    std::string path;
     std::vector<Part> parts;
     std::vector<std::string> names;
     std::vector<Toc> tocs;
@@ -84,7 +83,6 @@ std::unique_ptr<Archive> readArchive(const std::string& path, const char* resour
 
     auto a = std::make_unique<Archive>();
     a->f = f;
-    a->path = path;
     if (numFiles == 0) return a;
 
     a->parts.resize(recNum);
@@ -148,6 +146,11 @@ std::string insertBitmaps(const std::string& s) {
     return s.substr(0, slash) + "/bitmaps" + s.substr(slash);
 }
 
+void closeArchives() {
+    g_archives.clear();
+    g_activeMod.clear();
+}
+
 }  // namespace
 
 bool isOpen() { return !g_archives.empty(); }
@@ -159,13 +162,8 @@ size_t entryCount() {
     return n;
 }
 
-void close() {
-    g_archives.clear();
-    g_activeMod.clear();
-}
-
 bool openAll(const std::string& gameDir, const std::string& modName) {
-    close();
+    closeArchives();
     const auto loadResources = [](const std::string& dir) {
         if (auto archive = readArchive(dir + "\\resources\\Items.arc", ""))
             g_archives.push_back(std::move(archive));
@@ -294,7 +292,7 @@ static bool readEntry(Archive& a, const Toc& t, std::vector<uint8_t>& out) {
     return out.size() == t.lenDecomp;
 }
 
-bool extract(const std::string& name, std::vector<uint8_t>& out) {
+static bool extract(const std::string& name, std::vector<uint8_t>& out) {
     for (auto it = g_archives.rbegin(); it != g_archives.rend(); ++it) {
         Archive& a = **it;
         const auto found = a.byName.find(name);
@@ -303,301 +301,8 @@ bool extract(const std::string& name, std::vector<uint8_t>& out) {
     return false;
 }
 
-bool scanText(const std::string& path,
-              const std::function<void(std::string_view, std::string_view)>& visit) {
-    auto archive = readArchive(path, "");
-    if (!archive) return false;
-    std::vector<uint8_t> bytes;
-    for (size_t i = 0; i < archive->names.size() && i < archive->tocs.size(); ++i) {
-        const auto& name = archive->names[i];
-        if (name.size() < 4 || lowerAll(name.substr(name.size() - 4)) != ".txt") continue;
-        if (archive->tocs[i].lenDecomp == 0) continue;
-        if (!readEntry(*archive, archive->tocs[i], bytes)) return false;
-        visit(name, {reinterpret_cast<const char*>(bytes.data()), bytes.size()});
-    }
-    return true;
-}
-
-namespace {
-
-uint16_t rd16(const uint8_t* p) {
-    return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
-}
-
-// 轻量 RFC 1951 Inflate 解压器（无第三方依赖，用于读取社区汉化 localization/*.zip）
-struct BitReader {
-    const uint8_t* data;
-    size_t size;
-    size_t pos = 0;
-    uint64_t buf = 0;
-    int bits = 0;
-
-    bool ensure(int n) {
-        while (bits < n) {
-            if (pos >= size) return false;
-            buf |= static_cast<uint64_t>(data[pos++]) << bits;
-            bits += 8;
-        }
-        return true;
-    }
-    bool readBits(int n, uint32_t& out) {
-        if (n == 0) { out = 0; return true; }
-        if (!ensure(n)) return false;
-        out = static_cast<uint32_t>(buf & ((1ULL << n) - 1));
-        buf >>= n;
-        bits -= n;
-        return true;
-    }
-    void alignByte() {
-        const int drop = bits & 7;
-        buf >>= drop;
-        bits -= drop;
-    }
-};
-
-struct HuffTable {
-    static constexpr int kMaxBits = 15;
-    int count[kMaxBits + 1]{};
-    std::vector<int> symbols;
-
-    bool build(const uint8_t* lengths, int numSyms) {
-        std::memset(count, 0, sizeof(count));
-        for (int i = 0; i < numSyms; ++i) {
-            if (lengths[i] > kMaxBits) return false;
-            ++count[lengths[i]];
-        }
-        if (count[0] == numSyms) {
-            symbols.clear();
-            return true;
-        }
-        int left = 1;
-        for (int len = 1; len <= kMaxBits; ++len) {
-            left <<= 1;
-            left -= count[len];
-            if (left < 0) return false;
-        }
-        int offs[kMaxBits + 1]{};
-        for (int len = 1; len < kMaxBits; ++len) offs[len + 1] = offs[len] + count[len];
-        symbols.assign(static_cast<size_t>(numSyms), 0);
-        for (int sym = 0; sym < numSyms; ++sym) {
-            if (lengths[sym] != 0) symbols[static_cast<size_t>(offs[lengths[sym]]++)] = sym;
-        }
-        return true;
-    }
-
-    bool decode(BitReader& br, int& symOut) const {
-        int code = 0, first = 0, index = 0;
-        for (int len = 1; len <= kMaxBits; ++len) {
-            uint32_t bit = 0;
-            if (!br.readBits(1, bit)) return false;
-            code |= static_cast<int>(bit);
-            const int cnt = count[len];
-            if (code - cnt < first) {
-                symOut = symbols[static_cast<size_t>(index + (code - first))];
-                return true;
-            }
-            index += cnt;
-            first = (first + cnt) << 1;
-            code <<= 1;
-        }
-        return false;
-    }
-};
-
-bool inflateRaw(const uint8_t* src, size_t srcLen, std::vector<uint8_t>& out, size_t maxOut) {
-    BitReader br{src, srcLen};
-    out.clear();
-    out.reserve(std::min<size_t>(maxOut, 65536));
-    static constexpr uint16_t kLenBase[29] = {
-        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
-        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
-    static constexpr uint8_t kLenExt[29] = {
-        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
-        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
-    static constexpr uint16_t kDistBase[30] = {
-        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
-        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
-    static constexpr uint8_t kDistExt[30] = {
-        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
-        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
-    static constexpr uint8_t kClOrder[19] = {
-        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
-
-    uint32_t bfinal = 0;
-    do {
-        uint32_t btype = 0;
-        if (!br.readBits(1, bfinal) || !br.readBits(2, btype)) return false;
-        if (btype == 0) {
-            br.alignByte();
-            uint32_t len = 0, nlen = 0;
-            if (!br.readBits(16, len) || !br.readBits(16, nlen)) return false;
-            if ((len ^ 0xFFFFu) != nlen || out.size() + len > maxOut) return false;
-            for (uint32_t i = 0; i < len; ++i) {
-                uint32_t b = 0;
-                if (!br.readBits(8, b)) return false;
-                out.push_back(static_cast<uint8_t>(b));
-            }
-        } else if (btype == 1 || btype == 2) {
-            HuffTable litLen, distTbl;
-            if (btype == 1) {
-                uint8_t ll[288], dl[32];
-                for (int i = 0; i <= 143; ++i) ll[i] = 8;
-                for (int i = 144; i <= 255; ++i) ll[i] = 9;
-                for (int i = 256; i <= 279; ++i) ll[i] = 7;
-                for (int i = 280; i <= 287; ++i) ll[i] = 8;
-                std::memset(dl, 5, sizeof(dl));
-                if (!litLen.build(ll, 288) || !distTbl.build(dl, 32)) return false;
-            } else {
-                uint32_t hlit = 0, hdist = 0, hclen = 0;
-                if (!br.readBits(5, hlit) || !br.readBits(5, hdist) || !br.readBits(4, hclen)) return false;
-                const int nLit = static_cast<int>(hlit) + 257;
-                const int nDist = static_cast<int>(hdist) + 1;
-                const int nCl = static_cast<int>(hclen) + 4;
-                if (nLit > 286 || nDist > 32) return false;
-                uint8_t clLens[19]{};
-                for (int i = 0; i < nCl; ++i) {
-                    uint32_t v = 0;
-                    if (!br.readBits(3, v)) return false;
-                    clLens[kClOrder[i]] = static_cast<uint8_t>(v);
-                }
-                HuffTable clTbl;
-                if (!clTbl.build(clLens, 19)) return false;
-                uint8_t lens[286 + 32]{};
-                int idx = 0;
-                while (idx < nLit + nDist) {
-                    int sym = 0;
-                    if (!clTbl.decode(br, sym)) return false;
-                    if (sym < 16) {
-                        lens[idx++] = static_cast<uint8_t>(sym);
-                    } else {
-                        uint8_t val = 0;
-                        uint32_t rep = 0;
-                        if (sym == 16) {
-                            if (idx == 0 || !br.readBits(2, rep)) return false;
-                            val = lens[idx - 1];
-                            rep += 3;
-                        } else if (sym == 17) {
-                            if (!br.readBits(3, rep)) return false;
-                            rep += 3;
-                        } else if (sym == 18) {
-                            if (!br.readBits(7, rep)) return false;
-                            rep += 11;
-                        } else {
-                            return false;
-                        }
-                        if (idx + static_cast<int>(rep) > nLit + nDist) return false;
-                        while (rep--) lens[idx++] = val;
-                    }
-                }
-                if (!litLen.build(lens, nLit) || !distTbl.build(lens + nLit, nDist)) return false;
-            }
-            while (true) {
-                int sym = 0;
-                if (!litLen.decode(br, sym)) return false;
-                if (sym < 256) {
-                    if (out.size() >= maxOut) return false;
-                    out.push_back(static_cast<uint8_t>(sym));
-                } else if (sym == 256) {
-                    break;
-                } else {
-                    const int lc = sym - 257;
-                    if (lc < 0 || lc >= 29) return false;
-                    uint32_t extra = 0;
-                    if (!br.readBits(kLenExt[lc], extra)) return false;
-                    const size_t length = kLenBase[lc] + extra;
-                    int dsym = 0;
-                    if (!distTbl.decode(br, dsym) || dsym < 0 || dsym >= 30) return false;
-                    uint32_t dextra = 0;
-                    if (!br.readBits(kDistExt[dsym], dextra)) return false;
-                    const size_t dist = kDistBase[dsym] + dextra;
-                    if (dist == 0 || dist > out.size() || out.size() + length > maxOut) return false;
-                    for (size_t i = 0; i < length; ++i) out.push_back(out[out.size() - dist]);
-                }
-            }
-        } else {
-            return false;
-        }
-    } while (!bfinal);
-    return true;
-}
-
-}  // namespace
-
-bool scanZipText(const std::string& zipPath,
-                 const std::function<void(std::string_view, std::string_view)>& visit) {
-    const std::wstring wpath = platform::pathToWide(zipPath);
-    FILE* f = wpath.empty() ? nullptr : _wfsopen(wpath.c_str(), L"rb", _SH_DENYNO);
-    if (!f) return false;
-    struct Closer { FILE* p; ~Closer() { if (p) fclose(p); } } closer{f};
-
-    if (_fseeki64(f, 0, SEEK_END) != 0) return false;
-    const int64_t fileSize = _ftelli64(f);
-    if (fileSize < 22 || fileSize > 256LL * 1024 * 1024) return false;
-
-    const size_t tailLen = static_cast<size_t>(std::min<int64_t>(fileSize, 65557));
-    std::vector<uint8_t> tail(tailLen);
-    if (!seekAbs(f, static_cast<uint64_t>(fileSize - tailLen)) ||
-        fread(tail.data(), 1, tailLen, f) != tailLen) return false;
-
-    size_t eocd = tailLen;
-    for (size_t i = tailLen - 22 + 1; i-- > 0;) {
-        if (rd32(tail.data() + i) == 0x06054b50u &&
-            i + 22 + rd16(tail.data() + i + 20) == tailLen) {
-            eocd = i;
-            break;
-        }
-    }
-    if (eocd == tailLen) return false;
-    const uint16_t numEntries = rd16(tail.data() + eocd + 10);
-    const uint32_t cdSize = rd32(tail.data() + eocd + 12);
-    const uint32_t cdOff = rd32(tail.data() + eocd + 16);
-    if (static_cast<uint64_t>(cdOff) + cdSize > static_cast<uint64_t>(fileSize)) return false;
-
-    std::vector<uint8_t> cd(cdSize);
-    if (!seekAbs(f, cdOff) || (cdSize && fread(cd.data(), 1, cdSize, f) != cdSize)) return false;
-
-    std::vector<uint8_t> compBuf, rawBuf;
-    size_t pos = 0;
-    bool any = false;
-    for (uint16_t i = 0; i < numEntries && pos + 46 <= cd.size(); ++i) {
-        if (rd32(cd.data() + pos) != 0x02014b50u) return false;
-        const uint16_t method = rd16(cd.data() + pos + 10);
-        const uint32_t compSize = rd32(cd.data() + pos + 20);
-        const uint32_t uncompSize = rd32(cd.data() + pos + 24);
-        const uint16_t nameLen = rd16(cd.data() + pos + 28);
-        const uint16_t extraLen = rd16(cd.data() + pos + 30);
-        const uint16_t commentLen = rd16(cd.data() + pos + 32);
-        const uint32_t localOff = rd32(cd.data() + pos + 42);
-        if (pos + 46 + nameLen + extraLen + commentLen > cd.size()) return false;
-        std::string name(reinterpret_cast<const char*>(cd.data() + pos + 46), nameLen);
-        pos += 46 + nameLen + extraLen + commentLen;
-
-        const std::string low = lowerAll(name);
-        const bool isText = (low.size() >= 4 && (low.substr(low.size() - 4) == ".txt" ||
-                                                 low.substr(low.size() - 4) == ".def"));
-        if (!isText || uncompSize > 32u * 1024 * 1024) continue;
-
-        uint8_t lh[30];
-        if (!seekAbs(f, localOff) || fread(lh, 1, 30, f) != 30 || rd32(lh) != 0x04034b50u) continue;
-        const uint64_t dataOff = static_cast<uint64_t>(localOff) + 30 + rd16(lh + 26) + rd16(lh + 28);
-        if (dataOff + compSize > static_cast<uint64_t>(fileSize)) continue;
-        compBuf.resize(compSize);
-        if (!seekAbs(f, dataOff) || (compSize && fread(compBuf.data(), 1, compSize, f) != compSize)) continue;
-
-        if (method == 0) {
-            if (compSize != uncompSize) continue;
-            visit(name, {reinterpret_cast<const char*>(compBuf.data()), compBuf.size()});
-            any = true;
-        } else if (method == 8) {
-            if (!inflateRaw(compBuf.data(), compBuf.size(), rawBuf, uncompSize) || rawBuf.size() != uncompSize) continue;
-            visit(name, {reinterpret_cast<const char*>(rawBuf.data()), rawBuf.size()});
-            any = true;
-        }
-    }
-    return any;
-}
-
-bool decodeTex(const std::vector<uint8_t>& tex, TexImage& img) {
+// .tex = 12 字节 GD 头 + "DDSR" + 124 字节 DDS 头 + 像素
+static bool decodeTex(const std::vector<uint8_t>& tex, TexImage& img) {
     if (tex.size() < 12 + 128) return false;
     const uint8_t* dds = tex.data() + 12;
     if (memcmp(dds, "DDSR", 4) != 0 && memcmp(dds, "DDS ", 4) != 0) return false;

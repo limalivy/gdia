@@ -1,81 +1,98 @@
 # GDIB 架构与运行机制
 
-面向维护者（产品已由 GDIA 升级为 GDIB，源码内部 C++ 命名空间仍保留 `gdia`）。玩家操作见 [README](README.md)，构建、验证与必须遵守的约束见 [AGENTS](AGENTS.md)。
+面向维护者（产品已由 GDIA 升级为 GDIB，源码内部 C++ 命名空间仍保留 `gdia`）。当前架构聚焦**装备仓库核心能力（Vault-Only）**，采用 **25 项导出符号 + 7 个 MinHook + 零游戏内部成员偏移 + 零栈命令 ABI** 的极简耦合设计。玩家操作见 [README](README.md)，构建、验证与必须遵守的约束见 [AGENTS](AGENTS.md)。
 
 ## 运行结构
 
-GDIB 由 x64 `winmm.dll` 代理和 `GDIB.dll` 组成。代理随 Grim Dawn 进程载入。主 DLL 等待进程启动满 15 秒，再核对游戏模块指纹、必需导出和地址属性。模块预检失败时停止功能初始化。交换链槽位归属由渲染模块另行检查。版本更新按 [符号维护手册](docs/symbols.md) 验证。[Steam 载入设计与实测](docs/steam-auto-inject.md)
+GDIB 由 x64 `d3dcompiler_43.dll` 代理和 `GDIB.dll` 组成。代理随 Grim Dawn 加载 `Direct3D11.dll` 时由静态导入载入（不在 Windows 内核 `\KnownDlls` 中，且与 DPYes 的 `winmm.dll`、ReShade 的 `dxgi.dll`/`d3d11.dll` 等常见插件完全错开）。主 DLL 等待进程启动满 15 秒，再执行 `preflight()` 核对必需导出与节区属性（不再按 PE 大小/时间戳强阻断）；预检、符号解析或必需钩子失败时立即回滚停用并通过 Windows 托盘气泡通知用户。交换链槽位归属由渲染模块另行检查。版本校验与符号维护见 [符号维护手册](docs/symbols.md)，代理启动细节见 [Steam 载入设计与实测](docs/steam-auto-inject.md)。
 
 | 层 | 职责 | 主要入口 |
 | --- | --- | --- |
-| `app` | 组合初始化、共享状态、游戏线程每帧调度 | `main.cpp`、`frame.cpp`、`state.cpp` |
-| `game/abi` | 版本指纹、偏移常量（SSOT）、枚举映射、能力位与 MSVC ABI 结构体 | `abi/version_spec.h`、`abi/msvc_abi.h` |
-| `game/ports` | 按业务能力划分的游戏边界门面（生命周期/世界/仓库/拾取/属性/外观） | `ports/object_lifecycle.cpp`、`world_port.cpp`、`stash_port.cpp`、`pickup_port.cpp`、`item_stats_port.cpp`、`loot_visual_port.cpp` |
-| `game` | 符号表、钩子接线、仓库编排与装备过滤运行时（不直接接触 `game::api()` 或偏移） | `api.h`、`symbols.cpp`、`hooks.cpp`、`bridge.cpp`、`filter_runtime.cpp` |
-| `core` | 库存、不可变快照、取回队列、筛选/过滤核心、会话判断和存储端口 | `library.cpp`、`panel_model.cpp`、`filter_model.cpp`、`session.cpp`、`store_port.h` |
-| `platform` | GSV2/WAL v2 主档、SQLite schema v2、Steam Cloud RAII、UTF-8 编码、Mod 感知 ARC/ARZ 与纯 ARC LRU 图标 | `store.cpp`、`steam_cloud.cpp`、`win_utf8.h`、`arc.cpp`、`arz.cpp`、`icons.cpp` |
-| `ui` | 交换链绘制、ImGui 面板、统一输入门控、IMM32 候选栏与提示 | `present.cpp`、`panel.cpp`、`input.cpp`、`input_gate.h`、`ime.cpp`、`toast.cpp` |
-| `proxy` | 加载主 DLL 并转发系统 `winmm` 导出（180 项） | `winmm_proxy.cpp`、`winmm_exports.inc` |
+| `app` | 初始化、同进程防混装、异步托盘告警、共享状态、游戏线程每帧调度 | `main.cpp`、`frame.cpp`、`state.cpp` |
+| `game/abi` | 公共 ABI 常量与能力位（SSOT）、MSVC 字符串/副本/文本行布局与 128 B 哨兵 | `abi/version_spec.h`、`abi/msvc_abi.h` |
+| `game/ports` | 按业务能力划分的游戏边界门面（对象生命周期 / 世界状态 / 仓库与自检） | `ports/object_lifecycle.cpp`、`world_port.cpp`、`stash_port.cpp` |
+| `game` | 25 项符号表、7 钩子安装计划与回滚、仓库与地面拾取用例编排 | `api.h`、`symbols.cpp`、`hook_plan.h`、`hooks.cpp`、`bridge.cpp` |
+| `core` | 库存、不可变快照、取回队列、拼音与属性筛选/对比、会话判断和存储端口 | `library.cpp`、`panel_model.cpp`、`query.cpp`、`compare.cpp`、`pinyin.cpp`、`session.cpp`、`store_port.h` |
+| `platform` | GSV2/WAL v2 主档、SQLite schema v2、Steam Cloud 自动版本化扫描、UTF-8 工具、Mod 感知 ARZ/ARC 与纯 ARC LRU 图标 | `store.cpp`、`steam_cloud.cpp`、`win_utf8.h`、`arc.cpp`、`arz.cpp`、`icons.cpp` |
+| `ui` | 交换链绘制、ImGui 面板、统一输入门控、IMM32 底部候选栏与悬浮提示 | `present.cpp`、`panel.cpp`、`input.cpp`、`input_gate.h`、`ime.cpp`、`toast.cpp` |
+| `proxy` | 加载主 DLL 并尾跳转发系统 `d3dcompiler_43` 全部 17 项导出 | `d3dcompiler_43_proxy.cpp`、`d3dcompiler_43_exports.inc` |
 
 ### 线程与数据归属
 
-- `GameEngine::Update` 提供游戏线程调度点。游戏线程读取当前角色与共享仓库状态，处理回填、删除、分帧缓存重建和拾取恢复。地面拾取只在经过验证的同一游戏线程上转存。
+- `GameEngine::Update` 提供游戏线程调度点。游戏线程每帧读取当前角色、模式与共享仓库状态，按需同步活跃 Mod 资源、触发进世界活体自检，并推进取回回填、删除、分帧缓存重建、云模式热切换、冲突裁决与定期合并。
 - `core::lib` 管理装备记录、500,000 件全库上限（`kMaxItems`）、取回队列和数据版本。快照采用 `shared_ptr<const ItemList>`（元素为不可变 `shared_ptr<const ItemRecord>`）配合 `store.cpp` 的紧凑载荷池，变更只替换受影响条目并浅拷贝指针数组，避免面板每帧深拷贝。
 - DXGI 渲染线程从快照和 SQLite `items.desc.db` schema v2 只读连接（`SQLITE_THREADSAFE=1`）驱动筛选、排序与按需详情展示；后台线程异步完成描述库落盘，落盘完成后释放常驻内存中的属性行以降低内存占用。面板提交取回、删除或分帧刷新请求，游戏线程按帧预算处理。
 - 图标系统按规范化贴图路径去重，在渲染线程按需懒加载并维护 512 张上限的 GPU 纹理 LRU 池；淘汰的旧 SRV 延迟至下一帧 `pump()` 释放，启动阶段零全库预加载。图标全部通过本体/资料片/活跃 Mod 的 ARC + ARZ 离线加载（检测到 Mod 切换时自动热重载），不再扫描 `RenderTexture` COM 指针或从 D3D11 Staging 纹理回读落盘。
-- `core/` 只引用标准类型和存储端口，且 `bridge.cpp`/`filter_runtime.cpp`/`app/frame.cpp` 只能通过 `src/game/ports/` 访问游戏接口（两项均由 `build.ps1` 编译前门禁校验）。保持游戏 ABI、Windows、D3D11、SQLite 和 ImGui 头在各自的集成层内。
+- `core/` 只引用标准类型和存储端口，且 `bridge.cpp` / `app/frame.cpp` 只能通过 `src/game/ports/` 访问游戏接口（两项均由 `build.ps1` 编译前门禁校验）。保持游戏 ABI、Windows、D3D11、SQLite 和 ImGui 头在各自的集成层内。
 
 ## 装备转移
 
 ### 共享仓库入库
 
-`InventorySack::AddItem` 的两个重载会检查目的页是否为共享仓库的最后一页。只有可装备、通过两项灵魂绑定检查且全库总数未达 500,000 件上限的物品才进入捕获流程。装备类型按游戏类信息判定，涵盖装备类和可装备遗物。暂不可写、达到上限、角色模式未知或写入失败时，调用原版流程让物品留在游戏里；达到上限时同步弹出游戏内红色提醒。
+`InventorySack::AddItem` 的两个重载会检查目的页是否为共享仓库的最后一页。只有满足以下全部条件的物品才进入捕获流程：
+- 未触发运行期 ABI 只读熔断（`abiReadOnlyLock() == false`）；
+- `Item::IsSoulbound` 返回 `false`，且离线 ARZ `soulbound` 标志为 `false`；
+- 离线 ARZ `Class` 属于可装备类别（护甲、饰品、武器、盾副手、遗物，`arz::isEquipmentClass`）；
+- 非堆叠物品（`stackSize <= 1`）且全库总数未达 500,000 件上限。
 
-数据来自 `Item::GetItemReplicaInfo`。装备本体成功入库后，补写描述缓存；图标在面板展示时按贴图路径按需懒加载。存档加载按已有字段读取，入库资格检查放在捕获入口。
+暂不可写、达到上限、角色模式/Mod 未知或写入失败时，调用原版流程让物品留在游戏里；达到上限时同步弹出游戏内红色提醒。数据来自 `Item::GetItemReplicaInfo`，成功入库后将拦截下来的原物品交还 `ObjectManager::DestroyObjectEx` 延迟销毁，避免内存泄漏；描述在同次捕获中增量落盘，图标在面板展示时按贴图路径按需懒加载。
 
-### 地面拾取入库
+### 地面拾取直存（2 钩子进包前拦截）
 
-开关保存在本机 `%LOCALAPPDATA%\GDIB\panel.ini` 的 `[Pickup]` 节中。初始化装备库时读取，只有 `Enabled=1` 表示开启，首次使用、缺失或无效时均关闭。切换立即生效并保存，写入失败时保留本次选择并在设置中提示。开关独立于面板布局和过滤方案，本机同一 Windows 用户的角色、本地库和 Steam 云库共用这个设置。
+开关保存在本机 `%LOCALAPPDATA%\GDIB\panel.ini` 的 `[Pickup]` 节中。初始化装备库时读取，只有 `Enabled=1` 表示开启，首次使用、缺失或无效时均关闭。切换立即生效并保存，本机同一 Windows 用户的角色、本地库和 Steam 云库共用该开关（不随 Steam 云同步）。
 
-开启后，`CharPickUpConfigCmd::Execute` 标记原版拾取调用范围，`World::RemoveEntity` 记录从世界移除的物品，`ControllerPlayer::GiveItemToPlayer` 记录同一个对象 ID 的交付结果。流程还核对单人会话、当前角色、未达全库上限以及角色确实持有该装备。
+开启后，使用仅 **2 个原子 MinHook** 在进背包前直接拦截：
+1. `CharPickUpConfigCmd::Execute`：仅在单人游戏（`GameInfo::GetIsSinglePlayer`）、游戏主线程、角色在世界内、未处于只读/刷新态时，在 `thread_local GroundPickupScope` 标记本次拾取作用域。
+2. `Player::GiveItemToCharacter`：原版命令在执行完 `Item::OnPickup` 和 `World::RemoveEntity` 后调用该函数把物品塞进角色背包。若当前处于作用域且物品通过准入与上限检查，GDIB 直接读取副本并同步落盘到正式库；写入成功则直接返回（跳过进背包）并记录 `capturedItem`，待 `CharPickUpConfigCmd::Execute` 彻底返回后再调用 `ObjectManager::DestroyObjectEx` 延迟销毁（防止命令尾段写回对象产生 UAF）。
 
-移除原件前写入 `pickup.pending` 恢复副本。用已经适配的原版移除命令移除并确认结果，再提交装备库。正式写入受阻时保留副本并重试。重启后如仍待核对，根据 `cloudId` 关联可能已写入的条目，由玩家确认原件归属。角色存档和装备库由各自的流程保存。[拾取恢复副本](docs/store-format.md#6-地面拾取恢复副本)
+这套机制**不触碰角色背包与装备槽、无需 `pickup.pending` 临时文件、无需构造任何栈命令对象**，且即使角色背包已满也能直接收进盒子；写入失败时直接透传原版 `GiveItemToCharacter`，装备照常进背包。多人联机时 `GetIsSinglePlayer()` 返回 `false`，自动完整走原版网络拾取流程，杜绝联机对象不同步、竞态复制或误收队友掉落。
 
 ### 取回与删除装备
 
-1. 面板将取回请求排队并标成「已取回」，防止重复点按；详情栏亦提供带确认与防抖的「删除」操作，直接从正式库与描述缓存移除记录。
-2. 共享仓库打开后，游戏线程重新检查角色模式、活跃 Mod 与目标页。严格只使用倒数第二页（只有一页时用该页）；该页空间不足时暂停回填并按本次开仓会话 / 队首 ID / 待取回数量去重弹出一次性提醒，不向前顺延，也不回填收货末页；期间以 200ms 有界间隔复检 `FindNextPosition`，玩家整理该页空出格位后立即自动恢复（已移除红黑树遍历）。
-3. 使用 `CreateItem` 经严格 `tryBuildItemReplica` 与回读一致性校验重建副本，经 `FindNextPosition` 后调用原版 `AddItem` 回填（同时通过 `ScopedSuppressDropSoundFilter` 屏蔽掉落过滤对回填音效的干扰），单帧最多连续回填 8 件。回填过程中用 `g_inserting` 抑制再次捕获；共享仓库关闭、退出世界或切换角色时立即清理任何未投递的临时对象。
-4. 本地与 Steam 模式均在调用 `AddItem` 前写入本机 `return.pending`。游戏拒收时清理凭据。游戏确认接收后，移除正式库中的对应记录与描述缓存。若移除提交失败，只重试清账，重启后由面板核对归属。
+1. 面板将取回请求排队并标成「已取回」，防止重复点按；详情栏提供带二次确认的「删除」操作，直接从正式库与描述缓存移除记录。
+2. 共享仓库打开后，游戏线程重新检查角色模式、活跃 Mod、只读状态与目标页。严格只使用倒数第二页（只有一页时用该页）；该页空间不足时暂停回填并按本次开仓会话 / 队首 ID / 待取回数量去重弹出一次性提醒，不向前顺延，也不回填收货末页；期间以 200ms 有界间隔复检 `FindNextPosition`，玩家整理出空位后立即自动恢复。
+3. 使用 `Item::CreateItem` 经严格 `tryBuildItemReplica` 与 `verifyReconstructedItem` 回读一致性校验重建副本，经 `FindNextPosition` 后调用原版 `AddItem` 回填，单帧最多连续回填 8 件（300ms 内连续音效去重）。回填过程中用 `g_inserting` 抑制再次捕获；共享仓库关闭、退出世界或切换角色时立即回收任何未投递的临时对象。
+4. 本地与 Steam 模式均在调用 `AddItem` 前写入本机 `return.pending`。游戏拒收时清理凭据；游戏确认接收后移除正式库记录与描述缓存。若移除提交失败，只重试同库同件清账，重启后由统一冲突面板核对归属。
 
 普通与专家模式按 `Player::IsHardcore()` 划分。捕获时写入模式，面板按当前模式显示，取回前再次核对。
 
+## 运行期 ABI 自保护与进世界活体自检
+
+由于已移除按 PE 文件大小/时间戳的强阻断，GDIB 通过三层防护确保小热修自动兼容、大版本结构漂移绝不静默写坏存档：
+
+1. **启动预检与能力分层**：`preflight()` 核对 13 项必需符号（11 `Game.dll` + 2 `user32.dll`）的存在性与节区属性，缺失或必需钩子安装失败时立即回滚停用并弹出非侵入式 Windows 托盘气泡；全部 6 项 `Engine.dll` 符号与 6 项 `Game.dll` 可选符号均按 `Capability` 独立降级。`steam_api64.dll` 通过内存 PE 导出表前缀自动扫描匹配 `SteamAPI_SteamRemoteStorage_v*` / `SteamUser_v*` / `SteamUtils_v*`。
+2. **结构读写哨兵**：
+   - `readItemReplica()` 使用 `GuardedReplica`（尾部 128 B 哨兵）接收 `GetItemReplicaInfo` 写回，配合 `VirtualQuery` 内存范围校验的 `tryReadMsvcString`；一旦哨兵被覆写或任一字符串指针/容量异常，立即锁存 `replicaLayoutMismatch()`。
+   - `fillDisplayText()` 对 `mem::vector<GameTextLineW>` 逐行校验指针范围与 `MsvcWString` 布局；发现异常立即锁存 `displayTextLayoutMismatch()`。
+3. **进世界一次性活体自检（Canary Self-Test）**：首次进入角色世界（或切换活跃 Mod）后，由 `runStartupSelfTest()` 使用 ARZ 中的固定样本（优先原版出生盐袋 `records/items/gearaccessories/necklaces/a00_necklace.dbr` + 合法前缀 + 适用项链的灵魂绑定附魔，Mod 缺失时自动动态回退）创建两组托管临时物品：
+   - **探针 A（裸装盐袋）**：校验 `CreateItem` → `readItemReplica`（128 B 哨兵 + 字符串布局）→ `IsSoulbound == false` → `fillDisplayText` 非空。
+   - **探针 B（带前缀与附魔）**：校验 `CreateItem` → `verifyReconstructedItem` 全字段回读 → `IsSoulbound == true` → `fillDisplayText` 结果必须不同于探针 A（排除 `operator=` 自拷贝误放行，语义验证 `prefixRecord` / `enchantmentRecord` 偏移）。
+   - 两个探针均由 `ManagedItem` 托管并立刻交还 `ObjectManager::DestroyObjectEx`，零存档污染、零对象泄漏。
+
+任一层触发异常均锁存统一只读保护 `abiReadOnlyLock()`，同时阻断共享仓库入库、地面拾取、取回、删除与刷新缓存，并弹出游戏内红色警告悬浮提示与 Windows 托盘气泡；玩家仍可安全浏览与搜索已有装备。
+
 ## 游戏对象生命周期
 
-`ItemReplicaInfo` 是跨 ABI 的游戏结构，内部包含 MSVC `std::string`。字符串对象占 32 字节，超过内联容量的记录路径通过堆指针持有。持久化只复制有效字段，取回时经 `src/game/abi/msvc_abi.h`（由 `replica.h` 兼容转发）的严格版 `tryBuildItemReplica` 构建兼容字符串并做回读校验。结构大小与字段偏移由 `msvc_abi.h` 的 `static_assert` 与 `tools/verify-game-abi.py` 双重校验。历史字段布局参考 iagd 的 `GrimTypes.h`。[Grim Dawn Item Assistant](https://github.com/marius00/iagd)
+`ItemReplicaInfo` 是跨 ABI 的游戏结构（`0x190` 字节），内部包含 10 个 MSVC `std::string`（32 B SSO）。持久化只保存有效字段，取回时经 `src/game/abi/msvc_abi.h` 的严格版 `tryBuildItemReplica` 构建兼容字符串并做回读校验。结构大小与字段偏移由 `msvc_abi.h` 的 `static_assert` 与 `tools/verify-game-abi.py`（反汇编校验 `operator=` 与 `WriteProperties` 全部 18 个持久字段）双重验证。历史字段布局参考 iagd 的 `GrimTypes.h`。[Grim Dawn Item Assistant](https://github.com/marius00/iagd)
 
-重建物品时将游戏运行时对象 ID 置为 0，单件装备的 `stackSize` 置为 1。旧记录的数量大于 1 时保留库存并禁用取回。无法识别当前 Mod 时拒绝新捕获，取回请求留在队列等待重试。早期直接保存含指针的副本，或者把旧 object ID 填回原版工厂，均曾导致跨会话取回故障。
+重建物品时将游戏运行时对象 ID 置为 0，单件装备的 `stackSize` 置为 1。旧记录的数量大于 1 时保留库存并禁用取回。无法识别当前 Mod 时拒绝新捕获，取回请求留在队列等待重试。
 
-**遵循「谁托管、谁回收」原则处理 `CreateItem` 临时对象。** `Item::CreateItem` 底层经 `Engine.dll` 的 `ObjectManager::CreateObjectFromFile` 创建并登记对象；游戏内部（仓库清空、交易销毁、属性对比、物品析构）均通过 `Engine.dll` 公开导出的 `ObjectManager::DestroyObjectEx(om, obj, nullptr, 0)` 将对象移出活动表、触发 `OnDestroy` 并排入待销毁队列，再由引擎在 `Engine::Update` 的 `ObjectManager::DestroyPendingObjects` 中完成真正析构与子对象级联清理。
+**遵循「谁托管、谁回收」原则处理 `CreateItem` 临时对象。** `Item::CreateItem` 底层经 `Engine.dll` 的 `ObjectManager::CreateObjectFromFile` 创建并登记对象；GDIB 仅对**自己创建且从未交付给游戏世界或仓库**的临时物品（刷新缓存、活体自检、取回放弃对象，以及被进包前拦截的地面拾取物品）通过 `game::ports::ManagedItem` / `recycleObject()` 调用 `ObjectManager::DestroyObjectEx(om, obj, nullptr, 0)` 交还引擎延迟销毁队列，由游戏引擎在每帧 `Engine::Update` 中自动完成真正析构与级联清理。`ObjectManager` 导出按 `required=false` 登记并受 `CapObjectLifecycle` 守卫，缺失时禁止批量造物防止泄漏。严禁通过内部虚表直接调用析构。
 
-GDIB 仅对**自己创建且从未交付给游戏世界或仓库**的临时物品（刷新缓存、冲突抢救、拾取恢复、过滤库存样本计算、取回放弃对象）通过统一 RAII 句柄 `game::ports::ManagedItem` 调用 `ObjectManager::DestroyObjectEx` 交还引擎回收；批量刷新期间在帧预算内按需调用 `DestroyPendingObjects` 控制待销毁队列峰值。所有 `ObjectManager` 导出按 `required=false` 登记并受 `CapObjectLifecycle` 守卫，缺失时自动降级。严禁通过内部虚表直接调用析构，原版拾取移除命令仍由其自身负责对象生命周期。
-
-`Game.dll`、`Engine.dll` 与 `GDIB.dll` 共享动态 UCRT 堆（`api-ms-win-crt-heap-l1-1-0.dll`）。游戏写入的 `mem::vector<GameTextLine>` 与 `MsvcString` 均遵循 MSVC `_Allocate<16>` / `_Deallocate<16>` 布局（`< 4096 B` 直接 `free`，`>= 4096 B` 按 `[ptr - 8]` 校验 32 字节对齐后释放原始指针），由 `src/game/abi/msvc_abi.h` 中的匹配释放函数统一回收。
+`Game.dll`、`Engine.dll` 与 `GDIB.dll` 共享动态 UCRT 堆（`api-ms-win-crt-heap-l1-1-0.dll`）。游戏写入的 `mem::vector<GameTextLineW>` 与 `MsvcString` 均遵循 MSVC `_Allocate<16>` / `_Deallocate<16>` 布局（`< 4096 B` 直接 `free`，`>= 4096 B` 按 `[ptr - 8]` 校验 32 字节对齐后释放原始指针），由 `src/game/abi/msvc_abi.h` 中的匹配释放函数统一回收。
 
 ## 文字、图标与存档
 
-- **显示文本与字体**。捕获和分帧刷新从物品虚表调用游戏的 `GetUIDisplayText`，由游戏按当前语言生成名称、属性和词缀。虚表槽位通过匹配导出实现查找。详情区逐段处理 `^X` 颜色码以及 `^n`、`^-` 等状态，列表按稀有度着色。面板使用原生 **30px**（1.5× 缩放）微软雅黑（`msyh.ttc`，完整中文字形范围）并合并 `seguisym.ttf` 符号范围（`0x2070..0x2BFF`），配合 `OversampleH=1, OversampleV=1, PixelSnapH=true` 将全中文图集稳定控制在 `4096×4096`，界面控件按 `ScaleAllSizes(1.5f)` 同步缩放。
-- **属性筛选**。关键词按空格切分并要求全匹配。数值筛选在包含属性名的同一行生效；原行有数值区间时按区间相交判定。面板筛选与排序优先通过 SQLite `items.desc.db` schema v2 只读连接及自定义标量函数 `gdib_stat_match` 执行，与核心层 `core/query.cpp` 保持等价。固定装备保持可见，取消固定后重新参与匹配。
-- **游戏图标与镶嵌物小图**。主图标和镶嵌物小图共用渲染线程的 **512 张有界 LRU 纹理池**，以规范化贴图路径为键去重。离线路径从基础、资料片及当前活跃 Mod（`GameInfo::GetModName`）的 ARZ 数据库读取 `bitmap`（镶嵌物按 `materiaRecord` 查 `relicBitmap`，缺失时查 `shardBitmap`），再从对应 ARC 资源包按需单张提取并 LZ4 解压 `.tex`（由 DDS 头确定格式），附带内存路径映射缓存与负缓存。资料片从游戏根目录的 `gdx<数字>` 动态发现，活跃 Mod 资源随 Mod 切换热重载，已彻底退休 GPU Staging 回读与 `icons/custom/*.icon` 磁盘缓存。
-- **装备过滤 L0/L1 分层安全**。核心过滤 L0（显示/隐藏/静音/通过原版 `ToggleLootBeam(false)` 与 `AppendDetailMapData` 隐藏外观）完全**零内存写入**；L1 自定义光柱/小地图换色受 `CapFilterVisualOverride` 能力位与版本指纹守卫，旧值读取全部走导出 getter、光柱清理解绑走具名 `Engine.dll!Actor::Detach`、严禁写入 `Item+0xB88`；当某项属性不可读取或库存极值样本不完整时，通过 `FilterDecision::unresolved` 自动退回原版显示，杜绝被 `Hide` 规则/兜底误杀。
-- **本地图鉴（Codex）与实时语言同步**。通过 `Engine.dll!LocalizationManager`（`CapLiveLanguage`，缺失时回退 `options.txt`）实时获取游戏语言与本地化资源路径，后台增量或全量构建 `codex.db`，为装备过滤提供纯 DBR 跨语言词缀属性索引、套装列表和同族档位展开。
-- **存档与缓存**。`items.gsv`（GSV2）与 `items.wal`（WAL v2）保存可恢复的装备本体；`items.desc.db`（SQLite schema v2）保存可重建的描述、筛选索引与压缩详情。主库完整时按有效装备集合清理孤儿描述，写入受阻时按后端规则保留上次已接受的状态，并支持游戏内冲突对比裁决与 `history\` 滚动历史恢复。文件布局、品牌迁移隔离、阈值和同步流程见 [存储格式](docs/store-format.md)。
+- **显示文本与字体**。捕获、分帧刷新与活体自检从物品主虚表槽位调用游戏的 `GetUIDisplayText`，由游戏按当前语言生成名称、属性和词缀。槽位在初始化阶段通过 `ItemEquipment` 主虚表锚点 O(1) 唯一求得（拒绝 ICF 碰撞）。详情区逐段处理 `^X` 颜色码以及 `^n`、`^-` 等状态，列表按稀有度着色。面板使用原生 **30px**（1.5× 缩放）微软雅黑（`msyh.ttc`，完整中文字形范围）并合并 `seguisym.ttf` 符号范围（`0x2070..0x2BFF`），配合 `OversampleH=1, OversampleV=1, PixelSnapH=true` 将全中文图集稳定控制在 `4096×4096`，界面控件按 `ScaleAllSizes(1.5f)` 同步缩放。
+- **属性与拼音筛选**。关键词按空格切分并要求全匹配，支持中文全拼/首字母匹配（`core/pinyin.cpp`）。数值筛选在包含属性名的同一行生效；原行有数值区间时按区间相交判定。面板筛选与排序通过 SQLite `items.desc.db` schema v2 只读连接及自定义标量函数 `gdib_stat_match` / `gdib_pinyin_match` 执行，与核心层 `core/query.cpp` / `core/panel_model.cpp` 保持等价。固定装备保持可见，取消固定后重新参与匹配。
+- **游戏图标与镶嵌物小图**。主图标和镶嵌物小图共用渲染线程的 **512 张有界 LRU 纹理池**，以规范化贴图路径为键去重。离线路径从基础、资料片及当前活跃 Mod（`GameInfo::GetModName`）的 ARZ 数据库读取 `bitmap`（镶嵌物按 `materiaRecord` 查 `relicBitmap`，缺失时查 `shardBitmap`），再从对应 ARC 资源包按需单张提取并 LZ4 解压 `.tex`（由 DDS 头确定格式），附带内存路径映射缓存与负缓存。资料片从游戏根目录的 `gdx<数字>` 动态发现，活跃 Mod 资源随 Mod 切换热重载，已彻底移除磁盘 `.icon`/`.ovl` 文件与 D3D11 Staging 回读。
+- **存档与缓存**。`items.gsv`（GSV2）与 `items.wal`（WAL v2）保存可恢复的装备本体；`items.desc.db`（SQLite schema v2）保存可重建的描述、筛选索引与详情。主库完整时按有效装备集合清理孤儿描述，支持游戏内统一冲突对比裁决与 `history\` 滚动历史恢复。文件布局、品牌迁移隔离、阈值和同步流程见 [存储格式](docs/store-format.md)。
 
-## 会话、输入和暂停
+## 会话与输入
 
-- 游戏窗口在前台、角色已进入世界、共享仓库关闭且状态允许切换时响应 F8。后台只更新按键状态，按住 F8 切回游戏需松开再按。进入和离开世界使用连续 30 帧确认，暂停目标状态需稳定 600 ms。
-- 面板使用引擎暂停与恢复接口，音频接口可用时一并处理。记录暂停归属，关闭时只恢复由 GDIB 接管的暂停。
-- 面板打开时，窗口过程与 `PeekMessageA` / `GetAsyncKeyState` 统一经 `ui/input_gate.h`（`overlay::InputGate`）裁决 ImGui 输入拦截、ESC 吞吐与按键状态。游戏保留原生光标。
+- 游戏窗口在前台、角色已进入世界、共享仓库关闭且不在刷新缓存时响应 F8。后台只更新按键状态，按住 F8 切回游戏需松开再按。进入和离开世界使用连续 30 帧防抖确认。
+- **不暂停游戏世界时间**：GDIB 不直接读写游戏的 `transfer.gst` 存档文件，共享仓库打开时面板自动收起互斥，因此已移除 `PauseGameTime` / `UnpauseGameTime` / `IsGameTimePaused` 及音频暂停逻辑，彻底规避联机暂停与异常卡暂停风险。
+- 面板打开时，窗口过程与 `PeekMessageA` / `GetAsyncKeyState` 统一经 `ui/input_gate.h`（`overlay::InputGate`）裁决 ImGui 输入拦截、ESC 逐层消费（IME 组合 → 弹窗 → 主面板）与按键状态。游戏保留原生光标。
 - 游戏可能在场景切换后重新设置窗口过程。队列处理会补 `TranslateMessage`，文本输入路径妥善处理 ANSI/DBCS 字符并提交给 ImGui，避免把汉字直接截成单字节。
 
 ### 中文输入法
@@ -92,9 +109,9 @@ GDIB 仅对**自己创建且从未交付给游戏世界或仓库**的临时物�
 
 角色加载、改变分辨率和全屏切换都可能更换交换链后缓冲。只依据 RTV 是否为空会继续使用旧缓冲，早期实测曾导致持续花屏。保持这些检查：
 
-1. `ensureTarget` 用 `GetBuffer(0)` 核对后缓冲身份。视图创建成功后才保留缓冲与 RTV。初始化失败时释放引用并回滚 ImGui，运行中失败时解除输入和暂停，后续有效帧重试。
+1. `ensureTarget` 用 `GetBuffer(0)` 核对后缓冲身份。视图创建成功后才保留缓冲与 RTV。初始化失败时释放引用并回滚 ImGui，运行中失败时解除输入拦截，后续有效帧重试。
 2. 先装 `ResizeBuffers`，再装 `Present` 和可选的 `Present1`。改变尺寸前释放 RTV 和后缓冲引用。输入与渲染资源就绪且首个非探测帧成功呈现后才开放共享仓库和地面拾取的新捕获。失效时继续处理已发生的交付和恢复。
-3. 通过 `GetDeviceRemovedReason()`、`Present` 和 `Present1` 检测设备丢失或重置。触发后停用本次进程的 GDIB 绘制。
+3. 通过 `GetDeviceRemovedReason()`、`Present` 和 `Present1` 检测设备丢失或重置。触发后停用本次进程的 GDIB 绘制并释放输入门控。
 4. 保留进程启动满 15 秒的初始化延迟，避免与游戏渲染器和 Steam overlay 同时初始化。
 5. 校验窗口、Update 和 Present 线程一致后再初始化覆盖层。ImGui 后端负责保存和还原视口，外层保存全部颜色输出槽和深度目标，绘制后恢复绑定并释放额外引用。
 
@@ -106,7 +123,7 @@ GDIB 仅对**自己创建且从未交付给游戏世界或仓库**的临时物�
 | --- | --- |
 | 搭建开发环境并复用本机工具 | [开发环境搭建指南](docs/development-setup.md) |
 | 查构建、安装与验证命令 | [代理工作指南](AGENTS.md) |
-| 核对游戏更新后的指纹和导出 | [符号维护手册](docs/symbols.md) |
+| 核对游戏更新后的符号与 ABI | [符号维护手册](docs/symbols.md) |
 | 检查装备持久化、压缩和恢复 | [装备存储格式](docs/store-format.md) |
 | 追溯代理启动预案及旧版故障 | [Steam 自动载入记录](docs/steam-auto-inject.md) |
 | 查历史基准与逆向证据 | [性能报告](docs/stress-report.md)、[研究索引](research/README.md) |

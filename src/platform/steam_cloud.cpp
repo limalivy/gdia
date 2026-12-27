@@ -2,6 +2,9 @@
 
 #include <windows.h>
 
+#include <cctype>
+#include <cstring>
+
 namespace gdia::steam_cloud {
 namespace {
 
@@ -32,6 +35,46 @@ Fn load(HMODULE module, const char* name) {
     return reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(module, name)));
 }
 
+// 从已加载的 steam_api64.dll 内存 PE 导出表按前缀匹配最高版本号工厂函数
+// （例如 SteamAPI_SteamRemoteStorage_v016 / v017），免疫未来 Steamworks SDK 升级导致尾号漂移。
+template <typename Fn>
+Fn loadVersioned(HMODULE module, const char* prefix) {
+    if (!module || !prefix || !prefix[0]) return nullptr;
+    const auto* base = reinterpret_cast<const uint8_t*>(module);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) return nullptr;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return nullptr;
+    const auto& expDir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!expDir.VirtualAddress || expDir.Size < sizeof(IMAGE_EXPORT_DIRECTORY)) return nullptr;
+
+    const auto* exp = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + expDir.VirtualAddress);
+    if (!exp->NumberOfNames || !exp->AddressOfNames) return nullptr;
+    const auto* names = reinterpret_cast<const uint32_t*>(base + exp->AddressOfNames);
+    const size_t pfxLen = std::strlen(prefix);
+
+    const char* bestName = nullptr;
+    int bestVer = -1;
+    for (uint32_t i = 0; i < exp->NumberOfNames; ++i) {
+        if (!names[i]) continue;
+        const char* sym = reinterpret_cast<const char*>(base + names[i]);
+        if (std::strncmp(sym, prefix, pfxLen) != 0) continue;
+        const char* p = sym + pfxLen;
+        if (!std::isdigit(static_cast<unsigned char>(*p))) continue;
+        int ver = 0;
+        while (std::isdigit(static_cast<unsigned char>(*p))) {
+            ver = ver * 10 + (*p - '0');
+            ++p;
+        }
+        if (*p != '\0') continue;
+        if (ver > bestVer) {
+            bestVer = ver;
+            bestName = sym;
+        }
+    }
+    return bestName ? load<Fn>(module, bestName) : nullptr;
+}
+
 }  // namespace
 
 Status connect(uint64_t& account) {
@@ -40,9 +83,9 @@ Status connect(uint64_t& account) {
     // 复用游戏已经初始化的会话。Steam 初始化、回调和关闭仍由游戏负责。
     HMODULE steam = GetModuleHandleW(L"steam_api64.dll");
     if (!steam) return Status::Unavailable;
-    const auto getStorage = load<GetInterface>(steam, "SteamAPI_SteamRemoteStorage_v016");
-    const auto getUser = load<GetInterface>(steam, "SteamAPI_SteamUser_v023");
-    const auto getUtils = load<GetInterface>(steam, "SteamAPI_SteamUtils_v011");
+    const auto getStorage = loadVersioned<GetInterface>(steam, "SteamAPI_SteamRemoteStorage_v");
+    const auto getUser = loadVersioned<GetInterface>(steam, "SteamAPI_SteamUser_v");
+    const auto getUtils = loadVersioned<GetInterface>(steam, "SteamAPI_SteamUtils_v");
     const auto getSteamId = load<uint64_t (*)(void*)>(steam, "SteamAPI_ISteamUser_GetSteamID");
     const auto getAppId = load<uint32_t (*)(void*)>(steam, "SteamAPI_ISteamUtils_GetAppID");
     g_accountEnabled = load<IsEnabled>(steam, "SteamAPI_ISteamRemoteStorage_IsCloudEnabledForAccount");

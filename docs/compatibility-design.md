@@ -1,6 +1,6 @@
 # 多版本兼容与功能验证方案
 
-状态：设计稿，待评审。本文不改变当前版本闸门，也不启用未知版本的装备转移。其中**单一事实源（`src/game/abi/version_spec.h`）、`Capability` 细粒度能力位降级、`src/game/ports/` 边界门面、零硬编码 RVA 约束、`ItemEquipment` 主虚表初始化求槽与 `tools/verify-game-abi.py` 离线/实机校验器**已作为现行架构基础落地（产品已由 GDIA 升级为 GDIB，下节正文保留起草时的原名）。
+状态：设计稿与演进参考（产品已由 GDIA 升级为 GDIB，下节正文保留起草时的原名）。其中大部分核心边界已在现行 Vault-Only 架构中落地：已**移除 PE 文件大小/时间戳强阻断**，收敛为 **25 项导出符号 / 7 个 MinHook / 零游戏内部成员偏移 / 零硬编码 RVA**；并已落地**单一事实源（`src/game/abi/version_spec.h` & `msvc_abi.h`）、`Capability` 细粒度能力位降级、`src/game/ports/` 边界门面、`ItemEquipment` 主虚表初始化唯一求槽、`GuardedReplica` 128 B 尾部哨兵 + `VirtualQuery` 字符串/文本行守卫、进世界一次性活体自检（Canary Self-Test）、统一只读熔断与游戏内/托盘告警、以及 `tools/verify-game-abi.py` 离线/实机反汇编校验器**。现行实现以 [DESIGN.md](../DESIGN.md) 与 [symbols.md](symbols.md) 为准。
 
 目标：让使用同一接口和内存布局的多个 x64 游戏构建复用 GDIA；接口发生局部变化时，保留已经验证的功能；对无法确认的物品读写保持关闭。
 
@@ -224,7 +224,7 @@ GDIA 与游戏处于同一个进程。运行后才发现错误，可能已经太
 
 ## 10. 依据与检查能力的边界
 
-- 当前实现落点：game/symbols.cpp、game/replica.h、game/bridge.cpp、platform/store.cpp、core/text.cpp、core/query.cpp、ui/panel.cpp、app/main.cpp。
+- 当前实现落点：`game/symbols.cpp`、`game/abi/version_spec.h`、`game/abi/msvc_abi.h`、`game/ports/stash_port.cpp`、`game/bridge.cpp`、`platform/store.cpp`、`core/text.cpp`、`core/query.cpp`、`ui/panel.cpp`、`app/main.cpp`。
 - [Microsoft GetProcAddress](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-getprocaddress)：接口负责返回导出地址，不能以返回非空替代结构与行为验证。
 - [Microsoft Decorated names](https://learn.microsoft.com/en-us/cpp/build/reference/decorated-names?view=msvc-170)：修饰名包含调用约定、参数与返回类型等信息。基于这些信息检查签名，不等于已经确认类型内部成员布局。
 - [Microsoft VirtualQuery](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualquery)：返回内存区域的状态与访问属性。对象生命周期与类型有效性必须由另外的适配和会话规则保证。

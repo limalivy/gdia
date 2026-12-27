@@ -5,7 +5,6 @@
 #include "platform/icons.h"
 
 #include <d3d11.h>
-#include <windows.h>
 
 #include <cctype>
 #include <list>
@@ -17,7 +16,6 @@
 #include "platform/arc.h"
 #include "platform/arz.h"
 #include "platform/paths.h"
-#include "platform/win_utf8.h"
 
 namespace gdia {
 namespace icons {
@@ -50,9 +48,7 @@ std::mutex g_mtx;
 bool g_modReloadPending = false;
 std::string g_requestedMod;
 
-std::string g_storeDir;
 ID3D11Device* g_dev = nullptr;
-ID3D11DeviceContext* g_ctx = nullptr;
 
 std::string toLowerSlash(std::string s) {
     for (char& c : s) {
@@ -83,14 +79,10 @@ void clearRenderCaches() {
     g_rawKeyCache.clear();
 }
 
-void resetGpuCacheOnDeviceChange(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
-    if (g_dev == dev) {
-        g_ctx = ctx;
-        return;
-    }
+void resetGpuCacheOnDeviceChange(ID3D11Device* dev) {
+    if (g_dev == dev) return;
     clearRenderCaches();
     g_dev = dev;
-    g_ctx = ctx;
 }
 
 void putLru(const std::string& key, const IconTex& tex) {
@@ -148,15 +140,18 @@ std::string resolveRawTexKey(const std::string& raw) {
 
 std::string resolvePrimaryKey(const ItemRecord& item) {
     if (!item.bitmapName.empty()) return resolveRawTexKey(item.bitmapName);
-    if (item.baseRecord.empty()) return {};
-    const auto it = g_baseKeyCache.find(item.baseRecord);
+    const std::string& rec = !item.transmuteRecord.empty() ? item.transmuteRecord : item.baseRecord;
+    if (rec.empty()) return {};
+    const auto it = g_baseKeyCache.find(rec);
     if (it != g_baseKeyCache.end()) return it->second;
     std::string resolved;
     if (arz::isOpen()) {
-        const std::string bmp = arz::bitmapOf(item.baseRecord);
+        std::string bmp = arz::bitmapOf(rec);
+        if (bmp.empty() && !item.transmuteRecord.empty() && !item.baseRecord.empty())
+            bmp = arz::bitmapOf(item.baseRecord);
         if (!bmp.empty()) resolved = resolveRawTexKey(bmp);
     }
-    g_baseKeyCache.emplace(item.baseRecord, resolved);
+    g_baseKeyCache.emplace(rec, resolved);
     return resolved;
 }
 
@@ -209,10 +204,6 @@ ID3D11ShaderResourceView* getOrLoadTex(const std::string& key, uint32_t* w, uint
 
 }  // namespace
 
-void init(const std::string& storeDir) {
-    g_storeDir = storeDir;
-}
-
 void requestModReload(const std::string& modName) {
     std::lock_guard<std::mutex> lk(g_mtx);
     if (g_requestedMod == modName && !g_modReloadPending) return;
@@ -220,20 +211,13 @@ void requestModReload(const std::string& modName) {
     g_modReloadPending = true;
 }
 
-void onCaptured(uint32_t /*id*/, void* srv, const char* /*texName*/, const char* /*materiaRecord*/) {
-    // 图标已统一走 ARC 按需懒加载；若仍有外部传入 SRV 则安全排队释放避免泄漏
-    if (srv) queueReleaseSrv(static_cast<ID3D11ShaderResourceView*>(srv));
-}
-
-void onRemoved(uint32_t /*id*/) {}
-
-void prepare(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
-    resetGpuCacheOnDeviceChange(dev, ctx);
+void prepare(ID3D11Device* dev) {
+    resetGpuCacheOnDeviceChange(dev);
     logf("ICON 就绪：按需 ARC 懒加载 + LRU 纹理缓存（上限 %zu 张，零 RenderTexture 扫描）", kMaxCachedTextures);
 }
 
-void pump(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
-    resetGpuCacheOnDeviceChange(dev, ctx);
+void pump(ID3D11Device* dev) {
+    resetGpuCacheOnDeviceChange(dev);
 
     std::vector<ID3D11ShaderResourceView*> rel;
     bool reloadMod = false;
@@ -273,8 +257,6 @@ ID3D11ShaderResourceView* srvOverlayOf(const ItemRecord& item, uint32_t* w, uint
     const std::string key = resolveOverlayKey(item);
     return getOrLoadTex(key, w, h);
 }
-
-size_t count() { return g_lruList.size(); }
 
 }  // namespace icons
 }  // namespace gdia

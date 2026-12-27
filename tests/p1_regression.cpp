@@ -34,24 +34,12 @@ static void testRecovery(const std::string& root) {
     g_storeInitialized = true;
     g_worldAlive = g_stashOpen = 1;
     g_dataStampCurrent = "test";
-    filter_svc::init(root);
 
     ItemRecord x;
     x.baseRecord = "records/items/test/xa.dbr";
     x.stackSize = 1;
     x.seed = 1;
-    x.cloudId = "pickup:{00000000-0000-0000-0000-000000000001}";
-    check(storeStagePickup(x) && lib::add(x, "test") && storeCheckpointNow(), "建立未结案拾取");
-    // S05 模拟云端主档缺失时未初始化拾取状态，随后从同库镜像恢复。
-    resetPickupRecoveryMemory();
-    requestHistoryApply(makeHistory(x), StoreConflictAction::AdoptB);
-    processStoreConflictResolution();
-    check(groundPickupState() == PickupState::Review && groundPickupRecordLocked(1),
-          "S05 裁决后从磁盘恢复待核对锁");
-    requestInsert(1);
-    requestDelete(1);
-    check(lib::pendingCount() == 0 && !g_deleteRequest.load(), "S05 核对前禁止取回和删除");
-    check(groundPickupRecordLocked(1), "历史恢复前锁定装备 X");
+    check(lib::add(x, "test") && storeCheckpointNow(), "建立初始测试记录");
     ItemRecord y;
     y.baseRecord = "records/items/test/yb.dbr";
     y.stackSize = 1;
@@ -69,22 +57,31 @@ static void testRecovery(const std::string& root) {
     requestHistoryApply(history, StoreConflictAction::AdoptB);
     processStoreConflictResolution();
     ItemRecord now;
-    check(lib::read(1, now) && now.seed == 2 && !groundPickupRecordLocked(1), "恢复同库历史后解绑旧编号");
-    requestGroundPickupResolution(false);
-    processGroundPickupRecovery();
-    check(groundPickupState() == PickupState::Ready && lib::read(1, now) && now.seed == 2,
-          "撤销 X 时保留同号 Y");
-    check(storeStagePickup(x) && lib::add(x, "test") && x.id != 1, "重新入库 X 并分配新编号");
-    loadPickupRecovery();
-    check(groundPickupRecordLocked(x.id), "按拾取凭据锁定新编号");
-    g_pickupStoredId.store(1); // 模拟快照替换与裁决之间的过期编号
-    requestGroundPickupResolution(false);
-    processGroundPickupRecovery();
-    check(!lib::contains(x.id) && lib::contains(1) && groundPickupState() == PickupState::Ready,
-          "结案前重新核对，仅删除真正的 X");
+    check(lib::read(1, now) && now.seed == 2, "恢复同库历史后记录同步更新");
 
-    a.getReplica = [](const void*, void* out) {
-        auto& rep = *static_cast<Replica*>(out);
+    // 验证新版 2 钩子地面拾取：进包前拦截成功时跳过原版 GiveItemToCharacter，并在命令返回后回收对象；
+    // 写入失败（例如 Mod 未知）时原样放行进背包且不回收。
+    static int s_origGiveCalls = 0;
+    static int s_destroyedCalls = 0;
+    static void* s_lastDestroyed = nullptr;
+    static void* s_fakeOm = &engine;
+    o_giveItemToCharacter = [](void*, void*, bool, bool) { ++s_origGiveCalls; };
+    o_executePickup = [](void* cmd) { hkGiveItemToCharacter(&engine, cmd, false, true); };
+    a.getObjectManager = []() -> void* { return s_fakeOm; };
+    a.destroyObjectEx = [](void*, void* obj, const char*, int) {
+        ++s_destroyedCalls;
+        s_lastDestroyed = obj;
+    };
+    s_origGiveCalls = 0;
+    s_destroyedCalls = 0;
+    s_lastDestroyed = nullptr;
+    int fakeGroundItem = 42;
+    hkExecutePickup(&fakeGroundItem);
+    check(s_origGiveCalls == 1 && s_destroyedCalls == 0 && s_lastDestroyed == nullptr,
+          "未满足捕获条件时原样放行进包且不回收");
+
+    a.getReplica = [](const void*, Replica* out) {
+        auto& rep = *out;
         writeMsvcString(rep.baseRecord, "test.dbr");
         rep.stackSize = 1;
     };
@@ -95,11 +92,6 @@ static void testRecovery(const std::string& root) {
     record.stackSize = 1;
     check(game::ports::verifyReconstructedItem(&engine, record), "单件重建校验正常");
     check(lib::enqueueInsert(1), "原版装备正常排队");
-    DescQueryParams located;
-    located.baseRecord = y.baseRecord;
-    std::vector<uint32_t> candidates{1};
-    overlay::restrictCodexMatches(candidates, located);
-    check(candidates.empty(), "图鉴定位排除排队件");
     processInserts();
     check(lib::pendingContains(1) && g_insertRetryAtMs && !g_pendingItem, "Mod 未知时保留队首并退避");
     static MsvcString mod;
@@ -144,11 +136,6 @@ static void testRecovery(const std::string& root) {
     processStoreConflictResolution();
     check(!g_unifiedUiState.report.active && !storeIssue() && storeWritable(), "S06 重试后恢复正常操作");
 
-    codex::setRuntimeLanguage("English", "text_en");
-    const auto vanilla = codex::runtimeCatalogStamp("");
-    check(vanilla != codex::runtimeCatalogStamp("other"), "描述指纹区分来源");
-    codex::setRuntimeLanguage("Chinese", "text_zh");
-    check(vanilla != codex::runtimeCatalogStamp(""), "切换已有语言也使描述指纹失效");
     now.id = 0;
     check(lib::add(now, "test"), "建立删除回归记录");
     ItemRecord updated;
@@ -159,100 +146,8 @@ static void testRecovery(const std::string& root) {
     check(refreshOne(now.id) && g_refreshPerf.skipped == skipped + 1, "其他来源记录不进入造物流程");
 }
 
-static void testFilter() {
-    auto job = std::async(std::launch::async, [] {
-        overlay::FilterLinkRequest req;
-        req.baseRecord = "records/items/test/missing.dbr";
-        req.autoAddAffixes = true;
-        req.prefixRecord = "records/test/pre.dbr";
-        req.suffixRecord = "records/test/post.dbr";
-        req.ascendantRecord = "records/test/asc1.dbr";
-        req.ascendantRecord2 = "records/test/asc2.dbr";
-        overlay::openFilterWithItem(req);
-        overlay::openFilterWithItem(req);
-        auto cfg = filter_svc::configSnapshot();
-        auto* profile = cfg.activeProfile();
-        check(profile && profile->precisionRules.size() == 1 &&
-              profile->precisionRules.front().conditions.size() == 4, "未知词缀保留四条条件，重复带入去重");
-        filter_svc::updateConfig([](auto& c) {
-            c.activeProfile()->precisionRules.front().targetBaseRecords.push_back("records/test/different.dbr");
-        });
-        overlay::openFilterWithItem(req);
-        check(filter_svc::configSnapshot().activeProfile()->precisionRules.size() == 1, "复用选中本件的多档规则");
-        filter_svc::updateConfig([](auto& c) {
-            c.activeProfile()->precisionRules.front().targetBaseRecords = {"records/test/different.dbr"};
-        });
-        overlay::openFilterWithItem(req);
-        check(filter_svc::configSnapshot().activeProfile()->precisionRules.size() == 2, "同主记录不同目标独立建规则");
-        filter_svc::updateConfig([](auto& c) { c.activeProfile()->precisionRules.back().enabled = false; });
-        overlay::openFilterWithItem(req);
-        check(filter_svc::configSnapshot().activeProfile()->precisionRules.size() == 3, "不复用停用规则");
-    });
-    check(job.wait_for(std::chrono::seconds(10)) == std::future_status::ready, "带入未知词缀超时");
-    job.get();
-}
-
-static void testGeneralRuleEditor() {
-    using namespace gdia::filter;
+static void testSearchFocus(bool compact) {
     using namespace gdia::overlay;
-    filter_svc::updateConfigMemory([](FilterConfig& cfg) {
-        auto& profile = *cfg.activeProfile();
-        profile.precisionRules.clear();
-        profile.generalRules = {GeneralRule{}};
-    });
-    std::string savedDir;
-    savedDir.swap(g_storeDir);  // 离线绘制不启动图鉴后台扫描。
-    auto& ctx = *ImGui::CreateContext();
-    auto& io = ImGui::GetIO();
-    io.IniFilename = io.LogFilename = nullptr;
-    io.DisplaySize = {1400, 1100};
-    io.Fonts->Build();
-    g_activePage = PanelPage::Filter;
-    auto frame = [&] {
-        bool visible = true;
-        ImGui::NewFrame();
-        drawPanel(&visible);
-        ImGui::Render();
-    };
-    frame();
-    ImGuiWindow* editor = nullptr;
-    for (auto* window : ctx.Windows) {
-        if (window->Active && std::strstr(window->Name, "/##genBody_")) {
-            editor = window;
-            break;
-        }
-    }
-    check(editor != nullptr, "通用规则编辑器可见");
-    ImGui::ActivateItemByID(editor->GetID("+ 词缀属性"));
-    frame();
-    const auto cfg = filter_svc::configSnapshot();
-    const auto& conditions = cfg.activeProfile()->generalRules.front().conditions;
-    check(conditions.size() == 1 && conditions[0].kind == PrecisionCondition::Kind::AffixStat &&
-          conditions[0].affixSlot == AffixSlot::Any && conditions[0].statId == "oa",
-          "通用规则添加词缀属性使用精准规则的默认值");
-    auto* root = editor->RootWindow;
-    for (const char* tab : {"图鉴", "仓库"}) {
-        g_activePage = PanelPage::Filter;
-        check(filter_svc::updateConfigMemory([&](FilterConfig& c) {
-            c.activeProfile()->generalRules.front().name = tab;
-        }), "准备切页前的待保存编辑");
-        ImGui::ActivateItemByID(root->GetID(tab));
-        frame();
-        check(g_activePage != PanelPage::Filter && !filter_svc::persistenceStatus().dirtyPending,
-              "UI-12 离开过滤页时立即写盘");
-        filter_svc::init(savedDir);
-        const auto reread = filter_svc::configSnapshot();
-        check(!reread.activeProfile()->generalRules.empty() && reread.activeProfile()->generalRules.front().name == tab,
-              "UI-12 切页后读取实际文件确认保存");
-    }
-    ImGui::DestroyContext();
-    savedDir.swap(g_storeDir);
-}
-
-static void testSearchFocus(bool codexPage, bool compact) {
-    using namespace gdia::overlay;
-    std::string savedDir;
-    savedDir.swap(g_storeDir);  // 禁止离线用例启动图鉴扫描。
     auto& ctx = *ImGui::CreateContext();
     auto& io = ImGui::GetIO();
     io.IniFilename = io.LogFilename = nullptr;
@@ -265,8 +160,7 @@ static void testSearchFocus(bool codexPage, bool compact) {
         ImGui::SetNextWindowPos({0, 0});
         ImGui::SetNextWindowSize(io.DisplaySize);
         ImGui::Begin("search");
-        if (codexPage) drawCodexPanel(0, false, 1, g_modalOpen, g_fullscreen);
-        else drawToolbar(false, false, 0, 500000);
+        drawToolbar(false, false, 0, 500000);
         ImGui::End();
         ImGui::Render();
     };
@@ -281,38 +175,33 @@ static void testSearchFocus(bool codexPage, bool compact) {
         frame();
         frame();
     };
-    if (!codexPage) {
-        for (auto* w : ctx.Windows)
-            if (w->Active && std::strstr(w->Name, "/toolbar_")) owner = w;
-        pressCtrlF();
-        check(!io.WantTextInput && !ctx.ActiveId, "移除快捷键后 Ctrl+F 不应激活仓库搜索");
-    }
-    check(owner != nullptr, "找到仓库或图鉴筛选入口");
-    ImGui::ActivateItemByID(owner->GetID(codexPage ? "筛选" : compact ? "###filters" : "属性"));
+    for (auto* w : ctx.Windows)
+        if (w->Active && std::strstr(w->Name, "/toolbar_")) owner = w;
+    pressCtrlF();
+    check(!io.WantTextInput && !ctx.ActiveId, "移除快捷键后 Ctrl+F 不应激活仓库搜索");
+    check(owner != nullptr, "找到仓库筛选入口");
+    ImGui::ActivateItemByID(owner->GetID(compact ? "###filters" : "属性"));
     for (int i = 0; i < 4; ++i) frame();
     check(ctx.OpenPopupStack.Size == 1 && ctx.OpenPopupStack.back().Window, "打开属性筛选弹窗");
     auto* popup = ctx.OpenPopupStack.back().Window;
-    const auto field = popup->GetID(codexPage ? "属性" : "##stat");
+    const auto field = popup->GetID("##stat");
     check(ctx.ActiveId == field && io.WantTextInput, "弹窗首次显示时聚焦属性关键词");
     input::commitImeResult(L"火焰");
     frame();
     const auto* text = ImGui::GetInputTextState(field);
     check(text && text->CurLenW == 2 && text->TextW[0] == L'火' && text->TextW[1] == L'焰',
           "首次打开直接接收输入法提交的中文");
-    const auto numeric = popup->GetID(codexPage ? "##属性下限" : "##statmin");
+    const auto numeric = popup->GetID("##statmin");
     ImGui::ActivateItemByID(numeric);
     frame();
     frame();
     check(ctx.ActiveId == numeric, "转到数值框后属性搜索框不抢回焦点");
-    if (!codexPage) {
-        pressCtrlF();
-        check(ctx.ActiveId == numeric, "仓库 Ctrl+F 不抢占弹窗焦点");
-        g_statName[0] = '\0';
-    }
+    pressCtrlF();
+    check(ctx.ActiveId == numeric, "仓库 Ctrl+F 不抢占弹窗焦点");
+    g_statName[0] = '\0';
     g_modalOpen = false;
     input::resetText();
     ImGui::DestroyContext();
-    savedDir.swap(g_storeDir);
 }
 
 // 实机顺序：第一次 ESC 退出编辑，第二次 ESC 关面板，松键只到游戏，F8 重开后再点击。
@@ -442,12 +331,6 @@ static void testDelete() {
     size_t matched = 0;
     check(collectMatches(results, {}, false, 0, groups, matched) && matched == 3 && groups.ids.size() == 3,
           "移动普通列表后保留匹配数量");
-    DescQueryParams located;
-    located.baseRecord = "test";
-    located.ownershipMod = "other";
-    std::vector<uint32_t> ids{sel.id};
-    restrictCodexMatches(ids, located);
-    check(ids.empty(), "图鉴定位排除其他来源");
     g_typeFilter = "B";
     for (auto types : {std::vector<std::string>{"A","B"}, std::vector<std::string>{"A"}}) {
         g_types = types;
@@ -537,45 +420,6 @@ static void testDelete() {
     ImGui::DestroyContext();
 }
 
-static void testPause() {
-    static bool paused = true;
-    static int resumes = 0, audio = 0;
-    auto& a = game::api();
-    a.isGameTimePaused = [] { return paused; };
-    a.pauseGameTime = [] { paused = true; };
-    o_unpauseGameTime = a.unpauseGameTime = [] { paused = false; ++resumes; };
-    g_soundManager = g_engine;
-    a.soundPause = [](void*) {};
-    o_soundUnPause = [](void*) { ++audio; };
-    g_wantPause = 1;
-    updatePauseStateAt(0);
-    updatePauseStateAt(601);
-    g_wantPause = 0;
-    updatePauseStateAt(700);
-    updatePauseStateAt(1301);
-    check(paused && !resumes && !audio, "不解除外部暂停");
-    g_wantPause = 1;
-    updatePauseStateAt(1400);
-    updatePauseStateAt(2001);
-    hkUnpauseGameTime();
-    hkSoundUnPause(g_engine);
-    check(!paused && resumes == 1 && audio == 1, "外部唯一一次恢复正常放行");
-    updatePauseStateAt(2010);
-    hkUnpauseGameTime();
-    hkSoundUnPause(g_engine);
-    check(paused && resumes == 1 && audio == 1, "自行暂停后保持暂停");
-    g_wantPause = 0;
-    updatePauseStateAt(2100);
-    updatePauseStateAt(2701);
-    check(!paused && resumes == 2 && audio == 2, "关面板释放一次");
-    g_wantPause = 1;
-    updatePauseStateAt(2800);
-    g_wantPause = 0;
-    updatePauseStateAt(2900);
-    updatePauseStateAt(3501);
-    check(!paused && resumes == 2, "快速开关无额外恢复");
-}
-
 // 使用 Windows 自带的 WARP 软件设备和不可见的测试窗口。无游戏、无钩子、无需独显。
 static void testGraphics() {
     using namespace gdia::overlay;
@@ -663,10 +507,10 @@ static void testGraphics() {
     };
     ID3D11Texture2D* held = g_bb;
     held->AddRef();  // 模拟外部仍持有引用，强制 ResizeBuffers 失败
-    g_wantPause = g_panelBlockInput = g_panelBlockKeyboard = 1;
+    g_panelBlockInput = g_panelBlockKeyboard = 1;
     check(FAILED(hkResize(g_swapChain, 1, 640, 240, DXGI_FORMAT_UNKNOWN, 0)) && !g_bb && !g_rtv &&
-          !g_wantPause && !g_panelBlockInput && !g_panelBlockKeyboard && !g_dxObjectsReady,
-          "尺寸切换失败仍释放暂停、输入、视图和后缓冲");
+          !g_panelBlockInput && !g_panelBlockKeyboard && !g_dxObjectsReady,
+          "尺寸切换失败仍释放输入、视图和后缓冲");
     held->Release();
     for (UINT w : {640u, 320u}) {
         check(SUCCEEDED(hkResize(g_swapChain, 1, w, 240, DXGI_FORMAT_UNKNOWN, 0)) &&
@@ -691,17 +535,13 @@ int main(int argc, char** argv) {
     check(argc == 2, "必须提供空的临时测试目录");
     testStorage(argv[1]);
     testRecovery(argv[1]);
-    testFilter();
-    testGeneralRuleEditor();
-    testSearchFocus(false, false);
-    testSearchFocus(false, true);
-    testSearchFocus(true, false);
+    testSearchFocus(false);
+    testSearchFocus(true);
     testReopenSearchFocus();
     testGridTooltip();
     testDelete();
-    testPause();
     testGraphics();
     storeShutdown();
-    puts("存档、取回、拾取恢复、过滤、ImGui 删除和 WARP 渲染回归通过");
+    puts("存档、取回、拾取恢复、ImGui 删除和 WARP 渲染回归通过");
     return 0;
 }

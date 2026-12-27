@@ -90,13 +90,12 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (io.WantCaptureMouse || pointInPanel(x, y)) return 1;
         }
         // 面板开着时 ESC 不传给游戏；交给渲染帧按「IME组合 → 弹窗 → 主面板」逐层消费
-        if (g_visible && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYUP) &&
+        if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYUP) &&
             wp == VK_ESCAPE) {
             return 1;
         }
         if (io.WantCaptureKeyboard &&
-            (msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_CHAR || msg == WM_SYSKEYDOWN ||
-             msg == WM_SYSKEYUP))
+            (msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP))
             return 1;
     }
     return CallWindowProcW(g_origWndProc, hwnd, msg, wp, lp);

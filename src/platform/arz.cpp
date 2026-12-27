@@ -12,7 +12,6 @@
 #include <iterator>
 #include <memory>
 #include <optional>
-#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -56,15 +55,9 @@ struct Loc {
     Rec rec;
 };
 
-struct TypedLoc : Loc {
-    std::string type;
-};
-
 std::vector<std::unique_ptr<Db>> g_dbs;
 std::unordered_map<std::string, Loc> g_records;
 std::unordered_map<std::string, std::string> g_itemClasses;
-std::unordered_map<std::string, std::pair<bool, int>> g_augmentAllCache;
-std::unordered_map<std::string, std::pair<bool, std::vector<std::string>>> g_racialTagsCache;
 std::string g_activeMod;
 
 // 1.3.1.2 的 GameEngine::GetGameTextStyleName 所用的 gameengine.dbr 字段顺序。
@@ -106,9 +99,8 @@ bool readAt(HANDLE f, uint64_t off, void* dst, size_t n) {
     return ReadFile(f, dst, (DWORD)n, &got, nullptr) && got == n;
 }
 
-template <typename Location>
 bool loadDb(const std::string& path, std::vector<std::unique_ptr<Db>>& dbs,
-            std::unordered_map<std::string, Location>& records) {
+            std::unordered_map<std::string, Loc>& records) {
     const std::wstring wpath = platform::pathToWide(path);
     HANDLE f = wpath.empty()
                    ? INVALID_HANDLE_VALUE
@@ -179,12 +171,8 @@ bool loadDb(const std::string& path, std::vector<std::unique_ptr<Db>>& dbs,
         p += 4;
         const uint32_t typeLen = rd32(&table[p]);
         p += 4;
-        if (typeLen > 10240 || p + typeLen + 20 > table.size()) return false;
-        Location loc;
-        if constexpr (std::is_same_v<Location, TypedLoc>) {
-            loc.type.assign(reinterpret_cast<const char*>(&table[p]), typeLen);
-            while (!loc.type.empty() && !loc.type.back()) loc.type.pop_back();
-        }
+        if (p + typeLen + 20 > table.size()) return false;
+        Loc loc;
         p += typeLen;
         Rec& r = loc.rec;
         r.offset = rd32(&table[p]);
@@ -238,8 +226,6 @@ void close() {
     g_textStyles = {};
     g_textStylesLoaded = false;
     g_itemClasses.clear();
-    g_augmentAllCache.clear();
-    g_racialTagsCache.clear();
     g_activeMod.clear();
     g_dbs.clear();
     g_records.clear();
@@ -287,7 +273,7 @@ bool visitFields(const Db& db, const Rec& r, std::vector<uint8_t>& packedBuf, st
         const size_t vals = off + 8;
         if (vals + (size_t)numEntries * 4 > data.size()) break;
         if (numEntries > 0 && nameIdx < db.strings.size() &&
-            visit(db, db.strings[nameIdx], type, data.data() + vals, numEntries)) return true;
+            visit(db, db.strings[nameIdx], type, data.data() + vals)) return true;
         off = vals + (size_t)numEntries * 4;
     }
     return true;
@@ -299,10 +285,26 @@ void visitRecordFields(const std::string& path, Visit visit) {
     if (it == g_records.end()) return;
     std::vector<uint8_t> packedBuf;
     std::vector<uint8_t> data;
-    visitFields(*g_dbs[it->second.db], it->second.rec, packedBuf, data,
-                [&](const Db& db, auto name, auto type, auto* values, unsigned) {
-                    return visit(db, name, type, values);
-                });
+    visitFields(*g_dbs[it->second.db], it->second.rec, packedBuf, data, visit);
+}
+
+bool boolFlagOf(const std::string& recordPath, const char* fieldName) {
+    bool flag = false;
+    visitRecordFields(recordPath, [&](const Db&, std::string_view name, uint16_t type, const uint8_t* value) {
+        if (name != fieldName) return false;
+        if (type == 0) {
+            flag = rd32(value) != 0;
+            return true;
+        }
+        if (type == 1) {
+            float fv = 0.0f;
+            memcpy(&fv, value, sizeof(fv));
+            flag = fv != 0.0f;
+            return true;
+        }
+        return false;
+    });
+    return flag;
 }
 
 std::string stringFieldOf(const std::string& recordPath, const char* field) {
@@ -352,62 +354,99 @@ void loadTextStyles() {
 
 }  // namespace
 
-bool scan(const std::string& root, const std::vector<std::string>& overlays, const RecordVisitor& visit) {
-    std::vector<std::unique_ptr<Db>> dbs;
-    std::unordered_map<std::string, TypedLoc> records;
-    const auto load = [&](const auto& path) { return loadDb(path, dbs, records); };
-    for (const auto& dir : platform::survivalDirs(root)) {
-        if (!loadDirectory(root + "\\" + dir + "\\database", load, false)) return false;
-    }
-    if (!load(root + "\\database\\database.arz")) return false;
-    for (const auto& dir : platform::expansionDirs(root)) {
-        if (!loadDirectory(root + "\\" + dir + "\\database", load, false)) return false;
-    }
-    for (const auto& dir : overlays) {
-        if (!loadDirectory(root + "\\" + dir + "\\database", load, true)) return false;
-    }
-
-    // 按规范化路径排序后确定性遍历，避免 unordered_map 迭代顺序不确定导致旧项反覆写
-    std::vector<const std::pair<const std::string, TypedLoc>*> ordered;
-    ordered.reserve(records.size());
-    for (const auto& kv : records) ordered.push_back(&kv);
-    std::sort(ordered.begin(), ordered.end(),
-              [](const auto* a, const auto* b) { return a->first < b->first; });
-
-    std::vector<uint8_t> packedBuf;
-    std::vector<uint8_t> data;
-    for (const auto* kv : ordered) {
-        const auto& path = kv->first;
-        const auto& loc = kv->second;
-        const auto& db = *dbs[loc.db];
-        visit(path, loc.type, [&](const FieldVisitor& field) {
-            visitFields(db, loc.rec, packedBuf, data,
-                        [&](const Db&, auto name, auto type, const uint8_t* values, unsigned count) {
-                            for (unsigned i = 0; i < count; ++i) {
-                                const uint32_t raw = rd32(values + i * 4);
-                                if (type == 2) {
-                                    if (raw < db.strings.size()) field(name, db.strings[raw], 0, true, i);
-                                } else if (type == 1) {
-                                    float value;
-                                    memcpy(&value, &raw, sizeof(value));
-                                    if (std::isfinite(value)) field(name, {}, value, false, i);
-                                } else {
-                                    field(name, {}, static_cast<int32_t>(raw), false, i);
-                                }
-                            }
-                            return false;
-                        });
-        });
-    }
-    return true;
-}
-
 std::string_view classOf(const std::string& recordPath) {
     if (!isOpen()) return {};
     const std::string norm = normalizeRecordPath(recordPath);
     const auto cached = g_itemClasses.find(norm);
     if (cached != g_itemClasses.end()) return cached->second;
     return g_itemClasses.emplace(norm, stringFieldOf(norm, "Class")).first->second;
+}
+
+bool isEquipmentClass(std::string_view cls) {
+    if (cls.empty()) return false;
+    auto starts = [&](std::string_view pfx) {
+        return cls.size() >= pfx.size() && cls.compare(0, pfx.size(), pfx) == 0;
+    };
+    return starts("ArmorProtective_") || starts("ArmorJewelry_") ||
+           starts("WeaponMelee_") || starts("WeaponHunting_") ||
+           starts("WeaponArmor_") || cls == "ItemArtifact";
+}
+
+bool isSoulboundInDbr(const std::string& recordPath) {
+    return isOpen() && !recordPath.empty() && boolFlagOf(recordPath, "soulbound");
+}
+
+bool findSelfTestSamples(SelfTestSamples& out) {
+    out = {};
+    if (!isOpen()) return false;
+
+    auto startsWith = [](const std::string& s, const char* pfx) {
+        const size_t n = std::strlen(pfx);
+        return s.size() >= n && s.compare(0, n, pfx) == 0;
+    };
+
+    // 1) 基础样本：优先使用原版出生盐袋，不存在时从 ARZ 中挑一件非绑定可装备项
+    const std::string kSaltBag = "records/items/gearaccessories/necklaces/a00_necklace.dbr";
+    if (g_records.find(kSaltBag) != g_records.end() &&
+        isEquipmentClass(classOf(kSaltBag)) && !isSoulboundInDbr(kSaltBag)) {
+        out.baseItem = kSaltBag;
+    } else {
+        size_t checked = 0;
+        for (const auto& kv : g_records) {
+            if (!startsWith(kv.first, "records/items/gear")) continue;
+            if (++checked > 256) break;
+            if (isEquipmentClass(classOf(kv.first)) && !isSoulboundInDbr(kv.first)) {
+                out.baseItem = kv.first;
+                break;
+            }
+        }
+    }
+    if (out.baseItem.empty()) return false;
+
+    // 2) 可选前缀样本：用于语义验证 prefixRecord 偏移 (+0x28)
+    auto isUsablePrefix = [](const std::string& recPath) {
+        if (recPath.find("blank") != std::string::npos) return false;
+        if (classOf(recPath) != "LootRandomizer") return false;
+        return !stringFieldOf(recPath, "lootRandomizerName").empty();
+    };
+    const std::string kDefaultPrefix = "records/items/lootaffixes/prefix/aa002a_exp_01.dbr";
+    if (g_records.find(kDefaultPrefix) != g_records.end() && isUsablePrefix(kDefaultPrefix)) {
+        out.prefixRecord = kDefaultPrefix;
+    } else {
+        size_t checked = 0;
+        for (const auto& kv : g_records) {
+            if (!startsWith(kv.first, "records/items/lootaffixes/prefix/")) continue;
+            if (++checked > 64) break;
+            if (isUsablePrefix(kv.first)) {
+                out.prefixRecord = kv.first;
+                break;
+            }
+        }
+    }
+
+    // 3) 可选附魔样本：仅当基础样本为项链时匹配适用项链的灵魂绑定附魔，保证零部位误报
+    if (classOf(out.baseItem) == "ArmorJewelry_Amulet") {
+        auto isUsableAmuletEnchant = [](const std::string& recPath) {
+            return classOf(recPath) == "ItemEnchantment" &&
+                   boolFlagOf(recPath, "amulet") &&
+                   isSoulboundInDbr(recPath);
+        };
+        const std::string kDefaultEnchant = "records/items/enchants/a09a_enchant.dbr";
+        if (g_records.find(kDefaultEnchant) != g_records.end() && isUsableAmuletEnchant(kDefaultEnchant)) {
+            out.amuletEnchant = kDefaultEnchant;
+        } else {
+            size_t checked = 0;
+            for (const auto& kv : g_records) {
+                if (!startsWith(kv.first, "records/items/enchants/")) continue;
+                if (++checked > 64) break;
+                if (isUsableAmuletEnchant(kv.first)) {
+                    out.amuletEnchant = kv.first;
+                    break;
+                }
+            }
+        }
+    }
+    return true;
 }
 
 const text::Color* textStyleColor(uint32_t cls) {
@@ -427,76 +466,6 @@ std::string relicBitmapOf(const std::string& recordPath) {
     std::string s = stringFieldOf(recordPath, "relicBitmap");
     if (!s.empty()) return s;
     return stringFieldOf(recordPath, "shardBitmap");
-}
-
-bool augmentAllLevelOf(const std::string& recordPath, int& outLevel) {
-    outLevel = 0;
-    if (!isOpen() || recordPath.empty()) return false;
-    const std::string norm = normalizeRecordPath(recordPath);
-    if (auto cit = g_augmentAllCache.find(norm); cit != g_augmentAllCache.end()) {
-        outLevel = cit->second.second;
-        return cit->second.first;
-    }
-    const auto it = g_records.find(norm);
-    if (it == g_records.end()) {
-        g_augmentAllCache.emplace(norm, std::make_pair(false, 0));
-        return false;
-    }
-    int level = 0;
-    std::vector<uint8_t> packedBuf;
-    std::vector<uint8_t> data;
-    const bool decoded = visitFields(
-        *g_dbs[it->second.db], it->second.rec, packedBuf, data,
-        [&](const Db&, std::string_view name, uint16_t type, const uint8_t* values, unsigned count) {
-            if (name != "augmentAllLevel" || count == 0) return false;
-            const uint32_t raw = rd32(values);
-            if (type == 1) {
-                float fv = 0.0f;
-                memcpy(&fv, &raw, sizeof(fv));
-                if (std::isfinite(fv)) level = static_cast<int>(fv);
-            } else if (type != 2) {
-                level = static_cast<int32_t>(raw);
-            }
-            return true;
-        });
-    g_augmentAllCache.emplace(norm, std::make_pair(decoded, decoded ? level : 0));
-    if (!decoded) return false;
-    outLevel = level;
-    return true;
-}
-
-bool racialTagsOf(const std::string& recordPath, std::vector<std::string>& outTags) {
-    if (!isOpen() || recordPath.empty()) return false;
-    const std::string norm = normalizeRecordPath(recordPath);
-    if (auto cit = g_racialTagsCache.find(norm); cit != g_racialTagsCache.end()) {
-        if (!cit->second.first) return false;
-        outTags.insert(outTags.end(), cit->second.second.begin(), cit->second.second.end());
-        return true;
-    }
-    const auto it = g_records.find(norm);
-    if (it == g_records.end()) {
-        g_racialTagsCache.emplace(norm, std::make_pair(false, std::vector<std::string>{}));
-        return false;
-    }
-    std::vector<std::string> tags;
-    std::vector<uint8_t> packedBuf;
-    std::vector<uint8_t> data;
-    const bool decoded = visitFields(
-        *g_dbs[it->second.db], it->second.rec, packedBuf, data,
-        [&](const Db& db, std::string_view name, uint16_t type, const uint8_t* values, unsigned count) {
-            if (type != 2 || name != "racialBonusRace") return false;
-            for (unsigned i = 0; i < count; ++i) {
-                const uint32_t idx = rd32(values + i * 4);
-                if (idx < db.strings.size() && !db.strings[idx].empty()) {
-                    tags.push_back(db.strings[idx]);
-                }
-            }
-            return false;
-        });
-    g_racialTagsCache.emplace(norm, std::make_pair(decoded, tags));
-    if (!decoded) return false;
-    outTags.insert(outTags.end(), tags.begin(), tags.end());
-    return true;
 }
 
 }  // namespace arz

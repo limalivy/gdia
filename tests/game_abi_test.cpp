@@ -1,4 +1,4 @@
-// 游戏本地符号 / Hook / ABI 契约离线测试：不依赖真实游戏进程。
+// 游戏本地符号 / Hook / ABI 契约离线测试（Vault-Only 零偏移版）：不依赖真实游戏进程。
 // 由 build.ps1 -Test 编译并运行（退出码非 0 即失败）。
 #include <cstddef>
 #include <cstdint>
@@ -14,14 +14,21 @@
 #include <windows.h>
 #include <dxgi1_2.h>
 
+#include "game/abi/msvc_abi.h"
 #include "game/api.h"
 #include "game/hook_plan.h"
-#include "game/replica.h"
+#include "game/ports/stash_port.h"
 #include "game/symbols.h"
+#include "gdia.h"
+#include "platform/arz.h"
 
-// symbols.cpp 使用 gdia::logf；测试中提供空实现避免拖入平台日志模块。
+// symbols.cpp 与 stash_port.cpp 使用 gdia::logf / overlay::showAlertToast；测试中记录告警次数。
 namespace gdia {
+static int g_testAlertToastCount = 0;
 void logf(const char*, ...) {}
+namespace overlay {
+void showAlertToast(const char*, const char*, unsigned long long) { ++g_testAlertToastCount; }
+}  // namespace overlay
 }  // namespace gdia
 
 namespace {
@@ -42,18 +49,6 @@ void check(bool cond, const char* expr, int line) {
 
 // ---- 1) 编译期结构体布局与 DXGI COM 契约校验
 
-// 与 version_spec.h 中 kRttiParent 一致
-struct TestRttiClassInfo {
-    uint8_t reserved[0x10];
-    const TestRttiClassInfo* parent;
-};
-static_assert(offsetof(TestRttiClassInfo, parent) == gdia::game::abi::GameLayout::kRttiParent,
-              "RTTI_ClassInfo::parent 应与 version_spec.h::kRttiParent 一致");
-
-static_assert(sizeof(gdia::RacialBonusDamageOut) >= 8, "RacialBonusDamageOut 尺寸应至少 8 字节");
-static_assert(offsetof(gdia::RacialBonusDamageOut, absolute) == 0, "RacialBonusDamageOut::absolute");
-static_assert(offsetof(gdia::RacialBonusDamageOut, percent) == 4, "RacialBonusDamageOut::percent");
-
 // DXGI 槽位与 Present1 4 参数契约（编译期防回归）
 static_assert(
     std::is_same<decltype(&IDXGISwapChain::Present),
@@ -68,21 +63,15 @@ static_assert(
                  HRESULT (STDMETHODCALLTYPE IDXGISwapChain1::*)(UINT, UINT, const DXGI_PRESENT_PARAMETERS*)>::value,
     "IDXGISwapChain1::Present1 必须包含 UINT SyncInterval + UINT PresentFlags + const DXGI_PRESENT_PARAMETERS*");
 
-// api.h 关键函数指针契约（防误改参数个数或隐式 sret 丢失）
+// api.h 关键函数指针契约（防误改参数个数或类型）
 static_assert(std::is_same<gdia::GetModNameFn, const void* (*)(const void*)>::value,
               "GetModNameFn 应接收 const GameInfo* 并返回 const std::string*");
-static_assert(std::is_same<gdia::LocMgrInstanceFn, void* (*)()>::value,
-              "LocMgrInstanceFn 应为 0 参静态函数返回 LocalizationManager*");
-static_assert(std::is_same<gdia::LocMgrGetLanguageFn, const void* (*)(const void*)>::value,
-              "LocMgrGetLanguageFn 应接收 const LocalizationManager* 并返回 const std::string*");
-static_assert(std::is_same<gdia::LocMgrGetPathFn, void* (*)(const void*, void*)>::value,
-              "LocMgrGetPathFn 必须携带 MSVC x64 隐式 sret 指针 (locMgr, outStdString)");
-static_assert(std::is_same<gdia::PassLootFilterFn, bool (*)(const void*, int)>::value,
-              "PassLootFilterFn 签名不匹配");
-static_assert(std::is_same<gdia::ToggleLootBeamFn, void (*)(void*, bool)>::value,
-              "ToggleLootBeamFn 签名不匹配");
-static_assert(std::is_same<gdia::AppendDetailMapFn, void (*)(void*, void*)>::value,
-              "AppendDetailMapFn 签名不匹配");
+static_assert(std::is_same<gdia::GetReplicaFn, void (*)(const void*, gdia::Replica*)>::value,
+              "GetReplicaFn 签名不匹配");
+static_assert(std::is_same<gdia::CreateItemFn, void* (*)(const gdia::Replica*)>::value,
+              "CreateItemFn 签名不匹配");
+static_assert(std::is_same<gdia::GetPlayerTransferFn, gdia::MsvcVectorView<void*>* (*)(void*)>::value,
+              "GetPlayerTransferFn 签名不匹配");
 static_assert(
     std::is_same<gdia::FindNextPositionFn, bool (*)(const void*, const void*, void*, bool)>::value,
     "FindNextPositionFn 签名不匹配");
@@ -93,19 +82,13 @@ static_assert(
     std::is_same<gdia::AddItemDropFn, bool (*)(void*, void*, bool, bool)>::value,
     "AddItemDropFn 签名不匹配");
 static_assert(
-    std::is_same<gdia::ContributeRacialDmgFn, void (*)(const void*, const void*, void*, float)>::value,
-    "ContributeRacialDmgFn 签名不匹配");
-static_assert(
-    std::is_same<gdia::ActorDetachFn, void (*)(void*, void*)>::value,
-    "ActorDetachFn 签名不匹配");
-static_assert(
-    std::is_same<gdia::GetDisplayTextFn, void (*)(const void*, const void*, void*, bool)>::value,
+    std::is_same<gdia::GetDisplayTextFn, void (*)(const void*, const void*, gdia::MsvcGameTextVector*, bool)>::value,
     "GetDisplayTextFn 签名不匹配");
 static_assert(
-    std::is_same<gdia::GetBitmapNameFn, void (*)(const void*, void*)>::value,
-    "GetBitmapNameFn 签名不匹配");
+    std::is_same<gdia::GiveItemToCharacterFn, void (*)(void*, void*, bool, bool)>::value,
+    "GiveItemToCharacterFn 签名不匹配");
 
-// ---- 2) MSVC SSO 与分配器测试（含长串改短串回归测试）
+// ---- 2) MSVC SSO、分配器与 GuardedReplica 哨兵测试
 void testMsvcStringSsoAndAlloc() {
     using namespace gdia;
 
@@ -138,7 +121,7 @@ void testMsvcStringSsoAndAlloc() {
     freeMsvcString(s);
     CHECK(s.size == 0 && s.cap == 15);
 
-    // 2.4 脏数据保护与严格读写契约（G07）：inline cap < 16 但 size > 15、堆串 ptr==nullptr、超限均拒绝
+    // 2.4 脏数据保护与严格读写契约（G07）
     MsvcString badInline = {};
     badInline.cap = 15;
     badInline.size = 32;
@@ -151,6 +134,23 @@ void testMsvcStringSsoAndAlloc() {
     badHeap.size = 4;
     badHeap.ptr = nullptr;
     CHECK(!tryReadMsvcString(badHeap, strictOut));
+
+    // 不可读野指针保护：读与释放均绝不解引用或误 free
+    MsvcString wildStr = {};
+    wildStr.cap = 31;
+    wildStr.size = 8;
+    wildStr.ptr = reinterpret_cast<char*>(uintptr_t(0x12345));
+    CHECK(!tryReadMsvcString(wildStr, strictOut));
+    freeMsvcString(wildStr);
+    CHECK(wildStr.size == 0 && wildStr.cap == 15);
+
+    MsvcWString wildWStr = {};
+    wildWStr.cap = 31;
+    wildWStr.size = 4;
+    wildWStr.ptr = reinterpret_cast<wchar_t*>(uintptr_t(0x12345));
+    CHECK(!tryReadMsvcWString(wildWStr, strictOut));
+    freeMsvcWString(wildWStr);
+    CHECK(wildWStr.size == 0 && wildWStr.cap == 7);
 
     MsvcString tooLong = {};
     initMsvcString(tooLong);
@@ -186,7 +186,7 @@ void testMsvcStringSsoAndAlloc() {
     MsvcWString wsShrunk = {};
     wsShrunk.ptr = heapW;
     wsShrunk.size = 2;
-    wsShrunk.cap = 31;  // cap >= 8，但 size == 2 <= 7
+    wsShrunk.cap = 31;
     CHECK(toUtf8(wsShrunk) == "短词");
     freeMsvcWString(wsShrunk);
     CHECK(wsShrunk.size == 0 && wsShrunk.cap == 7);
@@ -224,7 +224,7 @@ void testMsvcStringSsoAndAlloc() {
     CHECK(rep.ascendant2.size == 0 && rep.ascendant2.cap == 15);
 
     // 2.8 MsvcGameTextVector 批量释放（大块 >= 4096 字节 + 内嵌堆宽串）
-    constexpr size_t kLines = 80;  // 80 * 64 = 5120 >= 4096，命中 32 字节对齐释放路径
+    constexpr size_t kLines = 80;
     MsvcGameTextVector vec = {};
     vec.begin = static_cast<GameTextLineW*>(msvcAllocate(kLines * sizeof(GameTextLineW)));
     CHECK(vec.begin != nullptr);
@@ -247,7 +247,8 @@ void testMsvcStringSsoAndAlloc() {
     }
     CHECK(toUtf8(vec.begin[0].text) == "长属性文本测试内容");
     CHECK(toUtf8(vec.begin[1].text) == "短行");
-    // 2.9 生产 buildItemReplica 往返校验（含 var1 镶嵌物完成度与 enchantmentLevel）
+
+    // 2.9 生产 tryBuildItemReplica 往返校验（含 var1 / enchantmentLevel / 重铸次数物理映射）
     ItemRecord rec;
     rec.baseRecord = longPath;
     rec.prefixRecord = "records/items/lootaffixes/prefix/p01_test_long_record.dbr";
@@ -266,7 +267,7 @@ void testMsvcStringSsoAndAlloc() {
     rec.var1 = 4u;
     rec.seedRerolls = 2u;
     rec.affixRerolls = 5u;
-    rec.stackSize = 99u;  // 生产 buildItemReplica 必须强制置 1
+    rec.stackSize = 99u;
 
     Replica built = {};
     CHECK(tryBuildItemReplica(rec, built));
@@ -277,8 +278,8 @@ void testMsvcStringSsoAndAlloc() {
     CHECK(built.enchantmentLevel == 3u);
     CHECK(built.enchantmentSeed == 0x66778899u);
     CHECK(built.var1 == 4u);
-    CHECK(built.seedRerolls == 2u);
-    CHECK(built.affixRerolls == 5u);
+    CHECK(built.gameAffixRerolls == 2u);
+    CHECK(built.gameSeedRerolls == 5u);
     CHECK(readMsvcString(built.baseRecord) == longPath);
     CHECK(readMsvcString(built.materiaRecord) == rec.materiaRecord);
     CHECK(readMsvcString(built.enchantmentRecord) == rec.enchantmentRecord);
@@ -299,31 +300,27 @@ void testMsvcStringSsoAndAlloc() {
     freeGameTextVector(vec);
 }
 
-// ---- 3) kSymbols 符号表、主虚表初始化求槽与能力位图校验
+// ---- 3) kSymbols 精简符号表、主虚表初始化求槽与能力位图校验
 void testSymbolTableInvariants() {
     using namespace gdia::game;
 
     size_t count = 0;
     const SymDef* table = symbolTable(&count);
     CHECK(table != nullptr);
-    CHECK(count >= 80);
+    CHECK(count == 25);  // 极简 Vault-Only：23 游戏/引擎 + 2 user32 = 25
 
     std::set<std::pair<std::string, std::string>> seenNames;
     std::set<void**> seenSlots;
     size_t requiredCount = 0;
     size_t dataCount = 0;
     bool hasIeVtable = false;
-    bool hasRacialContrib = false;
-    bool hasActorDetach = false;
-    bool hasHasRelic = false;
-    bool hasHasEnchant = false;
+    bool hasGiveItemToChar = false;
 
     for (size_t i = 0; i < count; ++i) {
         const SymDef& s = table[i];
         CHECK(s.module != nullptr && s.module[0] != '\0');
         CHECK(s.name != nullptr && s.name[0] != '\0');
         CHECK(s.slot != nullptr);
-        // 严禁残留硬编码回退 RVA（跨版本一定过时且可能跳错地址）
         CHECK(s.rva == 0);
 
         const bool uniqueName = seenNames.insert({s.module, s.name}).second;
@@ -332,34 +329,35 @@ void testSymbolTableInvariants() {
         CHECK(uniqueSlot);
 
         if (std::strcmp(s.module, "Game.dll") == 0 || std::strcmp(s.module, "Engine.dll") == 0) {
-            CHECK(s.name[0] == '?');  // MSVC 修饰名必须以 '?' 开头
+            CHECK(s.name[0] == '?');
         }
         if (s.required) ++requiredCount;
         if (s.data) ++dataCount;
 
-        // 确认已淘汰的 8 个高风险/死接口不再出现在符号表
-        CHECK(std::strcmp(s.name, "?GetInventory@InventorySack@GAME@@QEBAAEBV?$map@IVRect@GAME@@U?$less@I@std@@V?$allocator@U?$pair@$$CBIVRect@GAME@@@std@@@4@@std@@XZ") != 0);
-        CHECK(std::strcmp(s.name, "?SetTransferOpen@Player@GAME@@QEAAX_N@Z") != 0);
-        CHECK(std::strcmp(s.name, "?GetTexture@GraphicsTexture@GAME@@QEBAPEBVRenderTexture@2@XZ") != 0);
-        CHECK(std::strcmp(s.name, "?SetCraftingDisplay@Item@GAME@@QEAAX_N@Z") != 0);
-        CHECK(std::strcmp(s.name, "?AddItemAndReturnPoint@InventorySack@GAME@@QEAA?AVVector2@2@PEAVItem@2@@Z") != 0);
+        // 确认已移除的高维护成本/过滤/RTTI/音频/栈命令对象/本地化管理器接口不再出现在符号表
+        CHECK(std::strcmp(s.name, "?GetStaticClassInfo@ItemEquipment@GAME@@SAAEBVRTTI_ClassInfo@2@XZ") != 0);
+        CHECK(std::strcmp(s.name, "?GetBitmapName@ItemEquipment@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z") != 0);
+        CHECK(std::strcmp(s.name, "?GetLocalizationPath@LocalizationManager@GAME@@QEBA?AV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@XZ") != 0);
+        CHECK(std::strcmp(s.name, "?PassLootFilter@Item@GAME@@UEBA_NW4LootFilterType@2@@Z") != 0);
+        CHECK(std::strcmp(s.name, "?Update@SoundManager@GAME@@QEAAXHPEBVWorldFrustum@2@@Z") != 0);
+        CHECK(std::strcmp(s.name, "??0RemoveInventoryItemConfigCmd@GAME@@QEAA@II@Z") != 0);
+        CHECK(std::strcmp(s.name, "?IsSoulboundInDBR@Item@GAME@@QEBA?B_NXZ") != 0);
+        CHECK(std::strcmp(s.name, "?DestroyPendingObjects@ObjectManager@GAME@@QEAAXI@Z") != 0);
+        CHECK(std::strcmp(s.name, "?PauseGameTime@GAME@@YAXXZ") != 0);
+        CHECK(std::strcmp(s.name, "?UnpauseGameTime@GAME@@YAXXZ") != 0);
+        CHECK(std::strcmp(s.name, "?IsGameTimePaused@GAME@@YA_NXZ") != 0);
 
         if (std::strcmp(s.name, "??_7ItemEquipment@GAME@@6BObject@1@@") == 0) {
             hasIeVtable = true;
-            CHECK(s.data && s.required);
+            CHECK(s.data && !s.required);  // 展示文本锚点已降级为可选能力，不阻断核心仓库启动
         }
-        if (std::strcmp(s.name, "?ContributeRacialBonusDamage@ItemEquipment@GAME@@UEBAXAEBV?$vector@V?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@mem@@AEAURacialBonus_Damage@2@M@Z") == 0)
-            hasRacialContrib = true;
-        if (std::strcmp(s.name, "?Detach@Actor@GAME@@UEAAXPEAVEntity@2@@Z") == 0) {
-            hasActorDetach = true;
-            CHECK(std::strcmp(s.module, "Engine.dll") == 0);
+        if (std::strcmp(s.name, "?GiveItemToCharacter@Player@GAME@@UEAAXPEAVItem@2@_N1@Z") == 0) {
+            hasGiveItemToChar = true;
         }
-        if (std::strcmp(s.name, "?HasRelic@ItemEquipment@GAME@@QEBA_NXZ") == 0) hasHasRelic = true;
-        if (std::strcmp(s.name, "?HasEnchantment@ItemEquipment@GAME@@QEBA_NXZ") == 0) hasHasEnchant = true;
     }
-    CHECK(hasIeVtable && hasRacialContrib && hasActorDetach && hasHasRelic && hasHasEnchant);
-    CHECK(requiredCount >= 14);
-    CHECK(dataCount == 3);  // gEngine + vtableDefenseCap + vtableItemEquipment
+    CHECK(hasIeVtable && hasGiveItemToChar);
+    CHECK(requiredCount == 13);  // 11 Game.dll 核心 + 2 user32（Engine.dll 全部可选降级）
+    CHECK(dataCount == 2);  // gEngine + vtableItemEquipment
 
     // findUniqueSlotInVtable：唯一命中、ICF 多槽碰撞拒绝、越界与空指针保护
     void* fakeVt[16] = {};
@@ -370,51 +368,43 @@ void testSymbolTableInvariants() {
     CHECK(findUniqueSlotInVtable(fakeVt, 16, fnA) == 5);
     CHECK(findUniqueSlotInVtable(fakeVt, 16, fnB) == 9);
     CHECK(findUniqueSlotInVtable(fakeVt, 5, fnA) == -1);
-    fakeVt[12] = fnA;  // ICF 碰撞：两槽同址必须拒绝返回 -1
+    fakeVt[12] = fnA;
     CHECK(findUniqueSlotInVtable(fakeVt, 16, fnA) == -1);
     CHECK(findUniqueSlotInVtable(nullptr, 16, fnA) == -1);
     CHECK(findUniqueSlotInVtable(fakeVt, 16, nullptr) == -1);
 
-    // 能力位图测试降级开关（setDisabledCapabilitiesForTest）
+    // 能力位图测试降级开关
     setDisabledCapabilitiesForTest(0);
     const uint32_t baseCaps = capabilities();
-    setDisabledCapabilitiesForTest(abi::CapFilterVisualOverride | abi::CapFilterStatsLayout);
-    CHECK(!hasCapability(abi::CapFilterVisualOverride));
-    CHECK(!hasCapability(abi::CapFilterStatsLayout));
+    setDisabledCapabilitiesForTest(abi::CapGroundPickup | abi::CapDisplayText);
+    CHECK(!hasCapability(abi::CapGroundPickup));
+    CHECK(!hasCapability(abi::CapDisplayText));
     setDisabledCapabilitiesForTest(0);
     CHECK(capabilities() == baseCaps);
 }
 
-// ---- 4) groundPickupSymbolsReady 完备性测试：缺任意一个符号都必须返回 false
+// ---- 4) groundPickupSymbolsReady 完备性测试：新 2 钩子链仅需 8 个符号，缺任意一个即降级关闭
 void testGroundPickupReadiness() {
     using namespace gdia::game;
     Api saved = api();
     api() = Api{};
     CHECK(!groundPickupSymbolsReady());
 
-    // 用非空哨兵地址逐个填充 14 个地面拾取依赖指针
     auto sentinel = [](uintptr_t n) { return reinterpret_cast<void*>(0x10000 + n * 0x10); };
-    void** slots[14] = {
+    void** slots[8] = {
         (void**)&api().isSoulbound,
-        (void**)&api().isSoulboundInDbr,
         (void**)&api().engineInstance,
         (void**)&api().getGameInfo,
         (void**)&api().isSinglePlayer,
-        (void**)&api().isInWorld,
-        (void**)&api().getObjectId,
-        (void**)&api().characterHasItem,
         (void**)&api().executePickup,
-        (void**)&api().removeWorldEntity,
-        (void**)&api().giveItemToPlayer,
-        (void**)&api().constructRemoveItem,
-        (void**)&api().executeRemoveItem,
-        (void**)&api().destructRemoveItem,
+        (void**)&api().giveItemToCharacter,
+        (void**)&api().getObjectManager,
+        (void**)&api().destroyObjectEx,
     };
-    for (size_t i = 0; i < 14; ++i) *slots[i] = sentinel(i + 1);
+    for (size_t i = 0; i < 8; ++i) *slots[i] = sentinel(i + 1);
     CHECK(groundPickupSymbolsReady());
 
-    // 逐个置空，确认少任何 1 个都立刻降级关闭
-    for (size_t i = 0; i < 14; ++i) {
+    for (size_t i = 0; i < 8; ++i) {
         void* orig = *slots[i];
         *slots[i] = nullptr;
         CHECK(!groundPickupSymbolsReady());
@@ -425,151 +415,122 @@ void testGroundPickupReadiness() {
     api() = saved;
 }
 
-// ---- 5) 模拟游戏对象 RTTI 继承链与 isEquipment 判定、RemoveInventoryItemConfigCmd 栈命令 ABI、sret ABI
-TestRttiClassInfo g_rttiItem = {{}, nullptr};
-TestRttiClassInfo g_rttiEquipment = {{}, &g_rttiItem};
-TestRttiClassInfo g_rttiSword = {{}, &g_rttiEquipment};
-TestRttiClassInfo g_rttiShield = {{}, &g_rttiEquipment};
-TestRttiClassInfo g_rttiArtifact = {{}, &g_rttiItem};
-TestRttiClassInfo g_rttiOneShot = {{}, &g_rttiItem};
-TestRttiClassInfo g_rttiPotion = {{}, &g_rttiOneShot};
-
-const TestRttiClassInfo* fakeEquipStaticInfo() { return &g_rttiEquipment; }
-const TestRttiClassInfo* fakeArtifactStaticInfo() { return &g_rttiArtifact; }
-const TestRttiClassInfo* fakeShieldStaticInfo() { return &g_rttiShield; }
-
-struct FakeGameObject {
-    const void* const* vtable;
-    const TestRttiClassInfo* rtti;
-};
-
-const TestRttiClassInfo* fakeGetRttiClassInfo(const void* obj) {
-    return static_cast<const FakeGameObject*>(obj)->rtti;
-}
-
-struct FakeRemoveCmd {
-    void* vtbl;
-    uint32_t charId;
-    uint8_t flag;
-    uint8_t pad[3];
-    uint32_t itemId;
-    uint32_t pad2;
-};
-static_assert(sizeof(FakeRemoveCmd) == 0x18, "RemoveInventoryItemConfigCmd 尺寸应为 0x18");
-
-uint32_t g_cmdCharId = 0;
-uint32_t g_cmdItemId = 0;
-int g_cmdSteps = 0;
-
-void* fakeConstructRemoveCmd(void* self, uint32_t charId, uint32_t itemId) {
-    auto* cmd = static_cast<FakeRemoveCmd*>(self);
-    cmd->vtbl = reinterpret_cast<void*>(0xDEAD0001);
-    cmd->charId = charId;
-    cmd->flag = 1;
-    cmd->itemId = itemId;
-    g_cmdSteps = 1;
-    return self;
-}
-void fakeExecuteRemoveCmd(void* self) {
-    auto* cmd = static_cast<FakeRemoveCmd*>(self);
-    if (g_cmdSteps == 1) {
-        g_cmdCharId = cmd->charId;
-        g_cmdItemId = cmd->itemId;
-        g_cmdSteps = 2;
-    }
-}
-void fakeDestructRemoveCmd(void* self) {
-    auto* cmd = static_cast<FakeRemoveCmd*>(self);
-    if (g_cmdSteps == 2 && cmd->charId == g_cmdCharId && cmd->itemId == g_cmdItemId) g_cmdSteps = 3;
-}
-
-void* fakeLocMgrGetPath(const void* locMgr, void* outStdString) {
-    auto* s = static_cast<gdia::MsvcString*>(outStdString);
-    gdia::initMsvcString(*s);
-    if (locMgr != nullptr) gdia::writeMsvcString(*s, "localization/synthetic_pack.zip");
-    return outStdString;
-}
-
-void testMockGameAbiCalls() {
+// ---- 5) GuardedReplica 128B 哨兵越界保护 + ARZ 离线装备分类 + 共享仓库页选择
+void testZeroOffsetEquipmentAndReplicaGuard() {
+    using namespace gdia;
     using namespace gdia::game;
 
-    // 5.1 通过 symbolTable 绑定静态 RTTI 槽位，测试单次 classifyItem() 与派生态函数
-    size_t count = 0;
-    const SymDef* table = symbolTable(&count);
-    void** eqSlot = nullptr;
-    void** artSlot = nullptr;
-    void** shSlot = nullptr;
-    for (size_t i = 0; i < count; ++i) {
-        if (std::strcmp(table[i].name, "?GetStaticClassInfo@ItemEquipment@GAME@@SAAEBVRTTI_ClassInfo@2@XZ") == 0)
-            eqSlot = table[i].slot;
-        if (std::strcmp(table[i].name, "?GetStaticClassInfo@ItemArtifact@GAME@@SAAEBVRTTI_ClassInfo@2@XZ") == 0)
-            artSlot = table[i].slot;
-        if (std::strcmp(table[i].name, "?GetStaticClassInfo@WeaponArmor_Shield@GAME@@SAAEBVRTTI_ClassInfo@2@XZ") == 0)
-            shSlot = table[i].slot;
-    }
-    CHECK(eqSlot != nullptr && artSlot != nullptr && shSlot != nullptr);
+    // 5.1 离线 ARZ Class 装备准入判定（零 RTTI 偏移）
+    CHECK(arz::isEquipmentClass("ArmorProtective_Head"));
+    CHECK(arz::isEquipmentClass("ArmorProtective_Chest"));
+    CHECK(arz::isEquipmentClass("ArmorJewelry_Ring"));
+    CHECK(arz::isEquipmentClass("ArmorJewelry_Medal"));
+    CHECK(arz::isEquipmentClass("WeaponMelee_Sword"));
+    CHECK(arz::isEquipmentClass("WeaponMelee_Axe2h"));
+    CHECK(arz::isEquipmentClass("WeaponHunting_Ranged1h"));
+    CHECK(arz::isEquipmentClass("WeaponArmor_Shield"));
+    CHECK(arz::isEquipmentClass("WeaponArmor_Offhand"));
+    CHECK(arz::isEquipmentClass("ItemArtifact"));
+    CHECK(!arz::isEquipmentClass(""));
+    CHECK(!arz::isEquipmentClass("ItemRelic"));
+    CHECK(!arz::isEquipmentClass("ItemEnchantment"));
+    CHECK(!arz::isEquipmentClass("ItemArtifactFormula"));
+    CHECK(!arz::isEquipmentClass("OneShot_PotionHealth"));
+    CHECK(!arz::isEquipmentClass("QuestItem"));
+    CHECK(!arz::isEquipmentClass("ItemNote"));
 
-    void* savedEq = *eqSlot;
-    void* savedArt = *artSlot;
-    void* savedSh = *shSlot;
-    *eqSlot = reinterpret_cast<void*>(&fakeEquipStaticInfo);
-    *artSlot = reinterpret_cast<void*>(&fakeArtifactStaticInfo);
-    *shSlot = reinterpret_cast<void*>(&fakeShieldStaticInfo);
-
-    static const void* kFakeVtable[1] = {reinterpret_cast<const void*>(&fakeGetRttiClassInfo)};
-    FakeGameObject sword{kFakeVtable, &g_rttiSword};
-    FakeGameObject shield{kFakeVtable, &g_rttiShield};
-    FakeGameObject artifact{kFakeVtable, &g_rttiArtifact};
-    FakeGameObject potion{kFakeVtable, &g_rttiPotion};
-    FakeGameObject baseItem{kFakeVtable, &g_rttiItem};
-
-    const ItemTypeInfo tiSword = classifyItem(&sword);
-    CHECK(tiSword.known && tiSword.isEquipment && !tiSword.isArtifact && !tiSword.isShield);
-    const ItemTypeInfo tiShield = classifyItem(&shield);
-    CHECK(tiShield.known && tiShield.isEquipment && !tiShield.isArtifact && tiShield.isShield);
-    const ItemTypeInfo tiArt = classifyItem(&artifact);
-    CHECK(tiArt.known && !tiArt.isEquipment && tiArt.isArtifact && !tiArt.isShield);
-    const ItemTypeInfo tiNull = classifyItem(nullptr);
-    CHECK(!tiNull.known);
-
-    CHECK(isEquipment(&sword));
-    CHECK(isEquipment(&shield));
-    CHECK(isEquipment(&artifact));
-    CHECK(!isEquipment(&potion));
-    CHECK(!isEquipment(&baseItem));
-
-    // 装备过滤仅作用于 ItemEquipment，不碰 ItemArtifact（遗物）
-    CHECK(isItemEquipment(&sword));
-    CHECK(isWeaponShield(&shield));
-    CHECK(!isWeaponShield(&sword));
-    CHECK(!isItemEquipment(&artifact));
-    CHECK(!isItemEquipment(&potion));
-
-    *eqSlot = savedEq;
-    *artSlot = savedArt;
-    *shSlot = savedSh;
-
-    // 5.2 removeCharacterItem 栈上 0x18 字节命令构造 → 执行 → 析构顺序
+    // 5.2 GuardedReplica 128B 运行期越界哨兵检测与熔断锁存（测尾部最后一个 qword）
     Api saved = api();
-    api().constructRemoveItem = &fakeConstructRemoveCmd;
-    api().executeRemoveItem = &fakeExecuteRemoveCmd;
-    api().destructRemoveItem = &fakeDestructRemoveCmd;
-    g_cmdCharId = 0;
-    g_cmdItemId = 0;
-    g_cmdSteps = 0;
-    removeCharacterItem(0x11223344u, 0x55667788u);
-    CHECK(g_cmdSteps == 3);
-    CHECK(g_cmdCharId == 0x11223344u);
-    CHECK(g_cmdItemId == 0x55667788u);
+    ports::resetReplicaLayoutMismatchForTest();
+    static int dummyItem = 1;
+    api().getReplica = [](const void*, Replica* out) {
+        writeMsvcString(out->baseRecord, "records/items/test/ok_sword.dbr");
+        out->stackSize = 1;
+        out->gameAffixRerolls = 3;
+        out->gameSeedRerolls = 7;
+    };
+    ItemRecord okRec;
+    CHECK(ports::readItemReplica(&dummyItem, okRec));
+    CHECK(!ports::replicaLayoutMismatch());
+    CHECK(okRec.baseRecord == "records/items/test/ok_sword.dbr");
+    CHECK(okRec.seedRerolls == 3 && okRec.affixRerolls == 7);
 
-    // 5.3 LocMgrGetPathFn 隐式 sret 参数传递验证
-    api().locGetLocalizationPath = &fakeLocMgrGetPath;
-    gdia::MsvcString outPath = {};
-    int dummyLocMgr = 1;
-    void* ret = api().locGetLocalizationPath(&dummyLocMgr, &outPath);
-    CHECK(ret == &outPath);
-    CHECK(gdia::readMsvcString(outPath) == "localization/synthetic_pack.zip");
-    gdia::freeMsvcString(outPath);
+    // 模拟未来大资料片扩容 ItemReplicaInfo 多达 120 字节，向 Replica 尾部 +120 写 8 字节
+    api().getReplica = [](const void*, Replica* out) {
+        writeMsvcString(out->baseRecord, "records/items/test/future_sword.dbr");
+        out->stackSize = 1;
+        auto* tail = reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(out) + sizeof(Replica) + 120);
+        *tail = 0x1122334455667788ULL;  // 覆写 GuardedReplica::canary[15]
+    };
+    ItemRecord badRec;
+    CHECK(!ports::readItemReplica(&dummyItem, badRec));
+    CHECK(ports::replicaLayoutMismatch());
+
+    // 熔断后即使换成正常 getReplica 也持续拒绝，直到进程重启（或测试重置）
+    api().getReplica = [](const void*, Replica* out) {
+        writeMsvcString(out->baseRecord, "records/items/test/ok_sword.dbr");
+        out->stackSize = 1;
+    };
+    CHECK(!ports::readItemReplica(&dummyItem, badRec));
+    ports::resetReplicaLayoutMismatchForTest();
+    CHECK(!ports::replicaLayoutMismatch());
+
+    // 5.2b 模拟结构体中间插字段导致某个 MsvcString 读到野指针：不崩溃且立即触发只读熔断
+    api().getReplica = [](const void*, Replica* out) {
+        writeMsvcString(out->baseRecord, "records/items/test/mid_shift.dbr");
+        out->prefixRecord.cap = 64;
+        out->prefixRecord.size = 12;
+        out->prefixRecord.ptr = reinterpret_cast<char*>(uintptr_t(0x23456));
+        out->stackSize = 1;
+    };
+    CHECK(!ports::readItemReplica(&dummyItem, badRec));
+    CHECK(ports::replicaLayoutMismatch());
+    ports::resetReplicaLayoutMismatchForTest();
+
+    // 5.2c GameTextLineW 布局异常自动熔断降级（不崩溃、不释放损坏指针）
+    ports::resetDisplayTextLayoutMismatchForTest();
+    CHECK(!ports::displayTextLayoutMismatch());
+    static void* fakeDtVtable[4] = {};
+    static auto fakeBadDisplayText = [](const void*, const void*, MsvcGameTextVector* outVec, bool) {
+        static GameTextLineW fakeLine = {};
+        fakeLine.textClass = 3;
+        fakeLine.text.cap = 31;
+        fakeLine.text.size = 5;
+        fakeLine.text.ptr = reinterpret_cast<wchar_t*>(uintptr_t(0x34567));  // 不可读野宽串指针
+        outVec->begin = &fakeLine;
+        outVec->end = &fakeLine + 1;
+        outVec->capEnd = &fakeLine + 1;
+    };
+    fakeDtVtable[1] = reinterpret_cast<void*>(+fakeBadDisplayText);
+    struct FakeItemWithVt { void** vtbl; } fakeDtItem{fakeDtVtable};
+    api().getMainPlayer = [](const void*) -> void* { return &dummyItem; };
+    api().vtableItemEquipment = fakeDtVtable;
+    api().itemEquipDisplayText = +fakeBadDisplayText;
+    // 通过直接测试：若 displayTextSlot 未解析（-1），先确认不会误触发熔断；随后用自定义回调测向量跨度保护
+    ItemRecord dtRec;
+    ports::fillDisplayText(&dummyItem, &fakeDtItem, dtRec, true);
+    CHECK(!ports::displayTextLayoutMismatch());
+    // 进一步直接验证 tryReadMsvcWString 拒绝非法布局
+    GameTextLineW badLine = {};
+    badLine.text.cap = 31;
+    badLine.text.size = 5;
+    badLine.text.ptr = reinterpret_cast<wchar_t*>(uintptr_t(0x34567));
+    std::string outUtf8;
+    CHECK(!tryReadMsvcWString(badLine.text, outUtf8));
+    ports::resetDisplayTextLayoutMismatchForTest();
+
+    // 5.3 共享仓库页选择：末页入库，严格倒数第二页取回
+    static void* fakeSacks[4] = {
+        reinterpret_cast<void*>(0x101), reinterpret_cast<void*>(0x102),
+        reinterpret_cast<void*>(0x103), reinterpret_cast<void*>(0x104),
+    };
+    static MsvcVectorView<void*> sackVec{fakeSacks, fakeSacks + 4, fakeSacks + 4};
+    api().getPlayerTransfer = [](void*) -> MsvcVectorView<void*>* { return &sackVec; };
+    size_t pageOut = 0, pagesOut = 0;
+    CHECK(ports::transferSackCount(&dummyItem) == 4);
+    CHECK(ports::intakeSack(&dummyItem) == fakeSacks[3]);
+    CHECK(ports::returnTargetSack(&dummyItem, &pageOut, &pagesOut) == fakeSacks[2]);
+    CHECK(pageOut == 3 && pagesOut == 4);
 
     api() = saved;
 }
@@ -606,7 +567,6 @@ HRESULT WINAPI fakeDetourPresent1(IDXGISwapChain1* sc, UINT sync, UINT flags,
 void testDxgiPresent1Forwarding() {
     g_p1Log = {};
     g_p1Orig = &fakeOrigPresent1;
-    // 通过真实 IDXGISwapChain1 COM 接口槽位 22 调用，确认 4 参数完整到达原函数
     void* vtbl[29] = {};
     vtbl[22] = reinterpret_cast<void*>(&fakeDetourPresent1);
     void* vptrStorage = vtbl;
@@ -670,7 +630,6 @@ int fakeMhCreate(void* target, void*, void** orig) {
 }
 int fakeMhEnable(void* target) {
     if (target == nullptr) {
-        // 复现 MinHook EnableAllHooksLL 真实行为：顺序启用，遇错立刻停止，前面已启用的保持 enabled=true
         for (auto& e : g_mh.hooks) {
             if (!e.enabled) {
                 if (e.target == g_mh.failEnableTarget) return kMhErrFail;
@@ -729,8 +688,7 @@ void testHookInstallPlanRecoveryAndRollback() {
     CHECK(rA.requiredOk && rA.batchEnableOk && rA.atomicGroupEnabled && !rA.rolledBack);
     CHECK(g_mh.hooks.size() == 8);
 
-    // 7.2 场景 B：批量启用在可选钩子 optB[1] 失败，此时 reqB[0..2] 和 optB[0] 已生效（重试返回 MH_ERROR_ENABLED）
-    // 预期：必需组全部恢复成功，失败的可选钩子被移除，原子拾取组全部启用，不发生整体回滚。
+    // 7.2 场景 B：批量启用在可选钩子 optB[1] 失败
     g_mh = {};
     g_mh.failEnableTarget = ptr(5);
     HookSpec reqB[3] = {{"AddItem", ptr(1), ptr(101), &origs[0]},
@@ -747,7 +705,7 @@ void testHookInstallPlanRecoveryAndRollback() {
     CHECK(optB[0].enabled && !optB[1].enabled && !optB[1].created);
     CHECK(origs[3] == ptr(4) && !origs[4]);
     CHECK(rB.atomicGroupEnabled);
-    CHECK(g_mh.find(ptr(5)) == nullptr);  // 失败可选钩子已清理
+    CHECK(g_mh.find(ptr(5)) == nullptr);
     CHECK(g_mh.hooks.size() == 7);
 
     // H01 恢复暂停时不得再调用已移除的跳板。移除失败须停止安装并回滚。
@@ -760,8 +718,7 @@ void testHookInstallPlanRecoveryAndRollback() {
     const auto failedRemove = runHookInstallPlan(ops, reqB, 3, optB, 2, nullptr, 0);
     CHECK(!failedRemove.requiredOk && failedRemove.rolledBack && !g_mh.initialized && !origs[3]);
 
-    // 7.3 场景 C：批量启用在必需钩子 reqC[2] 失败，reqC[0..1] 此前已启用
-    // 预期：全量回滚（禁用并移除全部钩子 + MH_Uninitialize），不留任何半启用钩子！
+    // 7.3 场景 C：批量启用在必需钩子 reqC[2] 失败 -> 全量回滚
     g_mh = {};
     g_mh.failEnableTarget = ptr(3);
     HookSpec reqC[3] = {{"AddItem", ptr(1), ptr(101), &origs[0]},
@@ -778,8 +735,7 @@ void testHookInstallPlanRecoveryAndRollback() {
     CHECK(g_mh.hooks.empty());
     for (auto* original : origs) CHECK(!original);
 
-    // 7.4 场景 D：原子地面拾取组第 2 个钩子启用失败
-    // 预期：整组 3 个钩子全部禁用并移除，必需组保持正常启用。
+    // 7.4 场景 D：原子地面拾取组第 2 个钩子启用失败 -> 整组 3 个钩子全部回滚
     g_mh = {};
     g_mh.failEnableTarget = ptr(7);
     HookSpec reqD[3] = {{"AddItem", ptr(1), ptr(101), &origs[0]},
@@ -795,29 +751,226 @@ void testHookInstallPlanRecoveryAndRollback() {
     CHECK(g_mh.hooks.size() == 4);
     CHECK(!origs[5] && !origs[6] && !origs[7]);
 
-    // 7.5 场景 E：第 2 原子组（战利品过滤 7 钩子）中途启用失败 -> 整组 2 原子回滚，不影响必需组与组 1
-    g_mh = {};
-    g_mh.failEnableTarget = ptr(11);
-    void* origsE[12] = {};
-    HookSpec reqE[2] = {{"AddItem", ptr(1), ptr(101), &origsE[0]},
-                        {"Update", ptr(2), ptr(102), &origsE[1]}};
-    HookSpec optE[1] = {{"Unpause", ptr(3), ptr(103), &origsE[2]}};
-    HookSpec grp1E[2] = {{"ExecPickup", ptr(4), ptr(104), &origsE[3]},
-                         {"GiveItem", ptr(5), ptr(105), &origsE[4]}};
-    HookSpec grp2E[3] = {{"PassFilter", ptr(10), ptr(110), &origsE[5]},
-                         {"BeamLoop", ptr(11), ptr(111), &origsE[6]},
-                         {"PlayDrop", ptr(12), ptr(112), &origsE[7]}};
-    HookInstallReport rE = runHookInstallPlan(ops, reqE, 2, optE, 1, grp1E, 2, grp2E, 3);
-    CHECK(rE.requiredOk && !rE.rolledBack && rE.atomicGroupEnabled && !rE.atomicGroup2Enabled);
-    CHECK(g_mh.find(ptr(10)) == nullptr && g_mh.find(ptr(11)) == nullptr && g_mh.find(ptr(12)) == nullptr);
-    CHECK(g_mh.hooks.size() == 5);
-    CHECK(!origsE[5] && !origsE[6] && !origsE[7]);
-
-    // 原子组在创建阶段中途失败也会释放已创建的跳板。
+    // 原子组在创建阶段中途失败也会释放已创建的跳板
     g_mh = {};
     g_mh.failCreateTarget = ptr(7);
     const auto partial = runHookInstallPlan(ops, reqA, 3, optA, 2, grpA, 3);
     CHECK(partial.requiredOk && !partial.atomicGroupEnabled && !origs[5] && !g_mh.find(ptr(6)));
+}
+
+// ---- 8) 进世界活体自检探针测试（正例 + 8 类异常均锁只读并告警，且所有临时探针零泄漏）
+void testStartupCanarySelfTest() {
+    using namespace gdia;
+    using namespace gdia::game;
+    using namespace gdia::game::ports;
+
+    struct FakeItem {
+        void** vtable = nullptr;
+        uint32_t objId = 0;
+        std::string base, prefix, enchant;
+        uint32_t seed = 0, enchantSeed = 0, stackSize = 1;
+        bool soulbound = false;
+    };
+
+    static struct ProbeEnv {
+        uint32_t nextId = 100;
+        int created = 0;
+        int destroyed = 0;
+        int failCreateAt = 0;         // 第 N 次 CreateItem 返回 nullptr
+        bool overflowCanary = false;  // 覆写 GuardedReplica 尾部哨兵
+        bool invertSoulbound = false; // IsSoulbound 语义反转
+        bool ignoreEnchantBind = false; // 附魔未置 soulbound=true
+        bool ignoreAffixText = false; // 带词缀/附魔不产生展示文本差异（模拟中间偏移平移自己抄自己）
+        bool corruptTextVec = false;  // GameTextLine 向量步长非法
+        bool emptyText = false;       // GetUIDisplayText 返回 0 行
+        int notifyCount = 0;
+    } env;
+
+    static void* fakeVtable[8] = {};
+    static auto fakeGetDisplayText = [](const void* itemPtr, const void*, MsvcGameTextVector* vec, bool) {
+        const auto* it = static_cast<const FakeItem*>(itemPtr);
+        if (env.corruptTextVec) {
+            vec->begin = reinterpret_cast<GameTextLineW*>(0x10000);
+            vec->end = reinterpret_cast<GameTextLineW*>(0x10001);  // 非 64B 整数倍
+            vec->capEnd = vec->end;
+            return;
+        }
+        if (env.emptyText) return;
+        std::wstring title = L"Bag of Salt";
+        if (!env.ignoreAffixText) {
+            if (!it->prefix.empty()) title = L"Explorer's " + title;
+            if (!it->enchant.empty()) title += L" [Enchanted]";
+        }
+        void* mem = msvcAllocate(sizeof(GameTextLineW));
+        auto* line = static_cast<GameTextLineW*>(mem);
+        std::memset(line, 0, sizeof(GameTextLineW));
+        line->textClass = 3;
+        line->text.cap = 7;
+        const size_t len = title.size();
+        if (len < 8) {
+            std::memcpy(line->text.buf, title.c_str(), (len + 1) * sizeof(wchar_t));
+            line->text.size = len;
+            line->text.cap = 7;
+        } else {
+            const size_t cap = (len + 8) | 7u;
+            auto* buf = static_cast<wchar_t*>(msvcAllocate((cap + 1) * sizeof(wchar_t)));
+            std::memcpy(buf, title.c_str(), (len + 1) * sizeof(wchar_t));
+            line->text.ptr = buf;
+            line->text.size = len;
+            line->text.cap = cap;
+        }
+        vec->begin = line;
+        vec->end = line + 1;
+        vec->capEnd = line + 1;
+    };
+    fakeVtable[3] = reinterpret_cast<void*>(+fakeGetDisplayText);
+
+    Api savedApi = api();
+    const int savedSlot = displayTextSlot();
+
+    auto resetEnv = [&]() {
+        env = {};
+        g_testAlertToastCount = 0;
+        resetAbiGuardsForTest();
+        api() = Api{};
+        static int dummyEngine = 1, dummyPlayer = 2, dummyObjMgr = 3;
+        (void)dummyEngine;
+        api().getMainPlayer = [](const void*) -> void* { return &dummyPlayer; };
+        api().getObjectManager = []() -> void* { return &dummyObjMgr; };
+        api().destroyObjectEx = [](void*, void* obj, const char*, int) {
+            ++env.destroyed;
+            delete static_cast<FakeItem*>(obj);
+        };
+        api().createItem = [](const Replica* rep) -> void* {
+            ++env.created;
+            if (env.failCreateAt > 0 && env.created == env.failCreateAt) return nullptr;
+            auto* it = new FakeItem{};
+            it->vtable = fakeVtable;
+            it->objId = ++env.nextId;
+            tryReadMsvcString(rep->baseRecord, it->base);
+            tryReadMsvcString(rep->prefixRecord, it->prefix);
+            tryReadMsvcString(rep->enchantmentRecord, it->enchant);
+            it->seed = rep->seed;
+            it->enchantSeed = rep->enchantmentSeed;
+            it->stackSize = rep->stackSize ? rep->stackSize : 1;
+            it->soulbound = (!it->enchant.empty() && !env.ignoreEnchantBind);
+            if (env.invertSoulbound) it->soulbound = !it->soulbound;
+            return it;
+        };
+        api().getReplica = [](const void* itemPtr, Replica* out) {
+            const auto* it = static_cast<const FakeItem*>(itemPtr);
+            out->id = it->objId;
+            writeMsvcString(out->baseRecord, it->base);
+            writeMsvcString(out->prefixRecord, it->prefix);
+            writeMsvcString(out->enchantmentRecord, it->enchant);
+            out->seed = it->seed;
+            out->enchantmentSeed = it->enchantSeed;
+            out->stackSize = it->stackSize;
+            if (env.overflowCanary) {
+                auto* bytes = reinterpret_cast<uint8_t*>(out);
+                bytes[sizeof(Replica) + 120] = 0x55;
+            }
+        };
+        api().isSoulbound = [](const void* itemPtr) -> bool {
+            return static_cast<const FakeItem*>(itemPtr)->soulbound;
+        };
+        setDisplayTextSlotForTest(3);
+        setIncompatibleNotifier([](const char*, const char*) { ++env.notifyCount; });
+    };
+
+    arz::SelfTestSamples samples;
+    samples.baseItem = "records/items/gearaccessories/necklaces/a00_necklace.dbr";
+    samples.prefixRecord = "records/items/lootaffixes/prefix/aa002a_exp_01.dbr";
+    samples.amuletEnchant = "records/items/enchants/a09a_enchant.dbr";
+    static int engineTok = 7;
+
+    // 8.1 正例：盐袋 + 前缀 + 适用附魔全链路通过，2 个临时探针均被完整回收，无只读锁定
+    resetEnv();
+    {
+        const SelfTestResult r = runStartupSelfTest(&engineTok, samples);
+        CHECK(r.ok && !r.skipped && !abiReadOnlyLock());
+        CHECK(env.created == 2 && env.destroyed == 2);
+        CHECK(g_testAlertToastCount == 0 && env.notifyCount == 0);
+    }
+
+    // 8.2 反例：GetUIDisplayText 主虚表槽位未定位 -> 立即切只读并告警
+    resetEnv();
+    setDisplayTextSlotForTest(-1);
+    {
+        const SelfTestResult r = runStartupSelfTest(&engineTok, samples);
+        CHECK(!r.ok && !r.skipped && abiReadOnlyLock() && selfTestFailed());
+        CHECK(g_testAlertToastCount >= 1 && env.notifyCount >= 1);
+    }
+
+    // 8.3 反例：CreateItem 失败 -> 只读并告警
+    resetEnv();
+    env.failCreateAt = 1;
+    {
+        const SelfTestResult r = runStartupSelfTest(&engineTok, samples);
+        CHECK(!r.ok && abiReadOnlyLock() && env.destroyed == 0);
+        CHECK(g_testAlertToastCount >= 1 && env.notifyCount >= 1);
+    }
+
+    // 8.4 反例：ItemReplicaInfo 128B 哨兵越界 -> 只读并告警，且临时探针仍被销毁无泄漏
+    resetEnv();
+    env.overflowCanary = true;
+    {
+        const SelfTestResult r = runStartupSelfTest(&engineTok, samples);
+        CHECK(!r.ok && abiReadOnlyLock() && replicaLayoutMismatch());
+        CHECK(env.created == 1 && env.destroyed == 1);
+        CHECK(g_testAlertToastCount >= 1 && env.notifyCount >= 1);
+    }
+
+    // 8.5 反例：IsSoulbound 语义反转（白板盐袋被判为 soulbound=true）-> 只读并告警
+    resetEnv();
+    env.invertSoulbound = true;
+    {
+        const SelfTestResult r = runStartupSelfTest(&engineTok, samples);
+        CHECK(!r.ok && abiReadOnlyLock() && selfTestFailed());
+        CHECK(env.created == 1 && env.destroyed == 1);
+    }
+
+    // 8.6 反例：附魔探针未触发 IsSoulbound=true（enchantmentRecord 偏移漂移）-> 只读并告警
+    resetEnv();
+    env.ignoreEnchantBind = true;
+    {
+        const SelfTestResult r = runStartupSelfTest(&engineTok, samples);
+        CHECK(!r.ok && abiReadOnlyLock() && selfTestFailed());
+        CHECK(env.created == 2 && env.destroyed == 2);
+    }
+
+    // 8.7 反例：词缀/附魔未改变展示文本（破除 operator= 自己抄自己假阳性）-> 只读并告警
+    resetEnv();
+    env.ignoreAffixText = true;
+    {
+        const SelfTestResult r = runStartupSelfTest(&engineTok, samples);
+        CHECK(!r.ok && abiReadOnlyLock() && selfTestFailed());
+        CHECK(env.created == 2 && env.destroyed == 2);
+    }
+
+    // 8.8 反例：GameTextLine 向量步长非法 -> 只读并告警
+    resetEnv();
+    env.corruptTextVec = true;
+    {
+        const SelfTestResult r = runStartupSelfTest(&engineTok, samples);
+        CHECK(!r.ok && abiReadOnlyLock() && displayTextLayoutMismatch());
+        CHECK(env.created == 1 && env.destroyed == 1);
+        CHECK(g_testAlertToastCount >= 1 && env.notifyCount >= 1);
+    }
+
+    // 8.9 反例：GetUIDisplayText 返回 0 行 -> 只读并告警
+    resetEnv();
+    env.emptyText = true;
+    {
+        const SelfTestResult r = runStartupSelfTest(&engineTok, samples);
+        CHECK(!r.ok && abiReadOnlyLock() && selfTestFailed());
+        CHECK(env.created == 1 && env.destroyed == 1);
+    }
+
+    setIncompatibleNotifier(nullptr);
+    resetAbiGuardsForTest();
+    setDisplayTextSlotForTest(savedSlot);
+    api() = savedApi;
 }
 
 }  // namespace
@@ -826,9 +979,10 @@ int main() {
     testMsvcStringSsoAndAlloc();
     testSymbolTableInvariants();
     testGroundPickupReadiness();
-    testMockGameAbiCalls();
+    testZeroOffsetEquipmentAndReplicaGuard();
     testDxgiPresent1Forwarding();
     testHookInstallPlanRecoveryAndRollback();
+    testStartupCanarySelfTest();
 
     std::printf("游戏 ABI 离线测试完成：通过 %d 项，失败 %d 项\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

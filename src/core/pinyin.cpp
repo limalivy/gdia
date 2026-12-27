@@ -2,11 +2,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <cstring>
 #include <vector>
 
 #include "core/pinyin_data.h"
-#include "core/text.h"
 
 namespace gdia {
 namespace py {
@@ -340,37 +340,6 @@ bool matchAt(const CharUnit* units, size_t uCount, size_t uIdx,
 }
 
 }  // namespace
-
-std::string full(const std::string& utf8) {
-    std::string out;
-    out.reserve(utf8.size() * 2);
-    for (size_t i = 0; i < utf8.size();) {
-        const unsigned cp = decode(utf8, i);
-        if (cp < 0x80) {
-            if ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z'))
-                out.push_back((char)(cp | 0x20));
-            continue;
-        }
-        out += syllableOf(cp);
-    }
-    return out;
-}
-
-std::string initials(const std::string& utf8) {
-    std::string out;
-    out.reserve(utf8.size());
-    for (size_t i = 0; i < utf8.size();) {
-        const unsigned cp = decode(utf8, i);
-        if (cp < 0x80) {
-            if ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z'))
-                out.push_back((char)(cp | 0x20));
-            continue;
-        }
-        const char* syl = syllableOf(cp);
-        if (*syl) out.push_back(*syl);
-    }
-    return out;
-}
 
 bool canMatch(std::string_view token) {
     if (token.size() < 2) return false;

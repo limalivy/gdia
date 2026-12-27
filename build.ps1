@@ -1,10 +1,9 @@
-﻿# 编译 GDIA.dll（x64，MinGW-w64）
+﻿# 编译 GDIB.dll 与 d3dcompiler_43.dll（x64，MinGW-w64）
 #   .\build.ps1
 param(
     [string]$Compiler = 'C:\ProgramData\mingw64\mingw64\bin\g++.exe',
     [string]$Gcc      = 'C:\ProgramData\mingw64\mingw64\bin\gcc.exe',
-    [switch]$Test,    # 额外编译并运行离线测试
-    [string]$CodexGameDir  # -Test 时额外读取本机游戏资料，检查图鉴翻译覆盖
+    [switch]$Test     # 额外编译并运行离线测试
 )
 
 $ErrorActionPreference = 'Stop'
@@ -44,25 +43,10 @@ if (-not (Test-Path $sqliteObj) -or (Get-Item (Join-Path $sqliteDir 'sqlite3.c')
 
 $pinyinSources = @((Join-Path $root 'src\core\pinyin.cpp'), (Join-Path $root 'src\core\pinyin_data.cpp'))
 $compareSource = Join-Path $root 'src\core\compare.cpp'
-$codexSources = @(
-    (Join-Path $root 'src\core\codex_model.cpp'),
-    (Join-Path $root 'src\core\codex_localization.cpp'),
-    (Join-Path $root 'src\platform\codex_store.cpp'),
-    (Join-Path $root 'src\platform\codex_service.cpp')
-)
-$filterSources = @(
-    (Join-Path $root 'src\core\filter_model.cpp'),
-    (Join-Path $root 'src\platform\filter_service.cpp'),
-    (Join-Path $root 'src\game\filter_runtime.cpp'),
-    (Join-Path $root 'src\ui\filter_panel.cpp')
-)
 $portSources = @(
     (Join-Path $root 'src\game\ports\object_lifecycle.cpp'),
     (Join-Path $root 'src\game\ports\world_port.cpp'),
-    (Join-Path $root 'src\game\ports\stash_port.cpp'),
-    (Join-Path $root 'src\game\ports\pickup_port.cpp'),
-    (Join-Path $root 'src\game\ports\item_stats_port.cpp'),
-    (Join-Path $root 'src\game\ports\loot_visual_port.cpp')
+    (Join-Path $root 'src\game\ports\stash_port.cpp')
 )
 $sources = @(
     (Join-Path $root 'src\app\main.cpp'),
@@ -72,7 +56,6 @@ $sources = @(
     (Join-Path $root 'src\app\frame.cpp'),
     (Join-Path $root 'src\ui\present.cpp'),
     (Join-Path $root 'src\ui\panel.cpp'),
-    (Join-Path $root 'src\ui\codex_panel.cpp'),
     (Join-Path $root 'src\ui\ime.cpp'),
     (Join-Path $root 'src\ui\input.cpp'),
     (Join-Path $root 'src\ui\toast.cpp'),
@@ -95,7 +78,7 @@ $sources = @(
     (Join-Path $imgui 'imgui_widgets.cpp'),
     (Join-Path $imguiBackends 'imgui_impl_dx11.cpp'),
     (Join-Path $imguiBackends 'imgui_impl_win32.cpp')
-) + $pinyinSources + @($compareSource) + $codexSources + $filterSources + $portSources
+) + $pinyinSources + @($compareSource) + $portSources
 
 $flags = @(
     '-std=c++17', '-O2', '-DNDEBUG', '-Wall', '-Wno-unused-parameter',
@@ -111,13 +94,12 @@ if ($leak) {
 }
 $bizFiles = @(
     (Join-Path $root 'src\game\bridge.cpp'),
-    (Join-Path $root 'src\game\filter_runtime.cpp'),
     (Join-Path $root 'src\app\frame.cpp')
 )
 $abiLeak = $bizFiles | Select-String -Pattern 'game::api\(\)|kOff[A-Z]|MsvcSackMap|findSRV'
 if ($abiLeak) {
     $abiLeak | ForEach-Object { Write-Host "业务层越界访问底层 ABI：$($_.Path):$($_.LineNumber) $($_.Line.Trim())" }
-    throw '业务编排层（bridge/filter_runtime/frame）禁止直调 game::api() 或定义裸偏移'
+    throw '业务编排层（bridge/frame）禁止直调 game::api() 或定义裸偏移'
 }
 
 Write-Host "== 编译 GDIB.dll =="
@@ -129,16 +111,14 @@ if ($LASTEXITCODE -ne 0) { throw "GDIB.dll 编译失败" }
 $dll = Get-Item (Join-Path $build 'GDIB.dll')
 Write-Host ("GDIB.dll  {0:N0} bytes  {1}" -f $dll.Length, $dll.LastWriteTime)
 
-# ---------- 3) winmm 代理（Steam 启动游戏时由加载器带入，负责加载 GDIB.dll）
-# -Wno-attributes：Windows 头里 timeGetTime 等被声明成 dllimport，我们这里要重新定义并导出，
-# 编译器会提示「previous dllimport ignored」，是预期行为（导出表已用 objdump 核对过）。
-Write-Host "== 编译 winmm 代理 =="
-& $Compiler @flags '-Wno-attributes' -shared -static -static-libgcc -static-libstdc++ `
-    -o (Join-Path $build 'winmm.dll') (Join-Path $root 'src\proxy\winmm_proxy.cpp')
-if ($LASTEXITCODE -ne 0) { throw "winmm.dll 编译失败" }
+# ---------- 3) d3dcompiler_43 代理（Steam 启动游戏加载 Direct3D11.dll 时带入，负责加载 GDIB.dll）
+Write-Host "== 编译 d3dcompiler_43 代理 =="
+& $Compiler @flags '-masm=intel' '-Wno-attributes' -shared -static -static-libgcc -static-libstdc++ `
+    -o (Join-Path $build 'd3dcompiler_43.dll') (Join-Path $root 'src\proxy\d3dcompiler_43_proxy.cpp')
+if ($LASTEXITCODE -ne 0) { throw "d3dcompiler_43.dll 编译失败" }
 
-$proxy = Get-Item (Join-Path $build 'winmm.dll')
-Write-Host ("winmm.dll {0:N0} bytes  {1}" -f $proxy.Length, $proxy.LastWriteTime)
+$proxy = Get-Item (Join-Path $build 'd3dcompiler_43.dll')
+Write-Host ("d3dcompiler_43.dll {0:N0} bytes  {1}" -f $proxy.Length, $proxy.LastWriteTime)
 
 # ---------- 4) core 层离线单测（不需要游戏）
 if ($Test) {
@@ -153,81 +133,19 @@ if ($Test) {
     & $testExe
     if ($LASTEXITCODE -ne 0) { throw "单测未通过" }
 
-    Write-Host "== 运行图鉴索引、词缀池、数值范围离线测试 =="
-    $codexTestExe = Join-Path $build 'gdib_codex_tests.exe'
-    $codexTestSources = @(
-        (Join-Path $root 'tests\codex_test.cpp'),
-        (Join-Path $root 'src\core\text.cpp'),
-        (Join-Path $root 'src\core\query.cpp'),
-        (Join-Path $root 'src\platform\arz.cpp'),
-        (Join-Path $root 'src\platform\arc.cpp'),
-        (Join-Path $root 'src\platform\paths.cpp')
-    ) + $codexSources + $pinyinSources
-    & $Compiler @flags -static -static-libgcc -static-libstdc++ -o $codexTestExe @codexTestSources $sqliteObj -lshell32
-    if ($LASTEXITCODE -ne 0) { throw "图鉴测试编译失败" }
-    if ($CodexGameDir) {
-        $codexGameRoot = (Resolve-Path -LiteralPath $CodexGameDir -ErrorAction Stop).Path
-        & $codexTestExe $codexGameRoot
-    } else {
-        & $codexTestExe
-    }
-    if ($LASTEXITCODE -ne 0) { throw "图鉴测试未通过" }
-
-    Write-Host "== 运行装备过滤核心、多方案持久化、HC 隔离与图鉴联动离线测试 =="
-    $filterTestExe = Join-Path $build 'gdib_filter_tests.exe'
-    $filterTestSources = @(
-        (Join-Path $root 'tests\filter_test.cpp'),
-        (Join-Path $root 'src\core\filter_model.cpp'),
-        (Join-Path $root 'src\core\codex_model.cpp'),
-        (Join-Path $root 'src\core\codex_localization.cpp'),
-        (Join-Path $root 'src\core\library.cpp'),
-        (Join-Path $root 'src\core\text.cpp'),
-        (Join-Path $root 'src\core\query.cpp'),
-        (Join-Path $root 'src\game\filter_runtime.cpp'),
-        (Join-Path $root 'src\game\ports\object_lifecycle.cpp'),
-        (Join-Path $root 'src\game\ports\world_port.cpp'),
-        (Join-Path $root 'src\game\ports\pickup_port.cpp'),
-        (Join-Path $root 'src\game\ports\item_stats_port.cpp'),
-        (Join-Path $root 'src\game\ports\loot_visual_port.cpp'),
-        (Join-Path $root 'src\platform\filter_service.cpp'),
-        (Join-Path $root 'src\platform\codex_store.cpp'),
-        (Join-Path $root 'src\platform\arz.cpp'),
-        (Join-Path $root 'src\platform\arc.cpp'),
-        (Join-Path $root 'src\platform\paths.cpp')
-    ) + $pinyinSources
-    & $Compiler @flags -static -static-libgcc -static-libstdc++ -o $filterTestExe @filterTestSources $sqliteObj
-    if ($LASTEXITCODE -ne 0) { throw "装备过滤测试编译失败" }
-    & $filterTestExe
-    if ($LASTEXITCODE -ne 0) { throw "装备过滤测试未通过" }
-
-    # 控件采集仅在独立的 ImGui 测试程序中启用，正式 DLL 不链接测试替身。
-    Write-Host "== 运行过滤面板 ImGui 交互回归 =="
-    $uiTestExe = Join-Path $build 'gdib_filter_ui_tests.exe'
-    $uiTestSources = @(
-        'tests/filter_ui_test.cpp', 'src/core/query.cpp', 'src/core/filter_model.cpp',
-        'src/core/codex_model.cpp', 'src/core/codex_localization.cpp', 'src/core/text.cpp',
-        'src/platform/codex_store.cpp', 'src/platform/filter_service.cpp', 'src/platform/paths.cpp',
-        'third_party/imgui/imgui.cpp', 'third_party/imgui/imgui_draw.cpp',
-        'third_party/imgui/imgui_tables.cpp', 'third_party/imgui/imgui_widgets.cpp'
-    ) | ForEach-Object { Join-Path $root $_ }
-    & $Compiler @flags -O0 -DIMGUI_ENABLE_TEST_ENGINE -static -o $uiTestExe @uiTestSources @pinyinSources $sqliteObj -lgdi32 -limm32
-    if ($LASTEXITCODE -ne 0) { throw '过滤面板测试编译失败' }
-    $uiWork = [IO.Directory]::CreateTempSubdirectory('gdib-filter-ui-')
-    try {
-        & $uiTestExe $uiWork.FullName
-        if ($LASTEXITCODE -ne 0) { throw '过滤面板测试未通过' }
-    } finally {
-        if ($uiWork.Parent.FullName -eq [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath()) -and
-            $uiWork.Name.StartsWith('gdib-filter-ui-') -and -not ($uiWork.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            Remove-Item -LiteralPath $uiWork.FullName -Recurse -Force
-        }
-    }
-
     Write-Host "== 运行游戏 ABI / Hook / 符号表离线测试 =="
     $abiTestExe = Join-Path $build 'gdib_game_abi_tests.exe'
     & $Compiler @flags -static -static-libgcc -static-libstdc++ `
         -o $abiTestExe (Join-Path $root 'tests\game_abi_test.cpp') `
-        (Join-Path $root 'src\game\symbols.cpp')
+        (Join-Path $root 'src\game\symbols.cpp') `
+        (Join-Path $root 'src\game\ports\object_lifecycle.cpp') `
+        (Join-Path $root 'src\game\ports\stash_port.cpp') `
+        (Join-Path $root 'src\game\ports\world_port.cpp') `
+        (Join-Path $root 'src\app\state.cpp') `
+        (Join-Path $root 'src\platform\arz.cpp') `
+        (Join-Path $root 'src\platform\arc.cpp') `
+        (Join-Path $root 'src\platform\paths.cpp') `
+        (Join-Path $root 'src\core\text.cpp') -lshell32
     if ($LASTEXITCODE -ne 0) { throw "游戏 ABI 离线测试编译失败" }
     & $abiTestExe
     if ($LASTEXITCODE -ne 0) { throw "游戏 ABI 离线测试未通过" }
@@ -302,7 +220,7 @@ if ($Test) {
     }
 
     # 集成测试可访问五个实现文件的内部状态，仅编入测试进程。排除 DLL 入口和重复的翻译单元。
-    Write-Host "== 运行存档、取回、拾取恢复、ImGui 和渲染状态回归 =="
+    Write-Host "== 运行存档、取回、地面拾取、ImGui 和渲染状态回归 =="
     $included = @('src\app\main.cpp', 'src\game\bridge.cpp', 'src\ui\panel.cpp',
                   'src\game\hooks.cpp', 'src\ui\present.cpp', 'src\platform\store.cpp') | ForEach-Object { Join-Path $root $_ }
     $integrationSources = @($sources | Where-Object { $_ -notin $included }) +

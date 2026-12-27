@@ -1,6 +1,6 @@
 #pragma once
 // MSVC x64 STL 与 Grim Dawn 共享值类型 ABI 封装：
-// 集中管理 MsvcString / MsvcWString / MsvcVectorView / Replica / GameTextLineW / RacialBonusDamageOut。
+// 集中管理 MsvcString / MsvcWString / MsvcVectorView / Replica / GuardedReplica / GameTextLineW。
 // 关键约束：
 // 1. SSO 必须严格按 capacity（< 16 / < 8）而非 size 判定；
 // 2. 跨模块分配/释放必须遵循 MSVC _Allocate<16> 的 4096 字节对齐规则；
@@ -76,16 +76,9 @@ struct GameTextLineW {   // sizeof == 64
 };
 static_assert(sizeof(GameTextLineW) == 64, "GameTextLine 布局不对");
 static_assert(offsetof(GameTextLineW, text) == 8, "GameTextLine.text 偏移");
+static_assert(offsetof(GameTextLineW, needsProcessing) == 0x28, "GameTextLine.needsProcessing 偏移");
 static_assert(offsetof(GameTextLineW, leadingIcon) == 48, "GameTextLine.leadingIcon 偏移");
-
-// ItemEquipment::ContributeRacialBonusDamage 输出缓冲（+0x00 绝对伤害，+0x04 百分比伤害，预留尾部防扩展）
-struct RacialBonusDamageOut {
-    float absolute = 0.0f;
-    float percent = 0.0f;
-    uint64_t reserved[2] = {};
-};
-static_assert(offsetof(RacialBonusDamageOut, absolute) == 0, "RacialBonusDamageOut::absolute 偏移");
-static_assert(offsetof(RacialBonusDamageOut, percent) == 4, "RacialBonusDamageOut::percent 偏移");
+static_assert(offsetof(GameTextLineW, iconScale) == 0x38, "GameTextLine.iconScale 偏移");
 
 struct Replica {   // sizeof == 0x190
     uint32_t id;
@@ -107,17 +100,14 @@ struct Replica {   // sizeof == 0x190
     MsvcString ascendant1;
     MsvcString ascendant2;
     uint32_t var1;       // 镶嵌物完成度 / 碎片数（materiaCombines，供 AddRelic 使用）
-    // 1.3.1.2 物理布局为 +0x164 1字节标志 + 3B 对齐 + +0x168 8B 运行态值（非持久字段）；
-    // 保留字段名 velocity[3]（12B）与既有 GSV 序列化及结构体断言兼容。
-    float velocity[3];
+    // operator= 在 +0x164 复制一个标志，在 +0x168 复制 8 字节。按原始字节保留运行态数据。
+    uint8_t runtimeData[12];
     uint32_t owner;
     uint32_t unknownDropData;
     uint32_t stackSize;
-    // 历史兼容说明（不可互换物理偏移或 GSV 位图映射）：
-    // Game.dll 1.3.1.2 中 GetAffixRerolls 读 +0x17C、GetSeedRerolls 读 +0x180，
-    // GDIB 既有存档与 IAGD 导入链路均沿用同一物理偏移映射，保持无损往返。
-    uint32_t seedRerolls;    // 物理偏移 +0x17C（游戏实际对应 GetAffixRerolls）
-    uint32_t affixRerolls;   // 物理偏移 +0x180（游戏实际对应 GetSeedRerolls）
+    // 原生字段按 Item 的 getter 命名。历史 GSV / IAGD 字段名与游戏相反，读写时保留原有物理映射。
+    uint32_t gameAffixRerolls;
+    uint32_t gameSeedRerolls;
     uint32_t unknownFoa1;
     uint32_t unknownFoa2;
 };
@@ -135,14 +125,19 @@ static_assert(offsetof(Replica, relicBonus) == 0x0B0, "offset relicBonus");
 static_assert(offsetof(Replica, relicSeed) == 0x0D0, "offset relicSeed");
 static_assert(offsetof(Replica, enchantmentRecord) == 0x0D8, "offset enchantmentRecord");
 static_assert(offsetof(Replica, enchantmentLevel) == 0x0F8, "offset enchantmentLevel");
+static_assert(offsetof(Replica, enchantmentSeed) == 0x0FC, "offset enchantmentSeed");
 static_assert(offsetof(Replica, transmuteRecord) == 0x100, "offset transmuteRecord");
 static_assert(offsetof(Replica, ascendant1) == 0x120, "offset ascendant1");
 static_assert(offsetof(Replica, ascendant2) == 0x140, "offset ascendant2");
 static_assert(offsetof(Replica, var1) == 0x160, "offset var1");
-static_assert(offsetof(Replica, velocity) == 0x164, "offset velocity");
+static_assert(offsetof(Replica, runtimeData) == 0x164, "offset runtimeData");
+static_assert(sizeof(Replica::runtimeData) == 12, "sizeof runtimeData");
 static_assert(offsetof(Replica, owner) == 0x170, "offset owner");
+static_assert(offsetof(Replica, unknownDropData) == 0x174, "offset unknownDropData");
 static_assert(offsetof(Replica, stackSize) == 0x178, "offset stackSize");
-static_assert(offsetof(Replica, seedRerolls) == 0x17C, "offset seedRerolls");
+static_assert(offsetof(Replica, gameAffixRerolls) == 0x17C, "offset gameAffixRerolls");
+static_assert(offsetof(Replica, gameSeedRerolls) == 0x180, "offset gameSeedRerolls");
+static_assert(offsetof(Replica, unknownFoa1) == 0x184, "offset unknownFoa1");
 static_assert(offsetof(Replica, unknownFoa2) == 0x188, "offset unknownFoa2");
 
 // 与 MSVC 2019/2022 STL _Allocate<16> / _Deallocate<16> 字节级等价（共享动态 UCRT 堆）。
@@ -194,7 +189,32 @@ inline void initReplica(Replica& rep) {
     initMsvcString(rep.ascendant2);
 }
 
-// 严格读取 MSVC std::string：区分“合法空串（true, empty）”与“布局损坏/超长/空堆指针（false）”
+// 读/释放来自游戏的跨模块指针前先校验内存页可读，防止大版本中间插字段把整数误作堆指针解引用/free 导致崩溃。
+inline bool isReadableMemoryRange(const void* ptr, size_t bytes) {
+    if (!ptr || bytes == 0) return false;
+    uintptr_t cur = reinterpret_cast<uintptr_t>(ptr);
+    if (cur < 0x10000u) return false;  // 拦截空指针偏移或小整数误解释为指针
+    size_t remaining = bytes;
+    while (remaining > 0) {
+        MEMORY_BASIC_INFORMATION mbi = {};
+        if (!VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof(mbi))) return false;
+        if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
+        const DWORD prot = mbi.Protect & 0xFFu;
+        const bool readable = (prot == PAGE_READONLY || prot == PAGE_READWRITE || prot == PAGE_WRITECOPY ||
+                               prot == PAGE_EXECUTE_READ || prot == PAGE_EXECUTE_READWRITE ||
+                               prot == PAGE_EXECUTE_WRITECOPY);
+        if (!readable) return false;
+        const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (regionEnd <= cur) return false;
+        const size_t avail = static_cast<size_t>(regionEnd - cur);
+        if (avail >= remaining) return true;
+        cur = regionEnd;
+        remaining -= avail;
+    }
+    return true;
+}
+
+// 严格读取 MSVC std::string：区分“合法空串（true, empty）”与“布局损坏/超长/不可读堆指针（false）”
 inline bool tryReadMsvcString(const MsvcString& s, std::string& out, size_t maxLen = 16384) {
     out.clear();
     if (s.size > maxLen) return false;
@@ -205,7 +225,7 @@ inline bool tryReadMsvcString(const MsvcString& s, std::string& out, size_t maxL
     }
     if (s.size > s.cap || s.cap >= (1u << 20)) return false;
     if (s.size == 0) return true;
-    if (!s.ptr) return false;
+    if (!s.ptr || !isReadableMemoryRange(s.ptr, s.size)) return false;
     out.assign(s.ptr, s.size);
     return true;
 }
@@ -215,22 +235,31 @@ inline std::string readMsvcString(const MsvcString& s) {
     return tryReadMsvcString(s, out) ? out : std::string();
 }
 
-inline std::string toUtf8(const MsvcWString& s) {
-    if (s.size == 0 || s.size > 8192) return std::string();
+// 严格读取 MSVC std::wstring（UTF-16 → UTF-8）：校验 SSO/堆指针页可读性，拦截 GameTextLine 布局错位
+inline bool tryReadMsvcWString(const MsvcWString& s, std::string& out, size_t maxLen = 8192) {
+    out.clear();
+    if (s.size > maxLen) return false;
     const wchar_t* p = nullptr;
     if (s.cap < 8) {
-        if (s.size > 7 || s.size > s.cap) return std::string();
+        if (s.size > 7 || s.size > s.cap) return false;
+        if (s.size == 0) return true;
         p = s.buf;
     } else {
-        if (s.size > s.cap || s.cap >= (1u << 20)) return std::string();
+        if (s.size > s.cap || s.cap >= (1u << 20)) return false;
+        if (s.size == 0) return true;
+        if (!s.ptr || !isReadableMemoryRange(s.ptr, s.size * sizeof(wchar_t))) return false;
         p = s.ptr;
     }
-    if (!p) return std::string();
     const int n = WideCharToMultiByte(CP_UTF8, 0, p, static_cast<int>(s.size), nullptr, 0, nullptr, nullptr);
-    if (n <= 0) return std::string();
-    std::string out(static_cast<size_t>(n), '\0');
+    if (n <= 0) return false;
+    out.resize(static_cast<size_t>(n));
     WideCharToMultiByte(CP_UTF8, 0, p, static_cast<int>(s.size), &out[0], n, nullptr, nullptr);
-    return out;
+    return true;
+}
+
+inline std::string toUtf8(const MsvcWString& s) {
+    std::string out;
+    return tryReadMsvcWString(s, out) ? out : std::string();
 }
 
 // 严格写入 MSVC std::string：分配失败或超限时返回 false，避免静默丢词缀（G07）
@@ -258,14 +287,14 @@ inline void writeMsvcString(MsvcString& dst, const std::string& v) {
 }
 
 inline void freeMsvcString(MsvcString& s) {
-    if (s.cap >= 16 && s.cap < (1u << 20) && s.ptr) {
+    if (s.cap >= 16 && s.cap < (1u << 20) && s.ptr && isReadableMemoryRange(s.ptr, 1)) {
         msvcDeallocate(s.ptr, s.cap + 1);
     }
     initMsvcString(s);
 }
 
 inline void freeMsvcWString(MsvcWString& s) {
-    if (s.cap >= 8 && s.cap < (1u << 20) && s.ptr) {
+    if (s.cap >= 8 && s.cap < (1u << 20) && s.ptr && isReadableMemoryRange(s.ptr, sizeof(wchar_t))) {
         msvcDeallocate(s.ptr, (s.cap + 1) * sizeof(wchar_t));
     }
     memset(&s, 0, sizeof(s));
@@ -292,8 +321,8 @@ inline bool tryBuildItemReplica(const ItemRecord& r, Replica& rep) {
     rep.id = 0;
     rep.stackSize = 1;
     rep.seed = r.seed;
-    rep.seedRerolls = r.seedRerolls;
-    rep.affixRerolls = r.affixRerolls;
+    rep.gameAffixRerolls = r.seedRerolls;
+    rep.gameSeedRerolls = r.affixRerolls;
     rep.relicSeed = r.relicSeed;
     rep.enchantmentLevel = r.enchantmentLevel;
     rep.enchantmentSeed = r.enchantmentSeed;
@@ -313,10 +342,6 @@ inline bool tryBuildItemReplica(const ItemRecord& r, Replica& rep) {
     return ok;
 }
 
-inline void buildItemReplica(const ItemRecord& r, Replica& rep) {
-    (void)tryBuildItemReplica(r, rep);
-}
-
 struct ScopedReplica {
     Replica rep;
     ScopedReplica() { initReplica(rep); }
@@ -324,6 +349,38 @@ struct ScopedReplica {
     ScopedReplica(const ScopedReplica&) = delete;
     ScopedReplica& operator=(const ScopedReplica&) = delete;
 };
+
+// 带尾部 128 字节哨兵的栈副本：不依赖 PE 指纹强阻断时，若未来大资料片扩容 ItemReplicaInfo
+// （即使一次新增多个 std::string 成员），GetItemReplicaInfo 越界写入也会立即被哨兵拦截而不破坏调用栈。
+struct GuardedReplica {
+    static constexpr size_t kCanaryWords = 16;  // 16 * 8 = 128 字节保护区
+    static constexpr uint64_t kCanarySeed = 0x474449425F524550ULL;
+    static constexpr uint64_t kCanaryStep = 0x9E3779B97F4A7C15ULL;
+
+    Replica rep;
+    uint64_t canary[kCanaryWords];
+
+    static constexpr uint64_t canaryWord(size_t i) {
+        return kCanarySeed ^ (static_cast<uint64_t>(i + 1) * kCanaryStep);
+    }
+
+    GuardedReplica() {
+        initReplica(rep);
+        for (size_t i = 0; i < kCanaryWords; ++i) canary[i] = canaryWord(i);
+    }
+    ~GuardedReplica() { freeReplica(rep); }
+    bool canaryIntact() const {
+        for (size_t i = 0; i < kCanaryWords; ++i) {
+            if (canary[i] != canaryWord(i)) return false;
+        }
+        return true;
+    }
+    GuardedReplica(const GuardedReplica&) = delete;
+    GuardedReplica& operator=(const GuardedReplica&) = delete;
+};
+static_assert(offsetof(GuardedReplica, rep) == 0, "GuardedReplica::rep 必须位于偏移 0");
+static_assert(offsetof(GuardedReplica, canary) == sizeof(Replica), "哨兵必须紧贴 Replica 尾部");
+static_assert(sizeof(GuardedReplica::canary) == 128, "GuardedReplica 尾部保护区应为 128 字节");
 
 using MsvcGameTextVector = MsvcVectorView<GameTextLineW>;
 

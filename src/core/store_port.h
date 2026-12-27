@@ -15,8 +15,6 @@ using DescTypeResolver = std::string_view (*)(const ItemRecord&);
 
 struct DescQueryParams {
     std::string search;
-    std::string baseRecord;  // 图鉴跳转时精确匹配底材 DBR
-    std::string ownershipMod; // 图鉴定位的资料来源，仅用于已拥有的底材
     std::string statName;
     int statMin = -999999;
     int statMax = 999999;

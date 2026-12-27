@@ -1,22 +1,17 @@
-// 游戏钩子：AddItem 两个重载、每帧 Update、输入过滤、暂停/音频、地面拾取与装备过滤原子组。
+// 游戏钩子（极简 7 目标版）：AddItem 两个重载、每帧 Update、输入过滤与 2 钩子地面直存。
 // 钩子里只做“最短路径”：判定 + 转交 ports/bridge/app，不在钩子里写业务。
 #include <windows.h>
 
 #include <atomic>
-#include <cstdio>
-#include <cstring>
 #include <iterator>
 
 #include "MinHook.h"
 #include "app/frame.h"
-#include "core/library.h"
 #include "game/api.h"
 #include "game/bridge.h"
-#include "game/filter_runtime.h"
 #include "game/hook_plan.h"
 #include "game/hooks.h"
-#include "game/ports/loot_visual_port.h"
-#include "game/ports/pickup_port.h"
+#include "game/ports/object_lifecycle.h"
 #include "game/ports/world_port.h"
 #include "game/symbols.h"
 #include "gdia.h"
@@ -28,59 +23,43 @@ static AddItemFn o_addItem = nullptr;
 static AddItemDropFn o_addItemDrop = nullptr;
 static UpdateFn o_update = nullptr;
 static void (*o_executePickup)(void*) = nullptr;
-static void (*o_removeWorldEntity)(void*, void*, bool) = nullptr;
-static bool (*o_giveItemToPlayer)(void*, uint32_t, bool) = nullptr;
-static PassLootFilterFn o_passLootFilter = nullptr;
-static ItemVoidFn o_createBeamLoop = nullptr;
-static ItemVoidFn o_createBeamEnd = nullptr;
-static ToggleLootBeamFn o_toggleLootBeam = nullptr;
-static AppendDetailMapFn o_appendDetailMapData = nullptr;
-static ItemVoidFn o_playDropSound = nullptr;
-static OnPickupFn o_onPickup = nullptr;
+static GiveItemToCharacterFn o_giveItemToCharacter = nullptr;
 static std::atomic<bool> g_groundPickupAvailable{false};
 
-struct GroundPickupContext {
+// 单人地面拾取作用域：
+// CharPickUpConfigCmd::Execute 内部依次执行 Item::OnPickup → World::RemoveEntity →
+// Player::GiveItemToCharacter(item, false, true) → item->pickupOk = 0。
+// 我们在 GiveItemToCharacter 进包前直接拦截并同步落盘到 GDIB 仓库，若成功则跳过进包并记录 capturedItem，
+// 待 CharPickUpConfigCmd::Execute 彻底返回后再调用 ObjectManager::DestroyObjectEx 延迟销毁，
+// 既不触碰玩家背包与装备槽（背包满也能拾取、绝不重复、无需 pickup.pending），又避免对仍在执行的命令产生 UAF。
+struct GroundPickupScope {
     void* player = nullptr;
-    void* item = nullptr;
-    uint32_t itemId = 0;
-    bool delivered = false;
+    void* capturedItem = nullptr;
 };
-static thread_local GroundPickupContext* g_groundPickup = nullptr;
+static thread_local GroundPickupScope* g_groundPickup = nullptr;
 
 bool groundPickupAvailable() { return g_groundPickupAvailable.load(); }
 
 static void hkExecutePickup(void* command) {
-    GroundPickupContext pickup;
+    GroundPickupScope scope;
     auto* previous = g_groundPickup;
-    if (!previous && canObserveGroundPickup()) pickup.player = game::ports::mainPlayer(g_engine);
-    g_groundPickup = pickup.player ? &pickup : nullptr;
+    if (!previous && canObserveGroundPickup()) scope.player = game::ports::mainPlayer(g_engine);
+    g_groundPickup = scope.player ? &scope : nullptr;
     o_executePickup(command);
     g_groundPickup = previous;
-    if (pickup.delivered) tryCaptureGroundPickup(pickup.player, pickup.item, pickup.itemId);
+    if (scope.capturedItem) game::ports::recycleObject(scope.capturedItem);
 }
 
-static void hkRemoveWorldEntity(void* world, void* entity, bool updateSections) {
-    // 原版拾取只有在物品位于世界中时才会调用这一步，记录同一件物品的 ID。
-    if (g_groundPickup && entity && game::ports::isEntityInWorld(entity) && game::isEquipment(entity)) {
-        g_groundPickup->item = entity;
-        g_groundPickup->itemId = game::ports::objectIdOf(entity);
-        g_groundPickup->delivered = false;
+static void hkGiveItemToCharacter(void* player, void* item, bool skipSound, bool flag) {
+    if (g_groundPickup && !g_groundPickup->capturedItem && player && item &&
+        player == g_groundPickup->player && tryCaptureGroundPickup(player, item)) {
+        g_groundPickup->capturedItem = item;
+        return;
     }
-    o_removeWorldEntity(world, entity, updateSections);
+    o_giveItemToCharacter(player, item, skipSound, flag);
 }
-
-static bool hkGiveItemToPlayer(void* controller, uint32_t itemId, bool flag) {
-    const bool given = o_giveItemToPlayer(controller, itemId, flag);
-    if (given && g_groundPickup && itemId && g_groundPickup->itemId == itemId)
-        g_groundPickup->delivered = true;
-    return given;
-}
-
-void updatePauseState();   // 实现在本文件末尾
 
 bool callOriginalAddItem(void* sack, const void* pos, void* item, bool skipSound) {
-    // 内部回填/取回调用原版 AddItem 时屏蔽 PlayDropSound 过滤钩子，避免回填音效误触发掉落过滤/日志（G06）
-    game::ports::ScopedSuppressDropSoundFilter suppressSound;
     return o_addItem(sack, pos, item, skipSound);
 }
 
@@ -99,19 +78,6 @@ static void hkUpdate(void* engine, int unk) {
     app::onGameFrame(engine);
     o_update(engine, unk);
 }
-
-// ---- 装备过滤钩子（最短路径转交 filter_runtime）
-static bool hkPassLootFilter(const void* item, int ignoreMode) {
-    return filter_rt::onPassLootFilter(item, ignoreMode, o_passLootFilter);
-}
-static void hkCreateBeamLoop(void* item) { filter_rt::onCreateBeamLoop(item, o_createBeamLoop); }
-static void hkCreateBeamEnd(void* item) { filter_rt::onCreateBeamEnd(item, o_createBeamEnd); }
-static void hkToggleLootBeam(void* item, bool show) { filter_rt::onToggleLootBeam(item, show, o_toggleLootBeam); }
-static void hkAppendDetailMapData(void* item, void* outVec) {
-    filter_rt::onAppendDetailMapData(item, outVec, o_appendDetailMapData);
-}
-static void hkPlayDropSound(void* item) { filter_rt::onPlayDropSound(item, o_playDropSound); }
-static void hkOnPickup(void* item, void* character) { filter_rt::onPickup(item, character, o_onPickup); }
 
 static GetAsyncKeyStateFn o_getAsyncKeyState = nullptr;
 static PeekMessageAFn o_peekMessageA = nullptr;
@@ -185,100 +151,6 @@ static BOOL WINAPI hkPeekMessageA(LPMSG msg, HWND hwnd, UINT min, UINT max, UINT
     return o_peekMessageA(msg, hwnd, min, max, remove);
 }
 
-// ---- 面板打开时暂停游戏时间 + 音频
-static std::atomic<bool> g_pausedByUs{false};
-static SoundUpdateFn o_soundUpdate = nullptr;
-static SoundPauseFn o_soundUnPause = nullptr;
-static std::atomic<void*> g_soundManager{nullptr};
-static std::atomic<bool> g_audioPausedByUs{false};
-static UnpauseGameTimeFn o_unpauseGameTime = nullptr;
-
-static void hkSoundUpdate(void* self, int a, const void* frustum) {
-    g_soundManager = self;
-    o_soundUpdate(self, a, frustum);
-}
-
-static void hkSoundUnPause(void* self) {
-    if (g_wantPause && g_audioPausedByUs.load()) {
-        static std::atomic<unsigned> n{0};
-        if ((++n % 20) == 1) logf("拦下 SoundManager::UnPause（面板打开中，累计 %u 次）", n.load());
-        return;
-    }
-    g_audioPausedByUs = false;
-    if (o_soundUnPause) o_soundUnPause(self);
-}
-
-static void applyAudioPause(bool pause) {
-    void* manager = g_soundManager.load();
-    if (!manager) return;
-    if (pause) {
-        if (!g_audioPausedByUs && game::api().soundPause) {
-            game::api().soundPause(manager);
-            g_audioPausedByUs = true;
-            logf("面板打开 → 已暂停音频");
-        }
-    } else {
-        if (g_audioPausedByUs.exchange(false)) {
-            if (o_soundUnPause)
-                o_soundUnPause(manager);
-            else if (game::api().soundUnPause)
-                game::api().soundUnPause(manager);
-            logf("面板关闭 → 恢复音频");
-        }
-    }
-}
-
-static void updatePauseStateAt(uint64_t now) {
-    if (!game::api().pauseGameTime || !game::api().unpauseGameTime) return;
-
-    static long pendingWant = -1;
-    static uint64_t pendingSince = 0;
-    const long target = (g_wantPause != 0) ? 1 : 0;
-    if (target != pendingWant) {
-        pendingWant = target;
-        pendingSince = now;
-        return;
-    }
-    if (now - pendingSince < 600) return;
-
-    const bool want = (target != 0);
-
-    if (want) {
-        if (g_engine && !game::ports::mainPlayer(g_engine)) return;
-        if (game::api().isGameTimePaused && game::api().isGameTimePaused()) return;
-        game::api().pauseGameTime();
-        applyAudioPause(true);
-        if (!g_pausedByUs) {
-            g_pausedByUs = true;
-            logf("面板打开 → 已暂停游戏时间（角色停止、不会自动存档）");
-        } else {
-            logf("检测到世界时间被恢复 → 重新暂停（面板仍打开）");
-        }
-    } else if (g_pausedByUs.load() || g_audioPausedByUs.load()) {
-        if (g_pausedByUs.exchange(false)) {
-            if (o_unpauseGameTime)
-                o_unpauseGameTime();
-            else
-                game::api().unpauseGameTime();
-        }
-        applyAudioPause(false);
-        logf("面板关闭 → 恢复游戏时间");
-    }
-}
-
-void updatePauseState() { updatePauseStateAt(GetTickCount64()); }
-
-static void hkUnpauseGameTime() {
-    if (g_wantPause && g_pausedByUs.load()) {
-        static std::atomic<unsigned> swallowed{0};
-        if ((++swallowed % 20) == 1)
-            logf("拦下 UnpauseGameTime（面板打开中，累计 %u 次）", swallowed.load());
-        return;
-    }
-    g_pausedByUs = false;
-    if (o_unpauseGameTime) o_unpauseGameTime();
-}
-
 static int mhInitAdapter() { return static_cast<int>(MH_Initialize()); }
 static int mhUninitAdapter() { return static_cast<int>(MH_Uninitialize()); }
 static int mhCreateAdapter(void* target, void* detour, void** orig) {
@@ -289,12 +161,6 @@ static int mhDisableAdapter(void* target) { return static_cast<int>(MH_DisableHo
 static int mhRemoveAdapter(void* target) { return static_cast<int>(MH_RemoveHook(target)); }
 
 bool installHooks() {
-    logf("暂停接口: pause=%p unpause=%p isPaused=%p", (void*)game::api().pauseGameTime,
-         (void*)game::api().unpauseGameTime, (void*)game::api().isGameTimePaused);
-    logf("音频接口: update=%p pause=%p unpause=%p", game::api().soundUpdate, (void*)game::api().soundPause,
-         (void*)game::api().soundUnPause);
-    if (!game::api().pauseGameTime) logf("WARN 找不到 Engine.dll，暂停功能不可用");
-
     if (!GetModuleHandleA("Game.dll")) return false;
     const auto& a = game::api();
     if (!a.addItem || !a.addItemDrop || !a.update) {
@@ -308,33 +174,17 @@ bool installHooks() {
         {"AddItemDrop", (void*)a.addItemDrop, (void*)hkAddItemDrop, (void**)&o_addItemDrop},
         {"Update", (void*)a.update, (void*)hkUpdate, (void**)&o_update},
     };
-    const bool filterReady = game::lootFilterSymbolsReady();
-    if (!filterReady) logf("装备过滤钩子不可用：原版过滤接口不完整（已自动降级）");
     game::HookSpec optionalHooks[] = {
-        {"UnpauseGameTime", (void*)a.unpauseGameTime, (void*)hkUnpauseGameTime, (void**)&o_unpauseGameTime},
-        {"SoundManager::Update", a.soundUpdate, (void*)hkSoundUpdate, (void**)&o_soundUpdate},
-        {"SoundManager::UnPause", (void*)a.soundUnPause, (void*)hkSoundUnPause, (void**)&o_soundUnPause},
         {"PeekMessageA", (void*)a.peekMessageA, (void*)hkPeekMessageA, (void**)&o_peekMessageA},
         {"GetAsyncKeyState", (void*)a.getAsyncKeyState, (void*)hkGetAsyncKeyState, (void**)&o_getAsyncKeyState},
     };
-    game::HookSpec filterHooks[] = {
-        {"Item::PassLootFilter", filterReady ? (void*)a.passLootFilter : nullptr, (void*)hkPassLootFilter, (void**)&o_passLootFilter},
-        {"Item::CreateBeamLoop", filterReady ? (void*)a.createBeamLoop : nullptr, (void*)hkCreateBeamLoop, (void**)&o_createBeamLoop},
-        {"Item::CreateBeamEnd", filterReady ? (void*)a.createBeamEnd : nullptr, (void*)hkCreateBeamEnd, (void**)&o_createBeamEnd},
-        {"Item::ToggleLootBeam", filterReady ? (void*)a.toggleLootBeam : nullptr, (void*)hkToggleLootBeam, (void**)&o_toggleLootBeam},
-        {"Item::AppendDetailMapData", filterReady ? (void*)a.appendDetailMapData : nullptr, (void*)hkAppendDetailMapData, (void**)&o_appendDetailMapData},
-        {"Item::PlayDropSound", filterReady ? (void*)a.playDropSound : nullptr, (void*)hkPlayDropSound, (void**)&o_playDropSound},
-        {"Item::OnPickup", filterReady ? (void*)a.onPickup : nullptr, (void*)hkOnPickup, (void**)&o_onPickup},
-    };
     const bool pickupReady = game::groundPickupSymbolsReady();
-    if (!pickupReady) logf("地面拾取转存不可用：原版接口不完整");
+    if (!pickupReady) logf("地面拾取直存不可用：原版接口不完整");
     game::HookSpec pickupHooks[] = {
         {"CharPickUpConfigCmd::Execute", pickupReady ? (void*)a.executePickup : nullptr, (void*)hkExecutePickup,
          (void**)&o_executePickup},
-        {"World::RemoveEntity", pickupReady ? (void*)a.removeWorldEntity : nullptr, (void*)hkRemoveWorldEntity,
-         (void**)&o_removeWorldEntity},
-        {"ControllerPlayer::GiveItemToPlayer", pickupReady ? (void*)a.giveItemToPlayer : nullptr,
-         (void*)hkGiveItemToPlayer, (void**)&o_giveItemToPlayer},
+        {"Player::GiveItemToCharacter", pickupReady ? (void*)a.giveItemToCharacter : nullptr,
+         (void*)hkGiveItemToCharacter, (void**)&o_giveItemToCharacter},
     };
 
     const game::HookOps ops = {
@@ -353,8 +203,7 @@ bool installHooks() {
         ops,
         requiredHooks, std::size(requiredHooks),
         optionalHooks, std::size(optionalHooks),
-        pickupHooks, pickupReady ? std::size(pickupHooks) : 0,
-        filterHooks, filterReady ? std::size(filterHooks) : 0);
+        pickupHooks, pickupReady ? std::size(pickupHooks) : 0);
 
     if (!r.initialized) {
         logf("FATAL MinHook 初始化失败");
@@ -362,7 +211,6 @@ bool installHooks() {
     }
     if (!r.requiredOk) {
         g_groundPickupAvailable.store(false);
-        filter_rt::setHooksActive(false);
         logf("FATAL 必需钩子安装或启用失败（batch=%d），已全量回滚（rolledBack=%d）",
              r.batchEnableStatus, r.rolledBack ? 1 : 0);
         return false;
@@ -370,15 +218,6 @@ bool installHooks() {
     if (!r.batchEnableOk) {
         logf("WARN MH_EnableHook(MH_ALL_HOOKS)=%d，已通过逐个启用恢复必需钩子（兼容 MH_ERROR_ENABLED）",
              r.batchEnableStatus);
-    }
-
-    const bool filterHooksOk = r.atomicGroup2Enabled;
-    filter_rt::setHooksActive(filterHooksOk);
-    if (filterHooksOk) {
-        logf("装备过滤钩子已就绪（7/7 原子启用：PassLootFilter/Beam/Minimap/Sound/Pickup；L1 样式覆盖=%s）",
-             game::ports::visualOverrideAvailable() ? "开" : "降级");
-    } else if (filterReady) {
-        logf("WARN 装备过滤钩子原子组启用失败并已撤销，过滤功能已降级");
     }
 
     for (const auto& h : optionalHooks) {
@@ -390,10 +229,10 @@ bool installHooks() {
     }
 
     g_groundPickupAvailable.store(r.atomicGroupEnabled);
-    if (r.atomicGroupEnabled) logf("地面拾取转存钩子已就绪");
-    else if (pickupReady) logf("地面拾取转存不可用：原子钩子组挂钩失败并已撤销");
+    if (r.atomicGroupEnabled) logf("地面拾取直存钩子已就绪（2 钩子进包前直存，无 pickup.pending）");
+    else if (pickupReady) logf("地面拾取直存不可用：原子钩子组挂钩失败并已撤销");
 
-    logf("必需钩子已启用：AddItem=%d AddItemDrop=%d Update=%d（共 18 个 MinHook 目标）",
+    logf("必需钩子已启用：AddItem=%d AddItemDrop=%d Update=%d（共 7 个 MinHook 目标）",
          requiredHooks[0].enabled ? 1 : 0, requiredHooks[1].enabled ? 1 : 0,
          requiredHooks[2].enabled ? 1 : 0);
     return true;

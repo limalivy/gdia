@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
-#include <cstdlib>
 #include <string_view>
 
 #include "core/text.h"
@@ -412,12 +411,10 @@ bool rankValue(const std::string& raw, double& out) {
     // 若首数字位于行首且后续仅是 DoT 持续时间（如 "180 燃烧伤害，持续 3 秒"），仍按首数值比较；
     // 其余多数值行（如 "每 2 秒造成 4 点伤害"）退出排序。
     size_t extraCount = 0;
-    size_t extraPos = std::string::npos;
     for (size_t i = first + length; i < t.size();) {
         const size_t nlen = readNumber(t, i);
         if (nlen) {
             ++extraCount;
-            if (extraPos == std::string::npos) extraPos = i;
             i += nlen;
         } else {
             ++i;

@@ -15,7 +15,7 @@
 #include "core/session.h"
 #include "core/store_port.h"
 #include "core/text.h"
-#include "game/replica.h"
+#include "game/abi/msvc_abi.h"
 
 namespace {
 std::vector<gdia::ItemRecord> g_fakeStored;
@@ -371,14 +371,12 @@ void testLibraryNotifications() {
     CHECK(!gdia::lib::enqueueInsert(item.id) && gdia::lib::pendingCount() == 1);
     CHECK(!gdia::lib::enqueueInsert(99999));
     gdia::ItemRecord current;
-    gdia::ItemRecord refreshed = item;
-    refreshed.name = "更新后的戒指名称";
-    CHECK(gdia::lib::replaceInMemory(item.id, refreshed));
+    CHECK(gdia::lib::updateDisplay(item.id, item.level, "更新后的戒指名称", {}));
     CHECK(gdia::lib::read(item.id, current) && current.returnState == gdia::ReturnState::Queued);
     CHECK(gdia::lib::markReturned(item.id));   // 模拟游戏 AddItem 确认成功
     CHECK(gdia::lib::pendingCount() == 0 && !gdia::lib::enqueueInsert(item.id));
     CHECK(gdia::lib::remove(item.id));
-    CHECK(gdia::lib::count() == 0 && gdia::lib::all().empty() && gdia::lib::ids().empty());
+    CHECK(gdia::lib::count() == 0 && gdia::lib::snapshot(nullptr)->empty() && gdia::lib::ids().empty());
     CHECK(!gdia::lib::read(item.id, current) && g_fakeStored.empty());
     const auto returnedSnapshot = gdia::lib::snapshot(nullptr);
     CHECK(returnedSnapshot->empty());   // 成功后直接从列表移除，不保留历史行
@@ -418,8 +416,7 @@ void testLibraryNotifications() {
     CHECK(gdia::lib::read(item.id, current) && current.returnState == gdia::ReturnState::Returned);
     CHECK(!gdia::lib::enqueueInsert(item.id) && gdia::lib::pendingCount() == 0);
     CHECK(gdia::lib::count() == 1 && g_fakeStored.size() == 1);   // 不静默删掉磁盘对应的记录
-    refreshed.id = item.id;
-    CHECK(gdia::lib::replaceInMemory(item.id, refreshed));
+    CHECK(gdia::lib::updateDisplay(item.id, item.level, "更新后的戒指名称", {}));
     CHECK(gdia::lib::read(item.id, current) && current.returnState == gdia::ReturnState::Returned);
     g_fakeRemoveFails = false;
     CHECK(gdia::lib::remove(item.id));
@@ -458,11 +455,12 @@ void testLibraryNotifications() {
     CHECK((*refreshedSnapshot)[0]->level == 100 && (*refreshedSnapshot)[0]->lines.size() == 1 &&
           (*refreshedSnapshot)[0]->lines[0].text == "刷新后名称");
 
-    gdia::ItemRecord rescuedItem = item;
-    rescuedItem.id = 99;
-    rescuedItem.name = "抢救装备";
-    gdia::lib::addRescued({rescuedItem}, "offline");
-    CHECK(gdia::lib::contains(99) && gdia::lib::read(99, current) && current.name == "抢救装备");
+    gdia::ItemRecord replacedItem = item;
+    replacedItem.id = 99;
+    replacedItem.name = "替换装备";
+    std::string stampOut;
+    gdia::lib::replaceAll({replacedItem}, stampOut);
+    CHECK(gdia::lib::contains(99) && gdia::lib::read(99, current) && current.name == "替换装备");
     gdia::lib::init("offline");
 }
 
@@ -626,25 +624,23 @@ void testSession() {
     using gdia::session::step;
 
     World inWorld;
-    inWorld.engineReady = true;
     inWorld.playerAlive = true;
 
     State s;
     s = step(s, inWorld, true, false);   // F8 开
-    CHECK(s.wanted && s.visible && s.paused);
+    CHECK(s.wanted && s.visible);
 
     s = step(s, inWorld, true, false);   // F8 关
-    CHECK(!s.wanted && !s.visible && !s.paused);
+    CHECK(!s.wanted && !s.visible);
 
     World menu;   // 主菜单：不在世界里 → F8 无效、面板隐藏（意图保留）
-    menu.engineReady = true;
-    s = step(State{true, true, true}, menu, true, false);
+    s = step(State{true, true}, menu, true, false);
     CHECK(s.wanted && !s.visible);
 
     // 仓库打开：面板强制隐藏，但用户意图保留；仓库关掉后自动回来
     World stash = inWorld;
     stash.stashOpen = true;
-    s = step(State{true, true, true}, stash, false, false);
+    s = step(State{true, true}, stash, false, false);
     CHECK(s.wanted && !s.visible);
     s = step(s, inWorld, false, false);
     CHECK(s.visible);
@@ -652,14 +648,14 @@ void testSession() {
     // 重建期间：ESC 与 F8 都无效
     World busy = inWorld;
     busy.refreshBusy = true;
-    s = step(State{true, true, true}, busy, false, true);
+    s = step(State{true, true}, busy, false, true);
     CHECK(s.wanted);
     s = step(State{}, busy, true, false);
     CHECK(!s.wanted);
 
     // 正常 ESC 收起
-    s = step(State{true, true, true}, inWorld, false, true);
-    CHECK(!s.wanted && !s.visible && !s.paused);
+    s = step(State{true, true}, inWorld, false, true);
+    CHECK(!s.wanted && !s.visible);
 }
 
 }  // namespace

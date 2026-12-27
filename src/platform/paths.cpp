@@ -1,6 +1,7 @@
 #include "platform/paths.h"
 
 #include <windows.h>
+#include <shlobj.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -129,10 +130,6 @@ std::wstring pathToWide(std::string_view path) {
     return win_utf8::toWide(path);
 }
 
-std::string pathToUtf8(std::string_view path) {
-    return win_utf8::pathToUtf8(path);
-}
-
 const std::string& gameRoot() {
     static const std::string root = [] {
         wchar_t buf[MAX_PATH] = {};
@@ -154,11 +151,6 @@ std::vector<std::string> expansionDirs(const std::string& root) {
     return numberedDirs(root, "gdx");
 }
 
-std::vector<std::string> expansionDirs() {
-    static const auto dirs = expansionDirs(gameRoot());
-    return dirs;
-}
-
 std::vector<std::string> survivalDirs(const std::string& root) {
     std::vector<std::string> out;
     if (dirExistsW(pathToWide(root + "\\mods\\survivalmode"))) {
@@ -168,33 +160,51 @@ std::vector<std::string> survivalDirs(const std::string& root) {
     return out;
 }
 
-std::vector<std::string> survivalDirs() {
-    static const auto dirs = survivalDirs(gameRoot());
+static const std::vector<std::string>& cachedDlcDirs() {
+    static const auto dirs = [] {
+        std::vector<std::string> out = survivalDirs(gameRoot());
+        for (auto& g : expansionDirs(gameRoot())) out.push_back(std::move(g));
+        return out;
+    }();
     return dirs;
 }
 
-std::vector<std::string> dlcDirs(const std::string& root) {
-    std::vector<std::string> out = survivalDirs(root);
-    for (auto& g : expansionDirs(root)) out.push_back(std::move(g));
-    return out;
+static std::string readOptionsLanguageLine() {
+    wchar_t doc[MAX_PATH] = {};
+    if (SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, SHGFP_TYPE_CURRENT, doc) != S_OK) return {};
+    const std::wstring path = std::wstring(doc) + L"\\My Games\\Grim Dawn\\Settings\\options.txt";
+    FILE* f = _wfopen(path.c_str(), L"rb");
+    if (!f) return {};
+    char line[512];
+    std::string lang;
+    while (fgets(line, sizeof(line), f)) {
+        std::string_view sv(line);
+        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+        if (sv.size() >= 8 && _strnicmp(sv.data(), "language", 8) == 0 &&
+            (sv.size() == 8 || sv[8] == ' ' || sv[8] == '\t' || sv[8] == '=')) {
+            const size_t first = sv.find('"');
+            const size_t last = sv.rfind('"');
+            if (first != std::string_view::npos && last > first) {
+                lang.assign(sv.substr(first + 1, last - first - 1));
+            }
+            break;
+        }
+    }
+    fclose(f);
+    return lang;
 }
 
-std::vector<std::string> dlcDirs() {
-    static const auto dirs = dlcDirs(gameRoot());
-    return dirs;
-}
-
-static std::string buildStamp(bool expansionText) {
+std::string buildDataStamp() {
     std::vector<StampFile> v;
     // 本体 + 资料片 + 试炼场：物品 dbr、词缀 dbr、掉落表都在这些 ARZ 里
     addStampFile(v, "database\\database.arz");
-    for (const auto& dir : dlcDirs()) {
+    for (const auto& dir : cachedDlcDirs()) {
         addStampGlob(v, dir + "\\database", "*.arz");
-        if (expansionText) addStampGlob(v, dir + "\\resources", "Text_*.arc");
+        addStampGlob(v, dir + "\\resources", "Text_*.arc");
     }
     addStampGlob(v, "resources", "Text_*.arc");
     addStampGlob(v, "localization", "*.zip");
-    if (expansionText) addStampLocalizationDirs(v);
+    addStampLocalizationDirs(v);
     addStampMods(v);
     // 版本也纳进来：Game.dll 一变就是整个游戏换版，文本同样要重建
     addStampFile(v, "x64\\Game.dll");
@@ -202,7 +212,7 @@ static std::string buildStamp(bool expansionText) {
 
     std::sort(v.begin(), v.end(),
               [](const StampFile& a, const StampFile& b) { return a.rel < b.rel; });
-    std::string s;
+    std::string s = "lang|" + readOptionsLanguageLine() + "\n";
     char line[600];
     for (const auto& f : v) {
         snprintf(line, sizeof(line), "%s|%llu|%llu\n", f.rel.c_str(), f.size, f.ftime);
@@ -210,10 +220,6 @@ static std::string buildStamp(bool expansionText) {
     }
     return s;
 }
-
-std::string buildDataStamp() { return buildStamp(false); }
-
-std::string buildCodexDataStamp() { return buildStamp(true); }
 
 void logStampDiff(const std::string& a, const std::string& b) {
     auto next = [](const std::string& s, size_t& p) {

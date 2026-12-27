@@ -14,29 +14,22 @@
 #include <limits>
 #include <numeric>
 #include <string>
-#include <string_view>
 #include <thread>
 #include <unordered_set>
 #include <vector>
 
 #include "imgui.h"
 
-#include "core/codex_model.h"
 #include "core/compare.h"
 #include "core/library.h"
 #include "core/panel_model.h"
-#include "core/query.h"
 #include "core/store_port.h"
 #include "core/text.h"
 #include "gdia.h"
 #include "platform/arz.h"
-#include "platform/codex_store.h"
-#include "platform/filter_service.h"
 #include "platform/icons.h"
 #include "platform/panel_prefs.h"
 #include "platform/store_control.h"
-#include "ui/codex_panel.h"
-#include "ui/filter_panel.h"
 #include "ui/ime.h"
 #include "ui/panel_style.h"
 
@@ -104,9 +97,6 @@ static bool textButton(const char* label, ImU32 tint) {
 }
 
 // 面板自己的视图状态：选中/固定（只影响显示，不影响库存）
-enum class PanelPage { Warehouse, Codex, Filter };
-static PanelPage g_activePage = PanelPage::Warehouse;
-static FilterLinkRequest g_pendingFilterLink;
 static uint32_t g_selected = 0;   // 当前选中的物品 id
 static uint32_t g_pinned = 0;      // 被固定的物品 id；0 表示没有
 static int g_pinnedSide = -1; // 固定件所在栏：0=左 1=右
@@ -216,8 +206,8 @@ static ImVec4 colorForClass(uint32_t cls) {
 // ---- 搜索状态（对齐 iagd ItemSearchRequest 里我们能支撑的部分）
 static char g_search[160] = "";
 static char g_statName[80] = "";
-static const int kStatMinDefault = panel::kStatMinDefault;   // 下限默认值（不启用数值过滤）
-static const int kStatMaxDefault = panel::kStatMaxDefault;   // 上限默认值
+using panel::kStatMaxDefault;
+using panel::kStatMinDefault;
 static int g_statMin = kStatMinDefault;
 static int g_statMax = kStatMaxDefault;
 
@@ -373,27 +363,25 @@ void onPanelHidden() {
     g_confirmDelete = 0;
     g_confirmName.clear();
     clearGroupComparison();
-    filter_svc::flushPendingSave(true);
     ++g_panelSession;
 }
 
-static void drawReturnButton(const ItemRecord& item, bool pickupLocked, bool blocked, bool afterPin = false) {
+static void drawReturnButton(const ItemRecord& item, bool blocked, bool afterPin = false) {
     const bool queued = item.returnState == ReturnState::Queued;
     const bool returned = item.returnState == ReturnState::Returned;
     const bool requested = queued || returned;
     const bool stacked = item.stackSize > 1;
-    const char* label = pickupLocked ? "待核对" : queued ? "待入仓" : returned ? "已取回" : stacked ? "堆叠" : "取回";
+    const char* label = queued ? "待入仓" : returned ? "已取回" : stacked ? "堆叠" : "取回";
     if (afterPin) {
         const float width = ImGui::CalcTextSize(label).x + ImGui::GetStyle().FramePadding.x * 2.0f;
         const float availRight = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
         if (ImGui::GetItemRectMax().x + 12.0f + width <= availRight) ImGui::SameLine(0.0f, 12.0f);
     }
-    ImGui::BeginDisabled(blocked || requested || pickupLocked || stacked);
+    ImGui::BeginDisabled(blocked || requested || stacked);
     if (primaryButton(label)) requestInsert(item.id);
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        if (pickupLocked) ImGui::SetTooltip("请先核对地面拾取的装备归属。");
-        else if (queued) ImGui::SetTooltip("已排队等待入仓：请打开共享仓库，装备将自动放入倒数第二页（仅一页时放入该页）。");
+        if (queued) ImGui::SetTooltip("已排队等待入仓：请打开共享仓库，装备将自动放入倒数第二页（仅一页时放入该页）。");
         else if (returned) ImGui::SetTooltip("已完成取回。");
         else if (stacked) ImGui::SetTooltip("旧记录包含多件装备，暂不支持整叠取回，已保留原记录。");
         else if (blocked) ImGui::SetTooltip("存档当前处于异常只读保护状态，请先在顶部处理存档提示后再取回。");
@@ -421,50 +409,7 @@ static void drawDetailPane(const ItemRecord* it, int side, bool returnBlocked, b
         }
     }
     const bool requested = it->returnState != ReturnState::Available;
-    const bool pickupLocked = groundPickupRecordLocked(it->id);
-    drawReturnButton(*it, pickupLocked, returnBlocked, !g_grid);
-    if (!it->baseRecord.empty()) {
-        const float filterW = ImGui::CalcTextSize("建过滤").x + ImGui::GetStyle().FramePadding.x * 2.0f;
-        const float availRight = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
-        if (ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x + filterW <= availRight) {
-            ImGui::SameLine();
-        }
-        ImGui::PushID((int)it->id);
-        const bool hasAffix = !it->prefixRecord.empty() || !it->suffixRecord.empty() ||
-                              !it->ascendant1.empty() || !it->ascendant2.empty();
-        if (textButton("建过滤", panelStyle::goldHot)) {
-            if (hasAffix) {
-                ImGui::OpenPopup("建过滤方式");
-            } else {
-                g_pendingFilterLink = {};
-                g_pendingFilterLink.baseRecord = it->baseRecord;
-                g_pendingFilterLink.baseName = text::stripColorCodes(it->name);
-                g_pendingFilterLink.autoAddAffixes = false;
-            }
-        }
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("以此装备创建精准过滤规则");
-        if (ImGui::BeginPopup("建过滤方式")) {
-            g_modalOpen = true;
-            if (ImGui::MenuItem("仅按底材创建精准规则")) {
-                g_pendingFilterLink = {};
-                g_pendingFilterLink.baseRecord = it->baseRecord;
-                g_pendingFilterLink.baseName = text::stripColorCodes(it->name);
-                g_pendingFilterLink.autoAddAffixes = false;
-            }
-            if (ImGui::MenuItem("带入当前装备的前后缀/飞升词缀")) {
-                g_pendingFilterLink = {};
-                g_pendingFilterLink.baseRecord = it->baseRecord;
-                g_pendingFilterLink.baseName = text::stripColorCodes(it->name);
-                g_pendingFilterLink.prefixRecord = it->prefixRecord;
-                g_pendingFilterLink.suffixRecord = it->suffixRecord;
-                g_pendingFilterLink.ascendantRecord = it->ascendant1;
-                g_pendingFilterLink.ascendantRecord2 = it->ascendant2;
-                g_pendingFilterLink.autoAddAffixes = true;
-            }
-            ImGui::EndPopup();
-        }
-        ImGui::PopID();
-    }
+    drawReturnButton(*it, returnBlocked, !g_grid);
     const float returnRight = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
 
     const char* deleteLabel = "删除";
@@ -477,7 +422,7 @@ static void drawDetailPane(const ItemRecord* it, int side, bool returnBlocked, b
         ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), deleteX));
     ImGui::PushID((int)it->id);
     const uint64_t now = GetTickCount64();
-    ImGui::BeginDisabled(deleteBlocked || requested || pickupLocked || now < g_deleteEnabledAt);
+    ImGui::BeginDisabled(deleteBlocked || requested || now < g_deleteEnabledAt);
     if (textButton(deleteLabel, panelStyle::danger)) {
         g_deleteEnabledAt = now + kDeleteDebounceMs;
         g_confirmDelete = it->id;
@@ -570,16 +515,15 @@ struct FilterKey {
     char search[160];
     char stat[80];
     int lmin, lmax, smin, smax, sort;
-    std::string type, ownershipMod;
+    std::string type;
     bool rar[5];
     bool socketedOnly, ascendedOnly;
     bool grouped;
     uint32_t pinnedId;
-    std::string baseRecord;
     int hc;   // 0=普通 1=专家
     bool operator==(const FilterKey& o) const {
         return lmin == o.lmin && lmax == o.lmax && smin == o.smin && smax == o.smax &&
-               type == o.type && sort == o.sort && hc == o.hc && baseRecord == o.baseRecord && ownershipMod == o.ownershipMod &&
+               type == o.type && sort == o.sort && hc == o.hc &&
                socketedOnly == o.socketedOnly && ascendedOnly == o.ascendedOnly && grouped == o.grouped &&
                pinnedId == o.pinnedId &&
                memcmp(search, o.search, sizeof(search)) == 0 &&
@@ -587,7 +531,6 @@ struct FilterKey {
     }
     bool textOnlyChanged(const FilterKey& o) const {
         return lmin == o.lmin && lmax == o.lmax && type == o.type && sort == o.sort && hc == o.hc &&
-               baseRecord == o.baseRecord && ownershipMod == o.ownershipMod &&
                socketedOnly == o.socketedOnly && ascendedOnly == o.ascendedOnly && grouped == o.grouped &&
                pinnedId == o.pinnedId &&
                memcmp(rar, o.rar, sizeof(rar)) == 0 &&
@@ -620,19 +563,8 @@ struct QueryWorkerState {
 };
 static QueryWorkerState g_qWorker;
 
-static void restrictCodexMatches(std::vector<uint32_t>& ids, const DescQueryParams& params) {
-    if (params.baseRecord.empty()) return;
-    const auto mod = codex::canonical(params.ownershipMod);
-    ids.erase(std::remove_if(ids.begin(), ids.end(), [&](uint32_t id) {
-        ItemRecord r;
-        return !lib::read(id, r) || r.returnState != ReturnState::Available ||
-               codex::canonical(r.mod) != mod;
-    }), ids.end());
-}
-
 static bool collectMatches(DescQueryIdsResult& res, const DescQueryParams& params, bool grouped,
                            uint64_t ver, panel::GroupedRows& groups, size_t& matchedCount) {
-    restrictCodexMatches(res.ids, params);
     matchedCount = res.ids.size();
     if (grouped) {
         uint64_t snapshotVer = 0;
@@ -1039,7 +971,7 @@ static void drawGroupComparison(bool hardcore, bool blocked) {
                 continue;
             }
             ImGui::PushID(static_cast<int>(column.id));
-            drawReturnButton(current, groundPickupRecordLocked(current.id), blocked || panning);
+            drawReturnButton(current, blocked || panning);
             ImGui::PopID();
         }
 
@@ -1207,7 +1139,7 @@ static void handleDeleteShortcut(const ItemRecord* sel, bool blocked) {
     // 同款组没有单件焦点，翻页后代表件甚至不可见。只能用具体卡片的删除按钮。
     if (blocked || !sel || (g_grid && (!g_appliedGrouped || g_groups.members.count(sel->id)))) return;
     if (!g_modalOpen && !g_confirmDelete &&
-        sel->returnState == ReturnState::Available && !groundPickupRecordLocked(sel->id) &&
+        sel->returnState == ReturnState::Available &&
         !ImGui::GetIO().WantTextInput && ImGui::IsKeyPressed(ImGuiKey_Delete)) {
         const uint64_t nowDel = GetTickCount64();
         if (nowDel >= g_deleteEnabledAt) {
@@ -1654,15 +1586,14 @@ static void drawStoreLegacyGuard(bool busy) {
 
 static void drawGroundPickupOption(bool busy) {
     static bool saveFailed = false;
-    const PickupState state = groundPickupState();
     const bool available = groundPickupAvailable();
     const bool writable = storeInitialized() && !storeIssue();
     bool enabled = groundPickupEnabled();
-    ImGui::BeginDisabled(!available || !writable || busy || state != PickupState::Ready);
+    ImGui::BeginDisabled(!available || !writable || busy);
     if (ImGui::Checkbox("捡起装备时自动存入盒子", &enabled)) saveFailed = !setGroundPickupEnabled(enabled);
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        ImGui::SetTooltip(available ? "从地面成功拾取的未绑定装备自动入库。"
+        ImGui::SetTooltip(available ? "单人模式下捡起地面未绑定装备时直接存入盒子（不占用背包）。"
                                     : "当前游戏的地面拾取接口不可用。");
     }
     if (saveFailed) {
@@ -1671,50 +1602,7 @@ static void drawGroundPickupOption(bool busy) {
     }
 }
 
-static void drawGroundPickupNotice(bool busy) {
-    const PickupState state = groundPickupState();
-    const bool writable = !storeIssue();
-    switch (state) {
-    case PickupState::Ready:
-        break;
-    case PickupState::Saving:
-        ImGui::TextDisabled("已保存拾取装备的恢复副本，正在重试入库。");
-        break;
-    case PickupState::Cleaning:
-        ImGui::TextDisabled("正在清理地面拾取的恢复副本。");
-        break;
-    case PickupState::Unreadable:
-        ImGui::TextDisabled("地面拾取的恢复文件无法读取。文件已保留，详情见盒子日志。");
-        break;
-    case PickupState::Review:
-        ImGui::BeginDisabled(!writable || busy);
-        if (ImGui::Button("核对上次拾取")) ImGui::OpenPopup("地面拾取待核对");
-        ImGui::EndDisabled();
-        break;
-    }
-    ImGui::SetNextWindowSizeConstraints(ImVec2(ImGui::GetFontSize() * 18.0f, 0),
-                                        ImVec2(ImGui::GetFontSize() * 28.0f, ImGui::GetIO().DisplaySize.y * 0.7f));
-    if (ImGui::BeginPopup("地面拾取待核对")) {
-        g_modalOpen = true;
-        ImGui::TextWrapped("请根据盒子日志核对对应装备是否仍在原角色的背包或装备栏。");
-        ImGui::BeginDisabled(state != PickupState::Review || !writable || busy);
-        if (ImGui::Button("原件已移除，确认入库")) {
-            requestGroundPickupResolution(true);
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("原件仍在角色身上，撤销入库")) {
-            requestGroundPickupResolution(false);
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::EndDisabled();
-        ImGui::EndPopup();
-    }
-}
-
-enum class ToolbarIcon { Sort, List, Grid, Settings, Book, Filter };
-static std::string g_baseFromCodex;
-static std::string g_ownershipMod;
+enum class ToolbarIcon { Sort, List, Grid, Settings };
 
 static bool toolbarIcon(ToolbarIcon icon, const char* id, const char* hint, bool active = false, ImU32 dot = 0) {
     const float size = ImGui::GetFrameHeight();
@@ -1750,25 +1638,6 @@ static bool toolbarIcon(ToolbarIcon icon, const char* id, const char* hint, bool
             line(5 * x, 5 * y, 7 * x, 7 * y);
         }
         break;
-    case ToolbarIcon::Book:
-        line(0, -5, 0, 7);
-        for (float side : {-1.0f, 1.0f}) {
-            line(0, -5, 8 * side, -7);
-            line(8 * side, -7, 8 * side, 5);
-            line(8 * side, 5, 0, 7);
-            line(2 * side, -1, 6 * side, -2);
-            line(2 * side, 2, 6 * side, 1);
-        }
-        break;
-    case ToolbarIcon::Filter:
-        // 漏斗图标（装备过滤）
-        line(-7, -6, 7, -6);
-        line(-7, -6, -2, 0);
-        line(7, -6, 2, 0);
-        line(-2, 0, -2, 6);
-        line(2, 0, 2, 4);
-        line(-2, 6, 2, 4);
-        break;
     }
     if (dot) draw->AddCircleFilled(point(11, 11), 2.0f * scale, ImGui::GetColorU32(dot));
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) ImGui::SetTooltip("%s", hint);
@@ -1783,8 +1652,6 @@ static void clearFilters() {
     g_levelMax = 100;
     g_typeFilter.clear();
     g_socketedOnly = g_ascendedOnly = false;
-    g_baseFromCodex.clear();
-    g_ownershipMod.clear();
     for (bool& rarity : g_rar) rarity = true;
 }
 
@@ -1902,7 +1769,7 @@ static void drawToolbar(bool hardcore, bool busy, size_t total, size_t limit) {
     const float gap = ImGui::GetStyle().ItemSpacing.x;
     const float padding = ImGui::GetStyle().FramePadding.x * 2.0f;
     const float icon = ImGui::GetFrameHeight();
-    const float iconsWidth = 5 * icon + 4 * gap;
+    const float iconsWidth = 3 * icon + 2 * gap;
     const float modeWidth = ImGui::CalcTextSize(mode).x + 14.0f;
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(mode);
@@ -1916,7 +1783,7 @@ static void drawToolbar(bool hardcore, bool busy, size_t total, size_t limit) {
     const bool statActive = g_statName[0] || g_statMinText[0] || g_statMaxText[0];
     const int filterCount = levelActive + (qualityCount != 5) + (!g_typeFilter.empty()) +
                             g_socketedOnly + g_ascendedOnly + statActive;
-    const bool anyFilter = g_search[0] || filterCount || !g_baseFromCodex.empty();
+    const bool anyFilter = g_search[0] || filterCount;
     char filters[40];
     snprintf(filters, sizeof(filters), filterCount ? "筛选 %d" : "筛选", filterCount);
     const float compactWidth = ImGui::CalcTextSize(filters).x + padding;
@@ -2009,12 +1876,6 @@ static void drawToolbar(bool hardcore, bool busy, size_t total, size_t limit) {
     ImGui::SameLine();
     if (toolbarIcon(g_grid ? ToolbarIcon::Grid : ToolbarIcon::List, "##view",
                     g_grid ? "切换为列表" : "切换为缩略图")) setGridView(!g_grid);
-    ImGui::SameLine();
-    if (toolbarIcon(ToolbarIcon::Book, "##codex", "装备与词缀图鉴")) g_activePage = PanelPage::Codex;
-    ImGui::SameLine();
-    const ImU32 filterDot = filter_svc::isEnabled() ? IM_COL32(104, 201, 138, 255) : 0;
-    if (toolbarIcon(ToolbarIcon::Filter, "##lootfilter", "装备过滤器", false, filterDot))
-        g_activePage = PanelPage::Filter;
     ImGui::EndDisabled();
     ImGui::SameLine();
     const ImU32 settingsDot = groundPickupEnabled() ? IM_COL32(104, 201, 138, 255) : dataChanged() ? panelStyle::goldHot : 0;
@@ -2035,8 +1896,6 @@ static void syncPanelIdentity(int modeKey) {
         g_matchedCount = 0;
         g_selected = 0;
         g_selectedInMatches = false;
-        g_baseFromCodex.clear();
-        g_ownershipMod.clear();
         clearPinnedItem();
         invalidateDetailSlots();
         g_confirmDelete = 0;
@@ -2047,11 +1906,6 @@ static void syncPanelIdentity(int modeKey) {
 void drawPanel(bool* visible) {
     loadPanelPrefs();
     g_modalOpen = false;
-    if (!g_pendingFilterLink.baseRecord.empty()) {
-        openFilterWithItem(g_pendingFilterLink);
-        g_pendingFilterLink = {};
-        g_activePage = PanelPage::Filter;
-    }
     const uint64_t curVer = dataVersion();
     const bool hc = g_hardcore != 0;   // 普通 / 专家（HC）库存互不可见
     const int modeKey = hc ? 1 : 0;
@@ -2064,61 +1918,6 @@ void drawPanel(bool* visible) {
     g_panelRect = {static_cast<LONG>(wp.x), static_cast<LONG>(wp.y),
                    static_cast<LONG>(wp.x + ws.x), static_cast<LONG>(wp.y + ws.y)};
     const float imeBarH = ime::barHeight();
-    if (g_activePage == PanelPage::Codex) {
-        if (toolbarIcon(ToolbarIcon::Book, "##warehouse", "返回装备仓库", true)) g_activePage = PanelPage::Warehouse;
-        ImGui::SameLine();
-        if (textButton("仓库", panelStyle::ink)) g_activePage = PanelPage::Warehouse;
-        ImGui::SameLine();
-        ImGui::TextColored(panelStyle::color(panelStyle::goldHot), "图鉴");
-        ImGui::SameLine();
-        if (textButton(filter_svc::isEnabled() ? "过滤 (开)" : "过滤",
-                       filter_svc::isEnabled() ? IM_COL32(104, 201, 138, 255) : panelStyle::ink))
-            g_activePage = PanelPage::Filter;
-        const float footerY = ImGui::GetCursorPosY() + ImGui::GetContentRegionAvail().y - imeBarH;
-        const auto act = drawCodexPanel(imeBarH, hc, curVer, g_modalOpen, g_fullscreen);
-        if (!act.locateInWarehouse.empty()) {
-            clearFilters();
-            g_levelMin = 0;
-            g_levelMax = 500;
-            clearPinnedItem();
-            g_baseFromCodex = act.locateInWarehouse;
-            g_ownershipMod = act.ownershipMod;
-            g_activePage = PanelPage::Warehouse;
-        } else if (!act.createFilter.baseRecord.empty()) {
-            openFilterWithItem(act.createFilter);
-            g_activePage = PanelPage::Filter;
-        }
-        if (g_modalOpen) g_panelRect = {0, 0, static_cast<LONG>(screen.x), static_cast<LONG>(screen.y)};
-        ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(), footerY));
-        ime::drawBar(imeBarH);
-        ImGui::End();
-        savePanelPrefs();
-        return;
-    }
-    if (g_activePage == PanelPage::Filter) {
-        const ImU32 filterDot = filter_svc::isEnabled() ? IM_COL32(104, 201, 138, 255) : 0;
-        if (toolbarIcon(ToolbarIcon::Filter, "##warehouseFromFilter", "返回装备仓库", true, filterDot))
-            g_activePage = PanelPage::Warehouse;
-        ImGui::SameLine();
-        if (textButton("仓库", panelStyle::ink)) g_activePage = PanelPage::Warehouse;
-        ImGui::SameLine();
-        if (textButton("图鉴", panelStyle::ink)) g_activePage = PanelPage::Codex;
-        ImGui::SameLine();
-        ImGui::TextColored(panelStyle::color(panelStyle::goldHot), "过滤");
-        const float footerY = ImGui::GetCursorPosY() + ImGui::GetContentRegionAvail().y - imeBarH;
-        const std::string jumpCodex = drawFilterPanel(imeBarH, hc, curVer, g_modalOpen);
-        if (!jumpCodex.empty()) {
-            focusCodexEntry(jumpCodex);
-            g_activePage = PanelPage::Codex;
-        }
-        if (g_activePage != PanelPage::Filter) filter_svc::flushPendingSave(true);
-        if (g_modalOpen) g_panelRect = {0, 0, static_cast<LONG>(screen.x), static_cast<LONG>(screen.y)};
-        ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(), footerY));
-        ime::drawBar(imeBarH);
-        ImGui::End();
-        savePanelPrefs();
-        return;
-    }
     const bool busy = refreshBusy();   // 重建中：功能区整体禁用，只留进度条
     const char* issue = storeIssue();
     const bool returnBlocked = (issue != nullptr);
@@ -2193,11 +1992,6 @@ void drawPanel(bool* visible) {
     const size_t maxCount = libraryMaxItems();
     const bool libraryFull = totalCount >= maxCount;
     drawToolbar(hc, busy, totalCount, maxCount);
-    if (!g_baseFromCodex.empty()) {
-        const auto label = "底材定位  " + text::baseName(g_baseFromCodex) + "  ×";
-        if (textButton(label.c_str(), panelStyle::goldHot)) clearFilters();
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", g_baseFromCodex.c_str());
-    }
 
     if (libraryFull) {
         ImGui::PushTextWrapPos();
@@ -2225,7 +2019,6 @@ void drawPanel(bool* visible) {
     drawImportNotice();
     if (deletion == DeleteStatus::Failed)
         ImGui::TextColored(panelStyle::color(panelStyle::danger), "删除装备失败，详情见盒子日志。");
-    drawGroundPickupNotice(busy);
     if (refreshFailed() > 0)
         ImGui::TextColored(panelStyle::color(panelStyle::danger), "上次缓存重建有 %ld 件失败，详情见盒子日志。", refreshFailed());
     if (!busy && dataChanged()) {
@@ -2260,12 +2053,28 @@ void drawPanel(bool* visible) {
     cur.ascendedOnly = g_ascendedOnly;
     cur.grouped = g_grid;
     cur.pinnedId = g_pinned;
-    cur.baseRecord = g_baseFromCodex;
-    cur.ownershipMod = g_ownershipMod;
     for (int i = 0; i < 5; ++i) cur.rar[i] = g_rar[i];
 
     const uint64_t nowMs = GetTickCount64();
     const bool filterChanged = !g_hasLastFilter || !(cur == g_lastFilter);
+    auto dispatchSqlQuery = [&](bool needTypes) {
+        DescQueryParams params;
+        params.search = g_search;
+        params.statName = g_statName;
+        params.statMin = g_statMin;
+        params.statMax = g_statMax;
+        params.typeLabel = cur.type;
+        for (int i = 0; i < 5; ++i) params.rar[i] = g_rar[i];
+        params.socketedOnly = cur.socketedOnly;
+        params.ascendedOnly = cur.ascendedOnly;
+        params.pinnedId = cur.pinnedId;
+        params.levelMin = g_levelMin;
+        params.levelMax = g_levelMax;
+        params.hardcore = hc;
+        params.sort = g_sort;
+        submitSqlQuery(params, curVer, needTypes, cur.grouped, g_submittedSeq);
+        g_submittedVer = curVer;
+    };
     if (!busy && (g_submittedVer != curVer || filterChanged)) {
         const bool textOnly = g_submittedVer == curVer && g_hasLastFilter && cur.textOnlyChanged(g_lastFilter);
         g_lastFilter = cur;
@@ -2275,46 +2084,11 @@ void drawPanel(bool* visible) {
             g_debounceDueMs = nowMs + 120;   // 防抖结束、提交新请求时再中断旧查询
         } else {
             g_debouncePending = false;
-            DescQueryParams params;
-            params.search = g_search;
-            params.baseRecord = cur.baseRecord;
-            params.statName = g_statName;
-            params.statMin = g_statMin;
-            params.statMax = g_statMax;
-            params.typeLabel = cur.type;
-            params.ownershipMod = cur.ownershipMod;
-            for (int i = 0; i < 5; ++i) params.rar[i] = g_rar[i];
-            params.socketedOnly = cur.socketedOnly;
-            params.ascendedOnly = cur.ascendedOnly;
-            params.pinnedId = cur.pinnedId;
-            params.levelMin = g_levelMin;
-            params.levelMax = g_levelMax;
-            params.hardcore = hc;
-            params.sort = g_sort;
-            const bool needTypes = versionChanged || (g_typesMode != modeKey);
-            submitSqlQuery(params, curVer, needTypes, cur.grouped, g_submittedSeq);
-            g_submittedVer = curVer;
+            dispatchSqlQuery(versionChanged || (g_typesMode != modeKey));
         }
     } else if (!busy && g_debouncePending && nowMs >= g_debounceDueMs) {
         g_debouncePending = false;
-        DescQueryParams params;
-        params.search = g_search;
-        params.baseRecord = cur.baseRecord;
-        params.statName = g_statName;
-        params.statMin = g_statMin;
-        params.statMax = g_statMax;
-        params.typeLabel = cur.type;
-        params.ownershipMod = cur.ownershipMod;
-        for (int i = 0; i < 5; ++i) params.rar[i] = g_rar[i];
-        params.socketedOnly = cur.socketedOnly;
-        params.ascendedOnly = cur.ascendedOnly;
-        params.pinnedId = cur.pinnedId;
-        params.levelMin = g_levelMin;
-        params.levelMax = g_levelMax;
-        params.hardcore = hc;
-        params.sort = g_sort;
-        submitSqlQuery(params, curVer, g_typesMode != modeKey, cur.grouped, g_submittedSeq);
-        g_submittedVer = curVer;
+        dispatchSqlQuery(g_typesMode != modeKey);
     }
 
     const bool querying = !busy && (g_debouncePending || g_submittedSeq != g_appliedSeq);
@@ -2416,12 +2190,6 @@ void drawPanel(bool* visible) {
     bool openComparison = false;
     beginSurface("detail", ImVec2(0, childH));
     paneHeader(compare ? "装备对比" : "装备详情");
-    if (compare && sel && group != g_groups.members.end()) {
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(panelStyle::color(panelStyle::goldHot), "当前选中含同款 %zu 件", group->second.size());
-        ImGui::SameLine();
-        if (ImGui::SmallButton("取消固定以查看同款与属性对比")) clearPinnedItem();
-    }
     if (!compare && sel && group != g_groups.members.end()) {
         openComparison = drawGroupPane(selId, group->second, curVer, hc, returnBlocked, deleteBlocked);
     } else {

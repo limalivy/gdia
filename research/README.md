@@ -31,4 +31,4 @@
 
 ## 目标版本
 
-分析资料基于 Grim Dawn v1.3.0.8 (x64)，Steam build 25813250；**当前产品已适配 v1.3.1.2 x64（Steam build 26655545）**，版本指纹与维护流程见 `../AGENTS.md` 和 `../docs/symbols.md`。游戏更新后 RVA 会漂移，优先用导出修饰名或特征码重定位。
+分析资料基于 Grim Dawn v1.3.0.8 (x64)，Steam build 25813250；**当前产品参考基线记录在 [game-version.json](../game-version.json)（v1.3.1.2 x64，Steam build 26655545）**，现行版本已移除 PE 大小/时间戳强阻断，依靠导出修饰名、主虚表初始化求槽与进世界活体自检跨小版本运行，维护流程见 [AGENTS.md](../AGENTS.md) 和 [symbols.md](../docs/symbols.md)。游戏更新后 RVA 会漂移，优先用导出修饰名定位。

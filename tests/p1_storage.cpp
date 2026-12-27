@@ -99,9 +99,6 @@ void testStorage(const std::string& root) {
     check(fitsNextSnapshot(exact - 1) && fitsNextSnapshot(exact) && !fitsNextSnapshot(exact + 1),
           "主档字节上限前一字节、恰好等于上限、超过一字节");
     check(!storeAppend(item), "拒绝会产生不可读主档的新增");
-    item.cloudId = "pickup:{00000000-0000-0000-0000-000000000001}";
-    check(!storeStagePickup(item), "拾取在交付前检查体积");
-    item.cloudId.clear();
     check(storeRemove(1) && storeAppend(item) == count + 1 && storeCheckpointNow(), "释放空间后可再次入库");
     storeShutdown();
     openLocal(root + "\\size", rows);

@@ -1,7 +1,5 @@
 #include "core/text.h"
 
-#include <cstring>
-
 namespace gdia {
 namespace text {
 

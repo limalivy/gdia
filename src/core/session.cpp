@@ -11,7 +11,6 @@ State step(State in, const World& w, bool toggle, bool close) {
     if (close && !w.refreshBusy) in.wanted = false;
 
     in.visible = in.wanted && w.playerAlive && !w.stashOpen;
-    in.paused = in.visible;
     return in;
 }
 

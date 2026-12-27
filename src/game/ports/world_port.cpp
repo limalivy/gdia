@@ -35,7 +35,10 @@ GameCloudState queryCloudStorage(void* engine) {
 }
 
 bool isSinglePlayer() {
-    return game::isSinglePlayer();
+    const auto& a = game::api();
+    if (!a.engineInstance || !*a.engineInstance || !a.getGameInfo || !a.isSinglePlayer) return false;
+    const void* info = a.getGameInfo(*a.engineInstance);
+    return info && a.isSinglePlayer(info);
 }
 
 bool queryActiveModName(std::string& outMod) {
@@ -58,26 +61,6 @@ bool queryActiveModName(std::string& outMod) {
 std::string activeModName() {
     std::string mod;
     return queryActiveModName(mod) ? mod : std::string();
-}
-
-bool queryRuntimeLanguage(std::string& outRawName, std::string& outLocPath) {
-    outRawName.clear();
-    outLocPath.clear();
-    const auto& a = game::api();
-    if (!a.locManagerInstance || !a.locGetLanguage) return false;
-    void* loc = a.locManagerInstance();
-    if (!loc) return false;
-    if (const void* s = a.locGetLanguage(loc)) {
-        tryReadMsvcString(*static_cast<const MsvcString*>(s), outRawName);
-    }
-    if (a.locGetLocalizationPath) {
-        MsvcString out{};
-        initMsvcString(out);
-        a.locGetLocalizationPath(loc, &out);
-        tryReadMsvcString(out, outLocPath);
-        freeMsvcString(out);
-    }
-    return !outRawName.empty() || !outLocPath.empty();
 }
 
 }  // namespace gdia::game::ports

@@ -13,6 +13,7 @@
 
 #include "imgui.h"
 
+#include "platform/win_utf8.h"
 #include "ui/internal.h"
 
 namespace gdia {
@@ -26,12 +27,7 @@ std::vector<std::wstring> g_cands;
 int g_candSel = 0;
 
 std::string w2u(const std::wstring& w) {
-    if (w.empty()) return std::string();
-    const int n = ::WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
-    if (n <= 0) return std::string();
-    std::string out((size_t)n, '\0');
-    ::WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &out[0], n, nullptr, nullptr);
-    return out;
+    return platform::win_utf8::toUtf8(w);
 }
 
 std::wstring imeStr(HIMC ctx, DWORD what) {

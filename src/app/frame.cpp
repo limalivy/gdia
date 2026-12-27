@@ -3,10 +3,7 @@
 
 #include <windows.h>
 
-#include "core/library.h"
 #include "game/bridge.h"
-#include "game/filter_runtime.h"
-#include "game/hooks.h"
 #include "game/ports/world_port.h"
 #include "gdia.h"
 
@@ -26,7 +23,6 @@ void onGameFrame(void* engine) {
         logf("GameEngine = %p", engine);
         const GameCloudState cloudState = game::ports::queryCloudStorage(engine);
         initStore(cloudState);
-        syncRuntimeLanguage();
     }
     if (!g_updateLogged) {
         g_updateLogged = true;
@@ -67,31 +63,27 @@ void onGameFrame(void* engine) {
     long alive = g_worldAlive;
     if (!alive && aliveFrames >= 30) alive = 1;        // 连续 30 帧（约 0.5s）
     else if (alive && deadFrames >= 30) alive = 0;
+    bool worldJustEntered = false;
     if (alive != g_worldAlive) {
         g_worldAlive = alive;
+        worldJustEntered = (alive != 0);
         logf("世界%s → 面板%s", alive ? "已加载" : "已退出", alive ? "可用" : "不可用（自动收起）");
     }
 
     static int frame = 0;
     ++frame;
-    if ((frame % 120) == 0) {
-        syncRuntimeLanguage();
+    if (worldJustEntered || (frame % 120) == 0) {
         syncActiveModResources();
     }
     if ((frame % 1800) == 0)
         logf("tick frame=%d sacks=%zu captured=%ld pending=%zu", frame, sackCount(), g_captured,
              pendingInsertCount());
-    runAutoRequest();
-    updatePauseState();
-    runRefreshTest(g_worldAlive != 0);
+    runStartupSelfTestIfNeeded();
     pollDataStamp();
     startRefresh();
     stepRefresh();
-    filter_rt::tick(engine);
-    runIconProbe();
     processCloudModeSync();
     processStoreConflictResolution();
-    processGroundPickupRecovery();
     processDelete();
     processInserts();
     processStoreCheckpoint();

@@ -1,31 +1,19 @@
 // dxgi Present 钩子 + ImGui 面板（渲染线程）。复用 overlay/ 里已验证过的做法。
 #include "gdia.h"
-#include <imm.h>
 
 #include <d3d11.h>
 #include <dxgi1_2.h>
 
-#include <algorithm>
 #include <atomic>
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <map>
-#include <memory>
 #include <string>
-#include <string_view>
 #include <type_traits>
-#include <vector>
 
+#include "core/session.h"
 #include "platform/arc.h"
 #include "platform/arz.h"
-#include "core/panel_model.h"
-#include "core/session.h"
-#include "core/query.h"
-#include "core/text.h"
 #include "platform/icons.h"
 #include "platform/paths.h"
-#include "platform/win_utf8.h"
 #include "ui/ime.h"
 #include "ui/input.h"
 #include "ui/input_gate.h"
@@ -37,11 +25,6 @@
 #include "imgui.h"
 #include "imgui_impl_dx11.h"
 #include "imgui_impl_win32.h"
-
-// imgui 的头文件里刻意把这条声明放进了 #if 0（避免拖入 <windows.h>），
-// 官方注释要求使用方自己复制一份声明：
-extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam,
-                                                             LPARAM lParam);
 
 namespace gdia {
 namespace overlay {
@@ -104,8 +87,8 @@ bool isGameMessageContext(HWND msgHwnd) {
     return msgHwnd == hw || IsChild(hw, msgHwnd) != FALSE;
 }
 
-// 设备丢失后永久停手，但必须把面板留下的状态清干净：否则游戏会停在暂停态，
-// 输入还被 hkGetAsyncKeyState / hkPeekMessageA 继续吞掉，玩家只能杀进程。
+// 设备丢失后永久停手，但必须把面板留下的输入门控清干净：否则输入会被
+// hkGetAsyncKeyState / hkPeekMessageA 继续吞掉，玩家无法正常操作游戏。
 static void disableOverlay(const char* why, HRESULT hr) {
     if (g_disabled) return;
     logf("OVERLAY 设备丢失 0x%08lX → 永久停手（%s）", (unsigned long)hr, why);
@@ -119,8 +102,6 @@ static void disableOverlay(const char* why, HRESULT hr) {
 
 
 
-// 只在面板可见且 ImGui 想要输入时吞消息，其余全部原样转发给游戏
-// 判断某个点是否在面板矩形内（矩形是客户区坐标）
 static void loadFont(ImGuiIO& io) {
     constexpr float kFontScale = 1.5f;
     constexpr float kFontSize = 20.0f * kFontScale;
@@ -292,17 +273,9 @@ static void loadIconsOnce() {
 
     // 图标改为按贴图路径去重 + 详情页按需懒加载 + LRU 缓存，启动阶段零全库拷贝、零纹理预加载。
     const auto tPrepare = PerfClock::now();
-    gdia::icons::prepare(g_device, g_context);
+    gdia::icons::prepare(g_device);
     logPerfMem("overlay.iconsPrepare", perfMs(PerfClock::now() - tPrepare));
     logPerfMem("overlay.loadIconsOnce.done", perfMs(PerfClock::now() - totalStarted));
-
-#ifdef GDIB_ENABLE_TEST_FLAGS
-    // hidden.txt：面板启动即隐藏，供自动化测试"点穿"到游戏 UI（仅测试构建生效）
-    if (gdia::platform::win_utf8::fileExistsUtf8(storeDir() + "\\hidden.txt")) {
-        g_visible = false;
-        logf("OVERLAY 检测到 hidden.txt，面板启动即隐藏（F8 可唤醒）");
-    }
-#endif
 }
 
 // ---------------------------------------------------------------- 每帧
@@ -373,11 +346,10 @@ static void drawFrame(IDXGISwapChain* sc) {
         g_dxObjectsReady = true;
     }
 
-    // ---- 会话状态：可见性 / 暂停 / F8 / ESC 全部由 core/session 的纯函数决定
+    // ---- 会话状态：可见性 / F8 / ESC 全部由 core/session 的纯函数决定
     {
         static session::State s;
         session::World w;
-        w.engineReady = true;
         w.playerAlive = g_worldAlive != 0;
         w.stashOpen = g_stashOpen != 0;
         w.refreshBusy = refreshBusy();
@@ -406,7 +378,6 @@ static void drawFrame(IDXGISwapChain* sc) {
         const bool wasVisible = g_visible;
         g_visible = s.visible;
         g_panelVisible = g_visible ? 1 : 0;
-        g_wantPause = s.paused ? 1 : 0;
 
         // 面板切换时清除上一轮残留的按键和输入法组合。
         if (wasVisible != g_visible) {
@@ -420,7 +391,7 @@ static void drawFrame(IDXGISwapChain* sc) {
 
     if (storeInitialized()) {
         loadIconsOnce();
-        if (SUCCEEDED(g_device->GetDeviceRemovedReason())) icons::pump(g_device, g_context);
+        if (SUCCEEDED(g_device->GetDeviceRemovedReason())) icons::pump(g_device);
     }
 
     // 指针是否在面板上 → 决定是否屏蔽游戏鼠标
@@ -617,7 +588,7 @@ static bool patchSlot(void** vtbl, UINT index, void* hook, const char* name, voi
 }
 
 void install() {
-    // 早期注入（Steam 启动时由 winmm 代理带入）时游戏的 d3d11.dll 还没加载：
+    // 早期注入（Steam 启动时由 d3dcompiler_43 代理带入）时游戏的 d3d11.dll 还没加载：
     // 等它出现再取 vtable，免得在进程初始化阶段就初始化显卡驱动。
     // 手动注入（游戏已在跑）时这里几乎立即返回。
     const ULONGLONG waitStart = GetTickCount64();

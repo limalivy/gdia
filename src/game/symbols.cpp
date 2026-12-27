@@ -1,5 +1,6 @@
-// 符号表 + 预检 + ItemEquipment 主虚表初始化定位 + 单次有界 RTTI 分类。
-// 版本指纹、结构体尺寸与仅存偏移常量统一声明于 src/game/abi/version_spec.h。
+// 符号表 + 预检 + ItemEquipment 主虚表初始化定位（Vault-Only 极简零偏移版）。
+// 共 25 个符号（23 游戏/引擎 + 2 user32），零内部偏移、零栈命令对象 ABI、零 PE 指纹强阻断；
+// GetUIDisplayText、ObjectManager、地面拾取均为独立可降级能力。
 #include "game/symbols.h"
 
 #include <atomic>
@@ -13,21 +14,7 @@ namespace gdia {
 namespace game {
 namespace {
 
-// 游戏自己的 RTTI_ClassInfo：父类指针位于 abi::GameLayout::kRttiParent (+0x10)。
-struct RttiClassInfo {
-    uint8_t reserved[abi::GameLayout::kRttiParent];
-    const RttiClassInfo* parent;
-};
-static_assert(offsetof(RttiClassInfo, parent) == abi::GameLayout::kRttiParent,
-              "RttiClassInfo::parent 偏移与 version_spec.h 不一致");
-
-using GetStaticClassInfoFn = const RttiClassInfo* (*)();
-GetStaticClassInfoFn g_equipmentClassInfo = nullptr;
-GetStaticClassInfoFn g_artifactClassInfo = nullptr;
-GetStaticClassInfoFn g_shieldClassInfo = nullptr;
-
 std::atomic<int> g_displayTextSlot{-1};
-std::atomic<int> g_bitmapNameSlot{-1};
 std::atomic<uint32_t> g_disabledCapsForTest{0};
 
 bool addressSane(HMODULE mod, const void* p, const char* what, bool data) {
@@ -111,9 +98,9 @@ bool vtableRangeReadable(HMODULE mod, const void* vt, int slots) {
 }  // namespace
 
 // 符号表：rva 恒为 0（严禁硬编码跨版本过期 RVA 兜底）；required = 缺了就不注入。
-// 运行期虚表定位仅使用 ItemEquipment Object 主虚表 + 2 个非平凡锚定方法，替代旧版 45 项运行期探测清单。
+// 共 25 项（23 游戏/引擎 + 2 user32），零游戏内部成员偏移、零栈命令对象 ABI、不暂停游戏世界时间。
 static const SymDef kSymbols[] = {
-    // ---- 捕获 / 取回：整条链少一环功能就废，全部必需
+    // ---- 核心捕获 / 取回（11 项必需 + 2 项可选只读）
     {"Game.dll", "?GetItemReplicaInfo@Item@GAME@@UEBAXAEAUItemReplicaInfo@2@@Z",
      0, true, (void**)&api().getReplica},
     {"Game.dll", "?CreateItem@Item@GAME@@SAPEAV12@AEBUItemReplicaInfo@2@@Z",
@@ -127,44 +114,10 @@ static const SymDef kSymbols[] = {
      0, true, (void**)&api().findNextPosition},
     {"Game.dll", "?GetMainPlayer@GameEngine@GAME@@QEBAPEAVPlayer@2@XZ", 0, true,
      (void**)&api().getMainPlayer},
-    // 普通 / 专家（HC）库存必须分开，拿不到模式就不入库
     {"Game.dll", "?IsHardcore@Player@GAME@@QEBA_NXZ", 0, true, (void**)&api().isHardcore},
-    {"Game.dll", "?GetItemLevel@Item@GAME@@QEBAIXZ", 0, true, (void**)&api().getItemLevel},
+    {"Game.dll", "?IsSoulbound@Item@GAME@@QEBA?B_NXZ", 0, true, (void**)&api().isSoulbound},
+    {"Game.dll", "?GetItemLevel@Item@GAME@@QEBAIXZ", 0, false, (void**)&api().getItemLevel},
     {"Game.dll", "?GetCloudStorage@GameEngine@GAME@@QEBA_NXZ", 0, false, (void**)&api().getCloudStorage},
-    {"Game.dll", "?GetStaticClassInfo@ItemEquipment@GAME@@SAAEBVRTTI_ClassInfo@2@XZ",
-     0, false, (void**)&g_equipmentClassInfo},
-    {"Game.dll", "?GetStaticClassInfo@ItemArtifact@GAME@@SAAEBVRTTI_ClassInfo@2@XZ",
-     0, false, (void**)&g_artifactClassInfo},
-    {"Game.dll", "?IsSoulbound@Item@GAME@@QEBA?B_NXZ", 0, false, (void**)&api().isSoulbound},
-    {"Game.dll", "?IsSoulboundInDBR@Item@GAME@@QEBA?B_NXZ", 0, false, (void**)&api().isSoulboundInDbr},
-
-    // ---- 主虚表锚点（启动阶段一次性求得 GetUIDisplayText / GetBitmapName 槽号，运行期按具体物品虚表分派）
-    {"Game.dll", "??_7ItemEquipment@GAME@@6BObject@1@@", 0, true,
-     (void**)&api().vtableItemEquipment, true},
-    {"Game.dll",
-     "?GetUIDisplayText@ItemEquipment@GAME@@UEBAXPEBVCharacter@2@AEAV?$vector@UGameTextLine@GAME@@@mem@@_N@Z",
-     0, true, (void**)&api().itemEquipDisplayText},
-    {"Game.dll",
-     "?GetBitmapName@ItemEquipment@GAME@@UEBAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z",
-     0, false, (void**)&api().itemEquipBitmapName},
-
-    // ---- 地面拾取与 Mod 身份（单人游戏 + Mod 隔离/Mod 资源包）
-    {"Engine.dll", "?gEngine@GAME@@3PEAVEngine@1@EA", 0, false, (void**)&api().engineInstance, true},
-    {"Engine.dll", "?GetGameInfo@Engine@GAME@@QEAAPEAVGameInfo@2@XZ", 0, false, (void**)&api().getGameInfo},
-    {"Engine.dll",
-     "?GetModName@GameInfo@GAME@@QEBAAEBV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@XZ",
-     0, false, (void**)&api().getModName},
-    {"Engine.dll", "?GetIsSinglePlayer@GameInfo@GAME@@QEBA_NXZ", 0, false, (void**)&api().isSinglePlayer},
-    {"Engine.dll", "?IsInWorld@Entity@GAME@@UEBA_NXZ", 0, false, (void**)&api().isInWorld},
-    {"Engine.dll", "?GetObjectId@Object@GAME@@QEBAIXZ", 0, false, (void**)&api().getObjectId},
-    {"Game.dll", "?HasItem@Character@GAME@@QEBA_NI@Z", 0, false, (void**)&api().characterHasItem},
-    {"Game.dll", "?Execute@CharPickUpConfigCmd@GAME@@UEAAXXZ", 0, false, (void**)&api().executePickup},
-    {"Engine.dll", "?RemoveEntity@World@GAME@@QEAAXPEAVEntity@2@_N@Z",
-     0, false, (void**)&api().removeWorldEntity},
-    {"Game.dll", "?GiveItemToPlayer@ControllerPlayer@GAME@@QEAA_NI_N@Z", 0, false, (void**)&api().giveItemToPlayer},
-    {"Game.dll", "??0RemoveInventoryItemConfigCmd@GAME@@QEAA@II@Z", 0, false, (void**)&api().constructRemoveItem},
-    {"Game.dll", "?Execute@RemoveInventoryItemConfigCmd@GAME@@UEAAXXZ", 0, false, (void**)&api().executeRemoveItem},
-    {"Game.dll", "??1RemoveInventoryItemConfigCmd@GAME@@UEAA@XZ", 0, false, (void**)&api().destructRemoveItem},
 
     // ---- 核心钩子目标（AddItem 两个重载 + 每帧 Update）
     {"Game.dll", "?AddItem@InventorySack@GAME@@QEAA_NAEBVVec2@2@PEAVItem@2@_N@Z",
@@ -173,131 +126,33 @@ static const SymDef kSymbols[] = {
      0, true, (void**)&api().addItemDrop},
     {"Game.dll", "?Update@GameEngine@GAME@@QEAAXH@Z", 0, true, (void**)&api().update},
 
-    // ---- Engine.dll：ObjectManager 托管生命周期 + 具名 Actor::Detach（替代手取虚表 +0x3A0）
+    // ---- 主虚表锚点（可选降级：缺失或槽位变化时不阻断核心仓库启动）
+    {"Game.dll", "??_7ItemEquipment@GAME@@6BObject@1@@", 0, false,
+     (void**)&api().vtableItemEquipment, true},
+    {"Game.dll",
+     "?GetUIDisplayText@ItemEquipment@GAME@@UEBAXPEBVCharacter@2@AEAV?$vector@UGameTextLine@GAME@@@mem@@_N@Z",
+     0, false, (void**)&api().itemEquipDisplayText},
+
+    // ---- Mod 身份与单人地面拾取（2 钩子进包前直存，零栈命令对象 ABI）
+    {"Engine.dll", "?gEngine@GAME@@3PEAVEngine@1@EA", 0, false, (void**)&api().engineInstance, true},
+    {"Engine.dll", "?GetGameInfo@Engine@GAME@@QEAAPEAVGameInfo@2@XZ", 0, false, (void**)&api().getGameInfo},
+    {"Engine.dll",
+     "?GetModName@GameInfo@GAME@@QEBAAEBV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@XZ",
+     0, false, (void**)&api().getModName},
+    {"Engine.dll", "?GetIsSinglePlayer@GameInfo@GAME@@QEBA_NXZ", 0, false, (void**)&api().isSinglePlayer},
+    {"Game.dll", "?Execute@CharPickUpConfigCmd@GAME@@UEAAXXZ", 0, false, (void**)&api().executePickup},
+    {"Game.dll", "?GiveItemToCharacter@Player@GAME@@UEAAXPEAVItem@2@_N1@Z",
+     0, false, (void**)&api().giveItemToCharacter},
+
+    // ---- Engine.dll：ObjectManager 托管生命周期（仅 2 符号，依赖引擎自身每帧清理队列）
     {"Engine.dll", "?Get@?$Singleton@VObjectManager@GAME@@@GAME@@SAPEAVObjectManager@2@XZ", 0, false,
      (void**)&api().getObjectManager},
     {"Engine.dll", "?DestroyObjectEx@ObjectManager@GAME@@QEAAXPEAVObject@2@PEBDH@Z", 0, false,
      (void**)&api().destroyObjectEx},
-    {"Engine.dll", "?DestroyPendingObjects@ObjectManager@GAME@@QEAAXI@Z", 0, false,
-     (void**)&api().destroyPendingObjects},
-    {"Engine.dll", "?GetNumDeletedObjects@ObjectManager@GAME@@QEBAIXZ", 0, false,
-     (void**)&api().getNumDeletedObjects},
-    {"Engine.dll", "?Detach@Actor@GAME@@UEAAXPEAVEntity@2@@Z", 0, false,
-     (void**)&api().actorDetach},
-
-    // ---- Engine.dll：暂停 + 音频（暂停是面板能安全停留的前提）
-    {"Engine.dll", "?PauseGameTime@GAME@@YAXXZ", 0, true, (void**)&api().pauseGameTime},
-    {"Engine.dll", "?UnpauseGameTime@GAME@@YAXXZ", 0, true, (void**)&api().unpauseGameTime},
-    {"Engine.dll", "?IsGameTimePaused@GAME@@YA_NXZ", 0, true, (void**)&api().isGameTimePaused},
-    {"Engine.dll", "?Update@SoundManager@GAME@@QEAAXHPEBVWorldFrustum@2@@Z", 0, false,
-     (void**)&api().soundUpdate},
-    {"Engine.dll", "?Pause@SoundManager@GAME@@QEAAXXZ", 0, false, (void**)&api().soundPause},
-    {"Engine.dll", "?UnPause@SoundManager@GAME@@QEAAXXZ", 0, false, (void**)&api().soundUnPause},
-
-    // ---- Engine.dll：实时本地化语言（可选，主线程快照，缺失时回退到 options.txt）
-    {"Engine.dll", "?Instance@LocalizationManager@GAME@@SAAEAV12@XZ", 0, false,
-     (void**)&api().locManagerInstance},
-    {"Engine.dll",
-     "?GetLanguage@LocalizationManager@GAME@@QEBAAEBV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@XZ",
-     0, false, (void**)&api().locGetLanguage},
-    {"Engine.dll",
-     "?GetLocalizationPath@LocalizationManager@GAME@@QEBA?AV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@XZ",
-     0, false, (void**)&api().locGetLocalizationPath},
 
     // ---- 输入：与游戏版本无关，但需确认可挂钩
     {"user32.dll", "PeekMessageA", 0, true, (void**)&api().peekMessageA},
     {"user32.dll", "GetAsyncKeyState", 0, true, (void**)&api().getAsyncKeyState},
-
-    // ---- 装备过滤钩子与跨语言属性读取（按能力位独立降级，不影响仓库本体）
-    {"Game.dll", "?PassLootFilter@Item@GAME@@QEBA_NW4ItemIgnore@InGameUIActorCapture@2@@Z",
-     0, false, (void**)&api().passLootFilter},
-    {"Game.dll", "?CreateBeamLoop@Item@GAME@@IEAAXXZ", 0, false, (void**)&api().createBeamLoop},
-    {"Game.dll", "?CreateBeamEnd@Item@GAME@@IEAAXXZ", 0, false, (void**)&api().createBeamEnd},
-    {"Game.dll", "?ToggleLootBeam@Item@GAME@@QEAAX_N@Z", 0, false, (void**)&api().toggleLootBeam},
-    {"Game.dll", "?AppendDetailMapData@Item@GAME@@UEAAXAEAV?$vector@UMinimapGameNugget@GAME@@@mem@@@Z",
-     0, false, (void**)&api().appendDetailMapData},
-    {"Game.dll", "?PlayDropSound@Item@GAME@@UEAAXXZ", 0, false, (void**)&api().playDropSound},
-    {"Game.dll", "?OnPickup@Item@GAME@@UEAAXPEAVCharacter@2@@Z", 0, false, (void**)&api().onPickup},
-
-    {"Game.dll", "?GetItemClassification@Item@GAME@@UEBA?AW4ItemClassification@2@_N@Z",
-     0, false, (void**)&api().getItemClassification},
-    {"Game.dll", "?GetPrefixClassification@Item@GAME@@QEBA?AW4ItemClassification@2@XZ",
-     0, false, (void**)&api().getPrefixClassification},
-    {"Game.dll", "?GetSuffixClassification@Item@GAME@@QEBA?AW4ItemClassification@2@XZ",
-     0, false, (void**)&api().getSuffixClassification},
-    {"Game.dll", "?GetLevelRequirement@ItemEquipment@GAME@@UEBAIXZ", 0, false, (void**)&api().getLevelRequirement},
-    {"Game.dll", "?GetItemSetName@ItemEquipment@GAME@@QEBAAEBV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@XZ",
-     0, false, (void**)&api().getItemSetName},
-    {"Game.dll", "?HasAscendantBonus@ItemEquipment@GAME@@UEBA_NXZ", 0, false, (void**)&api().hasAscendantBonus},
-    {"Game.dll", "?HasPetBonus@ItemEquipment@GAME@@UEBA_NXZ", 0, false, (void**)&api().hasPetBonus},
-    {"Game.dll", "?HasRelic@ItemEquipment@GAME@@QEBA_NXZ", 0, false, (void**)&api().hasRelic},
-    {"Game.dll", "?HasEnchantment@ItemEquipment@GAME@@QEBA_NXZ", 0, false, (void**)&api().hasEnchantment},
-    {"Game.dll",
-     "?ContributeRacialBonusDamage@ItemEquipment@GAME@@UEBAXAEBV?$vector@V?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@mem@@AEAURacialBonus_Damage@2@M@Z",
-     0, false, (void**)&api().contributeRacialBonusDamage},
-    {"Game.dll", "?GetStaticClassInfo@WeaponArmor_Shield@GAME@@SAAEBVRTTI_ClassInfo@2@XZ",
-     0, false, (void**)&g_shieldClassInfo},
-
-    {"Game.dll", "?GetCharAttributes@ItemEquipment@GAME@@UEBAXAEAVCharAttributeAccumulator@2@@Z",
-     0, false, (void**)&api().getCharAttributes},
-    {"Game.dll", "?GetOffensiveDamageAttributes@ItemEquipment@GAME@@UEBAXAEAVCombatAttributeAccumulator@2@M@Z",
-     0, false, (void**)&api().getOffensiveDamageAttributes},
-    {"Game.dll", "?GetOffensiveModifierAttributes@ItemEquipment@GAME@@UEBAXAEAVCombatAttributeAccumulator@2@@Z",
-     0, false, (void**)&api().getOffensiveModifierAttributes},
-    {"Game.dll", "?GetDefenseAttributes@ItemEquipment@GAME@@UEBAXAEAVCombatAttributeAccumulator@2@@Z",
-     0, false, (void**)&api().getDefenseAttributes},
-    {"Game.dll", "?GetRetaliationAttributes@ItemEquipment@GAME@@UEBAXAEAVCombatAttributeAccumulator@2@M@Z",
-     0, false, (void**)&api().getRetaliationAttributes},
-    {"Game.dll", "?GetRetaliationModifierAttributes@ItemEquipment@GAME@@UEBAXAEAVCombatAttributeAccumulator@2@@Z",
-     0, false, (void**)&api().getRetaliationModifierAttributes},
-    {"Game.dll", "?GetSkillAttributes@ItemEquipment@GAME@@UEBAXAEAVSkillAttributeAccumulator@2@@Z",
-     0, false, (void**)&api().getSkillAttributes},
-    {"Game.dll", "?GetConversionAttributes@ItemEquipment@GAME@@UEBAXAEAVConversionAttributeAccumulator@2@@Z",
-     0, false, (void**)&api().getConversionAttributes},
-
-    {"Game.dll", "??0CharAttributeAccumulator@GAME@@QEAA@XZ", 0, false, (void**)&api().ctorCharAcc},
-    {"Game.dll", "??1CharAttributeAccumulator@GAME@@QEAA@XZ", 0, false, (void**)&api().dtorCharAcc},
-    {"Game.dll", "?GetValue@CharAttributeAccumulator@GAME@@QEBAMW4CharAttributeType@2@@Z",
-     0, false, (void**)&api().charAccGetValue},
-    {"Game.dll", "?GetModifier@CharAttributeAccumulator@GAME@@QEBAMW4CharAttributeType@2@@Z",
-     0, false, (void**)&api().charAccGetModifier},
-    {"Game.dll", "?GetMultiplier@CharAttributeAccumulator@GAME@@QEBAMW4CharAttributeType@2@@Z",
-     0, false, (void**)&api().charAccGetMultiplier},
-
-    {"Game.dll", "??0CombatAttributeAccumulator@GAME@@QEAA@XZ", 0, false, (void**)&api().ctorCombatAcc},
-    {"Game.dll", "??1CombatAttributeAccumulator@GAME@@UEAA@XZ", 0, false, (void**)&api().dtorCombatAcc},
-    {"Game.dll", "?GetTotalDamageModifierType@CombatAttributeAccumulator@GAME@@QEAAMPEAVCharacter@2@W4CombatAttributeType@2@W4DamageType@CombatAttribute@2@@Z",
-     0, false, (void**)&api().combatAccGetTotalDamageMod},
-    {"Game.dll", "?GetTotalDurationModifierType@CombatAttributeAccumulator@GAME@@QEAAMPEAVCharacter@2@W4CombatAttributeType@2@@Z",
-     0, false, (void**)&api().combatAccGetTotalDurMod},
-    {"Game.dll", "?GetMinMaxDamage@CombatAttributeAccumulator@GAME@@QEBAXAEAM0W4CombatAttributeType@2@MW4DamageType@CombatAttribute@2@@Z",
-     0, false, (void**)&api().combatAccGetMinMaxDamage},
-    {"Game.dll", "?GetTotalDefenseType@CombatAttributeAccumulator@GAME@@QEAAMW4CombatAttributeType@2@@Z",
-     0, false, (void**)&api().combatAccGetTotalDefense},
-    {"Game.dll", "?GetTotalDefenseModifierType@CombatAttributeAccumulator@GAME@@QEAAMW4CombatAttributeType@2@@Z",
-     0, false, (void**)&api().combatAccGetTotalDefenseMod},
-    {"Game.dll", "?GetDefense@CombatAttributeAccumulator@GAME@@QEBAAEBV?$vector@PEAVCombatAttribute@GAME@@@mem@@XZ",
-     0, false, (void**)&api().combatAccGetDefenseVec},
-    {"Game.dll", "?GetDefenseMod@CombatAttributeAccumulator@GAME@@QEBAAEBV?$vector@PEAVCombatAttribute@GAME@@@mem@@XZ",
-     0, false, (void**)&api().combatAccGetDefenseModVec},
-    {"Game.dll", "??_7CombatAttributeDefenseCap@GAME@@6B@", 0, false, (void**)&api().vtableDefenseCap, true},
-
-    {"Game.dll", "??0SkillAttributeAccumulator@GAME@@QEAA@XZ", 0, false, (void**)&api().ctorSkillAcc},
-    {"Game.dll", "??1SkillAttributeAccumulator@GAME@@UEAA@XZ", 0, false, (void**)&api().dtorSkillAcc},
-    {"Game.dll", "?GetValue@SkillAttributeAccumulator@GAME@@QEBAMW4SkillAttributeType@2@_N@Z",
-     0, false, (void**)&api().skillAccGetValue},
-
-    {"Game.dll", "??0ConversionAttributeAccumulator@GAME@@QEAA@XZ", 0, false, (void**)&api().ctorConvAcc},
-    {"Game.dll", "??1ConversionAttributeAccumulator@GAME@@QEAA@XZ", 0, false, (void**)&api().dtorConvAcc},
-
-    {"Game.dll", "?GetShieldBlockChance@WeaponArmor_Shield@GAME@@QEBAMXZ",
-     0, false, (void**)&api().getShieldBlockChance},
-    {"Game.dll", "?GetShieldDefense@WeaponArmor_Shield@GAME@@QEBAMXZ",
-     0, false, (void**)&api().getShieldDefense},
-    {"Game.dll", "?GetShieldAbsorption@WeaponArmor_Shield@GAME@@QEBAMXZ",
-     0, false, (void**)&api().getShieldAbsorption},
-    {"Game.dll", "?GetShieldRecoveryTime@WeaponArmor_Shield@GAME@@QEBAHXZ",
-     0, false, (void**)&api().getShieldRecoveryTime},
 };
 
 int findUniqueSlotInVtable(void* const* vtable, int maxSlots, const void* targetFn) {
@@ -314,86 +169,25 @@ int findUniqueSlotInVtable(void* const* vtable, int maxSlots, const void* target
 }
 
 int displayTextSlot() { return g_displayTextSlot.load(std::memory_order_acquire); }
-int bitmapNameSlot() { return g_bitmapNameSlot.load(std::memory_order_acquire); }
-
-ItemTypeInfo classifyItem(const void* item) {
-    ItemTypeInfo out{};
-    if (!item || !g_equipmentClassInfo) return out;
-    using GetItemClassInfoFn = const RttiClassInfo* (*)(const void*);
-    const auto* vtable = *static_cast<const GetItemClassInfoFn* const*>(item);
-    if (!vtable || !vtable[0]) return out;
-    const RttiClassInfo* type = vtable[0](item);
-    if (!type) return out;
-
-    const RttiClassInfo* equipment = g_equipmentClassInfo();
-    const RttiClassInfo* artifact = g_artifactClassInfo ? g_artifactClassInfo() : nullptr;
-    const RttiClassInfo* shield = g_shieldClassInfo ? g_shieldClassInfo() : nullptr;
-    if (!equipment) return out;
-
-    out.known = true;
-    for (int depth = 0; type && depth < 32; ++depth, type = type->parent) {
-        if (type == equipment) out.isEquipment = true;
-        if (artifact && type == artifact) out.isArtifact = true;
-        if (shield && type == shield) out.isShield = true;
-    }
-    return out;
-}
-
-bool isEquipment(const void* item) {
-    if (!g_equipmentClassInfo || !g_artifactClassInfo) return false;
-    const ItemTypeInfo info = classifyItem(item);
-    return info.known && (info.isEquipment || info.isArtifact);
-}
-
-bool isItemEquipment(const void* item) {
-    const ItemTypeInfo info = classifyItem(item);
-    return info.known && info.isEquipment;
-}
-
-bool isWeaponShield(const void* item) {
-    if (!g_shieldClassInfo) return false;
-    const ItemTypeInfo info = classifyItem(item);
-    return info.known && info.isShield;
-}
+void setDisplayTextSlotForTest(int slot) { g_displayTextSlot.store(slot, std::memory_order_release); }
 
 bool groundPickupSymbolsReady() {
     const auto& a = api();
-    return a.isSoulbound && a.isSoulboundInDbr && a.engineInstance && a.getGameInfo && a.isSinglePlayer &&
-           a.isInWorld && a.getObjectId && a.characterHasItem && a.executePickup && a.removeWorldEntity &&
-           a.giveItemToPlayer && a.constructRemoveItem && a.executeRemoveItem && a.destructRemoveItem;
-}
-
-bool lootFilterSymbolsReady() {
-    const auto& a = api();
-    return g_equipmentClassInfo && a.passLootFilter && a.createBeamLoop && a.createBeamEnd &&
-           a.toggleLootBeam && a.appendDetailMapData && a.playDropSound && a.onPickup &&
-           a.getItemClassification && a.getPrefixClassification &&
-           a.getSuffixClassification && a.getLevelRequirement && a.getReplica && a.getObjectId;
+    return a.isSoulbound && a.engineInstance && a.getGameInfo && a.isSinglePlayer &&
+           a.executePickup && a.giveItemToCharacter && a.getObjectManager && a.destroyObjectEx;
 }
 
 uint32_t capabilities() {
     const auto& a = api();
     uint32_t caps = abi::CapNone;
     if (a.getReplica && a.createItem && a.getPlayerTransfer && a.isTransferOpen &&
-        a.findNextPosition && a.getMainPlayer && a.isHardcore && a.addItem && a.addItemDrop && a.update) {
+        a.findNextPosition && a.getMainPlayer && a.isHardcore && a.isSoulbound &&
+        a.addItem && a.addItemDrop && a.update) {
         caps |= abi::CapCoreVault;
     }
     if (displayTextSlot() >= 0) caps |= abi::CapDisplayText;
-    if (bitmapNameSlot() >= 0) caps |= abi::CapBitmapName;
     if (a.getObjectManager && a.destroyObjectEx) caps |= abi::CapObjectLifecycle;
-    if (a.soundUpdate && a.soundPause && a.soundUnPause) caps |= abi::CapPauseAudio;
-    if (a.locManagerInstance && a.locGetLanguage) caps |= abi::CapLiveLanguage;
     if (groundPickupSymbolsReady()) caps |= abi::CapGroundPickup;
-    if (lootFilterSymbolsReady()) {
-        caps |= abi::CapFilterL0;
-        if (a.ctorCharAcc && a.dtorCharAcc && a.ctorCombatAcc && a.dtorCombatAcc) {
-            caps |= abi::CapFilterStatsFunc;
-            caps |= abi::CapFilterStatsLayout;
-        }
-        if (a.getItemClassification && a.getPrefixClassification && a.getSuffixClassification) {
-            caps |= abi::CapFilterVisualOverride;
-        }
-    }
     caps &= ~g_disabledCapsForTest.load(std::memory_order_acquire);
     return caps;
 }
@@ -404,21 +198,6 @@ bool hasCapability(uint32_t capMask) {
 
 void setDisabledCapabilitiesForTest(uint32_t mask) {
     g_disabledCapsForTest.store(mask, std::memory_order_release);
-}
-
-bool isSinglePlayer() {
-    const auto& a = api();
-    if (!a.engineInstance || !*a.engineInstance || !a.getGameInfo || !a.isSinglePlayer) return false;
-    const void* info = a.getGameInfo(*a.engineInstance);
-    return info && a.isSinglePlayer(info);
-}
-
-void removeCharacterItem(uint32_t characterId, uint32_t itemId) {
-    alignas(void*) unsigned char command[abi::GameLayout::kRemoveCmdSize] = {};
-    const auto& a = api();
-    a.constructRemoveItem(command, characterId, itemId);
-    a.executeRemoveItem(command);
-    a.destructRemoveItem(command);   // 只析构栈上的命令，物品由原版处理
 }
 
 // ---------------------------------------------------------------- 解析 / 预检
@@ -438,46 +217,37 @@ bool resolveSymbols() {
     }
 
     int dtSlot = -1;
-    int bmpNameSlot = -1;
     const auto& a = api();
-    if (a.vtableItemEquipment &&
+    if (a.vtableItemEquipment && a.itemEquipDisplayText &&
         vtableRangeReadable(game, a.vtableItemEquipment, abi::GameLayout::kItemVtableProbeMax)) {
         dtSlot = findUniqueSlotInVtable(a.vtableItemEquipment, abi::GameLayout::kItemVtableProbeMax,
                                         reinterpret_cast<const void*>(a.itemEquipDisplayText));
-        bmpNameSlot = findUniqueSlotInVtable(a.vtableItemEquipment, abi::GameLayout::kItemVtableProbeMax,
-                                             reinterpret_cast<const void*>(a.itemEquipBitmapName));
     }
     g_displayTextSlot.store(dtSlot, std::memory_order_release);
-    g_bitmapNameSlot.store(bmpNameSlot, std::memory_order_release);
 
-    logf("vtable-anchor: ItemEquipment=%p displayTextSlot=%d bitmapNameSlot=%d",
-         (void*)a.vtableItemEquipment, dtSlot, bmpNameSlot);
-    logf("symbols ok: replica=%p create=%p transfer=%p caps=0x%03X", (void*)a.getReplica,
+    logf("vtable-anchor: ItemEquipment=%p displayTextSlot=%d（%s）",
+         (void*)a.vtableItemEquipment, dtSlot, dtSlot >= 0 ? "就绪" : "缺失，降级跳过描述生成");
+    logf("symbols ok: replica=%p create=%p transfer=%p caps=0x%02X", (void*)a.getReplica,
          (void*)a.createItem, (void*)a.getPlayerTransfer, capabilities());
-    logf("object-manager: get=%p destroy=%p drain=%p pending=%p detach=%p（%s）",
+    logf("object-manager: get=%p destroy=%p（%s）",
          (void*)a.getObjectManager, (void*)a.destroyObjectEx,
-         (void*)a.destroyPendingObjects, (void*)a.getNumDeletedObjects, (void*)a.actorDetach,
-         (a.getObjectManager && a.destroyObjectEx) ? "托管回收就绪" : "符号缺失，降级保留临时对象");
-    return a.getReplica && a.createItem && a.getPlayerTransfer && dtSlot >= 0;
+         (a.getObjectManager && a.destroyObjectEx) ? "托管回收就绪" : "符号缺失，降级禁用临时造物与地面拾取");
+    return a.getReplica && a.createItem && a.getPlayerTransfer;
 }
 
 bool preflight() {
     int fails = 0;
     int optionalMissing = 0;
 
-    // 1) 版本指纹：统一读取 abi::kKnownModules，不是已适配构建即放弃注入
-    for (const abi::KnownModule& km : abi::kKnownModules) {
+    // 1) 模块加载诊断（仅记录当前 Game.dll / Engine.dll 大小与时间戳，不按 PE 指纹强阻断）
+    for (const char* modName : {"Game.dll", "Engine.dll"}) {
         unsigned long long size = 0;
         DWORD stamp = 0;
-        if (!readPeStamp(GetModuleHandleA(km.name), &size, &stamp)) {
-            logf("预检失败：读不到 %s", km.name);
+        if (!readPeStamp(GetModuleHandleA(modName), &size, &stamp)) {
+            logf("预检失败：读不到 %s", modName);
             ++fails;
-            continue;
-        }
-        if (size != km.size || stamp != km.stamp) {
-            logf("预检失败：%s 不是已适配版本（size %llu，期望 %llu；stamp 0x%08lX，期望 0x%08lX）", km.name,
-                 size, km.size, (unsigned long)stamp, (unsigned long)km.stamp);
-            ++fails;
+        } else {
+            logf("模块信息：%s size=%llu stamp=0x%08lX", modName, size, (unsigned long)stamp);
         }
     }
 
@@ -504,7 +274,7 @@ bool preflight() {
         }
     }
 
-    // 3) ItemEquipment 主虚表槽位唯一性核验（GetUIDisplayText 必需，GetBitmapName 可降级 ARZ）
+    // 3) ItemEquipment 主虚表槽位诊断（可选降级，不阻断核心仓库启动）
     HMODULE game = GetModuleHandleA("Game.dll");
     void** vt = game ? reinterpret_cast<void**>(GetProcAddress(game, "??_7ItemEquipment@GAME@@6BObject@1@@"))
                      : nullptr;
@@ -514,15 +284,14 @@ bool preflight() {
                       : nullptr;
     if (!vt || !dtFn || !vtableRangeReadable(game, vt, abi::GameLayout::kItemVtableProbeMax) ||
         findUniqueSlotInVtable(vt, abi::GameLayout::kItemVtableProbeMax, dtFn) < 0) {
-        logf("预检失败：ItemEquipment 主虚表无法唯一确定 GetUIDisplayText 槽位");
-        ++fails;
+        logf("WARN ItemEquipment 主虚表未唯一定位 GetUIDisplayText，将以无描述刷新降级模式启动");
     }
 
     if (fails) {
         logf("预检失败 %d 项（可选缺失 %d）→ 不装钩子、不建 overlay，游戏不受影响", fails, optionalMissing);
         return false;
     }
-    logf("预检通过：版本指纹匹配，必需符号与主虚表锚点齐全，可选缺失 %d", optionalMissing);
+    logf("预检通过：必需符号齐全，可选缺失 %d（极简零偏移模式）", optionalMissing);
     return true;
 }
 

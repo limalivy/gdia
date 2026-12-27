@@ -79,14 +79,9 @@ ItemRecord copyWithoutLines(const ItemRecord& src) {
     dst.enchantmentLevel = src.enchantmentLevel;
     dst.enchantmentSeed = src.enchantmentSeed;
     dst.var1 = src.var1;
-    for (int i = 0; i < 3; ++i) dst.velocity[i] = src.velocity[i];
-    dst.owner = src.owner;
-    dst.unknownDropData = src.unknownDropData;
     dst.stackSize = src.stackSize;
     dst.seedRerolls = src.seedRerolls;
     dst.affixRerolls = src.affixRerolls;
-    dst.unknownFoa1 = src.unknownFoa1;
-    dst.unknownFoa2 = src.unknownFoa2;
     return dst;
 }
 
@@ -181,14 +176,6 @@ std::vector<uint32_t> nonAvailableIds() {
     return v;
 }
 
-std::vector<ItemRecord> all() {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    std::vector<ItemRecord> out;
-    out.reserve(g_records.size());
-    for (const auto& r : g_records) out.push_back(*r);
-    return out;
-}
-
 bool add(ItemRecord& r, const std::string& stamp) {
     // 达到库存上限时拒绝继续落盘入库（调用方让物品留在游戏中）
     if (isFull()) return false;
@@ -211,28 +198,6 @@ bool add(ItemRecord& r, const std::string& stamp) {
         bumpLocked();
     }
     return true;
-}
-
-void addRescued(const std::vector<ItemRecord>& items, const std::string& stamp) {
-    if (items.empty()) return;
-    for (const auto& r : items) descUpsert(r, stamp);
-    std::lock_guard<std::mutex> lock(g_mutex);
-    for (ItemRecord r : items) {
-        r.returnState = ReturnState::Available;
-        auto ptr = std::make_shared<const ItemRecord>(std::move(r));
-        if (g_records.empty() || ptr->id > g_records.back()->id) {
-            g_records.push_back(std::move(ptr));
-        } else {
-            auto it = std::lower_bound(g_records.begin(), g_records.end(), ptr->id,
-                                       [](const ItemPtr& x, uint32_t key) { return x->id < key; });
-            if (it != g_records.end() && (*it)->id == ptr->id)
-                *it = std::move(ptr);
-            else
-                g_records.insert(it, std::move(ptr));
-        }
-    }
-    g_count.store(g_records.size(), std::memory_order_release);
-    bumpLocked();
 }
 
 void replaceAll(std::vector<ItemRecord> items, std::string& descStampOut) {
@@ -276,17 +241,6 @@ bool markReturned(uint32_t id) {
     *it = std::move(updated);
     g_pending.erase(std::remove(g_pending.begin(), g_pending.end(), id), g_pending.end());
     bumpLocked();
-    return true;
-}
-
-bool replaceInMemory(uint32_t id, const ItemRecord& nr) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    const auto it = findRecordLocked(id);
-    if (it == g_records.end()) return false;
-    const ReturnState state = (*it)->returnState;
-    auto updated = std::make_shared<ItemRecord>(nr);
-    updated->returnState = state;   // 文本刷新不能覆盖取回状态
-    *it = std::move(updated);
     return true;
 }
 

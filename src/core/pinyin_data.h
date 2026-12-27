@@ -1,6 +1,6 @@
 #pragma once
 // 拼音数据表接口。实现在 pinyin_data.cpp（生成文件，见 tools/gen_pinyin.py）。
-// 只被 core/pinyin.cpp 使用；业务代码请用 php::full / php::initials。
+// 只被 core/pinyin.cpp 使用；业务代码请用 py::canMatch / py::matches。
 
 namespace gdia {
 namespace py {

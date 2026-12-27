@@ -1,6 +1,6 @@
 # GDIB 开发环境搭建
 
-目标是在 Windows x64 上构建 `build/GDIB.dll` 和 `build/winmm.dll`，并通过核心层、装备存储、SQLite 查询与 v1 交叉迁移离线测试。用当前仓库的 [AGENTS.md](../AGENTS.md) 确认本机约定，从包含 `build.ps1`、`src/` 和 `third_party/` 的仓库根目录运行命令。
+目标是在 Windows x64 上构建 `build/GDIB.dll` 和 `build/d3dcompiler_43.dll`，并通过核心层、装备存储、SQLite 查询与 v1 交叉迁移离线测试。用当前仓库的 [AGENTS.md](../AGENTS.md) 确认本机约定，从包含 `build.ps1`、`src/` 和 `third_party/` 的仓库根目录运行命令。
 
 ## 交给大模型执行
 
@@ -18,7 +18,7 @@
 | MinGW-w64 | 同一发行版的 `g++.exe` 和 `gcc.exe`，目标都是 `x86_64-w64-mingw32`，能够通过本项目构建与测试。已验证 GCC 15.2 |
 | MinHook | 已有可信的 v1.3.3 源码或对应源码压缩包，布局符合下节 |
 | ImGui 和 SQLite | 随仓库提供，使用 `third_party/imgui/` 与 `third_party/sqlite/` |
-| Git 和 Python | Git 用于取得、检查和维护源码。Python 3 用于离线 ABI 契约校验（`verify-game-abi.py` 与反例回归）、分析与迁移工具；实机二进制偏移反汇编校验需可选安装 `capstone` |
+| Git 和 Python | Git 用于取得、检查和维护源码。Python 3 用于离线 ABI 契约校验（`verify-game-abi.py` 与反例回归）、分析与迁移工具；实机 ABI 反汇编校验（`ItemReplicaInfo` 副本字段与主虚表槽位核对）需可选安装 `capstone` |
 
 先采用用户或本机约定中已指定的路径。再检查当前会话的工具和 `PATH` 中的可执行文件。从当前 PowerShell 会话运行以下探测。
 
@@ -67,7 +67,7 @@ if ($gdiaVersions[0] -ne $gdiaVersions[1]) { throw '请使用同一套 GCC 的 C
 .\build.ps1 -Test -Compiler $gdiaCompiler -Gcc $gdiaGcc
 ```
 
-验收以命令实际成功为准。确认本次生成了 `build/GDIB.dll` 与 `build/winmm.dll`，并且编译前架构边界门禁、核心层单测、图鉴索引测试、装备过滤离线与运行时回归测试、游戏 ABI/Hook/符号表离线测试（含 `verify-game-abi.py --offline` 与反例回归）、GSV2/WAL v2 及 GDIA→GDIB 迁移（含 `--edge` 边界套件）、SQLite schema v2 查询等价性与异步落盘测试、真实线上 v1 交叉迁移测试全部通过。构建脚本在 `.build/obj/` 保存中间产物（含 `sqlite3_ts1.o`）。
+验收以命令实际成功为准。确认本次生成了 `build/GDIB.dll` 与 `build/d3dcompiler_43.dll`，并且编译前架构边界门禁、核心层单测、游戏 ABI/Hook/符号表与进世界自检离线测试（含 `verify-game-abi.py --offline` 与反例回归）、辅助工具回归测试（`test_p2_tools.py`）、GSV2/WAL v2 及 GDIA→GDIB 迁移（含 `--edge` 边界套件）、SQLite schema v2 查询等价性与异步落盘测试、真实线上 v1 交叉迁移测试以及 P1 存储综合回归测试全部通过。构建脚本在 `.build/obj/` 保存中间产物（含 `sqlite3_ts1.o`）。
 
 | 遇到的情况 | 处理方法 |
 | --- | --- |
@@ -78,7 +78,7 @@ if ($gdiaVersions[0] -ne $gdiaVersions[1]) { throw '请使用同一套 GCC 的 C
 
 ## 自动构建与发布
 
-[GitHub Actions](../.github/workflows/build.yml) 在推送到 `main` / `codex/**`、提交指向 `main` 的 PR 或手动 `workflow_dispatch` 时，在 Windows Runner 上完整拉取历史标签（`fetch-depth: 0`），核对 `game-version.json` 与 C++ 预检数据，随后编译、运行完整离线测试（含基于冻结旧版标签的真实 v1 交叉测试）、打包并上传 `gdib-package` 构建产物；其中**仅推送到 `main` 时**自动发布 ZIP 到 GitHub Releases。打包使用固定清单，包含 `GDIB.dll`、`winmm.dll`、`README.md`、`game-version.json`、面板截图及许可证文件（`LICENSE` 与 `licenses/{ImGui,MinHook,iagd}.txt`）。
+[GitHub Actions](../.github/workflows/build.yml) 在推送到 `main` / `develop` / `codex/**`、提交指向 `main` 的 PR 或手动 `workflow_dispatch` 时，在 Windows Runner 上完整拉取历史标签（`fetch-depth: 0`），核对参考版本文件 `game-version.json` 的结构合法性，随后编译、运行完整离线测试（含基于冻结旧版标签的真实 v1 交叉测试）、打包并上传 `gdib-package` 构建产物；其中**仅推送到 `main` 时**自动发布 ZIP 到 GitHub Releases。打包使用固定清单，包含 `GDIB.dll`、`d3dcompiler_43.dll`、`README.md`、`game-version.json`、面板与盒子助手截图及许可证文件（`LICENSE` 与 `licenses/{ImGui,MinHook,iagd}.txt`）。
 
 每个游戏版本的首次发布使用 `v1.3.1.2` 这样的标签，ZIP 名为 `GDIB-v1.3.1.2.zip`。同一游戏版本下一次发布依次追加 `-bugfix.1`、`-bugfix.2`，由 Actions 根据该游戏版本已有的标签和 Release 分配。发布任务按分支排队执行。同一次提交重跑时沿用它的标签，并可继续完成中断的发布。
 

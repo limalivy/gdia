@@ -32,7 +32,6 @@ struct HookInstallReport {
     bool batchEnableOk = false;
     bool rolledBack = false;
     bool atomicGroupEnabled = false;
-    bool atomicGroup2Enabled = false;
     int batchEnableStatus = 0;
 };
 
@@ -40,7 +39,7 @@ inline bool hookStatusEnabled(int status, const HookOps& ops) {
     return status == ops.ok || status == ops.alreadyEnabled;
 }
 
-// MinHook 移除成功后跳板已释放，恢复游戏时间等非钩子调用点也不能再使用它。
+// MinHook 移除成功后跳板已释放，非钩子调用点不能再使用原跳板指针。
 inline void forgetRemovedHook(HookSpec& hook) {
     if (hook.original) *hook.original = nullptr;
     hook.created = false;
@@ -57,13 +56,11 @@ inline bool removeCreatedHook(const HookOps& ops, HookSpec& hook) {
 inline void rollbackAllHooks(const HookOps& ops,
                              HookSpec* required, size_t reqCount,
                              HookSpec* optional, size_t optCount,
-                             HookSpec* atomicGroup, size_t atomicCount,
-                             HookSpec* atomicGroup2 = nullptr, size_t atomicCount2 = 0) {
+                             HookSpec* atomicGroup, size_t atomicCount) {
     if (ops.disableHook) ops.disableHook(ops.allHooks);
     auto cleanList = [&](HookSpec* list, size_t n) {
         for (size_t i = 0; i < n; ++i) removeCreatedHook(ops, list[i]);
     };
-    cleanList(atomicGroup2, atomicCount2);
     cleanList(atomicGroup, atomicCount);
     cleanList(optional, optCount);
     cleanList(required, reqCount);
@@ -73,7 +70,6 @@ inline void rollbackAllHooks(const HookOps& ops,
             for (size_t i = 0; i < n; ++i)
                 if (list[i].created) forgetRemovedHook(list[i]);
         };
-        clearRemaining(atomicGroup2, atomicCount2);
         clearRemaining(atomicGroup, atomicCount);
         clearRemaining(optional, optCount);
         clearRemaining(required, reqCount);
@@ -85,12 +81,11 @@ inline void rollbackAllHooks(const HookOps& ops,
 // 2. 批量 enableHook(allHooks) 失败时回退逐个启用：已生效的钩子返回 alreadyEnabled 视为成功，
 //    避免误判失败并留下半启用状态；
 // 3. optional 组单项失败时移除并降级。若移除本身失败，不能确认钩子状态，整体回滚。
-// 4. atomicGroup / atomicGroup2（如地面拾取 3 钩子、装备过滤 7 钩子）全有或全无：任一项失败则禁用并移除整组。
+// 4. atomicGroup（地面拾取 2 钩子）全有或全无：任一项失败则禁用并移除整组。
 inline HookInstallReport runHookInstallPlan(const HookOps& ops,
                                             HookSpec* required, size_t reqCount,
                                             HookSpec* optional, size_t optCount,
-                                            HookSpec* atomicGroup, size_t atomicCount,
-                                            HookSpec* atomicGroup2 = nullptr, size_t atomicCount2 = 0) {
+                                            HookSpec* atomicGroup, size_t atomicCount) {
     HookInstallReport report;
     auto resetList = [](HookSpec* list, size_t n) {
         for (size_t i = 0; i < n; ++i) {
@@ -101,7 +96,6 @@ inline HookInstallReport runHookInstallPlan(const HookOps& ops,
     resetList(required, reqCount);
     resetList(optional, optCount);
     resetList(atomicGroup, atomicCount);
-    resetList(atomicGroup2, atomicCount2);
 
     if (!ops.initialize || ops.initialize() != ops.ok) return report;
     report.initialized = true;
@@ -110,8 +104,7 @@ inline HookInstallReport runHookInstallPlan(const HookOps& ops,
     for (size_t i = 0; i < reqCount; ++i) {
         if (!required[i].target ||
             ops.createHook(required[i].target, required[i].detour, required[i].original) != ops.ok) {
-            rollbackAllHooks(ops, required, reqCount, optional, optCount, atomicGroup, atomicCount,
-                             atomicGroup2, atomicCount2);
+            rollbackAllHooks(ops, required, reqCount, optional, optCount, atomicGroup, atomicCount);
             report.rolledBack = true;
             return report;
         }
@@ -128,9 +121,8 @@ inline HookInstallReport runHookInstallPlan(const HookOps& ops,
 
     bool cleanupFailed = false;
     auto rollbackFailedCleanup = [&]() {
-        rollbackAllHooks(ops, required, reqCount, optional, optCount, atomicGroup, atomicCount,
-                         atomicGroup2, atomicCount2);
-        report.requiredOk = report.atomicGroupEnabled = report.atomicGroup2Enabled = false;
+        rollbackAllHooks(ops, required, reqCount, optional, optCount, atomicGroup, atomicCount);
+        report.requiredOk = report.atomicGroupEnabled = false;
         report.rolledBack = true;
         return report;
     };
@@ -154,7 +146,6 @@ inline HookInstallReport runHookInstallPlan(const HookOps& ops,
         return ok;
     };
     const bool atomicCreated = createAtomicGroup(atomicGroup, atomicCount);
-    const bool atomic2Created = createAtomicGroup(atomicGroup2, atomicCount2);
     if (cleanupFailed) return rollbackFailedCleanup();
 
     // 4) 批量启用全部已创建钩子
@@ -168,10 +159,6 @@ inline HookInstallReport runHookInstallPlan(const HookOps& ops,
             for (size_t i = 0; i < atomicCount; ++i) atomicGroup[i].enabled = true;
             report.atomicGroupEnabled = true;
         }
-        if (atomic2Created) {
-            for (size_t i = 0; i < atomicCount2; ++i) atomicGroup2[i].enabled = true;
-            report.atomicGroup2Enabled = true;
-        }
         return report;
     }
 
@@ -181,8 +168,7 @@ inline HookInstallReport runHookInstallPlan(const HookOps& ops,
         if (hookStatusEnabled(ops.enableHook(required[i].target), ops)) {
             required[i].enabled = true;
         } else {
-            rollbackAllHooks(ops, required, reqCount, optional, optCount, atomicGroup, atomicCount,
-                             atomicGroup2, atomicCount2);
+            rollbackAllHooks(ops, required, reqCount, optional, optCount, atomicGroup, atomicCount);
             report.rolledBack = true;
             return report;
         }
@@ -220,7 +206,6 @@ inline HookInstallReport runHookInstallPlan(const HookOps& ops,
         return groupOk;
     };
     report.atomicGroupEnabled = enableAtomicGroup(atomicGroup, atomicCount, atomicCreated);
-    report.atomicGroup2Enabled = enableAtomicGroup(atomicGroup2, atomicCount2, atomic2Created);
     if (cleanupFailed) return rollbackFailedCleanup();
 
     return report;

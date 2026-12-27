@@ -84,7 +84,7 @@
 - **三档恢复策略（严格早于备份覆写与缓存清理）**：
   1. **单端头/尾损坏但流完整**（另一端可信且 `streamBytes`/`itemCount`/`contentHash` 全部吻合）：自动重建损坏端并提交（0 丢件）。
   2. **云主档缺帧但本机有同一 `(vaultId, generation, snapshotId)` 健康备份**：优先从本机健康备份还原完整主档并自愈写回（0 丢件）。
-  3. **缺帧无法补齐、头尾矛盾、或双端均坏无法验证历史 `nextId` 上界**：进入**只读抢救态**，保留原主档、WAL 与健康备份不覆写，面板展示抢救结果并由用户确认后再留存 `.corrupt` 副本发布新一代。
+  3. **缺帧无法补齐、头尾矛盾、或双端均坏无法验证历史 `nextId` 上界**：进入**只读抢救态**，保留原主档、WAL 与健康备份不覆写，面板通过统一冲突裁决展示抢救结果，用户确认后先将损坏原件滚动归档至 `history\`，再发布新一代主档。
 - **v1 自动单向升级（不可退回 v1）**：
   - 首次启动检测到 v1（`GDIASV01`, `version=1`）时，若无未解决 v1 WAL 冲突与未确认 `return.pending`，自动留存本机 `.v1.bak` 备份并通过三步原子协议一次性升级写出 GSV2 主档 + 空 WAL v2。
   - 代码中不存在写回 v1 主档的路径，升级后永久保持 v2。
@@ -109,7 +109,7 @@ CREATE TABLE item_desc(
   flags       INTEGER NOT NULL,     -- 位标志（镶嵌、飞升等）
   name        TEXT NOT NULL,        -- 显示名（含 ^X 颜色码）
   name_lines  INTEGER NOT NULL,
-  bitmap      TEXT NOT NULL,        -- GetBitmapName，按需查图标用
+  bitmap      TEXT NOT NULL,        -- 离线 ARZ bitmap 字段，按需查图标用
   search_text TEXT NOT NULL,        -- 预归一化小写全文检索字段
   content_key BLOB                  -- 装备紧凑载荷的 128 位身份摘要
 );
@@ -140,7 +140,7 @@ CREATE TABLE item_detail(
 
 - **旧 `.gdi` 导出**　运行 `python tools\migrate_gdi.py --dry-run` 预检，去掉 `--dry-run` 后只向全新临时目录导出旧版 v1 主档与描述缓存。脚本打印结果路径。坏记录、重复编号或 `--force` 请求会中止导出。请保留原始文件，勿将导出结果覆盖到现有库或与现有 WAL 混用。
 - **v1 `items.gsv` → v2 GSV2**：首次启动 GDIB 自动单向完成，无需手工工具。
-- **旧版 GDIA → GDIB 品牌升级迁移**：首次启动 GDIB 自动只读迁移 `%LOCALAPPDATA%\GDIA\` 或旧云键 `gdia/items.gsv` 到独立新目录与 `gdib/` 云键，留存原始 `.v1.bak` 备份与 `migration.receipt`/`gdib/migration.meta` 凭据，并向 `gdia/items.gsv` 写入 128 B `GDIBTOMB` 保护墓碑；切勿手工将旧版 GDIA 目录下的 `steam\` 或 `items.gsv` 复制到 GDIB 目录。
+- **旧版 GDIA → GDIB 品牌升级迁移**：首次启动 GDIB 自动只读迁移 `%LOCALAPPDATA%\GDIA\` 或旧云键 `gdia/items.gsv` 到独立新目录与 `gdib/` 云键，留存原始 `.v1.bak` 备份与 `migration.receipt`/`gdib/migration.meta` 凭据，并向 `gdia/items.gsv` 写入 128 B `GDIBTOMB` 保护墓碑；旧版目录若残留历史上已废弃的 `pickup.pending`，绝不自动合入也不复制到 GDIB 目录（旧原件保持只读不动）；切勿手工将旧版 GDIA 目录下的 `steam\` 或 `items.gsv` 复制到 GDIB 目录。
 
 ---
 
@@ -166,17 +166,13 @@ CREATE TABLE item_detail(
 
 ---
 
-## 6. 地面拾取恢复副本
+## 6. `items.wal`（预写日志 v2）
 
-`pickup.pending` 放在当前装备库的本机目录，保存单个带 CRC 的 GSV2 装备帧（并兼容读取升级前遗留的 v1 2048 B 块格式），在移除游戏内原件之前写入，正式入库落盘后清理。
-
----
-
-## 7. `items.wal`（预写日志 v2）
+> 历史上用于 3 钩子地面拾取的 `pickup.pending` 已随「2 钩子进包前直存」彻底退役（地面拾取直接落盘到正式 WAL，不再写中间文件）；GSV2 载荷编码仍保留 `0x7F` / `pickup:` 压缩格式以无损兼容旧库存记录。
 
 本地模式与 Steam 模式共用同一套变长帧 WAL v2 格式。
 
-### 7.1 文件头（64 字节）
+### 6.1 文件头（64 字节）
 
 | 偏移 | 类型 | 字段 | 说明 |
 |---:|---|---|---|
@@ -191,7 +187,7 @@ CREATE TABLE item_detail(
 | 52 | u32 | `baseNextId` | 对应主档 `nextId` |
 | 56 | 8B | `reserved` | 全 0 |
 
-### 7.2 变长记录帧（28 字节帧头 + 载荷）
+### 6.2 变长记录帧（28 字节帧头 + 载荷）
 
 | 偏移 | 类型 | 字段 | 说明 |
 |---:|---|---|---|
@@ -205,7 +201,7 @@ CREATE TABLE item_detail(
 | 24 | u32 | `payloadCrc` | 对载荷 `[28, 28+payloadLen)` 的 CRC32 |
 | 28 | … | `payload` | `OP_ADD` 复用 Compact Payload；`OP_REMOVE` 为 0 字节；`OP_CHECKPOINT` 为 24 字节 `(targetGeneration, targetSnapshotId, targetContentHash)` |
 
-### 7.3 容错、合并与同基线分叉检测
+### 6.3 容错、合并与同基线分叉检测
 
 - **单条损坏隔离**　载荷损坏时按边界探测跳过或重同步。帧头损坏时扫描下一个合法 `GDIAWR02` 帧头重新对齐，留存 `items.wal.corrupt`。序号为零、重复、倒退、整条缺失造成的断档、无法辨认操作码的截断残片或非空主档下的未知帧头损坏会触发只读抢救，防止已取回装备复活。兼容旧版单条最大序号的耗尽状态。
 - **自动合并时机**。WAL 累计满 **500 条**（软阈值）标记待合并，共享仓库关闭且空闲时自动合并回 `items.gsv`。持续写入至 **600 条**（硬阈值）或库存归零时，在没有待确认取回的情况下立即尝试合并。启动时重放 WAL 或整批导入 IAGD 后，达到软阈值就尝试合并。
@@ -215,7 +211,7 @@ CREATE TABLE item_detail(
 - **历史完整性**　新归档的 `meta.txt` 记录主档和日志的长度及 CRC32，写入后回读核对。旧归档按 `wal_count` 核对业务帧数。元数据不可用、预期日志缺失或检查不符时禁止正常采用或合并，原始备份仍可保留核查。
 - **`return.pending` v2**：除 `id` 与 `slotCrc` 外额外记录 `vaultId`、`generation`、`snapshotId`、`hardcore`、`timeMs` 与 `baseRecord`（向后兼容旧 8 字节格式）。切换分支导致快照不匹配时不静默删除，交由游戏内面板核对结案。 已确认移除且 WAL 已保存后，若凭据清理失败，本次会话只允许重试清理。
 
-## 8. IAGD 待导入文件
+## 7. IAGD 待导入文件
 
 Helper 在 `%LOCALAPPDATA%\GDIB\import` 内写临时文件，刷盘后无覆盖地改名为 `iagd.wal`。GDIB 每次启动只检查一次，按游戏云开关和 Steam 账号原子改名为 `iagd.local.wal` 或 `iagd.<账号ID>.wal`。只有相应模式的可写库可以接收。游戏开云但 Steam 关闭导致临时使用本地库时，也不向本地导入。
 

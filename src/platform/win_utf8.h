@@ -66,21 +66,9 @@ inline bool fileExistsUtf8(std::string_view path) {
     return !w.empty() && GetFileAttributesW(w.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
-inline bool dirExistsUtf8(std::string_view path) {
-    const std::wstring w = toWide(path);
-    if (w.empty()) return false;
-    const DWORD attr = GetFileAttributesW(w.c_str());
-    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
-}
-
 inline void ensureDirUtf8(std::string_view path) {
     const std::wstring w = toWide(path);
     if (!w.empty()) CreateDirectoryW(w.c_str(), nullptr);
-}
-
-inline bool deleteFileUtf8(std::string_view path) {
-    const std::wstring w = toWide(path);
-    return !w.empty() && DeleteFileW(w.c_str()) != 0;
 }
 
 // 校验安全单段目录名（例如 Mod 名称），阻止路径穿越或非法分隔符。
