@@ -241,7 +241,10 @@ t4  exe 入口 → 游戏初始化 → 第一帧 → 钩子/面板全部就位
 - 13 个 `Game.dll` 必需导出 + 3 个 `Engine.dll` 必需导出逐个校验；可选符号（图标运行时路径）缺失只降级；
 - 每个解析出来的地址必须在该模块的可执行页里、首字节不是 `0xCC` / `0x00`；
 - `user32!PeekMessageA` / `GetAsyncKeyState` 必须可用；
-- `IDXGISwapChain` vtable 槽位必须指向 `dxgi.dll` 才 patch。
+- `IDXGISwapChain` vtable 槽位必须位于已加载模块的可执行页里才 patch：指向 `dxgi.dll` 时直接挂钩；
+  已被 Steam 叠加层（`gameoverlayrenderer64.dll`）、ReShade（`d3d11.dll`/`dxgi.dll`）等第三方覆盖层
+  改写成它们自己的跳转函数时，仍按链式挂钩处理——原槽位保存为跳板，我们的钩子排在它前面，
+  最底层仍是 `dxgi.dll` 实现。
 
 实测：把 `Game.dll` 的期望时间戳改错一位后，日志输出"预检失败……游戏不受影响"，游戏正常启动、无面板、无钩子。
 
