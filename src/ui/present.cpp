@@ -569,14 +569,44 @@ static_assert(std::is_same<ResizeFn, ComFreeFn<decltype(&IDXGISwapChain::ResizeB
                   std::is_same<decltype(&hkResize), ResizeFn>::value,
               "ResizeFn / hkResize 必须与 IDXGISwapChain::ResizeBuffers 签名完全一致");
 
-// 槽位必须指向 dxgi.dll（IDXGISwapChain 的实现）才动它
-static bool slotInDxgi(void** vtbl, UINT index) {
-    void* p = vtbl[index];
-    HMODULE dxgi = GetModuleHandleA("dxgi.dll");
-    if (!p || !dxgi) return false;
+// 槽位目标所在模块（仅用于诊断日志）。正常情况下是 dxgi.dll 自己的 Present/ResizeBuffers；
+// Steam 叠加层、ReShade 等第三方覆盖层会把槽位改写成它们自己模块里的跳转函数。
+struct SlotOwner {
+    HMODULE module = nullptr;
+    char name[64] = {};
+};
+
+// 目标必须位于已加载模块的可执行页里，才允许挂钩。
+static bool slotOwner(void* target, SlotOwner& owner) {
+    owner = SlotOwner{};
+    if (!target) return false;
     MEMORY_BASIC_INFORMATION mbi = {};
-    if (!VirtualQuery(p, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) return false;
-    return mbi.AllocationBase == (void*)dxgi;
+    if (!VirtualQuery(target, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) return false;
+    constexpr DWORD kExec = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+                            PAGE_EXECUTE_WRITECOPY;
+    if ((mbi.Protect & kExec) == 0 || (mbi.Protect & PAGE_GUARD) != 0) return false;
+    HMODULE mod = nullptr;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCSTR>(target), &mod) ||
+        !mod)
+        return false;
+    char path[MAX_PATH] = {};
+    if (GetModuleFileNameA(mod, path, MAX_PATH) == 0) return false;
+    const char* base = path;
+    for (const char* p = path; *p; ++p)
+        if (*p == '\\' || *p == '/') base = p + 1;
+    owner.module = mod;
+    snprintf(owner.name, sizeof(owner.name), "%s", base);
+    return true;
+}
+
+// 槽位可挂钩：目标在已加载模块的可执行页里即可。
+// 第三方覆盖层（Steam 叠加层、ReShade 等）抢先改写槽位时，槽位指向它自己模块里的跳转函数，
+// 这里照常接受：patchSlot 把原槽位保存成跳板，我们的钩子排在它前面，链式调用最后一层仍是
+// dxgi.dll 的真实实现。
+static bool slotInLinkableModule(void** vtbl, UINT index, SlotOwner& owner) {
+    return slotOwner(vtbl[index], owner);
 }
 
 // 改 vtable 槽位：先把跳板回填给调用方，再把钩子发布到 vtable。
@@ -585,6 +615,8 @@ static bool slotInDxgi(void** vtbl, UINT index) {
 static bool patchSlot(void** vtbl, UINT index, void* hook, const char* name, void** outOriginal) {
     void* original = vtbl[index];
     if (original == hook) return false;   // 已经挂过，保留现有跳板
+    SlotOwner owner;
+    slotOwner(original, owner);
     DWORD oldProtect = 0;
     if (!VirtualProtect(&vtbl[index], sizeof(void*), PAGE_READWRITE, &oldProtect)) {
         logf("OVERLAY WARN VirtualProtect(%s) 失败 err=%lu", name, GetLastError());
@@ -594,7 +626,8 @@ static bool patchSlot(void** vtbl, UINT index, void* hook, const char* name, voi
     InterlockedExchangePointer(&vtbl[index], hook);      // 带内存屏障再发布钩子
     DWORD ignored = 0;
     VirtualProtect(&vtbl[index], sizeof(void*), oldProtect, &ignored);
-    logf("OVERLAY 已挂钩 vtable[%u] %s（原 %p）", index, name, original);
+    logf("OVERLAY 已挂钩 vtable[%u] %s（原 %p %s）", index, name, original,
+         owner.name[0] ? owner.name : "?");
     return true;
 }
 
@@ -642,13 +675,21 @@ void install() {
     }
 
     void** vtbl = *(void***)sc;
-    if (!slotInDxgi(vtbl, kIdxPresent) || !slotInDxgi(vtbl, kIdxResize)) {
-        logf("OVERLAY 预检失败：swapchain vtable 槽位不在 dxgi.dll，放弃挂载");
+    SlotOwner presentOwner, resizeOwner;
+    if (!slotInLinkableModule(vtbl, kIdxPresent, presentOwner) ||
+        !slotInLinkableModule(vtbl, kIdxResize, resizeOwner)) {
+        logf("OVERLAY 预检失败：swapchain vtable 槽位不在已加载模块的可执行页，放弃挂载");
         sc->Release();
         ctx->Release();
         dev->Release();
         DestroyWindow(hwnd);
         return;
+    }
+    const HMODULE dxgi = GetModuleHandleA("dxgi.dll");
+    if (presentOwner.module != dxgi || resizeOwner.module != dxgi) {
+        // 第三方覆盖层已改写槽位（Steam 叠加层 / ReShade 等）：链式挂钩，排在它前面。
+        logf("OVERLAY 检测到第三方交换链钩子 Present=%s ResizeBuffers=%s → 链式挂钩",
+             presentOwner.name, resizeOwner.name);
     }
     // 必须先能在 ResizeBuffers 前清理资源，再开放任一种 Present。
     // 若第二步失败，未绑定任何交换链的 Resize 钩子只透传原调用。
@@ -657,7 +698,8 @@ void install() {
         patchSlot(vtbl, kIdxPresent, (void*)hkPresent, "Present", (void**)&o_present);
     IDXGISwapChain1* sc1 = nullptr;
     if (installed && SUCCEEDED(sc->QueryInterface(IID_IDXGISwapChain1, (void**)&sc1)) && sc1) {
-        if (*(void***)sc1 == vtbl && slotInDxgi(vtbl, kIdxPresent1))
+        SlotOwner present1Owner;
+        if (*(void***)sc1 == vtbl && slotInLinkableModule(vtbl, kIdxPresent1, present1Owner))
             patchSlot(vtbl, kIdxPresent1, (void*)hkPresent1, "Present1", (void**)&o_present1);
         sc1->Release();
     }
