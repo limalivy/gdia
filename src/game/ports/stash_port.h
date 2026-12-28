@@ -24,6 +24,10 @@ bool replicaLayoutMismatch();
 void resetReplicaLayoutMismatchForTest();
 bool displayTextLayoutMismatch();
 void resetDisplayTextLayoutMismatchForTest();
+// 运行期探测锁存的 GameTextLine 元素步长（未探测前默认 64B，自检自动适应 56/64/72/80... 等尾部扩容版本）
+size_t gameTextLineStride();
+bool gameTextLineStrideProbed();
+void setGameTextLineStrideForTest(size_t stride, bool probed = true);
 bool selfTestFailed();
 bool abiReadOnlyLock();
 void resetAbiGuardsForTest();

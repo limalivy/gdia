@@ -883,6 +883,8 @@ void testStartupCanarySelfTest() {
             out->seed = it->seed;
             out->enchantmentSeed = it->enchantSeed;
             out->stackSize = it->stackSize;
+            out->unknownFoa1 = 0;
+            out->unknownFoa2 = 0;
             if (env.overflowCanary) {
                 auto* bytes = reinterpret_cast<uint8_t*>(out);
                 bytes[sizeof(Replica) + 120] = 0x55;
@@ -1008,6 +1010,7 @@ void testStartupCanarySelfTest() {
         void* badVt[1] = {reinterpret_cast<void*>(tailBadFn)};
         struct { void** vt; } fakeObj{badVt};
         setDisplayTextSlotForTest(0);
+        setGameTextLineStrideForTest(64, true);
         ItemRecord rec{};
         MsvcGameTextVector scratch{};
         const auto st = fillDisplayText(&engineTok, &fakeObj, rec, true, &scratch);
@@ -1083,6 +1086,550 @@ void testLootFilterReadinessAndPorts() {
     api() = saved;
 }
 
+// ---- 10) GameTextLine 自动步长探测（40..128B 多步长、真约数/倍步长陷阱、前插反例与端到端闭环）
+void testGameTextLineAutoStrideProbing() {
+    using namespace gdia;
+    using namespace gdia::game;
+    using namespace gdia::game::ports;
+
+    auto writeRawWString = [](MsvcWString& dst, const std::wstring& s) {
+        std::memset(&dst, 0, sizeof(dst));
+        if (s.size() < 8) {
+            if (!s.empty()) std::memcpy(dst.buf, s.c_str(), (s.size() + 1) * sizeof(wchar_t));
+            dst.size = s.size();
+            dst.cap = 7;
+        } else {
+            const size_t cap = (s.size() + 8) | 7u;
+            auto* buf = static_cast<wchar_t*>(msvcAllocate((cap + 1) * sizeof(wchar_t)));
+            std::memcpy(buf, s.c_str(), (s.size() + 1) * sizeof(wchar_t));
+            dst.ptr = buf;
+            dst.size = s.size();
+            dst.cap = cap;
+        }
+    };
+
+    auto makeSyntheticVec = [&](size_t stride, size_t capElems,
+                                const std::vector<std::pair<uint32_t, std::wstring>>& lines,
+                                size_t textOffsetOverride = offsetof(GameTextLineW, text)) {
+        MsvcGameTextVector v{};
+        const size_t n = lines.size();
+        const size_t allocCap = (capElems >= n) ? capElems : n;
+        auto* raw = static_cast<uint8_t*>(msvcAllocate(allocCap * stride));
+        std::memset(raw, 0, allocCap * stride);
+        for (size_t i = 0; i < n; ++i) {
+            uint8_t* elem = raw + i * stride;
+            const uint32_t cls = lines[i].first;
+            std::memcpy(elem, &cls, sizeof(cls));
+            auto* ws = reinterpret_cast<MsvcWString*>(elem + textOffsetOverride);
+            writeRawWString(*ws, lines[i].second);
+            // 仅在 text 之后填充典型尾部字段（避免 textOffsetOverride=0x10 时覆盖 ws->cap）
+            const size_t afterText = textOffsetOverride + sizeof(MsvcWString);
+            if (afterText <= 0x28 && stride >= 48) elem[0x28] = 1;
+            if (afterText <= 0x30 && stride >= 56) {
+                const uintptr_t fakeIcon = 0x7FF712340000ULL + i * 16;
+                std::memcpy(elem + 0x30, &fakeIcon, sizeof(fakeIcon));
+            }
+            if (afterText <= 0x38 && stride >= 64) {
+                const float scale = 1.25f;
+                std::memcpy(elem + 0x38, &scale, sizeof(scale));
+            }
+            if (afterText <= 0x40 && stride >= 72) {
+                const uint64_t extra = 0xDEADBEEF00000001ULL + i;
+                std::memcpy(elem + 0x40, &extra, sizeof(extra));
+            }
+        }
+        v.begin = reinterpret_cast<GameTextLineW*>(raw);
+        v.end = reinterpret_cast<GameTextLineW*>(raw + n * stride);
+        v.capEnd = reinterpret_cast<GameTextLineW*>(raw + allocCap * stride);
+        return v;
+    };
+
+    const std::vector<std::pair<uint32_t, std::wstring>> sampleA = {
+        {3, L"Bag of Salt"},                     // 堆长串
+        {17, L"Amulet"},                         // SSO 短串
+        {18, L""},                               // 空分隔行（SSO size=0, cap=7）
+        {19, L"+10% All Damage & Resistance"},   // 堆长串（共 4 行：专门检验偶数行不误选 2x 步长！）
+    };
+    const std::vector<std::pair<uint32_t, std::wstring>> sampleB = {
+        {5, L"Explorer's Bag of Salt"},
+        {17, L"Amulet"},
+        {19, L"+12% Experience Gained"},
+        {19, L"+25% Pierce Resistance"},
+        {43, L"Soulbound Augment"},
+        {20, L"Required Level: 1"},
+    };
+
+    // 10.1 覆盖全部典型历史与未来步长（含 80B 防真约数 40B 误判、64B 偶数行防 128B 误判）
+    const size_t strides[] = {40, 48, 56, 64, 72, 80, 96, 112, 128};
+    for (size_t s : strides) {
+        MsvcGameTextVector vA = makeSyntheticVec(s, 8, sampleA);
+        MsvcGameTextVector vB = makeSyntheticVec(s, 8, sampleB);
+        MsvcGameTextVector pair[2] = {vA, vB};
+        CHECK(probeGameTextLineStride(&vA, 1) == s);
+        CHECK(probeGameTextLineStride(pair, 2) == s);
+        freeGameTextVector(vA, s);
+        freeGameTextVector(vB, s);
+        CHECK(vA.begin == nullptr && vB.begin == nullptr);
+    }
+
+    // 10.2 反例：text 字段前插 8B（偏移从 +0x08 变 +0x10）必须探测失败返回 0（且先确认移位后的宽串本身有效）
+    {
+        MsvcGameTextVector shifted = makeSyntheticVec(72, 4, sampleA, 0x10);
+        for (size_t i = 0; i < sampleA.size(); ++i) {
+            auto* ws = reinterpret_cast<MsvcWString*>(reinterpret_cast<uint8_t*>(shifted.begin) + i * 72 + 0x10);
+            std::string decoded;
+            CHECK(tryReadMsvcWString(*ws, decoded));
+        }
+        CHECK(probeGameTextLineStride(&shifted, 1) == 0);
+        // 测试中手动释放堆宽串，避免测试进程内存泄漏
+        for (size_t i = 0; i < sampleA.size(); ++i) {
+            auto* ws = reinterpret_cast<MsvcWString*>(reinterpret_cast<uint8_t*>(shifted.begin) + i * 72 + 0x10);
+            freeMsvcWString(*ws);
+        }
+        msvcDeallocate(shifted.begin, 4 * 72);
+    }
+
+    // 10.3 反例：全零填充、空向量、非 8B 对齐跨度、损坏 cap 均必须拒绝
+    {
+        MsvcGameTextVector empty{};
+        CHECK(probeGameTextLineStride(&empty, 1) == 0);
+        CHECK(probeGameTextLineStride(nullptr, 1) == 0);
+
+        uint8_t zeroBuf[128] = {};
+        MsvcGameTextVector zeroVec{reinterpret_cast<GameTextLineW*>(zeroBuf),
+                                   reinterpret_cast<GameTextLineW*>(zeroBuf + 128),
+                                   reinterpret_cast<GameTextLineW*>(zeroBuf + 128)};
+        CHECK(probeGameTextLineStride(&zeroVec, 1) == 0);
+
+        MsvcGameTextVector unaligned{reinterpret_cast<GameTextLineW*>(zeroBuf),
+                                     reinterpret_cast<GameTextLineW*>(zeroBuf + 60),
+                                     reinterpret_cast<GameTextLineW*>(zeroBuf + 60)};
+        CHECK(probeGameTextLineStride(&unaligned, 1) == 0);
+    }
+
+    // 10.3b P1-1 回归：偶数行 64B 向量仅损坏其中一行（size=8, cap=7），绝不能被 128B 步长跳过而通过！
+    {
+        const std::vector<std::pair<uint32_t, std::wstring>> twoLines = {
+            {3, L"Bag of Salt"},
+            {17, L"Amulet"},
+        };
+        MsvcGameTextVector vA = makeSyntheticVec(64, 4, twoLines);
+        MsvcGameTextVector vB = makeSyntheticVec(64, 4, sampleA);  // 4 行，cap=4
+        // 仅破坏 vA 的第二行（下标 1）：SSO cap=7 但 size=8
+        gameTextElementWString(gameTextElementBytes(vA, 64, 1)).size = 8;
+        MsvcGameTextVector pair[2] = {vA, vB};
+        CHECK(probeGameTextLineStride(&vA, 1) == 0);
+        CHECK(probeGameTextLineStride(pair, 2) == 0);
+        gameTextElementWString(gameTextElementBytes(vA, 64, 1)).size = 6;  // 复原以便干净释放
+        freeGameTextVector(vA, 64);
+        freeGameTextVector(vB, 64);
+    }
+
+    // 10.3c P2-1 回归：全空向量拒绝、合法前置空首行+正文通过、损坏首行拒绝
+    {
+        const std::vector<std::pair<uint32_t, std::wstring>> allEmpty = {{18, L""}, {18, L""}};
+        MsvcGameTextVector vEmpty = makeSyntheticVec(64, 2, allEmpty);
+        CHECK(probeGameTextLineStride(&vEmpty, 1) == 0);
+        freeGameTextVector(vEmpty, 64);
+
+        const std::vector<std::pair<uint32_t, std::wstring>> leadingEmpty = {
+            {18, L""},
+            {3, L"Bag of Salt"},
+            {17, L"Amulet"},
+        };
+        MsvcGameTextVector vLead = makeSyntheticVec(64, 4, leadingEmpty);
+        CHECK(probeGameTextLineStride(&vLead, 1) == 64);
+        // 损坏首行（size=8, cap=7）必须拒绝
+        gameTextElementWString(gameTextElementBytes(vLead, 64, 0)).size = 8;
+        CHECK(probeGameTextLineStride(&vLead, 1) == 0);
+        gameTextElementWString(gameTextElementBytes(vLead, 64, 0)).size = 0;
+        freeGameTextVector(vLead, 64);
+    }
+
+    // 10.3d P2-2 回归：三指针完整性（非空缺 capEnd、仅 capEnd 非空、capEnd < end、capEnd 错位均拒绝）
+    {
+        MsvcGameTextVector vOk = makeSyntheticVec(64, 4, sampleA);
+        size_t nOut = 0;
+        CHECK(validGameTextVector(vOk, 64, 4096, nOut) && nOut == 4);
+
+        MsvcGameTextVector noCap{vOk.begin, vOk.end, nullptr};
+        CHECK(!validGameTextVector(noCap, 64, 4096, nOut));
+        CHECK(probeGameTextLineStride(&noCap, 1) == 0);
+
+        MsvcGameTextVector onlyCap{nullptr, nullptr, vOk.capEnd};
+        CHECK(!validGameTextVector(onlyCap, 64, 4096, nOut));
+        CHECK(probeGameTextLineStride(&onlyCap, 1) == 0);
+
+        MsvcGameTextVector shortCap{vOk.begin, vOk.end, vOk.begin + 2};
+        CHECK(!validGameTextVector(shortCap, 64, 4096, nOut));
+        CHECK(probeGameTextLineStride(&shortCap, 1) == 0);
+
+        MsvcGameTextVector misalignCap{vOk.begin, vOk.end,
+                                       reinterpret_cast<GameTextLineW*>(reinterpret_cast<uint8_t*>(vOk.end) + 8)};
+        CHECK(!validGameTextVector(misalignCap, 64, 4096, nOut));
+        CHECK(probeGameTextLineStride(&misalignCap, 1) == 0);
+
+        freeGameTextVector(vOk, 64);
+    }
+
+    // 10.4 端到端闭环：模拟 56B（旧版）与 72B / 80B（未来扩容版）走 runStartupSelfTest + fillDisplayText
+    struct DynItem {
+        void** vtable = nullptr;
+        uint32_t id = 0;
+        std::string base, prefix, enchant;
+        uint32_t seed = 0, enchantSeed = 0;
+    };
+    static struct {
+        size_t stride = 64;
+        size_t textOff = offsetof(GameTextLineW, text);
+        int destroyed = 0;
+    } dynEnv;
+
+    static void* dynVt[8] = {};
+    static auto dynGetDisplay = [](const void* itemPtr, const void*, MsvcGameTextVector* vec, bool) {
+        const auto* it = static_cast<const DynItem*>(itemPtr);
+        const size_t s = dynEnv.stride;
+        const size_t n = it->prefix.empty() ? 2 : 3;
+        const size_t cap = 4;
+        auto* raw = static_cast<uint8_t*>(msvcAllocate(cap * s));
+        std::memset(raw, 0, cap * s);
+        std::wstring titles[3] = {
+            it->prefix.empty() ? L"Bag of Salt" : L"Explorer's Bag of Salt",
+            L"Amulet",
+            L"+25% Pierce Resistance [Enchanted]",
+        };
+        uint32_t clss[3] = {3, 17, 43};
+        for (size_t i = 0; i < n; ++i) {
+            uint8_t* elem = raw + i * s;
+            std::memcpy(elem, &clss[i], sizeof(uint32_t));
+            auto* ws = reinterpret_cast<MsvcWString*>(elem + dynEnv.textOff);
+            const std::wstring& str = titles[i];
+            if (str.size() < 8) {
+                std::memcpy(ws->buf, str.c_str(), (str.size() + 1) * sizeof(wchar_t));
+                ws->size = str.size();
+                ws->cap = 7;
+            } else {
+                const size_t wcap = (str.size() + 8) | 7u;
+                auto* buf = static_cast<wchar_t*>(msvcAllocate((wcap + 1) * sizeof(wchar_t)));
+                std::memcpy(buf, str.c_str(), (str.size() + 1) * sizeof(wchar_t));
+                ws->ptr = buf;
+                ws->size = str.size();
+                ws->cap = wcap;
+            }
+            if (s >= 72) {
+                const uint64_t tail = 0x1122334455667788ULL;
+                std::memcpy(elem + 0x40, &tail, sizeof(tail));
+            }
+        }
+        vec->begin = reinterpret_cast<GameTextLineW*>(raw);
+        vec->end = reinterpret_cast<GameTextLineW*>(raw + n * s);
+        vec->capEnd = reinterpret_cast<GameTextLineW*>(raw + cap * s);
+    };
+    dynVt[3] = reinterpret_cast<void*>(+dynGetDisplay);
+
+    Api savedApi = api();
+    const int savedSlot = displayTextSlot();
+    static int engTok = 1, plyTok = 2, omTok = 3;
+    gdia::arz::SelfTestSamples samples;
+    samples.baseItem = "records/items/gearaccessories/necklaces/a00_necklace.dbr";
+    samples.prefixRecord = "records/items/lootaffixes/prefix/aa002a_exp_01.dbr";
+    samples.amuletEnchant = "records/items/enchants/a09a_enchant.dbr";
+
+    auto setupDynApi = [&]() {
+        resetAbiGuardsForTest();
+        api() = Api{};
+        api().getMainPlayer = [](const void*) -> void* { return &plyTok; };
+        api().getObjectManager = []() -> void* { return &omTok; };
+        api().destroyObjectEx = [](void*, void* obj, const char*, int) {
+            ++dynEnv.destroyed;
+            delete static_cast<DynItem*>(obj);
+        };
+        api().createItem = [](const Replica* rep) -> void* {
+            auto* it = new DynItem{};
+            it->vtable = dynVt;
+            it->id = 9001;
+            it->base = readMsvcString(rep->baseRecord);
+            it->prefix = readMsvcString(rep->prefixRecord);
+            it->enchant = readMsvcString(rep->enchantmentRecord);
+            it->seed = rep->seed;
+            it->enchantSeed = rep->enchantmentSeed;
+            return it;
+        };
+        api().getReplica = [](const void* obj, Replica* out) {
+            const auto* it = static_cast<const DynItem*>(obj);
+            out->id = it->id;
+            out->seed = it->seed;
+            out->enchantmentSeed = it->enchantSeed;
+            out->stackSize = 1;
+            out->unknownFoa1 = 0;
+            out->unknownFoa2 = 0;
+            writeMsvcString(out->baseRecord, it->base);
+            writeMsvcString(out->prefixRecord, it->prefix);
+            writeMsvcString(out->enchantmentRecord, it->enchant);
+        };
+        api().isSoulbound = [](const void* obj) -> bool {
+            return !static_cast<const DynItem*>(obj)->enchant.empty();
+        };
+        setDisplayTextSlotForTest(3);
+    };
+
+    for (size_t testStride : {size_t(56), size_t(72), size_t(80)}) {
+        dynEnv = {testStride, offsetof(GameTextLineW, text), 0};
+        setupDynApi();
+        const SelfTestResult r = runStartupSelfTest(&engTok, samples);
+        CHECK(r.ok && !abiReadOnlyLock());
+        CHECK(gameTextLineStrideProbed() && gameTextLineStride() == testStride);
+        CHECK(dynEnv.destroyed == 2);
+
+        // 验证自检锁存步长后，正常 fillDisplayText（含独立缓冲与 scratchVec 复用）均按新步长正确解析与释放
+        DynItem liveItem{dynVt, 9002, samples.baseItem, samples.prefixRecord, samples.amuletEnchant, 1, 2};
+        ItemRecord rec1{};
+        CHECK(fillDisplayText(&engTok, &liveItem, rec1, true) == DisplayTextStatus::Ok);
+        CHECK(rec1.lines.size() == 3 && rec1.lines[0].text == "Explorer's Bag of Salt");
+        CHECK(rec1.lines[2].cls == 43 && rec1.lines[2].text == "+25% Pierce Resistance [Enchanted]");
+
+        MsvcGameTextVector scratch{};
+        ItemRecord rec2{};
+        CHECK(fillDisplayText(&engTok, &liveItem, rec2, true, &scratch) == DisplayTextStatus::Ok);
+        CHECK(rec2.lines.size() == 3 && scratch.begin != nullptr && scratch.end == scratch.begin);
+        freeGameTextVector(scratch, gameTextLineStride());
+        CHECK(scratch.begin == nullptr);
+    }
+
+    // 10.5 端到端反例：text 偏移前插移位 → 自检自动探测失败并锁存只读保护
+    dynEnv = {72, 0x10, 0};
+    setupDynApi();
+    {
+        const SelfTestResult r = runStartupSelfTest(&engTok, samples);
+        CHECK(!r.ok && displayTextLayoutMismatch() && abiReadOnlyLock());
+        CHECK(!gameTextLineStrideProbed());
+    }
+
+    // 10.6 P2-3 回归：72B 布局下先因缺样本跳过自检，调用 fillDisplayText 必须返回 Unavailable 而不误锁只读，
+    // 补齐样本后重跑自检应正常锁存 72B 且常规解析成功。
+    dynEnv = {72, offsetof(GameTextLineW, text), 0};
+    setupDynApi();
+    {
+        gdia::arz::SelfTestSamples emptySamples{};
+        const SelfTestResult skipped = runStartupSelfTest(&engTok, emptySamples);
+        CHECK(skipped.skipped && !skipped.ok && !abiReadOnlyLock() && !gameTextLineStrideProbed());
+
+        DynItem liveItem{dynVt, 9003, samples.baseItem, samples.prefixRecord, samples.amuletEnchant, 1, 2};
+        ItemRecord beforeProbe{};
+        CHECK(fillDisplayText(&engTok, &liveItem, beforeProbe, true) == DisplayTextStatus::Unavailable);
+        CHECK(!displayTextLayoutMismatch() && !abiReadOnlyLock());
+
+        const SelfTestResult okAfter = runStartupSelfTest(&engTok, samples);
+        CHECK(okAfter.ok && !abiReadOnlyLock() && gameTextLineStrideProbed() && gameTextLineStride() == 72);
+        ItemRecord afterProbe{};
+        CHECK(fillDisplayText(&engTok, &liveItem, afterProbe, true) == DisplayTextStatus::Ok);
+        CHECK(afterProbe.lines.size() == 3);
+    }
+
+    resetAbiGuardsForTest();
+    setDisplayTextSlotForTest(savedSlot);
+    api() = savedApi;
+}
+
+// ---- 11) GuardedReplica 平移不变 8B-SSO 哨兵 + ScopedReplica 输入尾区 + 双色写足迹
+void testReplicaSsoCanaryAndTailFootprint() {
+    using namespace gdia;
+    using namespace gdia::game;
+    using namespace gdia::game::ports;
+
+    // 模拟真实 MSVC std::string::assign：若目标槽位 cap >= 16 会试图释放旧堆指针（野指针立即崩溃）。
+    auto simulateMsvcStringAssign = [](MsvcString& dst, const std::string& val) {
+        CHECK(dst.cap < 16);  // 必须落入合法 SSO，绝不能把哨兵当成堆指针
+        if (dst.cap >= 16) freeMsvcString(dst);
+        writeMsvcString(dst, val);
+    };
+
+    // 11.1 验证平移不变 SSO 哨兵：在 [0x190..0x1F0] 全部 13 个 8B 对齐偏移均构成合法 SSO（size=15, cap=15）
+    {
+        GuardedReplica g;
+        CHECK(g.canaryIntact() && g.highestCanaryMutationOffset() == 0);
+        auto* base = reinterpret_cast<uint8_t*>(&g.rep);
+        for (size_t off = sizeof(Replica); off + sizeof(MsvcString) <= sizeof(Replica) + sizeof(g.canary); off += 8) {
+            const auto* s = reinterpret_cast<const MsvcString*>(base + off);
+            CHECK(s->cap == 15 && s->size == 15 && s->buf[0] == 0x0F && s->buf[15] == '\0');
+        }
+    }
+
+    // 11.1b P1-2 输入端保护：ScopedReplica 尾部 128B 全零，任意 8B 偏移对 CreateItem 均为合法空 SSO 与 0 标量
+    {
+        ScopedReplica sr;
+        const auto* base = reinterpret_cast<const uint8_t*>(&sr.rep);
+        for (size_t off = sizeof(Replica); off + sizeof(MsvcString) <= sizeof(Replica) + sizeof(sr.safeInputTail); off += 8) {
+            const auto* s = reinterpret_cast<const MsvcString*>(base + off);
+            std::string decoded;
+            CHECK(s->cap == 0 && s->size == 0 && s->buf[0] == '\0' && tryReadMsvcString(*s, decoded) && decoded.empty());
+        }
+    }
+
+    // 11.2 P1-2 混合扩容（+0x190 8B 标量 + +0x198 std::string，及全部 8B 对齐偏移）：均走安全 SSO 且 100% 检出
+    for (size_t off = sizeof(Replica); off + sizeof(MsvcString) <= sizeof(Replica) + sizeof(GuardedReplica::canary); off += 8) {
+        {
+            GuardedReplica g;
+            auto* dst = reinterpret_cast<MsvcString*>(reinterpret_cast<uint8_t*>(&g.rep) + off);
+            simulateMsvcStringAssign(*dst, "");
+            CHECK(!g.canaryIntact());
+            CHECK(g.highestCanaryMutationOffset() >= off);
+        }
+        {
+            GuardedReplica g;
+            auto* dst = reinterpret_cast<MsvcString*>(reinterpret_cast<uint8_t*>(&g.rep) + off);
+            simulateMsvcStringAssign(*dst, "records/items/lootaffixes/ascended/mixed_offset_string_test.dbr");
+            CHECK(!g.canaryIntact());
+            CHECK(g.highestCanaryMutationOffset() >= off);
+            freeMsvcString(*dst);  // 测试内显式回收模拟分配的堆串
+        }
+    }
+
+    // 11.3 尾部新增标量写入 0（bool=false / u32=0 / u64=0）同样 100% 检出
+    {
+        GuardedReplica g1, g2, g3;
+        auto* p1 = reinterpret_cast<uint8_t*>(&g1.canary[0]);
+        *p1 = 0;  // bool = false
+        CHECK(!g1.canaryIntact() && g1.highestCanaryMutationOffset() == sizeof(Replica));
+
+        uint32_t zero32 = 0;
+        std::memcpy(&g2.canary[0], &zero32, sizeof(zero32));
+        CHECK(!g2.canaryIntact() && g2.highestCanaryMutationOffset() == sizeof(Replica));
+
+        uint64_t zero64 = 0;
+        std::memcpy(&g3.canary[15], &zero64, sizeof(zero64));
+        CHECK(!g3.canaryIntact() && g3.highestCanaryMutationOffset() == sizeof(Replica) + 15 * sizeof(uint64_t));
+    }
+
+    // 11.4 纯双色涂抹写足迹分析：正常、缩容、+0x18C 尾洞写入、尾部扩容
+    {
+        GuardedReplica aa, f5;
+        aa.paintScalarTail(0xAAu);
+        f5.paintScalarTail(0x55u);
+        auto fillNormalTail = [](Replica& r) {
+            r.var1 = 0;
+            r.owner = 0;
+            r.unknownDropData = 0;
+            r.stackSize = 1;
+            r.gameAffixRerolls = 0;
+            r.gameSeedRerolls = 0;
+            r.unknownFoa1 = 0;
+            r.unknownFoa2 = 0;
+        };
+        fillNormalTail(aa.rep);
+        fillNormalTail(f5.rep);
+        const auto okFp = analyzeReplicaTailFootprint(aa, f5);
+        CHECK(okFp.ok && !okFp.canaryOverflow && !okFp.tailShrink && !okFp.paddingHoleWritten);
+        CHECK(okFp.maxWrittenOffset == 0x18Bu);
+
+        // 反例：+0x18C 尾对齐空洞塞入新 uint32_t（即便写入 0，总大小仍是 0x190，128B 哨兵完好）
+        uint32_t holeVal = 0;
+        std::memcpy(reinterpret_cast<uint8_t*>(&aa.rep) + 0x18C, &holeVal, sizeof(holeVal));
+        std::memcpy(reinterpret_cast<uint8_t*>(&f5.rep) + 0x18C, &holeVal, sizeof(holeVal));
+        const auto holeFp = analyzeReplicaTailFootprint(aa, f5);
+        CHECK(!holeFp.ok && !holeFp.canaryOverflow && !holeFp.tailShrink && holeFp.paddingHoleWritten);
+        CHECK(holeFp.maxWrittenOffset == 0x18Fu);
+
+        // 反例：缩容（+0x188 unknownFoa2 未被写入）
+        GuardedReplica shAA, sh55;
+        shAA.paintScalarTail(0xAAu);
+        sh55.paintScalarTail(0x55u);
+        shAA.rep.unknownFoa1 = 0;
+        sh55.rep.unknownFoa1 = 0;
+        const auto shrinkFp = analyzeReplicaTailFootprint(shAA, sh55);
+        CHECK(!shrinkFp.ok && !shrinkFp.canaryOverflow && shrinkFp.tailShrink && !shrinkFp.paddingHoleWritten);
+        CHECK(shrinkFp.maxWrittenOffset == 0x187u);
+    }
+
+    // 11.5 端到端 runStartupSelfTest 反例：缩容 / +0x18C 尾洞新字段 / +0x190 新增空 std::string
+    struct FpItem {
+        void** vtable = nullptr;
+        uint32_t id = 1;
+        std::string base, prefix, enchant;
+        uint32_t seed = 0, enchantSeed = 0;
+    };
+    enum class FpFault { None, TailShrink, PaddingHoleZero, TailNewEmptyString };
+    static FpFault s_fpFault = FpFault::None;
+    static void* fpVt[8] = {};
+    static auto fpDisplay = [](const void* itemPtr, const void*, MsvcGameTextVector* vec, bool) {
+        const auto* it = static_cast<const FpItem*>(itemPtr);
+        void* mem = msvcAllocate(sizeof(GameTextLineW));
+        auto* line = static_cast<GameTextLineW*>(mem);
+        std::memset(line, 0, sizeof(GameTextLineW));
+        line->textClass = 3;
+        const std::wstring s = it->prefix.empty() ? L"Salt" : L"Prefix";
+        std::memcpy(line->text.buf, s.c_str(), (s.size() + 1) * sizeof(wchar_t));
+        line->text.size = s.size();
+        line->text.cap = 7;
+        vec->begin = line;
+        vec->end = line + 1;
+        vec->capEnd = line + 1;
+    };
+    fpVt[3] = reinterpret_cast<void*>(+fpDisplay);
+
+    Api savedApi = api();
+    const int savedSlot = displayTextSlot();
+    static int engTok = 11, plyTok = 12, omTok = 13;
+    gdia::arz::SelfTestSamples samples;
+    samples.baseItem = "records/items/gearaccessories/necklaces/a00_necklace.dbr";
+    samples.prefixRecord = "records/items/lootaffixes/prefix/aa002a_exp_01.dbr";
+    samples.amuletEnchant = "records/items/enchants/a09a_enchant.dbr";
+
+    auto runWithFault = [&](FpFault fault) -> SelfTestResult {
+        s_fpFault = fault;
+        resetAbiGuardsForTest();
+        api() = Api{};
+        api().getMainPlayer = [](const void*) -> void* { return &plyTok; };
+        api().getObjectManager = []() -> void* { return &omTok; };
+        api().destroyObjectEx = [](void*, void* obj, const char*, int) { delete static_cast<FpItem*>(obj); };
+        api().createItem = [](const Replica* rep) -> void* {
+            auto* it = new FpItem{};
+            it->vtable = fpVt;
+            it->id = 777;
+            it->base = readMsvcString(rep->baseRecord);
+            it->prefix = readMsvcString(rep->prefixRecord);
+            it->enchant = readMsvcString(rep->enchantmentRecord);
+            it->seed = rep->seed;
+            it->enchantSeed = rep->enchantmentSeed;
+            return it;
+        };
+        api().getReplica = [](const void* obj, Replica* out) {
+            const auto* it = static_cast<const FpItem*>(obj);
+            out->id = it->id;
+            out->seed = it->seed;
+            out->enchantmentSeed = it->enchantSeed;
+            out->stackSize = 1;
+            out->unknownFoa1 = 0;
+            if (s_fpFault != FpFault::TailShrink) out->unknownFoa2 = 0;
+            writeMsvcString(out->baseRecord, it->base);
+            writeMsvcString(out->prefixRecord, it->prefix);
+            writeMsvcString(out->enchantmentRecord, it->enchant);
+            if (s_fpFault == FpFault::PaddingHoleZero) {
+                uint32_t hole = 0;
+                std::memcpy(reinterpret_cast<uint8_t*>(out) + 0x18C, &hole, sizeof(hole));
+            } else if (s_fpFault == FpFault::TailNewEmptyString) {
+                auto* newStr = reinterpret_cast<MsvcString*>(reinterpret_cast<uint8_t*>(out) + sizeof(Replica));
+                CHECK(newStr->cap == 15);  // SSO 安全哨兵保障 assign 不崩溃
+                writeMsvcString(*newStr, "");
+            }
+        };
+        api().isSoulbound = [](const void* obj) -> bool {
+            return !static_cast<const FpItem*>(obj)->enchant.empty();
+        };
+        setDisplayTextSlotForTest(3);
+        return runStartupSelfTest(&engTok, samples);
+    };
+
+    CHECK(runWithFault(FpFault::None).ok && !abiReadOnlyLock());
+    CHECK(!runWithFault(FpFault::TailShrink).ok && replicaLayoutMismatch() && abiReadOnlyLock());
+    CHECK(!runWithFault(FpFault::PaddingHoleZero).ok && replicaLayoutMismatch() && abiReadOnlyLock());
+    CHECK(!runWithFault(FpFault::TailNewEmptyString).ok && replicaLayoutMismatch() && abiReadOnlyLock());
+
+    resetAbiGuardsForTest();
+    setDisplayTextSlotForTest(savedSlot);
+    api() = savedApi;
+}
+
 }  // namespace
 
 int main() {
@@ -1094,6 +1641,8 @@ int main() {
     testHookInstallPlanRecoveryAndRollback();
     testStartupCanarySelfTest();
     testLootFilterReadinessAndPorts();
+    testGameTextLineAutoStrideProbing();
+    testReplicaSsoCanaryAndTailFootprint();
 
     std::printf("游戏 ABI 离线测试完成：通过 %d 项，失败 %d 项\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

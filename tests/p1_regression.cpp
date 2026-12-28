@@ -175,6 +175,7 @@ static void testRecovery(const std::string& root) {
         a.createItem = [](const Replica*) -> void* { ++r01Created; return &badFakeItem; };
         game::setDisplayTextSlotForTest(0);
         game::ports::resetAbiGuardsForTest();
+        game::ports::setGameTextLineStrideForTest(64, true);
         g_worldAlive = 1;
         const size_t countBefore = lib::count();
         const size_t walBefore = storeWalRecordCount();
@@ -185,6 +186,7 @@ static void testRecovery(const std::string& root) {
 
         // R01 刷新：两件待刷新，第 1 件触发保护后不得再为第 2 件 CreateItem
         game::ports::resetAbiGuardsForTest();
+        game::ports::setGameTextLineStrideForTest(64, true);
         ItemRecord r1 = now;
         r1.id = 0;
         r1.mod.clear();

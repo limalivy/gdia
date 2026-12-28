@@ -355,31 +355,45 @@ inline bool tryBuildItemReplica(const ItemRecord& r, Replica& rep) {
 
 struct ScopedReplica {
     Replica rep;
+    // 输入端 128 字节全零安全尾区：若未来 CreateItem 越界读取扩容字段，
+    // 任意对齐位置的标量读到 0，任意 std::string 读到 size=0, cap=0 (<16 合法空 SSO)，避免解引用未初始化栈内存。
+    uint8_t safeInputTail[128] = {};
     ScopedReplica() { initReplica(rep); }
     ~ScopedReplica() { freeReplica(rep); }
     ScopedReplica(const ScopedReplica&) = delete;
     ScopedReplica& operator=(const ScopedReplica&) = delete;
 };
+static_assert(offsetof(ScopedReplica, rep) == 0, "ScopedReplica::rep 必须位于偏移 0");
+static_assert(offsetof(ScopedReplica, safeInputTail) == sizeof(Replica), "输入端安全尾区必须紧贴 Replica");
+static_assert(sizeof(ScopedReplica::safeInputTail) == 128, "输入端安全尾区应为 128 字节");
 
-// 带尾部 128 字节哨兵的栈副本：不依赖 PE 指纹强阻断时，若未来大资料片扩容 ItemReplicaInfo
-// （即使一次新增多个 std::string 成员），GetItemReplicaInfo 越界写入也会立即被哨兵拦截而不破坏调用栈。
+// 带尾部 128 字节平移不变 SSO 保护区的栈副本：不依赖 PE 指纹强阻断时，若未来大资料片扩容 ItemReplicaInfo
+// （无论尾部新增标量、std::string，还是“先加 8/16/24B 标量再加 std::string”的混合扩容），
+// 每 8 字节均填为 0x000000000000000F（15），使 [0x190..0x1F0] 任意 8 字节对齐窗口都构成合法 MSVC SSO 短串
+// （size=15, cap=15 < 16, buf[15]==0），std::string::assign 绝不解引用野指针；
+// 同时写入空串 ""、长串或标量 0 都会改写 0x0F 字节而被 100% 检出。
 struct GuardedReplica {
-    static constexpr size_t kCanaryWords = 16;  // 16 * 8 = 128 字节保护区
-    static constexpr uint64_t kCanarySeed = 0x474449425F524550ULL;
-    static constexpr uint64_t kCanaryStep = 0x9E3779B97F4A7C15ULL;
+    static constexpr size_t kCanaryWords = 16;          // 16 * 8 = 128 字节保护区
+    static constexpr uint64_t kCanarySsoWord = 15ULL;   // 平移不变 SSO 哨兵字（cap=15, size=15, buf[0]=0x0F）
 
     Replica rep;
     uint64_t canary[kCanaryWords];
     bool armed = true;
 
-    static constexpr uint64_t canaryWord(size_t i) {
-        return kCanarySeed ^ (static_cast<uint64_t>(i + 1) * kCanaryStep);
-    }
-
     GuardedReplica() {
         initReplica(rep);
-        for (size_t i = 0; i < kCanaryWords; ++i) canary[i] = canaryWord(i);
+        for (size_t i = 0; i < kCanaryWords; ++i) canary[i] = kCanarySsoWord;
     }
+
+    // 仅涂抹 Replica 尾部纯标量区（+0x160..+0x18F），严禁触碰前 10 个 MsvcString 槽位；
+    // 配合双色（0xAA / 0x55）写足迹比对，精确探测缩容与 +0x18C 尾对齐空洞新塞字段。
+    void paintScalarTail(uint8_t pattern) {
+        auto* raw = reinterpret_cast<uint8_t*>(&rep);
+        constexpr size_t kTailBegin = offsetof(Replica, var1);
+        static_assert(kTailBegin == 0x160, "Replica 标量尾区起点应为 0x160");
+        memset(raw + kTailBegin, pattern, sizeof(Replica) - kTailBegin);
+    }
+
     // 布局/哨兵校验失败时由调用方 disarm() 解除释放，宁可泄漏少量异常内存也绝不按旧布局误 free（R03）
     void disarm() { armed = false; }
     ~GuardedReplica() {
@@ -387,9 +401,23 @@ struct GuardedReplica {
     }
     bool canaryIntact() const {
         for (size_t i = 0; i < kCanaryWords; ++i) {
-            if (canary[i] != canaryWord(i)) return false;
+            if (canary[i] != kCanarySsoWord) return false;
         }
         return true;
+    }
+    // 扫描尾部哨兵区最后一个被改写的相对偏移（相对 &rep，0 = 完好无损），用于诊断日志。
+    size_t highestCanaryMutationOffset() const {
+        size_t highest = 0;
+        const uint64_t expectedWord = kCanarySsoWord;
+        const auto* exp = reinterpret_cast<const uint8_t*>(&expectedWord);
+        for (size_t i = 0; i < kCanaryWords; ++i) {
+            if (canary[i] == kCanarySsoWord) continue;
+            const auto* cur = reinterpret_cast<const uint8_t*>(&canary[i]);
+            for (size_t b = 0; b < sizeof(uint64_t); ++b) {
+                if (cur[b] != exp[b]) highest = sizeof(Replica) + i * sizeof(uint64_t) + b;
+            }
+        }
+        return highest;
     }
     GuardedReplica(const GuardedReplica&) = delete;
     GuardedReplica& operator=(const GuardedReplica&) = delete;
@@ -398,24 +426,214 @@ static_assert(offsetof(GuardedReplica, rep) == 0, "GuardedReplica::rep 必须位
 static_assert(offsetof(GuardedReplica, canary) == sizeof(Replica), "哨兵必须紧贴 Replica 尾部");
 static_assert(sizeof(GuardedReplica::canary) == 128, "GuardedReplica 尾部保护区应为 128 字节");
 
+struct ReplicaTailFootprint {
+    bool ok = false;
+    bool canaryOverflow = false;
+    bool tailShrink = false;
+    bool paddingHoleWritten = false;
+    size_t maxWrittenOffset = 0;
+};
+
+// 双色涂抹写足迹比对：对同一个游戏 Item 分别在 +0x160..+0x18F 涂 0xAA 与 0x55 后各调一次 GetItemReplicaInfo，
+// 核对末字段 +0x188..+0x18B 确已被写、+0x18C..+0x18F 尾洞未被写、且 +0x190..+0x20F SSO 哨兵完好。
+inline ReplicaTailFootprint analyzeReplicaTailFootprint(const GuardedReplica& aa, const GuardedReplica& f5) {
+    ReplicaTailFootprint out{};
+    if (!aa.canaryIntact() || !f5.canaryIntact()) {
+        out.canaryOverflow = true;
+        const size_t ha = aa.highestCanaryMutationOffset();
+        const size_t hf = f5.highestCanaryMutationOffset();
+        out.maxWrittenOffset = (ha >= hf) ? ha : hf;
+        return out;
+    }
+
+    const auto* bAA = reinterpret_cast<const uint8_t*>(&aa.rep);
+    const auto* b55 = reinterpret_cast<const uint8_t*>(&f5.rep);
+    constexpr size_t kTailBegin = offsetof(Replica, var1);
+    constexpr size_t kLastFieldBegin = offsetof(Replica, unknownFoa2);
+    constexpr size_t kLastFieldEnd = kLastFieldBegin + sizeof(Replica::unknownFoa2);
+    static_assert(kLastFieldBegin == 0x188 && kLastFieldEnd == 0x18C,
+                  "Replica 末字段 unknownFoa2 应占 0x188..0x18B，0x18C..0x18F 为 4B 尾对齐洞");
+
+    auto byteUnwritten = [&](size_t off) { return bAA[off] == 0xAAu && b55[off] == 0x55u; };
+    auto byteWrittenConsistently = [&](size_t off) { return !byteUnwritten(off) && bAA[off] == b55[off]; };
+
+    for (size_t off = kTailBegin; off < sizeof(Replica); ++off) {
+        if (!byteUnwritten(off)) out.maxWrittenOffset = off;
+    }
+    for (size_t off = kLastFieldBegin; off < kLastFieldEnd; ++off) {
+        if (!byteWrittenConsistently(off)) out.tailShrink = true;
+    }
+    for (size_t off = kLastFieldEnd; off < sizeof(Replica); ++off) {
+        if (!byteUnwritten(off)) out.paddingHoleWritten = true;
+    }
+    out.ok = !out.canaryOverflow && !out.tailShrink && !out.paddingHoleWritten;
+    return out;
+}
+
 using MsvcGameTextVector = MsvcVectorView<GameTextLineW>;
 
-inline void clearGameTextVector(MsvcGameTextVector& vec) {
+constexpr size_t kDefaultGameTextLineStride = sizeof(GameTextLineW);  // 当前已知基线步长（64B）
+constexpr size_t kMinGameTextLineStride = 40;                         // textClass(4)+pad(4)+MsvcWString(32)
+constexpr size_t kMaxGameTextLineStride = 128;                        // 覆盖未来大幅尾部扩容
+constexpr size_t kGameTextLineStrideAlign = 8;                        // x64 含指针/size_t 成员必 8 字节对齐
+constexpr uint32_t kMaxGameTextClassId = 256;
+
+inline bool isValidGameTextLineStride(size_t stride) {
+    return stride >= kMinGameTextLineStride && stride <= kMaxGameTextLineStride &&
+           (stride % kGameTextLineStrideAlign) == 0;
+}
+
+inline bool validGameTextVector(const MsvcGameTextVector& vec, size_t stride, size_t maxCount, size_t& outCount) {
+    outCount = 0;
+    if (!isValidGameTextLineStride(stride)) return false;
+    const auto* rawBegin = reinterpret_cast<const uint8_t*>(vec.begin);
+    const auto* rawEnd = reinterpret_cast<const uint8_t*>(vec.end);
+    const auto* rawCap = reinterpret_cast<const uint8_t*>(vec.capEnd);
+    // 严格要求全空三指针，或满足 begin <= end <= capEnd 且跨度与容量均按步长整除的完整向量。
+    if (!rawBegin && !rawEnd && !rawCap) return true;
+    if (!rawBegin || !rawEnd || !rawCap) return false;
+    if (rawEnd < rawBegin || rawCap < rawEnd) return false;
+    const auto byteSpan = static_cast<size_t>(rawEnd - rawBegin);
+    const auto capSpan = static_cast<size_t>(rawCap - rawBegin);
+    if ((byteSpan % stride) != 0 || (capSpan % stride) != 0) return false;
+    const size_t n = byteSpan / stride;
+    if (n > maxCount) return false;
+    outCount = n;
+    return true;
+}
+
+inline uint8_t* gameTextElementBytes(const MsvcGameTextVector& vec, size_t stride, size_t index) {
+    return reinterpret_cast<uint8_t*>(vec.begin) + index * stride;
+}
+
+inline const MsvcWString& gameTextElementWString(const uint8_t* elem) {
+    return *reinterpret_cast<const MsvcWString*>(elem + offsetof(GameTextLineW, text));
+}
+
+inline MsvcWString& gameTextElementWString(uint8_t* elem) {
+    return *reinterpret_cast<MsvcWString*>(elem + offsetof(GameTextLineW, text));
+}
+
+inline uint32_t gameTextElementClass(const uint8_t* elem) {
+    uint32_t cls = 0;
+    memcpy(&cls, elem + offsetof(GameTextLineW, textClass), sizeof(cls));
+    return cls;
+}
+
+// 严格探测单元素校验：用于自动计算 GameTextLine 步长。
+// MSVC std::wstring SSO 容量恒为 7（0 填充的尾部 padding 绝不能伪装成合法 SSO 空串），
+// 且无论 SSO 或堆串均要求末尾有 NUL 终止符并可读。
+inline bool probeValidateGameTextElement(const uint8_t* elem, bool requireNonEmpty, std::string* outText = nullptr) {
+    if (!elem || !isReadableMemoryRange(elem, kMinGameTextLineStride)) return false;
+    const uint32_t cls = gameTextElementClass(elem);
+    if (cls >= kMaxGameTextClassId) return false;
+    const MsvcWString& ws = gameTextElementWString(elem);
+    if (ws.size > 8192) return false;
+    if (ws.cap < 8) {
+        if (ws.cap != 7 || ws.size > 7) return false;
+        if (ws.buf[ws.size] != 0) return false;
+    } else {
+        if (ws.size > ws.cap || ws.cap >= (1u << 20)) return false;
+        if (!ws.ptr || !isReadableMemoryRange(ws.ptr, (ws.size + 1) * sizeof(wchar_t))) return false;
+        if (ws.ptr[ws.size] != 0) return false;
+    }
+    if (requireNonEmpty && ws.size == 0) return false;
+    std::string decoded;
+    if (!tryReadMsvcWString(ws, decoded)) return false;
+    if (requireNonEmpty && decoded.empty()) return false;
+    if (outText) *outText = std::move(decoded);
+    return true;
+}
+
+// 识别倍步长跳过陷阱的内部特征：检查候选大步长元素内部子偏移处是否嵌着一个真实或轻度损坏的 GameTextLine
+// （例如 64B 行的第二行被损坏为 size=8, cap=7 时，128B 步长跳过它后仍可在 +64 处观测到合法 textClass + SSO cap=7）。
+inline bool probeLooksLikeEmbeddedGameTextElement(const uint8_t* elem) {
+    if (!elem || !isReadableMemoryRange(elem, kMinGameTextLineStride)) return false;
+    if (probeValidateGameTextElement(elem, false)) return true;
+    const uint32_t cls = gameTextElementClass(elem);
+    const MsvcWString& ws = gameTextElementWString(elem);
+    return cls < kMaxGameTextClassId && ws.cap == 7;
+}
+
+// 从游戏 GetUIDisplayText 填出的一个或多个连续 mem::vector<GameTextLine> 中自动反推真实步长：
+// 1. 严格要求三指针完整（全空或 begin <= end <= capEnd 且跨度/容量同时被步长整除）；
+// 2. 逐行验证所有元素布局合法，允许合法前置空行，要求每个非空探针至少包含 1 条非空文本；
+// 3. 拒绝倍步长跳过陷阱：若候选步长存在对齐真约数 sub >= 40 且元素内部 +sub 处呈现 GameTextLine 特征，立即拒绝；
+// 4. 非基线步长（!= 64）必须至少有 1 组探针包含 >= 2 行以验证真实相邻元素间距，避免单元素巧合。
+inline size_t probeGameTextLineStride(const MsvcGameTextVector* vecs, size_t vecCount) {
+    if (!vecs || vecCount == 0) return 0;
+    bool hasNonEmpty = false;
+    for (size_t v = 0; v < vecCount; ++v) {
+        const auto* b = reinterpret_cast<const uint8_t*>(vecs[v].begin);
+        const auto* e = reinterpret_cast<const uint8_t*>(vecs[v].end);
+        const auto* c = reinterpret_cast<const uint8_t*>(vecs[v].capEnd);
+        if (!b && !e && !c) continue;
+        if (!b || !e || !c || e < b || c < e) return 0;
+        const auto span = static_cast<size_t>(e - b);
+        if (span == 0) continue;
+        if (span > 4096u * kMaxGameTextLineStride || !isReadableMemoryRange(b, span)) return 0;
+        hasNonEmpty = true;
+    }
+    if (!hasNonEmpty) return 0;
+
+    for (size_t stride = kMinGameTextLineStride; stride <= kMaxGameTextLineStride; stride += kGameTextLineStrideAlign) {
+        bool ok = true;
+        bool hasMultiLineProbe = false;
+        for (size_t v = 0; v < vecCount && ok; ++v) {
+            size_t n = 0;
+            if (!validGameTextVector(vecs[v], stride, 4096, n)) {
+                ok = false;
+                break;
+            }
+            if (n == 0) continue;
+            if (n >= 2) hasMultiLineProbe = true;
+            bool probeHasNonEmptyText = false;
+            for (size_t i = 0; i < n; ++i) {
+                const uint8_t* elem = gameTextElementBytes(vecs[v], stride, i);
+                std::string decoded;
+                if (!probeValidateGameTextElement(elem, false, &decoded)) {
+                    ok = false;
+                    break;
+                }
+                if (!decoded.empty()) probeHasNonEmptyText = true;
+                // 检查是否属于倍步长跳过陷阱（例如 128B 跳过了损坏的 64B 子元素）
+                for (size_t sub = kMinGameTextLineStride; sub * 2 <= stride; sub += kGameTextLineStrideAlign) {
+                    if ((stride % sub) != 0) continue;
+                    for (size_t off = sub; off + kMinGameTextLineStride <= stride; off += sub) {
+                        if (probeLooksLikeEmbeddedGameTextElement(elem + off)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (!ok) break;
+                }
+                if (!ok) break;
+            }
+            if (!probeHasNonEmptyText) ok = false;
+        }
+        if (ok && (stride == kDefaultGameTextLineStride || hasMultiLineProbe)) return stride;
+    }
+    return 0;
+}
+
+inline void clearGameTextVector(MsvcGameTextVector& vec, size_t stride = kDefaultGameTextLineStride) {
     size_t n = 0;
-    if (!vec.valid(4096, n)) {
+    if (!validGameTextVector(vec, stride, 4096, n)) {
         vec.end = vec.begin;
         return;
     }
-    for (size_t i = 0; i < n; ++i) freeMsvcWString(vec.begin[i].text);
+    for (size_t i = 0; i < n; ++i) {
+        freeMsvcWString(gameTextElementWString(gameTextElementBytes(vec, stride, i)));
+    }
     vec.end = vec.begin;
 }
 
-inline void freeGameTextVector(MsvcGameTextVector& vec) {
-    clearGameTextVector(vec);
-    if (vec.begin && vec.capEnd > vec.begin) {
+inline void freeGameTextVector(MsvcGameTextVector& vec, size_t stride = kDefaultGameTextLineStride) {
+    clearGameTextVector(vec, stride);
+    if (vec.begin && vec.capEnd > vec.begin && isValidGameTextLineStride(stride)) {
         const size_t bytes = static_cast<size_t>(
             reinterpret_cast<const uint8_t*>(vec.capEnd) - reinterpret_cast<const uint8_t*>(vec.begin));
-        if ((bytes % sizeof(GameTextLineW)) == 0 && bytes < (64u << 20)) {
+        if ((bytes % stride) == 0 && bytes < (64u << 20)) {
             msvcDeallocate(vec.begin, bytes);
         }
     }

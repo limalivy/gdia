@@ -1377,6 +1377,10 @@ void startRefresh() {
         logf("REFRESH 跳过：还没进世界或处于 ABI 只读保护模式");
         return;
     }
+    if (!game::ports::gameTextLineStrideProbed()) {
+        logf("REFRESH 跳过：尚未完成进世界接口自检，等待自检通过后再试");
+        return;
+    }
     if (!game::ports::canCreateManagedItem()) {
         logf("REFRESH 跳过：托管对象回收接口缺失，禁止批量造物防止内存泄漏");
         return;
@@ -1435,7 +1439,7 @@ void stepRefresh() {
     // G05：世界或角色退出时立即中止本轮刷新，防止带空角色调用 GetUIDisplayText
     std::string mod;
     if (!game::ports::mainPlayer(g_engine) || !game::ports::queryActiveModName(mod) || mod != g_refreshMod) {
-        freeGameTextVector(g_refreshTextVec);
+        freeGameTextVector(g_refreshTextVec, game::ports::gameTextLineStride());
         lib::clearAllLines();
         g_refreshBusy = 0;
         g_refreshIds.clear();
@@ -1474,7 +1478,7 @@ void stepRefresh() {
     }
 
     // 释放复用文本缓冲（ObjectManager 延迟销毁队列交由引擎自身后续帧回收）
-    freeGameTextVector(g_refreshTextVec);
+    freeGameTextVector(g_refreshTextVec, game::ports::gameTextLineStride());
     logRefreshProgress("文本生成结束");
 
     g_refreshFailedLast = g_refreshFailed;

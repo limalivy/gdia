@@ -16,6 +16,8 @@ namespace {
 std::atomic<bool> g_replicaLayoutMismatch{false};
 std::atomic<bool> g_displayTextLayoutMismatch{false};
 std::atomic<bool> g_selfTestFailed{false};
+std::atomic<size_t> g_gameTextLineStride{kDefaultGameTextLineStride};
+std::atomic<bool> g_gameTextLineStrideProbed{false};
 
 struct StashSacksView {
     void* const* data = nullptr;
@@ -74,6 +76,20 @@ void resetDisplayTextLayoutMismatchForTest() {
     g_displayTextLayoutMismatch.store(false, std::memory_order_release);
 }
 
+size_t gameTextLineStride() {
+    return g_gameTextLineStride.load(std::memory_order_acquire);
+}
+
+bool gameTextLineStrideProbed() {
+    return g_gameTextLineStrideProbed.load(std::memory_order_acquire);
+}
+
+void setGameTextLineStrideForTest(size_t stride, bool probed) {
+    g_gameTextLineStride.store(isValidGameTextLineStride(stride) ? stride : kDefaultGameTextLineStride,
+                               std::memory_order_release);
+    g_gameTextLineStrideProbed.store(probed, std::memory_order_release);
+}
+
 bool selfTestFailed() {
     return g_selfTestFailed.load(std::memory_order_acquire);
 }
@@ -86,6 +102,8 @@ void resetAbiGuardsForTest() {
     g_replicaLayoutMismatch.store(false, std::memory_order_release);
     g_displayTextLayoutMismatch.store(false, std::memory_order_release);
     g_selfTestFailed.store(false, std::memory_order_release);
+    g_gameTextLineStride.store(kDefaultGameTextLineStride, std::memory_order_release);
+    g_gameTextLineStrideProbed.store(false, std::memory_order_release);
 }
 
 size_t transferSackCount(void* engine) {
@@ -129,9 +147,11 @@ bool readItemReplica(const void* item, ItemRecord& r) {
     Replica& rep = guarded.rep;
     a.getReplica(item, &rep);
     if (!guarded.canaryIntact()) {
+        const size_t mutOff = guarded.highestCanaryMutationOffset();
         guarded.disarm();
         if (!g_replicaLayoutMismatch.exchange(true, std::memory_order_acq_rel)) {
-            logf("FATAL 检测到游戏 ItemReplicaInfo 结构扩容（128B 尾部哨兵被覆写），已自动切换只读保护模式");
+            logf("FATAL 检测到游戏 ItemReplicaInfo 结构扩容（128B SSO 尾部哨兵在 +0x%zX 被覆写），已自动切换只读保护模式",
+                 mutOff);
             overlay::showAlertToast("检测到新版游戏装备结构变化",
                                     "仓库已自动切换为只读保护模式（仍可浏览与搜索，请升级盒子）", 8000);
             notifyIncompatibleAlert(
@@ -236,6 +256,10 @@ DisplayTextStatus fillDisplayText(void* engine, void* item, ItemRecord& r, bool 
         if (!quiet) logf("display-text: 描述结构布局已锁存只读，跳过");
         return DisplayTextStatus::LayoutMismatch;
     }
+    if (!gameTextLineStrideProbed()) {
+        if (!quiet) logf("display-text: 尚未完成启动步长自检，暂不按默认步长解析");
+        return DisplayTextStatus::Unavailable;
+    }
     if (!game::hasCapability(abi::CapDisplayText)) {
         if (!quiet) logf("display-text: 展示文本能力已降级，跳过");
         return DisplayTextStatus::Unavailable;
@@ -249,20 +273,21 @@ DisplayTextStatus fillDisplayText(void* engine, void* item, ItemRecord& r, bool 
     if (!vt || !isReadableMemoryRange(vt + slot, sizeof(void*)) || !vt[slot])
         return DisplayTextStatus::Unavailable;
 
+    const size_t stride = gameTextLineStride();
     MsvcGameTextVector localVec = {};
     MsvcGameTextVector* vec = scratchVec ? scratchVec : &localVec;
-    clearGameTextVector(*vec);
+    clearGameTextVector(*vec, stride);
 
     reinterpret_cast<GetDisplayTextFn>(vt[slot])(item, character, vec, true);
 
     size_t n = 0;
-    const bool rangeOk = vec->valid(4096, n) &&
-                         (n == 0 || isReadableMemoryRange(vec->begin, n * sizeof(GameTextLineW)));
+    const bool rangeOk = validGameTextVector(*vec, stride, 4096, n) &&
+                         (n == 0 || isReadableMemoryRange(vec->begin, n * stride));
     if (!rangeOk) {
         // 向量跨度非法（疑似 GameTextLine 步长变化）：绝不调用 free，直接放弃释放并切只读保护
         *vec = {};
         if (!g_displayTextLayoutMismatch.exchange(true, std::memory_order_acq_rel)) {
-            logf("FATAL 检测到 GameTextLine 布局异常（向量跨度非法），仓库已自动切换为只读保护模式");
+            logf("FATAL 检测到 GameTextLine 布局异常（向量跨度非法，当前步长=%zu），仓库已自动切换为只读保护模式", stride);
             overlay::showAlertToast("检测到新版游戏描述结构变化",
                                     "仓库已自动切换为只读保护模式（仍可浏览与搜索，请升级盒子）", 8000);
             notifyIncompatibleAlert(
@@ -272,8 +297,8 @@ DisplayTextStatus fillDisplayText(void* engine, void* item, ItemRecord& r, bool 
         return DisplayTextStatus::LayoutMismatch;
     }
     if (n == 0) {
-        if (scratchVec) clearGameTextVector(*vec);
-        else freeGameTextVector(*vec);
+        if (scratchVec) clearGameTextVector(*vec, stride);
+        else freeGameTextVector(*vec, stride);
         if (!quiet) logf("display-text: 游戏返回 0 行");
         return DisplayTextStatus::Ok;
     }
@@ -281,13 +306,13 @@ DisplayTextStatus fillDisplayText(void* engine, void* item, ItemRecord& r, bool 
     decltype(r.lines) parsed;
     parsed.reserve(limit);
     for (size_t i = 0; i < limit; ++i) {
-        const GameTextLineW* line = vec->begin + i;
+        const uint8_t* elem = gameTextElementBytes(*vec, stride, i);
         std::string text;
-        if (!tryReadMsvcWString(line->text, text)) {
+        if (!tryReadMsvcWString(gameTextElementWString(elem), text)) {
             // 行内宽串布局损坏（疑似 GameTextLine 步长或字段偏移变化）：禁止 free，立刻切只读保护
             *vec = {};
             if (!g_displayTextLayoutMismatch.exchange(true, std::memory_order_acq_rel)) {
-                logf("FATAL 检测到 GameTextLine 行 #%zu 宽串布局异常，仓库已自动切换为只读保护模式", i);
+                logf("FATAL 检测到 GameTextLine 行 #%zu 宽串布局异常（步长=%zu），仓库已自动切换为只读保护模式", i, stride);
                 overlay::showAlertToast("检测到新版游戏描述结构变化",
                                         "仓库已自动切换为只读保护模式（仍可浏览与搜索，请升级盒子）", 8000);
                 notifyIncompatibleAlert(
@@ -296,14 +321,15 @@ DisplayTextStatus fillDisplayText(void* engine, void* item, ItemRecord& r, bool 
             }
             return DisplayTextStatus::LayoutMismatch;
         }
-        if (!text.empty()) parsed.push_back({line->textClass, std::move(text)});
+        if (!text.empty()) parsed.push_back({gameTextElementClass(elem), std::move(text)});
     }
     // R03：释放前同样校验超出展示上限 [limit, n) 的尾部元素布局，避免未验证尾部进入 free
     for (size_t i = limit; i < n; ++i) {
-        if (!isValidMsvcWStringLayout(vec->begin[i].text)) {
+        const uint8_t* elem = gameTextElementBytes(*vec, stride, i);
+        if (!isValidMsvcWStringLayout(gameTextElementWString(elem))) {
             *vec = {};
             if (!g_displayTextLayoutMismatch.exchange(true, std::memory_order_acq_rel)) {
-                logf("FATAL 检测到 GameTextLine 尾部行 #%zu 宽串布局异常，仓库已自动切换为只读保护模式", i);
+                logf("FATAL 检测到 GameTextLine 尾部行 #%zu 宽串布局异常（步长=%zu），仓库已自动切换为只读保护模式", i, stride);
                 overlay::showAlertToast("检测到新版游戏描述结构变化",
                                         "仓库已自动切换为只读保护模式（仍可浏览与搜索，请升级盒子）", 8000);
                 notifyIncompatibleAlert(
@@ -314,8 +340,8 @@ DisplayTextStatus fillDisplayText(void* engine, void* item, ItemRecord& r, bool 
         }
     }
     for (auto& pl : parsed) r.lines.push_back(std::move(pl));
-    if (scratchVec) clearGameTextVector(*vec);
-    else freeGameTextVector(*vec);
+    if (scratchVec) clearGameTextVector(*vec, stride);
+    else freeGameTextVector(*vec, stride);
     if (!quiet) logf("display-text: 生成 %zu 行", r.lines.size());
     return DisplayTextStatus::Ok;
 }
@@ -344,9 +370,34 @@ SelfTestResult runStartupSelfTest(void* engine, const arz::SelfTestSamples& samp
         return res;
     };
 
-    if (!game::hasCapability(abi::CapDisplayText) || game::displayTextSlot() < 0) {
+    const int dtSlot = game::displayTextSlot();
+    if (!game::hasCapability(abi::CapDisplayText) || dtSlot < 0) {
         return fail("ItemEquipment::GetUIDisplayText 主虚表槽位未定位");
     }
+
+    auto callRawDisplayText = [&](void* item, MsvcGameTextVector& outVec) -> bool {
+        outVec = {};
+        if (!item) return false;
+        void** vt = *static_cast<void***>(item);
+        if (!vt || !isReadableMemoryRange(vt + dtSlot, sizeof(void*)) || !vt[dtSlot]) return false;
+        reinterpret_cast<GetDisplayTextFn>(vt[dtSlot])(item, player, &outVec, true);
+        return true;
+    };
+
+    auto decodeProbeVec = [](const MsvcGameTextVector& vec, size_t stride, std::vector<TextLine>& out) -> bool {
+        out.clear();
+        size_t n = 0;
+        if (!validGameTextVector(vec, stride, 4096, n) || n == 0) return false;
+        const size_t limit = (n > 400) ? 400 : n;
+        out.reserve(limit);
+        for (size_t i = 0; i < limit; ++i) {
+            const uint8_t* elem = gameTextElementBytes(vec, stride, i);
+            std::string text;
+            if (!tryReadMsvcWString(gameTextElementWString(elem), text)) return false;
+            if (!text.empty()) out.push_back({gameTextElementClass(elem), std::move(text)});
+        }
+        return !out.empty() && !out[0].text.empty();
+    };
 
     // 探针 A：纯净基础装备（原版优先盐袋 a00_necklace.dbr，长度 > 15 同时验证堆串 SSO/释放规则）
     ItemRecord expA;
@@ -367,12 +418,50 @@ SelfTestResult runStartupSelfTest(void* engine, const arz::SelfTestSamples& samp
         return fail("Item::IsSoulbound 对非绑定基础探针误返回 true");
     }
 
-    fillDisplayText(engine, itemA.get(), gotA, true);
-    if (displayTextLayoutMismatch() || gotA.lines.empty() || gotA.lines[0].text.empty()) {
-        return fail("GetUIDisplayText 或 GameTextLine 基础探针输出异常");
+    // 双色涂抹写足迹校验（仅在基础回环校验通过后运行，绝不触碰前 10 个 MsvcString 槽位）：
+    // 精确感知 ItemReplicaInfo 扩容、缩容（末字段 +0x188 未被写）以及 +0x18C 尾对齐空洞新塞字段。
+    {
+        GuardedReplica paintAA;
+        GuardedReplica paint55;
+        paintAA.paintScalarTail(0xAAu);
+        paint55.paintScalarTail(0x55u);
+        a.getReplica(itemA.get(), &paintAA.rep);
+        a.getReplica(itemA.get(), &paint55.rep);
+        const ReplicaTailFootprint fp = analyzeReplicaTailFootprint(paintAA, paint55);
+        if (!fp.ok) {
+            paintAA.disarm();
+            paint55.disarm();
+            g_replicaLayoutMismatch.store(true, std::memory_order_release);
+            if (fp.canaryOverflow) {
+                logf("FATAL SELFTEST 写足迹检测到 ItemReplicaInfo 扩容（最高写入偏移=+0x%zX）",
+                     fp.maxWrittenOffset);
+                return fail("ItemReplicaInfo 写足迹检测到尾部扩容");
+            }
+            if (fp.paddingHoleWritten) {
+                logf("FATAL SELFTEST 写足迹检测到 +0x18C..+0x18F 尾对齐空洞被写入（最高写入偏移=+0x%zX）",
+                     fp.maxWrittenOffset);
+                return fail("ItemReplicaInfo 尾对齐空洞疑似新增字段");
+            }
+            logf("FATAL SELFTEST 写足迹检测到末字段 +0x188..+0x18B 未被写入（最高写入偏移=+0x%zX，疑似结构缩容）",
+                 fp.maxWrittenOffset);
+            return fail("ItemReplicaInfo 写足迹检测到结构缩容或尾偏移变化");
+        }
     }
 
-    // 探针 B：语义验证（同基础装备 + 前缀 / 适用项链附魔），破除 operator= 自己抄自己假阳性
+    // 步长自动探测专用探针向量（仅启动自检运行一次，按“宁漏不崩”原则不主动析构，约 3~6KB）
+    MsvcGameTextVector probeVecs[2] = {};
+    size_t probeCount = 0;
+    if (!callRawDisplayText(itemA.get(), probeVecs[0])) {
+        return fail("GetUIDisplayText 基础探针主虚表调用失败");
+    }
+    if (probeGameTextLineStride(&probeVecs[0], 1) == 0) {
+        g_displayTextLayoutMismatch.store(true, std::memory_order_release);
+        return fail("GetUIDisplayText 或 GameTextLine 基础探针步长探测失败（布局异常或返回空）");
+    }
+    probeCount = 1;
+
+    // 探针 B：语义验证（同基础装备 + 前缀 / 适用项链附魔），破除 operator= 自己抄自己假阳性，
+    // 同时提供第二组不同行数的 mem::vector<GameTextLine> 联合约束步长探测。
     const bool hasPrefix = !samples.prefixRecord.empty();
     const bool hasEnchant = !samples.amuletEnchant.empty();
     if (hasPrefix || hasEnchant) {
@@ -389,23 +478,52 @@ SelfTestResult runStartupSelfTest(void* engine, const arz::SelfTestSamples& samp
         if (hasEnchant && !a.isSoulbound(itemB.get())) {
             return fail("附魔探针未触发 Item::IsSoulbound=true（疑似 enchantmentRecord 偏移或绑定接口变化）");
         }
+        if (!callRawDisplayText(itemB.get(), probeVecs[1])) {
+            return fail("GetUIDisplayText 词缀/附魔探针主虚表调用失败");
+        }
+        probeCount = 2;
+    }
 
-        ItemRecord gotB;
-        fillDisplayText(engine, itemB.get(), gotB, true);
-        if (displayTextLayoutMismatch() || gotB.lines.empty() || gotB.lines[0].text.empty()) {
+    const size_t probedStride = probeGameTextLineStride(probeVecs, probeCount);
+    if (probedStride == 0) {
+        g_displayTextLayoutMismatch.store(true, std::memory_order_release);
+        return fail("GetUIDisplayText 或 GameTextLine 步长自动探测失败（布局异常或返回空）");
+    }
+
+    if (!decodeProbeVec(probeVecs[0], probedStride, gotA.lines)) {
+        g_displayTextLayoutMismatch.store(true, std::memory_order_release);
+        return fail("GetUIDisplayText 或 GameTextLine 基础探针输出异常");
+    }
+    if (probeCount == 2) {
+        std::vector<TextLine> linesB;
+        if (!decodeProbeVec(probeVecs[1], probedStride, linesB)) {
+            g_displayTextLayoutMismatch.store(true, std::memory_order_release);
             return fail("GetUIDisplayText 词缀/附魔探针输出异常");
         }
-        if (sameTextLines(gotA.lines, gotB.lines)) {
+        if (sameTextLines(gotA.lines, linesB)) {
             return fail("词缀/附魔探针未产生任何展示文本变化（疑似 ItemReplicaInfo 偏移漂移）");
         }
     }
 
+    // 全部探针布局与语义校验通过后，再正式发布探测步长并安全回收探针缓冲（避免反复切换 Mod 累积泄漏）；
+    // 任一失败路径均保留“放弃释放”原则，防止在未知布局上误 free。
+    g_gameTextLineStride.store(probedStride, std::memory_order_release);
+    g_gameTextLineStrideProbed.store(true, std::memory_order_release);
+    if (probedStride != kDefaultGameTextLineStride) {
+        logf("WARN SELFTEST GameTextLine 步长已自适应调整：%zu → %zu 字节",
+             kDefaultGameTextLineStride, probedStride);
+    }
+    for (size_t i = 0; i < probeCount; ++i) {
+        freeGameTextVector(probeVecs[i], probedStride);
+    }
+
     res.ok = true;
-    logf("SELFTEST 通过：base=%s prefix=%s enchant=%s linesA=%zu",
+    logf("SELFTEST 通过：base=%s prefix=%s enchant=%s linesA=%zu textStride=%zu",
          samples.baseItem.c_str(),
          hasPrefix ? samples.prefixRecord.c_str() : "(无)",
          hasEnchant ? samples.amuletEnchant.c_str() : "(无)",
-         gotA.lines.size());
+         gotA.lines.size(),
+         probedStride);
     return res;
 }
 
