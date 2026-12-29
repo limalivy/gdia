@@ -17,7 +17,8 @@ bool isSinglePlayer();
 // 获取引擎对象唯一 ID（Engine.dll!Object::GetObjectId），接口缺失或对象为空返回 0。
 uint32_t objectIdOf(const void* object);
 
-// 读取当前 GameInfo::GetModName：成功返回 true（原版游戏 outMod 为空串），接口缺失或读取异常返回 false。
+// 读取当前 GameInfo::GetModName 并做身份归一化：成功返回 true（原版与生存模式/试炼场均归一为空串），
+// 接口缺失或读取异常返回 false。
 bool queryActiveModName(std::string& outMod);
 std::string activeModName();
 

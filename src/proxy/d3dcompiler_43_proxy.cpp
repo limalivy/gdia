@@ -21,6 +21,7 @@
 #include <string>
 
 #include "../platform/game_executable.h"
+#include "../platform/instance_guard.h"
 
 // 安装/卸载脚本用于校验 x64\d3dcompiler_43.dll 归属的品牌标识（不额外导出，保持 17 个导出不变）
 static const char kGdibProxySignature[] = "GDIB_D3DCOMPILER43_PROXY_V1";
@@ -131,6 +132,13 @@ DWORD WINAPI loaderThread(LPVOID param) {
     std::snprintf(buf, sizeof(buf), "[proxy:%s] attached pid=%lu", kGdibProxySignature, GetCurrentProcessId());
     logLine(buf);
 
+    if (gdia::platform::isProcessInstanceActive()) {
+        std::snprintf(buf, sizeof(buf), "[proxy] GDIB already active in pid=%lu, skip duplicate load",
+                      GetCurrentProcessId());
+        logLine(buf);
+        return 0;
+    }
+
     const std::wstring dll = gdibDllPath(self);
     if (dll.empty()) {
         logLine("[proxy] GDIB.dll not found (checked GDIB_DLL, %LOCALAPPDATA%\\GDIB\\GDIB.dll, proxy dir)");
@@ -216,9 +224,11 @@ extern "C" void* gdibResolveD3DCompilerExport(void** slot, const char* name) {
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         // DllMain 里只起线程：LoadLibrary 放到线程里做，别在加载器锁里干活
-        if (InterlockedExchange(&g_selfState, 1) == 0) DisableThreadLibraryCalls(instance);
-        HANDLE t = CreateThread(nullptr, 0, loaderThread, (LPVOID)instance, 0, nullptr);
-        if (t) CloseHandle(t);
+        if (InterlockedExchange(&g_selfState, 1) == 0) {
+            DisableThreadLibraryCalls(instance);
+            HANDLE t = CreateThread(nullptr, 0, loaderThread, (LPVOID)instance, 0, nullptr);
+            if (t) CloseHandle(t);
+        }
     }
     return TRUE;
 }

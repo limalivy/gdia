@@ -241,10 +241,7 @@ t4  exe 入口 → 游戏初始化 → 第一帧 → 钩子/面板全部就位
 - 13 个 `Game.dll` 必需导出 + 3 个 `Engine.dll` 必需导出逐个校验；可选符号（图标运行时路径）缺失只降级；
 - 每个解析出来的地址必须在该模块的可执行页里、首字节不是 `0xCC` / `0x00`；
 - `user32!PeekMessageA` / `GetAsyncKeyState` 必须可用；
-- `IDXGISwapChain` vtable 槽位必须位于已加载模块的可执行页里才 patch：指向 `dxgi.dll` 时直接挂钩；
-  已被 Steam 叠加层（`gameoverlayrenderer64.dll`）、ReShade（`d3d11.dll`/`dxgi.dll`）等第三方覆盖层
-  改写成它们自己的跳转函数时，仍按链式挂钩处理——原槽位保存为跳板，我们的钩子排在它前面，
-  最底层仍是 `dxgi.dll` 实现。
+- `IDXGISwapChain` vtable 槽位必须位于已加载非自身模块的 `MEM_IMAGE` 可读可执行页（`AllocationBase == module`、首字节非 `0xCC`/`0x00`）才允许经原子 CAS 链式挂钩：指向 `dxgi.dll` 时直接挂钩；被 ReShade（`d3d11.dll`/`dxgi.dll`）、DXVK、Special K 或第三方叠加层改写虚表槽位时（注：Windows x64 下 Steam 叠加层通常对 `dxgi.dll` 做内联挂钩，若改写槽位亦可同链路处理），原槽位保存为跳板、GDIB 排在前面，并由 `thread_local` 主链嵌套守卫防止 COM 包装层 `Present1`↔`Present` 互调导致同帧重复绘制，同时透传内层主链设备丢失状态且不受外层辅助链干扰。
 
 实测：把 `Game.dll` 的期望时间戳改错一位后，日志输出"预检失败……游戏不受影响"，游戏正常启动、无面板、无钩子。
 

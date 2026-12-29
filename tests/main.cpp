@@ -1013,6 +1013,67 @@ static void testLootFilter() {
     CHECK(cache.metaSize() <= kMaxCachedGroundObjects);
 }
 
+static void testModNormalization() {
+    // 1) normalizeModName / sameModName 覆盖 Crucible 各形态与第三方 Mod 保留
+    CHECK(gdia::normalizeModName("").empty());
+    CHECK(gdia::normalizeModName("survivalmode").empty());
+    CHECK(gdia::normalizeModName("SurvivalMode").empty());
+    CHECK(gdia::normalizeModName("/survivalmode/").empty());
+    CHECK(gdia::normalizeModName("\\SurvivalMode\\").empty());
+    CHECK(gdia::normalizeModName("mods/survivalmode").empty());
+    CHECK(gdia::normalizeModName("mods\\SurvivalMode\\").empty());
+    CHECK(gdia::normalizeModName("mods/mods/survivalmode").empty());
+    CHECK(gdia::normalizeModName("/mods\\mods/SurvivalMode/").empty());
+    CHECK(gdia::normalizeModName("mods/mods/other") == "other");
+    CHECK(gdia::normalizeModName(gdia::normalizeModName("mods/mods/other")) == "other");
+    CHECK(gdia::normalizeModName(gdia::normalizeModName("mods/mods/survivalmode")).empty());
+    CHECK(gdia::sameModName("", "survivalmode"));
+    CHECK(gdia::sameModName("SurvivalMode", ""));
+    CHECK(gdia::sameModName("mods/survivalmode", ""));
+
+    CHECK(gdia::normalizeModName("Grimarillion") == "Grimarillion");
+    CHECK(gdia::normalizeModName("/Grimarillion/") == "Grimarillion");
+    CHECK(gdia::normalizeModName("mods/Grimarillion") == "Grimarillion");
+    CHECK(gdia::normalizeModName("survivalmode_custom") == "survivalmode_custom");
+    CHECK(!gdia::sameModName("", "Grimarillion"));
+    CHECK(!gdia::sameModName("survivalmode", "Grimarillion"));
+    CHECK(!gdia::sameModName("survivalmode", "survivalmode_custom"));
+
+    // 2) 面板同类合组：原版 "" 与历史 "survivalmode" 合并为同一组，第三方 Mod 保持独立
+    gdia::ItemList groupedItems;
+    auto mk = [](uint32_t id, const char* mod) {
+        auto r = std::make_shared<gdia::ItemRecord>();
+        r->id = id;
+        r->name = "测试传奇剑";
+        r->baseRecord = "records/items/gearweapons/swords1h/d001_leg.dbr";
+        r->mod = mod;
+        r->stackSize = 1;
+        r->level = 94;
+        return r;
+    };
+    groupedItems.push_back(mk(1, ""));
+    groupedItems.push_back(mk(2, "survivalmode"));
+    groupedItems.push_back(mk(3, "custom_mod"));
+    const auto grouped = gdia::panel::groupMatches(groupedItems, {1, 2, 3}, 0, false);
+    CHECK(grouped.ids.size() == 2);
+    CHECK(grouped.members.size() == 1 && grouped.members.count(1) == 1 &&
+          grouped.members.at(1).size() == 2);
+
+    // 3) 地面过滤库存索引：原版 "" 与历史 "survivalmode" 合并计数，不受第三方 Mod 干扰
+    using namespace gdia::loot_filter;
+    auto classify = [](const std::string&) -> std::string_view { return "Legendary"; };
+    VaultCountIndex idx;
+    idx.rebuild(groupedItems, 7, false, "survivalmode", classify);
+    CHECK(idx.matches(7, false, "") && idx.matches(7, false, "survivalmode") &&
+          !idx.matches(7, false, "custom_mod"));
+    CHECK(idx.indexedItemCount() == 2);
+    gdia::ItemRecord drop = *groupedItems[0];
+    const GroundItemMeta meta = buildGroundItemMeta(drop, true, false, "Legendary");
+    Config cfg;
+    cfg.enabled = true;
+    CHECK(idx.countFor(meta, cfg) == 2);
+}
+
 int main() {
     testText();
     testQuery();
@@ -1029,6 +1090,7 @@ int main() {
     testReplica();
     testSession();
     testLootFilter();
+    testModNormalization();
     std::printf("core 测试：%d 通过，%d 失败\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

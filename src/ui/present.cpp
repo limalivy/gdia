@@ -14,6 +14,7 @@
 #include "platform/arz.h"
 #include "platform/icons.h"
 #include "platform/paths.h"
+#include "platform/win_utf8.h"
 #include "ui/ime.h"
 #include "ui/input.h"
 #include "ui/input_gate.h"
@@ -517,22 +518,78 @@ static void afterPresent(bool isBound, HRESULT hr, const char* what) {
     }
 }
 
+struct PresentCallState {
+    int depth = 0;                   // 当前线程 Present/Present1 嵌套深度
+    bool boundHandled = false;       // 本次调用栈内已绑定主链是否已完成绘制
+    HRESULT boundDeviceLoss = S_OK;  // 主链内层若返回设备丢失/重置，记下供最外层停用
+    const char* boundLossWhat = nullptr;
+};
+
+static thread_local PresentCallState t_presentState;
+
+struct PresentDepthGuard {
+    PresentDepthGuard() { ++t_presentState.depth; }
+    ~PresentDepthGuard() {
+        if (--t_presentState.depth <= 0) {
+            t_presentState.depth = 0;
+            t_presentState.boundHandled = false;
+            t_presentState.boundDeviceLoss = S_OK;
+            t_presentState.boundLossWhat = nullptr;
+        }
+    }
+};
+
+static bool isDeviceLossHr(HRESULT hr) {
+    return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET;
+}
+
+static void recordInnerBoundDeviceLoss(IDXGISwapChain* sc, HRESULT hr, const char* what) {
+    if (sc != nullptr && sc == g_swapChain && isDeviceLossHr(hr) && t_presentState.boundDeviceLoss == S_OK) {
+        t_presentState.boundDeviceLoss = hr;
+        t_presentState.boundLossWhat = what;
+    }
+}
+
+static void finishPresentCall(bool isBound, HRESULT hr, const char* what) {
+    if (!isBound) return;
+    if (t_presentState.boundDeviceLoss != S_OK) {
+        afterPresent(true, t_presentState.boundDeviceLoss,
+                     t_presentState.boundLossWhat ? t_presentState.boundLossWhat : what);
+        return;
+    }
+    afterPresent(true, hr, what);
+}
+
 static HRESULT WINAPI hkPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
     if (flags & DXGI_PRESENT_TEST) return o_present(sc, sync, flags);
+    PresentDepthGuard guard;
+    if (t_presentState.boundHandled) {
+        const HRESULT hr = o_present(sc, sync, flags);
+        recordInnerBoundDeviceLoss(sc, hr, "Present 返回设备丢失");
+        return hr;
+    }
     bool isBound = false;
     beforePresent(sc, isBound);
+    if (isBound) t_presentState.boundHandled = true;
     const HRESULT hr = o_present(sc, sync, flags);
-    afterPresent(isBound, hr, "Present 返回设备丢失");
+    finishPresentCall(isBound, hr, "Present 返回设备丢失");
     return hr;
 }
 
 static HRESULT WINAPI hkPresent1(IDXGISwapChain1* sc, UINT sync, UINT flags,
                                  const DXGI_PRESENT_PARAMETERS* params) {
     if (flags & DXGI_PRESENT_TEST) return o_present1(sc, sync, flags, params);
+    PresentDepthGuard guard;
+    if (t_presentState.boundHandled) {
+        const HRESULT hr = o_present1(sc, sync, flags, params);
+        recordInnerBoundDeviceLoss(sc, hr, "Present1 返回设备丢失");
+        return hr;
+    }
     bool isBound = false;
     beforePresent(sc, isBound);
+    if (isBound) t_presentState.boundHandled = true;
     const HRESULT hr = o_present1(sc, sync, flags, params);
-    afterPresent(isBound, hr, "Present1 返回设备丢失");
+    finishPresentCall(isBound, hr, "Present1 返回设备丢失");
     return hr;
 }
 
@@ -570,62 +627,116 @@ static_assert(std::is_same<ResizeFn, ComFreeFn<decltype(&IDXGISwapChain::ResizeB
               "ResizeFn / hkResize 必须与 IDXGISwapChain::ResizeBuffers 签名完全一致");
 
 // 槽位目标所在模块（仅用于诊断日志）。正常情况下是 dxgi.dll 自己的 Present/ResizeBuffers；
-// Steam 叠加层、ReShade 等第三方覆盖层会把槽位改写成它们自己模块里的跳转函数。
+// ReShade、DXVK、Special K 或 Steam 叠加层等第三方覆盖层可能将槽位指向其自身模块函数。
 struct SlotOwner {
     HMODULE module = nullptr;
     char name[64] = {};
 };
 
-// 目标必须位于已加载模块的可执行页里，才允许挂钩。
+static HMODULE currentModule() {
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCWSTR>(&currentModule), &self);
+    return self;
+}
+
+// 目标必须位于已加载非自身模块的 MEM_IMAGE 可读可执行页里，且首字节非 0xCC/0x00，才允许挂钩。
+// 注：使用 UNCHANGED_REFCOUNT 假定第三方覆盖层模块在交换链生命周期内保持驻留。
 static bool slotOwner(void* target, SlotOwner& owner) {
     owner = SlotOwner{};
     if (!target) return false;
     MEMORY_BASIC_INFORMATION mbi = {};
-    if (!VirtualQuery(target, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) return false;
-    constexpr DWORD kExec = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
-                            PAGE_EXECUTE_WRITECOPY;
-    if ((mbi.Protect & kExec) == 0 || (mbi.Protect & PAGE_GUARD) != 0) return false;
-    HMODULE mod = nullptr;
-    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            reinterpret_cast<LPCSTR>(target), &mod) ||
-        !mod)
+    if (!VirtualQuery(target, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT ||
+        mbi.Type != MEM_IMAGE) {
         return false;
-    char path[MAX_PATH] = {};
-    if (GetModuleFileNameA(mod, path, MAX_PATH) == 0) return false;
-    const char* base = path;
-    for (const char* p = path; *p; ++p)
-        if (*p == '\\' || *p == '/') base = p + 1;
+    }
+    const DWORD prot = mbi.Protect & 0xFF;
+    if ((mbi.Protect & PAGE_GUARD) != 0 ||
+        (prot != PAGE_EXECUTE_READ && prot != PAGE_EXECUTE_READWRITE &&
+         prot != PAGE_EXECUTE_WRITECOPY)) {
+        return false;
+    }
+    HMODULE mod = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(target), &mod) ||
+        !mod || mbi.AllocationBase != static_cast<void*>(mod)) {
+        return false;
+    }
+    if (mod == currentModule()) return false;
+    const unsigned char first = *reinterpret_cast<const unsigned char*>(target);
+    if (first == 0xCC || first == 0x00) return false;
     owner.module = mod;
-    snprintf(owner.name, sizeof(owner.name), "%s", base);
+    wchar_t path[MAX_PATH * 2] = {};
+    const DWORD len = GetModuleFileNameW(mod, path, MAX_PATH * 2);
+    if (len > 0 && len < MAX_PATH * 2) {
+        const wchar_t* base = path;
+        for (const wchar_t* p = path; *p; ++p) {
+            if (*p == L'\\' || *p == L'/') base = p + 1;
+        }
+        const std::string utf8 = gdia::platform::win_utf8::toUtf8(base);
+        snprintf(owner.name, sizeof(owner.name), "%s", utf8.empty() ? "?" : utf8.c_str());
+    } else {
+        snprintf(owner.name, sizeof(owner.name), "?");
+    }
     return true;
 }
 
-// 槽位可挂钩：目标在已加载模块的可执行页里即可。
-// 第三方覆盖层（Steam 叠加层、ReShade 等）抢先改写槽位时，槽位指向它自己模块里的跳转函数，
-// 这里照常接受：patchSlot 把原槽位保存成跳板，我们的钩子排在它前面，链式调用最后一层仍是
-// dxgi.dll 的真实实现。
+// 槽位可挂钩：目标在已加载非自身模块的 MEM_IMAGE 可执行页里即可。
+// 第三方覆盖层（ReShade / DXVK / Special K / Steam 叠加层等）抢先改写槽位时，
+// patchSlot 经原子 CAS 把原槽位保存成跳板、我们的钩子排在前面，链式调用底层仍是 dxgi.dll。
 static bool slotInLinkableModule(void** vtbl, UINT index, SlotOwner& owner) {
-    return slotOwner(vtbl[index], owner);
+    return vtbl != nullptr && slotOwner(vtbl[index], owner);
 }
 
-// 改 vtable 槽位：先把跳板回填给调用方，再把钩子发布到 vtable。
-// 顺序不能反——游戏线程可能在我们改完 vtable、还没给 o_present 赋值时调用 Present，
-// 那一下就会跳到空指针（补丁在 worker 线程执行，Present 在游戏线程）。
+// 改 vtable 槽位：每轮重新校验槽位归属后，先发布跳板再经 CAS 原子发布钩子。
+// 既保证游戏线程在钩子生效瞬间一定能读到有效跳板，也避免并发改写导致的静默覆盖或跳板错配。
 static bool patchSlot(void** vtbl, UINT index, void* hook, const char* name, void** outOriginal) {
-    void* original = vtbl[index];
-    if (original == hook) return false;   // 已经挂过，保留现有跳板
-    SlotOwner owner;
-    slotOwner(original, owner);
+    if (!vtbl || !hook || !outOriginal) return false;
     DWORD oldProtect = 0;
     if (!VirtualProtect(&vtbl[index], sizeof(void*), PAGE_READWRITE, &oldProtect)) {
         logf("OVERLAY WARN VirtualProtect(%s) 失败 err=%lu", name, GetLastError());
         return false;
     }
-    InterlockedExchangePointer(outOriginal, original);   // 带内存屏障先发布跳板
-    InterlockedExchangePointer(&vtbl[index], hook);      // 带内存屏障再发布钩子
+
+    void* const savedOriginal = InterlockedCompareExchangePointer(outOriginal, nullptr, nullptr);
+    bool wroteOriginal = false;
+    bool patched = false;
+    bool exhausted = false;
+    void* original = nullptr;
+    SlotOwner owner;
+    constexpr int kMaxRetries = 8;
+    for (int attempt = 0; attempt < kMaxRetries; ++attempt) {
+        void* expected = InterlockedCompareExchangePointer(&vtbl[index], nullptr, nullptr);
+        if (expected == hook) break;  // 已经挂过，保留现有跳板
+        if (!slotOwner(expected, owner)) {
+            logf("OVERLAY WARN vtable[%u] %s 目标 %p 不在可挂钩模块可执行页，放弃修改",
+                 index, name, expected);
+            break;
+        }
+        InterlockedExchangePointer(outOriginal, expected);  // 带内存屏障先发布跳板
+        wroteOriginal = true;
+        void* prev = InterlockedCompareExchangePointer(&vtbl[index], hook, expected);
+        if (prev == expected) {
+            original = expected;
+            patched = true;
+            break;
+        }
+        if (attempt + 1 == kMaxRetries) exhausted = true;
+    }
+
+    if (!patched && wroteOriginal) {
+        InterlockedExchangePointer(outOriginal, savedOriginal);
+    }
     DWORD ignored = 0;
     VirtualProtect(&vtbl[index], sizeof(void*), oldProtect, &ignored);
+    if (!patched) {
+        if (exhausted) {
+            logf("OVERLAY WARN vtable[%u] %s 并发竞争超过重试上限，放弃修改", index, name);
+        }
+        return false;
+    }
     logf("OVERLAY 已挂钩 vtable[%u] %s（原 %p %s）", index, name, original,
          owner.name[0] ? owner.name : "?");
     return true;
@@ -678,16 +789,17 @@ void install() {
     SlotOwner presentOwner, resizeOwner;
     if (!slotInLinkableModule(vtbl, kIdxPresent, presentOwner) ||
         !slotInLinkableModule(vtbl, kIdxResize, resizeOwner)) {
-        logf("OVERLAY 预检失败：swapchain vtable 槽位不在已加载模块的可执行页，放弃挂载");
+        logf("OVERLAY 预检失败：swapchain vtable 槽位不在可挂钩模块可执行页（Present=%p ResizeBuffers=%p），放弃挂载",
+             vtbl ? vtbl[kIdxPresent] : nullptr, vtbl ? vtbl[kIdxResize] : nullptr);
         sc->Release();
         ctx->Release();
         dev->Release();
         DestroyWindow(hwnd);
         return;
     }
-    const HMODULE dxgi = GetModuleHandleA("dxgi.dll");
+    const HMODULE dxgi = GetModuleHandleW(L"dxgi.dll");
     if (presentOwner.module != dxgi || resizeOwner.module != dxgi) {
-        // 第三方覆盖层已改写槽位（Steam 叠加层 / ReShade 等）：链式挂钩，排在它前面。
+        // 第三方覆盖层已改写槽位（ReShade / DXVK / Steam 叠加层等）：链式挂钩，排在它前面。
         logf("OVERLAY 检测到第三方交换链钩子 Present=%s ResizeBuffers=%s → 链式挂钩",
              presentOwner.name, resizeOwner.name);
     }
@@ -698,9 +810,20 @@ void install() {
         patchSlot(vtbl, kIdxPresent, (void*)hkPresent, "Present", (void**)&o_present);
     IDXGISwapChain1* sc1 = nullptr;
     if (installed && SUCCEEDED(sc->QueryInterface(IID_IDXGISwapChain1, (void**)&sc1)) && sc1) {
+        void** vtbl1 = *(void***)sc1;
         SlotOwner present1Owner;
-        if (*(void***)sc1 == vtbl && slotInLinkableModule(vtbl, kIdxPresent1, present1Owner))
+        if (vtbl1 != vtbl) {
+            logf("OVERLAY 跳过 Present1：IDXGISwapChain1 虚表(%p) 与主虚表(%p) 不一致",
+                 (void*)vtbl1, (void*)vtbl);
+        } else if (!slotInLinkableModule(vtbl, kIdxPresent1, present1Owner)) {
+            logf("OVERLAY 跳过 Present1：vtable[%u] 目标 %p 不在可挂钩模块可执行页",
+                 kIdxPresent1, vtbl[kIdxPresent1]);
+        } else {
+            if (present1Owner.module != dxgi) {
+                logf("OVERLAY 检测到第三方 Present1 钩子（%s）→ 链式挂钩", present1Owner.name);
+            }
             patchSlot(vtbl, kIdxPresent1, (void*)hkPresent1, "Present1", (void**)&o_present1);
+        }
         sc1->Release();
     }
 

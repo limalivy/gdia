@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace gdia {
@@ -46,5 +47,44 @@ struct ItemRecord {
 // 不可变装备句柄与快照列表：UI 快照只拷贝指针数组，避免 50 万件整库深拷贝。
 using ItemPtr = std::shared_ptr<const ItemRecord>;
 using ItemList = std::vector<ItemPtr>;
+
+// 规范化 Mod 身份名（单一事实源）：
+// 1. 剥离首尾斜杠及可选的 "mods/" 前缀；
+// 2. 官方 DLC「生存模式 / 试炼场（Crucible）」在游戏内返回 "survivalmode"，
+//    与主线原版共享角色与共享仓库，统一归一化为空串 ""（原版）；
+// 3. 其余第三方 Mod 名原样保留。
+inline std::string normalizeModName(std::string_view raw) {
+    auto trimSlashes = [](std::string_view& s) {
+        while (!s.empty() && (s.front() == '/' || s.front() == '\\')) s.remove_prefix(1);
+        while (!s.empty() && (s.back() == '/' || s.back() == '\\')) s.remove_suffix(1);
+    };
+    trimSlashes(raw);
+    while (raw.size() >= 5 &&
+           (raw[0] == 'm' || raw[0] == 'M') && (raw[1] == 'o' || raw[1] == 'O') &&
+           (raw[2] == 'd' || raw[2] == 'D') && (raw[3] == 's' || raw[3] == 'S') &&
+           (raw[4] == '/' || raw[4] == '\\')) {
+        raw.remove_prefix(5);
+        trimSlashes(raw);
+    }
+    constexpr std::string_view kCrucible = "survivalmode";
+    if (raw.size() == kCrucible.size()) {
+        bool isCrucible = true;
+        for (size_t i = 0; i < kCrucible.size(); ++i) {
+            const char c = (raw[i] >= 'A' && raw[i] <= 'Z')
+                               ? static_cast<char>(raw[i] - 'A' + 'a')
+                               : raw[i];
+            if (c != kCrucible[i]) {
+                isCrucible = false;
+                break;
+            }
+        }
+        if (isCrucible) return {};
+    }
+    return std::string(raw);
+}
+
+inline bool sameModName(std::string_view a, std::string_view b) {
+    return normalizeModName(a) == normalizeModName(b);
+}
 
 }  // namespace gdia

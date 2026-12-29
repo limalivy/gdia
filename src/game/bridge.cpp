@@ -999,6 +999,25 @@ static void discardPendingItem(const char* reason) {
     g_pendingItemContentSig = 0;
 }
 
+static std::string shortenUtf8ModLabel(std::string_view mod, size_t maxChars = 32) {
+    if (mod.empty()) return "(原版)";
+    size_t i = 0;
+    size_t chars = 0;
+    while (i < mod.size() && chars < maxChars) {
+        const unsigned char c = static_cast<unsigned char>(mod[i]);
+        size_t step = 1;
+        if ((c & 0x80u) == 0) step = 1;
+        else if ((c & 0xE0u) == 0xC0u) step = 2;
+        else if ((c & 0xF0u) == 0xE0u) step = 3;
+        else if ((c & 0xF8u) == 0xF0u) step = 4;
+        if (i + step > mod.size()) break;
+        i += step;
+        ++chars;
+    }
+    if (i >= mod.size()) return std::string(mod);
+    return std::string(mod.substr(0, i)) + "...";
+}
+
 void processInserts() {
     // R02：先执行会话退出/切换保护清理，绝不因暂停条件早于清理导致未交付临时 Item* 滞留到下一个世界
     void* curPlayer = g_engine ? game::ports::mainPlayer(g_engine) : nullptr;
@@ -1061,14 +1080,20 @@ void processInserts() {
     }
     if (GetTickCount64() < g_insertRetryAtMs) return;
 
-    // 正常回填按每帧时间预算连续铺入（10ms/帧，最多 8 件/帧），告别 1 秒 1 件逐个蹦出；
+    // 正常回填按每帧时间预算连续铺入（10ms/帧，最多 8 件/帧），拒绝项同样计入帧预算，避免大批误点阻塞单帧；
     // 一旦遇到满仓、存储不可写或任何游戏拒绝，立刻停止本帧循环并进入 1000ms 重试退避。
     constexpr auto kInsertFrameBudget = std::chrono::milliseconds(10);
     constexpr int kMaxItemsPerFrame = 8;
     const auto frameStarted = PerfClock::now();
     int insertedThisFrame = 0;
+    int processedThisFrame = 0;
+    int rejectedModeCount = 0;
+    bool firstRejectedItemHc = false;
+    int rejectedModCount = 0;
+    std::string firstRejectedItemMod;
+    std::string firstRejectedCurMod;
 
-    while (insertedThisFrame < kMaxItemsPerFrame) {
+    while (processedThisFrame < kMaxItemsPerFrame) {
         if (!storeWritable() || game::ports::abiReadOnlyLock() || g_pendingRemoval || !g_stashOpen) break;
         const uint64_t now = GetTickCount64();
 
@@ -1087,6 +1112,8 @@ void processInserts() {
         if (!lib::read(id, r) || r.returnState == ReturnState::Returned) {
             lib::pendingDrop(id);
             discardPendingItem("记录已取回或不存在");
+            ++processedThisFrame;
+            if ((PerfClock::now() - frameStarted) >= kInsertFrameBudget) break;
             continue;
         }
         const uint64_t itemSig = itemContentSignature(r);
@@ -1113,9 +1140,14 @@ void processInserts() {
             lib::pendingDrop(id);
             logf("INSERT 丢弃 id=%u：这件属于%s模式，当前是%s模式", id, r.hardcore ? "专家" : "普通",
                  modeName(mode));
+            if (rejectedModeCount == 0) firstRejectedItemHc = r.hardcore;
+            ++rejectedModeCount;
+            ++processedThisFrame;
+            if ((PerfClock::now() - frameStarted) >= kInsertFrameBudget) break;
             continue;
         }
-        // G08：跨 Mod 取回隔离（仅允许相同 Mod 身份的装备回填到当前世界；原版为空串）
+        // G08：跨 Mod 取回隔离（主线原版与生存模式/试炼场经 normalizeModName 统一视为原版，
+        // 仅拦截真正的跨第三方 Mod 回填；同时兼容历史已落盘的 "survivalmode" 旧记录）
         std::string curMod;
         if (!game::ports::queryActiveModName(curMod)) {
             // 未知不等于原版。保留队首，稍后重新校验，不跨世界复用临时对象。
@@ -1123,11 +1155,20 @@ void processInserts() {
             g_insertRetryAtMs = now + 1000;
             break;
         }
-        if (r.mod != curMod) {
+        if (!sameModName(r.mod, curMod)) {
             discardPendingItem("Mod 身份不匹配");
             lib::pendingDrop(id);
+            const std::string itemMod = normalizeModName(r.mod);
             logf("INSERT 丢弃 id=%u：装备来源 Mod=\"%s\" 与当前世界 Mod=\"%s\" 不一致", id,
-                 r.mod.empty() ? "(原版)" : r.mod.c_str(), curMod.empty() ? "(原版)" : curMod.c_str());
+                 itemMod.empty() ? "(原版)" : itemMod.c_str(),
+                 curMod.empty() ? "(原版)" : curMod.c_str());
+            if (rejectedModCount == 0) {
+                firstRejectedItemMod = itemMod;
+                firstRejectedCurMod = curMod;
+            }
+            ++rejectedModCount;
+            ++processedThisFrame;
+            if ((PerfClock::now() - frameStarted) >= kInsertFrameBudget) break;
             continue;
         }
 
@@ -1234,8 +1275,41 @@ void processInserts() {
         g_fullToastShown = false;   // 成功回填了一件：如果后面还有件放不下，允许再提醒一次
         logf("INSERT ok id=%u base=%s item=%p sack=%p", id, r.baseRecord.c_str(), item, sack);
         ++insertedThisFrame;
+        ++processedThisFrame;
 
         if ((PerfClock::now() - frameStarted) >= kInsertFrameBudget) break;
+    }
+
+    if (rejectedModeCount > 0 || rejectedModCount > 0) {
+        const int totalRejected = rejectedModeCount + rejectedModCount;
+        if (rejectedModeCount > 0 && rejectedModCount > 0) {
+            const std::string detail = "本批跳过 " + std::to_string(totalRejected) +
+                                       " 件不匹配装备（跨模式 " + std::to_string(rejectedModeCount) +
+                                       " 件，跨 Mod " + std::to_string(rejectedModCount) + " 件），详情见日志";
+            overlay::showAlertToast("部分装备与当前世界不匹配，已跳过", detail.c_str(), 5000);
+        } else if (rejectedModeCount > 0) {
+            std::string detail;
+            if (rejectedModeCount == 1) {
+                detail = firstRejectedItemHc ? "该装备属于专家模式，当前为普通模式角色"
+                                             : "该装备属于普通模式，当前为专家模式角色";
+            } else {
+                detail = "本批共跳过 " + std::to_string(rejectedModeCount) +
+                         " 件与当前普通/专家模式不匹配的装备，装备仍保留在盒子中";
+            }
+            overlay::showAlertToast("装备模式不匹配，无法取回", detail.c_str(), 5000);
+        } else {
+            const std::string srcLabel = shortenUtf8ModLabel(firstRejectedItemMod);
+            const std::string curLabel = shortenUtf8ModLabel(firstRejectedCurMod);
+            std::string detail;
+            if (rejectedModCount == 1) {
+                detail = "装备来源 Mod=\"" + srcLabel + "\" 与当前世界 Mod=\"" + curLabel + "\" 不一致";
+            } else {
+                detail = "本批共跳过 " + std::to_string(rejectedModCount) +
+                         " 件跨 Mod 装备（首件来源 Mod=\"" + srcLabel + "\"，当前世界 Mod=\"" + curLabel +
+                         "\"），详情见日志";
+            }
+            overlay::showAlertToast("跨 Mod 装备无法在此世界取回", detail.c_str(), 5000);
+        }
     }
 
     if (insertedThisFrame > 1) {
@@ -1324,7 +1398,7 @@ static bool refreshOne(uint32_t id) {
     const bool found = lib::read(id, record, false);
     const auto read = PerfClock::now();
     g_refreshPerf.read += read - started;
-    if (!found || record.mod != g_refreshMod) {
+    if (!found || !sameModName(record.mod, g_refreshMod)) {
         ++g_refreshPerf.skipped;
         return true;
     }
@@ -1397,7 +1471,7 @@ void startRefresh() {
     g_refreshIds.clear();
     const auto all = lib::snapshot(nullptr);
     for (const auto& item : *all)
-        if (item && item->mod == g_refreshMod) g_refreshIds.push_back(item->id);
+        if (item && sameModName(item->mod, g_refreshMod)) g_refreshIds.push_back(item->id);
     if (g_refreshIds.empty()) return;
     const auto idsReady = PerfClock::now();
     g_refreshIdx = 0;

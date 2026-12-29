@@ -1,11 +1,14 @@
 // GDIB.dll 入口：一切初始化都放到独立线程（DllMain 里不能建 D3D 设备）
 #include "gdia.h"
 #include "platform/game_executable.h"
+#include "platform/instance_guard.h"
 #include "platform/win_utf8.h"
 
 #include <shellapi.h>
 
 #include <atomic>
+#include <cstdio>
+#include <cstring>
 #include <string>
 
 namespace {
@@ -48,6 +51,60 @@ DWORD WINAPI asyncBalloonThread(LPVOID param) {
 }
 
 std::atomic<bool> g_runtimeAlertShown{false};
+std::atomic<bool> g_dllAttachHandled{false};
+gdia::platform::ProcessInstanceGuard g_processInstanceGuard;
+
+struct DuplicateNoticeArgs {
+    HMODULE module = nullptr;
+    gdia::platform::InstanceAcquireResult reason = gdia::platform::InstanceAcquireResult::AlreadyActive;
+};
+
+DuplicateNoticeArgs g_duplicateNoticeArgs{};
+
+// 重复实例严禁调用 gdia::logInit()，仅以纯追加模式记录单条拦截告警，便于排障且零破坏。
+void appendLogLineNoTruncate(const wchar_t* fileName, const char* line) {
+    if (!fileName || !line || !line[0]) return;
+    wchar_t dir[MAX_PATH] = {};
+    const DWORD n = GetTempPathW(MAX_PATH, dir);
+    if (n == 0 || n >= MAX_PATH) return;
+    std::wstring path(dir, n);
+    path += fileName;
+    HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    WriteFile(h, line, static_cast<DWORD>(std::strlen(line)), &written, nullptr);
+    WriteFile(h, "\r\n", 2, &written, nullptr);
+    CloseHandle(h);
+}
+
+// 单独作用域完成字符串格式化与写盘，确保全部局部 C++ 对象在 FreeLibraryAndExitThread 前正常析构。
+void writeDuplicateNoticeFiles(HMODULE module, gdia::platform::InstanceAcquireResult reason) {
+    wchar_t modPath[MAX_PATH * 2] = {};
+    const DWORD n = module ? GetModuleFileNameW(module, modPath, MAX_PATH * 2) : 0;
+    const std::string utf8Path =
+        (n > 0 && n < MAX_PATH * 2) ? gdia::platform::win_utf8::toUtf8(std::wstring_view(modPath, n)) : "?";
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char line[1024] = {};
+    const char* why = reason == gdia::platform::InstanceAcquireResult::AlreadyActive
+                          ? "同进程已有 GDIB 实例运行，已拦截二次重入"
+                          : "进程单实例互斥体创建失败，已中止初始化";
+    std::snprintf(line, sizeof(line),
+                  "[%02d:%02d:%02d.%03d] [main_tid=0 tid=%lu] WARN %s（pid=%lu module=%p path=%s）",
+                  st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, GetCurrentThreadId(), why,
+                  GetCurrentProcessId(), static_cast<void*>(module), utf8Path.c_str());
+    appendLogLineNoTruncate(L"gdib.log", line);
+    appendLogLineNoTruncate(L"gdib_proxy.log", line);
+}
+
+DWORD WINAPI duplicateNoticeThread(LPVOID param) {
+    const auto* args = static_cast<const DuplicateNoticeArgs*>(param);
+    if (!args || !args->module) return 0;
+    const HMODULE pinnedMod = args->module;
+    writeDuplicateNoticeFiles(pinnedMod, args->reason);
+    FreeLibraryAndExitThread(pinnedMod, 0);
+}
 
 void notifyRuntimeIncompatibleAsync(const char* titleUtf8, const char* detailUtf8) {
     if (g_runtimeAlertShown.exchange(true, std::memory_order_acq_rel)) return;
@@ -66,7 +123,7 @@ void notifyRuntimeIncompatibleAsync(const char* titleUtf8, const char* detailUtf
 }  // namespace
 
 static DWORD WINAPI worker(LPVOID) {
-    if (!gdia::platform::isX64GameProcess()) return 0;
+    if (!gdia::platform::isX64GameProcess() || !g_processInstanceGuard.owns()) return 0;
     gdia::setIncompatibleNotifier(notifyRuntimeIncompatibleAsync);
     gdia::logInit();
     gdia::logf("=== GDIB 载入 pid=%lu ===", GetCurrentProcessId());
@@ -154,12 +211,52 @@ static DWORD WINAPI worker(LPVOID) {
     return 0;
 }
 
-BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
-
+BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(instance);
+        if (!gdia::platform::isX64GameProcess()) return TRUE;
+        if (g_dllAttachHandled.exchange(true, std::memory_order_acq_rel)) return TRUE;
+
+        // 进程级单实例防重入保护（按 PID 命名内核互斥体）：
+        // 无论由 d3dcompiler_43.dll、外部助手还是其他注入器以相同或不同路径多次拉起 GDIB.dll，
+        // 仅允许首个取得互斥体的实例进入初始化，其余实例零钩子、零截断日志、静默退场。
+        const auto acquired = g_processInstanceGuard.tryAcquire();
+        if (acquired != gdia::platform::InstanceAcquireResult::Acquired) {
+            // 先挂起创建通知线程再递增模块引用：
+            // - 线程创建失败时完全不递增引用计数（零引用泄漏）；
+            // - 拿不到独立模块引用时不唤醒线程并清理未运行线程（零卸载竞态）。
+            HANDLE t = CreateThread(nullptr, 0, duplicateNoticeThread, &g_duplicateNoticeArgs,
+                                    CREATE_SUSPENDED, nullptr);
+            if (t) {
+                HMODULE pinned = nullptr;
+                const bool isPinned =
+                    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                                       reinterpret_cast<LPCWSTR>(instance), &pinned) != FALSE &&
+                    pinned != nullptr;
+                if (isPinned) {
+                    g_duplicateNoticeArgs = DuplicateNoticeArgs{pinned, acquired};
+                    if (ResumeThread(t) == static_cast<DWORD>(-1)) {
+                        // 极罕见唤醒失败：不泄漏挂起句柄
+                        TerminateThread(t, 0);
+                    }
+                } else {
+                    TerminateThread(t, 0);
+                }
+                CloseHandle(t);
+            }
+            return TRUE;
+        }
+
         HANDLE t = CreateThread(nullptr, 0, worker, nullptr, 0, nullptr);
-        if (t) CloseHandle(t);
+        if (!t) {
+            // 首次初始化工作线程创建失败：释放单实例锁与附加标记，并返回 FALSE 告知加载方失败以便卸载重试。
+            g_processInstanceGuard.release();
+            g_dllAttachHandled.store(false, std::memory_order_release);
+            return FALSE;
+        }
+        CloseHandle(t);
+    } else if (reason == DLL_PROCESS_DETACH && reserved == nullptr) {
+        g_processInstanceGuard.release();
     }
     return TRUE;
 }

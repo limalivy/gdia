@@ -2,6 +2,7 @@
 #include "game/bridge.cpp"
 #include "game/hooks.cpp"
 #include "ui/panel.cpp"
+#include "platform/instance_guard.h"
 #include "platform/panel_prefs.h"
 #include "ui/dinput_filter.h"
 #include "ui/present.cpp"
@@ -939,6 +940,723 @@ static void testLootFilterPrefsAndHook(const char* workDir) {
     game::api() = savedApi;
 }
 
+static bool equalsIgnoreCaseAscii(const char* a, const char* b) {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        char ca = (*a >= 'A' && *a <= 'Z') ? static_cast<char>(*a - 'A' + 'a') : *a;
+        char cb = (*b >= 'A' && *b <= 'Z') ? static_cast<char>(*b - 'A' + 'a') : *b;
+        if (ca != cb) return false;
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static void* findByteInExecutableRegion(void* codeAddr, unsigned char targetByte) {
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(codeAddr, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) return nullptr;
+    const auto* base = static_cast<const unsigned char*>(mbi.BaseAddress);
+    const size_t limit = mbi.RegionSize < 262144 ? mbi.RegionSize : 262144;
+    for (size_t i = 0; i < limit; ++i) {
+        if (base[i] == targetByte) return const_cast<unsigned char*>(base + i);
+    }
+    return nullptr;
+}
+
+static void testOverlayChainHook() {
+    using namespace gdia::overlay;
+
+    // 1) slotOwner / slotInLinkableModule 边界校验：
+    //    - 接受 dxgi.dll 与第三方已加载非自身 DLL 的 MEM_IMAGE 可执行函数
+    //    - 拒绝空指针、自身模块、栈/堆数据、MEM_IMAGE 非可执行页、MEM_PRIVATE RWX 页、PAGE_GUARD 页与 0xCC/0x00 首字节
+    SlotOwner owner;
+    check(!slotOwner(nullptr, owner), "slotOwner 拒绝空指针");
+    check(!slotInLinkableModule(nullptr, kIdxPresent, owner), "slotInLinkableModule 拒绝空虚表");
+    check(!slotOwner(reinterpret_cast<void*>(&testOverlayChainHook), owner), "slotOwner 拒绝自身模块函数");
+    check(!slotOwner(reinterpret_cast<void*>(&hkPresent), owner), "slotOwner 拒绝自身钩子函数");
+
+    int stackVar = 0x12345678;
+    check(!slotOwner(&stackVar, owner), "slotOwner 拒绝栈地址");
+
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    check(user32 != nullptr, "获取 user32.dll 句柄");
+    void* userFnW = reinterpret_cast<void*>(GetProcAddress(user32, "GetWindowTextW"));
+    void* userFnA = reinterpret_cast<void*>(GetProcAddress(user32, "GetWindowTextA"));
+    check(userFnW != nullptr && userFnA != nullptr, "解析第三方系统 DLL 函数");
+    check(!slotOwner(reinterpret_cast<void*>(user32), owner), "slotOwner 拒绝 MEM_IMAGE 非可执行 PE 头");
+    check(slotOwner(userFnW, owner) && owner.module == user32 &&
+              equalsIgnoreCaseAscii(owner.name, "user32.dll"),
+          "slotOwner 接受非 dxgi 已加载 DLL 可执行入口并提取模块名");
+
+    if (void* ccAddr = findByteInExecutableRegion(userFnW, 0xCC)) {
+        check(!slotOwner(ccAddr, owner), "slotOwner 拒绝 MEM_IMAGE 可执行页内的 0xCC 填充字节");
+    }
+    if (void* zeroAddr = findByteInExecutableRegion(userFnW, 0x00)) {
+        check(!slotOwner(zeroAddr, owner), "slotOwner 拒绝 MEM_IMAGE 可执行页内的 0x00 首字节");
+    }
+
+    // 私有 RWX 内存（模拟 JIT / 堆代码页）与 PAGE_GUARD 必须被 MEM_IMAGE / 护卫页校验拒绝
+    void* privExec = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    check(privExec != nullptr, "分配私有可执行页");
+    static_cast<unsigned char*>(privExec)[0] = 0xC3;  // ret
+    check(!slotOwner(privExec, owner), "slotOwner 拒绝非 MEM_IMAGE 的私有可执行页");
+    DWORD oldProt = 0;
+    check(VirtualProtect(privExec, 4096, PAGE_EXECUTE_READ | PAGE_GUARD, &oldProt) != 0, "设置 PAGE_GUARD");
+    check(!slotOwner(privExec, owner), "slotOwner 拒绝 PAGE_GUARD 页");
+    VirtualFree(privExec, 0, MEM_RELEASE);
+
+    // 2) patchSlot 原子 CAS + 只读虚表页保护恢复 + 幂等性 + 异常目标拒绝 + 并发竞争不变量
+    void** roVtbl = static_cast<void**>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    check(roVtbl != nullptr, "分配模拟只读虚表页");
+    roVtbl[kIdxPresent] = userFnW;
+    roVtbl[kIdxResize] = reinterpret_cast<void*>(&testOverlayChainHook);  // 自身模块（非法）
+    roVtbl[kIdxPresent1] = nullptr;
+    check(VirtualProtect(roVtbl, 4096, PAGE_READONLY, &oldProt) != 0, "将模拟虚表设为只读");
+
+    void* origOut = nullptr;
+    check(patchSlot(roVtbl, kIdxPresent, reinterpret_cast<void*>(&hkPresent), "Present", &origOut),
+          "patchSlot 成功链式挂钩第三方 DLL 槽位");
+    check(roVtbl[kIdxPresent] == reinterpret_cast<void*>(&hkPresent) && origOut == userFnW,
+          "patchSlot 正确写入钩子并回填原跳板");
+    MEMORY_BASIC_INFORMATION vtblMbi{};
+    check(VirtualQuery(roVtbl, &vtblMbi, sizeof(vtblMbi)) && (vtblMbi.Protect & 0xFF) == PAGE_READONLY,
+          "patchSlot 完成后恢复虚表页 PAGE_READONLY 属性");
+
+    // 幂等性：重复挂钩同一槽位返回 false 且不覆盖原跳板
+    check(!patchSlot(roVtbl, kIdxPresent, reinterpret_cast<void*>(&hkPresent), "Present", &origOut),
+          "patchSlot 对已挂钩槽位幂等返回 false");
+    check(origOut == userFnW && roVtbl[kIdxPresent] == reinterpret_cast<void*>(&hkPresent),
+          "重复挂钩保留原有跳板不被自覆盖");
+
+    // 非法目标（自身模块 / 空指针）必须拒绝且不污染 outOriginal
+    void* const sentinel = reinterpret_cast<void*>(static_cast<uintptr_t>(0x1234));
+    void* badOut = sentinel;
+    check(!patchSlot(roVtbl, kIdxResize, reinterpret_cast<void*>(&hkResize), "ResizeBuffers", &badOut),
+          "patchSlot 拒绝自身模块目标");
+    check(badOut == sentinel && roVtbl[kIdxResize] == reinterpret_cast<void*>(&testOverlayChainHook),
+          "patchSlot 拒绝自身模块后原槽位与 outOriginal 均未改动");
+    check(!patchSlot(roVtbl, kIdxPresent1, reinterpret_cast<void*>(&hkPresent1), "Present1", &badOut),
+          "patchSlot 拒绝空目标");
+    check(badOut == sentinel && roVtbl[kIdxPresent1] == nullptr, "patchSlot 拒绝空目标后无副作用");
+
+    // 并发竞争测试：后台线程用 CAS 在两个合法函数间交替改写槽位，验证 patchSlot CAS 不变量
+    check(VirtualProtect(roVtbl, 4096, PAGE_READWRITE, &oldProt) != 0, "恢复模拟虚表可写以便并发测试");
+    int casSuccess = 0;
+    for (int round = 0; round < 40; ++round) {
+        roVtbl[kIdxPresent] = userFnW;
+        void* roundOrig = sentinel;
+        std::atomic<bool> stopFlip{false};
+        std::atomic<bool> flipperReady{false};
+        auto flipper = std::async(std::launch::async, [&]() {
+            flipperReady.store(true, std::memory_order_release);
+            bool flip = false;
+            while (!stopFlip.load(std::memory_order_relaxed)) {
+                void* want = flip ? userFnW : userFnA;
+                void* cur = flip ? userFnA : userFnW;
+                InterlockedCompareExchangePointer(&roVtbl[kIdxPresent], want, cur);
+                flip = !flip;
+            }
+        });
+        while (!flipperReady.load(std::memory_order_acquire)) Sleep(0);
+        const bool ok = patchSlot(roVtbl, kIdxPresent, reinterpret_cast<void*>(&hkPresent), "Present",
+                                  &roundOrig);
+        stopFlip.store(true, std::memory_order_relaxed);
+        flipper.get();
+        if (ok) {
+            ++casSuccess;
+            check(roVtbl[kIdxPresent] == reinterpret_cast<void*>(&hkPresent) &&
+                      (roundOrig == userFnW || roundOrig == userFnA),
+                  "并发 CAS 成功时槽位为钩子且跳板精确等于被替换的合法目标");
+        } else {
+            check(roVtbl[kIdxPresent] != reinterpret_cast<void*>(&hkPresent) && roundOrig == sentinel,
+                  "并发 CAS 超过重试上限时槽位未改写且 outOriginal 完整恢复");
+        }
+    }
+    check(casSuccess > 0, "并发竞争场景下 CAS 至少成功挂钩一次");
+    VirtualFree(roVtbl, 0, MEM_RELEASE);
+
+    // 3) 真 WARP IDXGISwapChain / IDXGISwapChain1 槽位归属 + hkPresent ↔ hkPresent1 重入守卫
+    const bool savedStoreInit = g_storeInitialized;
+    const PresentFn savedPresent = o_present;
+    const Present1Fn savedPresent1 = o_present1;
+    g_storeInitialized = false;
+    g_disabled = false;
+    g_ready = false;
+    g_dxObjectsReady = false;
+    g_swapChain = nullptr;
+    g_device = nullptr;
+    g_context = nullptr;
+    g_bb = nullptr;
+    g_rtv = nullptr;
+    g_hwnd = nullptr;
+    g_origWndProc = nullptr;
+    g_visible = false;
+    g_frame = 0;
+
+    HWND window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 320, 240,
+                                  nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    check(window != nullptr, "创建链式重入测试窗口");
+    DXGI_SWAP_CHAIN_DESC desc{};
+    desc.BufferDesc.Width = 320;
+    desc.BufferDesc.Height = 240;
+    desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    desc.BufferCount = 1;
+    desc.OutputWindow = window;
+    desc.Windowed = TRUE;
+    check(SUCCEEDED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0,
+          nullptr, 0, D3D11_SDK_VERSION, &desc, &g_swapChain, &g_device, nullptr, &g_context)),
+          "创建重入测试 WARP 交换链");
+
+    void** realVtbl = *reinterpret_cast<void***>(g_swapChain);
+    HMODULE dxgi = GetModuleHandleW(L"dxgi.dll");
+    check(dxgi != nullptr, "dxgi.dll 已加载");
+    SlotOwner pOwner, rOwner, p1Owner;
+    check(slotInLinkableModule(realVtbl, kIdxPresent, pOwner) && pOwner.module == dxgi &&
+              equalsIgnoreCaseAscii(pOwner.name, "dxgi.dll"),
+          "WARP 交换链 Present 槽位归属 dxgi.dll");
+    check(slotInLinkableModule(realVtbl, kIdxResize, rOwner) && rOwner.module == dxgi,
+          "WARP 交换链 ResizeBuffers 槽位归属 dxgi.dll");
+
+    IDXGISwapChain1* sc1 = nullptr;
+    check(SUCCEEDED(g_swapChain->QueryInterface(IID_IDXGISwapChain1, reinterpret_cast<void**>(&sc1))) && sc1,
+          "获取 WARP IDXGISwapChain1");
+    check(*reinterpret_cast<void***>(sc1) == realVtbl &&
+              slotInLinkableModule(realVtbl, kIdxPresent1, p1Owner) && p1Owner.module == dxgi,
+          "WARP 交换链 Present1 槽位归属 dxgi.dll");
+
+    ImGui::CreateContext();
+    ImGui::GetIO().IniFilename = nullptr;
+    check(ImGui_ImplDX11_Init(g_device, g_context) && ImGui_ImplWin32_Init(window) &&
+              ImGui_ImplDX11_CreateDeviceObjects(),
+          "初始化重入测试 ImGui 后端");
+    g_dxObjectsReady = true;
+    check(SUCCEEDED(ensureTarget(g_swapChain)), "建立重入测试后缓冲与视图");
+    g_hwnd = window;
+    g_origWndProc = DefWindowProcW;
+    g_boundHwnd.store(window, std::memory_order_release);
+    g_boundWinTid.store(GetCurrentThreadId(), std::memory_order_release);
+    g_updateTid = GetCurrentThreadId();
+    g_ready = true;
+
+    static int s_origPresentCalls = 0;
+    static int s_origPresent1Calls = 0;
+    static IDXGISwapChain* s_chainSc = nullptr;
+    static IDXGISwapChain1* s_chainSc1 = nullptr;
+    static HRESULT s_innerHr = S_OK;
+    static HRESULT s_outerHr = S_OK;
+    s_chainSc = g_swapChain;
+    s_chainSc1 = sc1;
+
+    // 3a) Present1 外层经第三方 COM 包装器重入 Present：只绘制 1 帧，双跳板均正常透传
+    s_origPresentCalls = 0;
+    s_origPresent1Calls = 0;
+    o_present = [](IDXGISwapChain*, UINT, UINT) -> HRESULT {
+        ++s_origPresentCalls;
+        return s_innerHr;
+    };
+    o_present1 = [](IDXGISwapChain1*, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS*) -> HRESULT {
+        ++s_origPresent1Calls;
+        (void)hkPresent(s_chainSc, sync, flags);
+        return s_outerHr;
+    };
+    s_innerHr = S_OK;
+    s_outerHr = S_OK;
+    check(hkPresent1(sc1, 0, 0, nullptr) == S_OK, "Present1→Present 重入调用返回 S_OK");
+    check(s_origPresent1Calls == 1 && s_origPresentCalls == 1 && g_frame == 1 && captureReady() &&
+              t_presentState.depth == 0 && !t_presentState.boundHandled &&
+              t_presentState.boundDeviceLoss == S_OK,
+          "Present1→Present 链式重入只绘制 1 帧且退出后清除嵌套状态");
+
+    // 3b) 内层重入返回普通失败但外层吞掉返回 S_OK：内层不得提前触发 afterPresent 暂停捕获
+    s_innerHr = E_FAIL;
+    s_outerHr = S_OK;
+    check(hkPresent1(sc1, 0, 0, nullptr) == S_OK && g_frame == 2 && captureReady(),
+          "内层重入普通失败不干扰外层 S_OK 帧状态");
+
+    // 3c) 外层返回失败：外层 afterPresent 正常暂停捕获并释放嵌套状态
+    s_innerHr = S_OK;
+    s_outerHr = E_FAIL;
+    check(hkPresent1(sc1, 0, 0, nullptr) == E_FAIL && g_frame == 3 && !captureReady() &&
+              t_presentState.depth == 0,
+          "外层 Present1 失败正常暂停捕获");
+
+    // 3d) Present 外层经包装器重入 Present1：同样只绘制 1 帧并恢复捕获
+    s_origPresentCalls = 0;
+    s_origPresent1Calls = 0;
+    o_present1 = [](IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*) -> HRESULT {
+        ++s_origPresent1Calls;
+        return S_OK;
+    };
+    o_present = [](IDXGISwapChain*, UINT sync, UINT flags) -> HRESULT {
+        ++s_origPresentCalls;
+        return hkPresent1(s_chainSc1, sync, flags, nullptr);
+    };
+    check(hkPresent(g_swapChain, 0, 0) == S_OK, "Present→Present1 重入调用返回 S_OK");
+    check(s_origPresentCalls == 1 && s_origPresent1Calls == 1 && g_frame == 4 && captureReady() &&
+              t_presentState.depth == 0,
+          "Present→Present1 链式重入只绘制 1 帧并恢复捕获");
+
+    // 3e) 重入结束后常规单次 Present 照常逐帧递增
+    o_present = [](IDXGISwapChain*, UINT, UINT) -> HRESULT {
+        ++s_origPresentCalls;
+        return S_OK;
+    };
+    check(hkPresent(g_swapChain, 0, 0) == S_OK && g_frame == 5 && captureReady() &&
+              t_presentState.depth == 0,
+          "重入帧之后常规 Present 正常工作");
+
+    // 3f) P2 回归：辅助链在外层调用已绑定主链（主链必须正常绘制且不掩盖主链失败），以及反向主链调辅助链（辅助链失败不得停用主链）
+    HWND auxWin = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 160, 120,
+                                  nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    check(auxWin != nullptr, "创建辅助交换链测试窗口");
+    DXGI_SWAP_CHAIN_DESC auxDesc = desc;
+    auxDesc.BufferDesc.Width = 160;
+    auxDesc.BufferDesc.Height = 120;
+    auxDesc.OutputWindow = auxWin;
+    IDXGISwapChain* auxSc = nullptr;
+    ID3D11Device* auxDev = nullptr;
+    ID3D11DeviceContext* auxCtx = nullptr;
+    check(SUCCEEDED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0,
+          nullptr, 0, D3D11_SDK_VERSION, &auxDesc, &auxSc, &auxDev, nullptr, &auxCtx)) && auxSc,
+          "创建辅助 WARP 交换链");
+    static IDXGISwapChain* s_auxSc = nullptr;
+    static HRESULT s_auxInnerHr = S_OK;
+    s_auxSc = auxSc;
+
+    // 辅助链外层（S_OK）→ 主链内层（S_OK）：主链必须正常绘制 1 帧
+    s_origPresentCalls = 0;
+    s_auxInnerHr = S_OK;
+    o_present = [](IDXGISwapChain* sc, UINT sync, UINT flags) -> HRESULT {
+        if (sc == s_auxSc) {
+            (void)hkPresent(s_chainSc, sync, flags);
+            return S_OK;
+        }
+        ++s_origPresentCalls;
+        return s_auxInnerHr;
+    };
+    check(hkPresent(auxSc, 0, 0) == S_OK && s_origPresentCalls == 1 && g_frame == 6 && captureReady(),
+          "辅助链在外层时已绑定主链仍正常绘制并保持捕获");
+
+    // 辅助链外层（S_OK）→ 主链内层（E_FAIL）：主链失败必须正确暂停捕获
+    s_auxInnerHr = E_FAIL;
+    check(hkPresent(auxSc, 0, 0) == S_OK && s_origPresentCalls == 2 && g_frame == 7 && !captureReady(),
+          "辅助链在外层时主链内层 E_FAIL 仍正确暂停捕获");
+
+    // 恢复主链有效帧
+    s_auxInnerHr = S_OK;
+    check(hkPresent(g_swapChain, 0, 0) == S_OK && g_frame == 8 && captureReady(),
+          "主链常规帧恢复捕获");
+
+    // 反向：主链外层（S_OK）→ 辅助链内层（DXGI_ERROR_DEVICE_REMOVED）：辅助链故障不得停用主链
+    o_present = [](IDXGISwapChain* sc, UINT sync, UINT flags) -> HRESULT {
+        if (sc == s_chainSc) {
+            (void)hkPresent(s_auxSc, sync, flags);
+            return S_OK;
+        }
+        return DXGI_ERROR_DEVICE_REMOVED;
+    };
+    check(hkPresent(g_swapChain, 0, 0) == S_OK && !g_disabled && g_ready && captureReady() && g_frame == 9,
+          "主链嵌套辅助链返回设备丢失时不得停用主链");
+    auxSc->Release();
+    auxCtx->Release();
+    auxDev->Release();
+    DestroyWindow(auxWin);
+
+    // 3g) P1 回归：主链内层返回 DEVICE_REMOVED / DEVICE_RESET 即使被外层吞成 S_OK，也必须永久停用覆盖层并释放后缓冲
+    o_present = [](IDXGISwapChain*, UINT, UINT) -> HRESULT { return DXGI_ERROR_DEVICE_REMOVED; };
+    o_present1 = [](IDXGISwapChain1*, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS*) -> HRESULT {
+        (void)hkPresent(s_chainSc, sync, flags);
+        return S_OK;  // 模拟第三方包装器吞掉内层设备丢失并返回 S_OK
+    };
+    check(hkPresent1(sc1, 0, 0, nullptr) == S_OK, "Present1 外层吞掉内层 DEVICE_REMOVED");
+    check(g_disabled && !g_ready && !captureReady() && !g_bb && !g_rtv && t_presentState.depth == 0,
+          "P1: Present1→Present 内层 DEVICE_REMOVED 不可被外层 S_OK 掩盖，必须停用并释放后缓冲");
+
+    // 反向验证 Present 外层 S_OK + Present1 内层 DEVICE_RESET
+    g_disabled = false;
+    g_ready = true;
+    g_dxObjectsReady = true;
+    g_hwnd = window;
+    g_origWndProc = DefWindowProcW;
+    g_boundHwnd.store(window, std::memory_order_release);
+    g_boundWinTid.store(GetCurrentThreadId(), std::memory_order_release);
+    check(SUCCEEDED(ensureTarget(g_swapChain)), "重建后缓冲以验证反向嵌套设备重置");
+    o_present1 = [](IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*) -> HRESULT {
+        return DXGI_ERROR_DEVICE_RESET;
+    };
+    o_present = [](IDXGISwapChain*, UINT sync, UINT flags) -> HRESULT {
+        (void)hkPresent1(s_chainSc1, sync, flags, nullptr);
+        return S_OK;
+    };
+    check(hkPresent(g_swapChain, 0, 0) == S_OK, "Present 外层吞掉内层 DEVICE_RESET");
+    check(g_disabled && !g_ready && !captureReady() && !g_bb && !g_rtv && t_presentState.depth == 0,
+          "P1: Present→Present1 内层 DEVICE_RESET 不可被外层 S_OK 掩盖，必须停用并释放后缓冲");
+
+    // 清理重入测试渲染资源与全局状态
+    releaseTarget();
+    ImGui_ImplWin32_Shutdown();
+    ImGui_ImplDX11_Shutdown();
+    ImGui::DestroyContext();
+    sc1->Release();
+    g_swapChain->Release();
+    g_context->Release();
+    g_device->Release();
+    DestroyWindow(window);
+    g_swapChain = nullptr;
+    g_context = nullptr;
+    g_device = nullptr;
+    g_hwnd = nullptr;
+    g_origWndProc = nullptr;
+    g_boundHwnd.store(nullptr, std::memory_order_release);
+    g_boundWinTid.store(0, std::memory_order_release);
+    g_ready = false;
+    g_disabled = false;
+    g_dxObjectsReady = false;
+    o_present = savedPresent;
+    o_present1 = savedPresent1;
+    g_storeInitialized = savedStoreInit;
+}
+
+static void testProcessInstanceGuard() {
+    using namespace gdia::platform;
+    const DWORD pid = GetCurrentProcessId();
+    const wchar_t* tag = L"REGRESSION_UNIT";
+
+    check(!isProcessInstanceActive(pid, tag), "初始状态下同进程单实例互斥体尚未激活");
+
+    ProcessInstanceGuard first;
+    check(first.tryAcquire(pid, tag) == InstanceAcquireResult::Acquired && first.owns(),
+          "首个 GDIB 实例应成功取得进程级互斥体所有权");
+    check(isProcessInstanceActive(pid, tag), "取得后 isProcessInstanceActive 返回 true");
+    check(first.tryAcquire(pid, tag) == InstanceAcquireResult::AlreadyActive && first.owns(),
+          "同一守卫重复获取返回 AlreadyActive 且保持原有所有权");
+
+    // 模拟不同路径或非代理注入器在同一进程内二次拉起另一份 GDIB.dll
+    ProcessInstanceGuard duplicate;
+    check(duplicate.tryAcquire(pid, tag) == InstanceAcquireResult::AlreadyActive && !duplicate.owns(),
+          "同进程二次载入必须被互斥体拦截为 AlreadyActive");
+    duplicate.release();
+    check(isProcessInstanceActive(pid, tag), "释放未获权的重复守卫不得影响主实例锁");
+
+    ProcessInstanceGuard third;
+    check(third.tryAcquire(pid, tag) == InstanceAcquireResult::AlreadyActive && !third.owns(),
+          "重复守卫释放后第三次载入仍被稳定拦截");
+
+    // 不同 PID 互相隔离（避免影响其他进程）
+    const DWORD otherPid = pid + 1u;
+    check(!isProcessInstanceActive(otherPid, tag), "不同 PID 的互斥体互不干扰");
+    ProcessInstanceGuard otherProc;
+    check(otherProc.tryAcquire(otherPid, tag) == InstanceAcquireResult::Acquired && otherProc.owns(),
+          "不同 PID 可独立取得各自单实例锁");
+    otherProc.release();
+    check(!isProcessInstanceActive(otherPid, tag), "释放不同 PID 守卫后即清除");
+
+    // 释放主实例守卫后允许重新获取
+    first.release();
+    check(!first.owns() && !isProcessInstanceActive(pid, tag), "释放主实例锁后状态复位");
+
+    // 16 线程并发竞态：模拟代理与外部助手同微秒并发拉起，内核严格放行 1 个、拦截 15 个
+    constexpr int kThreads = 16;
+    const wchar_t* raceTag = L"REGRESSION_RACE";
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
+    std::atomic<int> acquiredCount{0};
+    std::atomic<int> blockedCount{0};
+    ProcessInstanceGuard guards[kThreads];
+    std::vector<std::future<void>> futs;
+    futs.reserve(kThreads);
+    for (int i = 0; i < kThreads; ++i) {
+        futs.push_back(std::async(std::launch::async, [&, i]() {
+            ready.fetch_add(1, std::memory_order_acq_rel);
+            while (!go.load(std::memory_order_acquire)) Sleep(0);
+            const auto r = guards[i].tryAcquire(pid, raceTag);
+            if (r == InstanceAcquireResult::Acquired) {
+                acquiredCount.fetch_add(1, std::memory_order_relaxed);
+            } else if (r == InstanceAcquireResult::AlreadyActive) {
+                blockedCount.fetch_add(1, std::memory_order_relaxed);
+            }
+        }));
+    }
+    while (ready.load(std::memory_order_acquire) < kThreads) Sleep(0);
+    go.store(true, std::memory_order_release);
+    for (auto& f : futs) f.get();
+    check(acquiredCount.load() == 1 && blockedCount.load() == kThreads - 1,
+          "16 线程并发拉起时严格只允许 1 个实例获权、其余 15 个全部拦截");
+    for (int i = 0; i < kThreads; ++i) guards[i].release();
+    check(!isProcessInstanceActive(pid, raceTag), "并发竞态用例清理后互斥体已释放");
+}
+
+static void testCrucibleModCompatibility(const char* workDir) {
+    // 验证生存模式/试炼场（Crucible, GetModName()=="survivalmode"）全链路兼容：
+    // 1) queryActiveModName 归一化为空串 ""，同时保留第三方 Mod 名；
+    // 2) 竞技场内新入库记为 mod=""；
+    // 3) 竞技场与主线之间双向可取回（含原版 mod="" 与历史遗留 mod="survivalmode"），第三方 Mod 仍严格隔离；
+    // 4) 刷新缓存对 "" 与历史 "survivalmode" 一视同仁；
+    // 5) arz::openAll(dir, "survivalmode") 绝不二次叠顶覆盖本体记录。
+    const auto savedApi = game::api();
+    const auto savedAddItem = o_addItem;
+    const auto savedEngine = g_engine;
+    const auto savedWorld = g_worldAlive;
+    const auto savedStash = g_stashOpen;
+    const auto savedHc = g_hardcore;
+    const auto savedStoreDir = g_storeDir;
+    const auto savedCloud = g_activeCloudMode;
+    const bool savedStoreInit = g_storeInitialized.load();
+
+    static int fakeEngine = 0;
+    static MsvcString s_modStr;
+    initMsvcString(s_modStr);
+    static void* s_sacks[2] = {reinterpret_cast<void*>(0x2001), reinterpret_cast<void*>(0x2002)};
+    static MsvcVectorView<void*> s_transferVec{s_sacks, s_sacks + 2, s_sacks + 2};
+    static int s_addItemCalls = 0;
+    static std::string s_createdBase;
+    static uint32_t s_createdSeed = 0;
+    static uint32_t s_createdStack = 1;
+    static int s_fakeItemObj = 0;
+
+    g_engine = &fakeEngine;
+    auto& a = game::api();
+    a.engineInstance = &g_engine;
+    a.getGameInfo = [](void* e) { return e; };
+    a.getMainPlayer = [](const void* e) { return const_cast<void*>(e); };
+    a.isHardcore = [](const void*) { return false; };
+    a.getCloudStorage = [](const void*) { return false; };
+    a.getModName = [](const void*) -> const void* { return &s_modStr; };
+    a.getPlayerTransfer = [](void*) -> MsvcVectorView<void*>* { return &s_transferVec; };
+    a.findNextPosition = [](const void*, const void*, void* rect, bool) -> bool {
+        auto* pos = static_cast<float*>(rect);
+        pos[0] = 0.0f; pos[1] = 0.0f; pos[2] = 1.0f; pos[3] = 1.0f;
+        return true;
+    };
+    a.createItem = [](const Replica* rep) -> void* {
+        s_createdBase.clear();
+        (void)tryReadMsvcString(rep->baseRecord, s_createdBase);
+        s_createdSeed = rep->seed;
+        s_createdStack = rep->stackSize;
+        return &s_fakeItemObj;
+    };
+    a.getReplica = [](const void*, Replica* out) {
+        writeMsvcString(out->baseRecord, s_createdBase);
+        out->seed = s_createdSeed;
+        out->stackSize = s_createdStack;
+    };
+    a.isSoulbound = [](const void*) -> bool { return false; };
+    a.getObjectManager = []() -> void* { return &fakeEngine; };
+    a.destroyObjectEx = [](void*, void*, const char*, int) {};
+    o_addItem = [](void*, const void*, void*, bool) -> bool {
+        ++s_addItemCalls;
+        return true;
+    };
+
+    auto setMod = [](const char* v) {
+        freeMsvcString(s_modStr);
+        writeMsvcString(s_modStr, v);
+    };
+
+    // 1) queryActiveModName 归一化
+    std::string queried;
+    setMod("survivalmode");
+    check(game::ports::queryActiveModName(queried) && queried.empty(),
+          "生存模式 survivalmode 归一化为空串原版");
+    setMod("/SurvivalMode/");
+    check(game::ports::queryActiveModName(queried) && queried.empty(),
+          "带斜杠与大小写的 SurvivalMode 归一化为空串原版");
+    setMod("mods\\survivalmode");
+    check(game::ports::queryActiveModName(queried) && queried.empty(),
+          "带 mods\\ 前缀的 survivalmode 归一化为空串原版");
+    setMod("other_mod");
+    check(game::ports::queryActiveModName(queried) && queried == "other_mod",
+          "第三方 Mod 名称保持原样");
+
+    // 2) 初始化独立临时库，验证竞技场捕获与主线/竞技场双向取回
+    const std::string dir = std::string(workDir) + "\\crucible_mod_test";
+    CreateDirectoryA(dir.c_str(), nullptr);
+    storeShutdown();
+    g_storeDir = dir;
+    g_activeCloudMode = GameCloudState::Disabled;
+    check(lib::init(prepareStore(dir, g_activeCloudMode)).storeOk, "初始化竞技场回归测试库");
+    g_storeInitialized = true;
+    g_worldAlive = 1;
+    g_stashOpen = 1;
+    g_hardcore = 0;
+    g_insertRetryAtMs = 0;
+    game::ports::resetAbiGuardsForTest();
+    game::ports::setGameTextLineStrideForTest(64, true);
+
+    // 竞技场内捕获新装备：r.mod 必须落为空串 ""
+    setMod("survivalmode");
+    s_createdBase = "records/items/test/crucible_drop.dbr";
+    s_createdSeed = 100;
+    s_createdStack = 1;
+    ItemRecord captured;
+    check(readCaptureRecord(&s_fakeItemObj, captured) && captured.mod.empty(),
+          "竞技场新入库装备 mod 应归一为空串原版");
+
+    ItemRecord vanillaRec;
+    vanillaRec.baseRecord = "records/items/test/vanilla_sword.dbr";
+    vanillaRec.stackSize = 1;
+    vanillaRec.seed = 101;
+    vanillaRec.mod = "";
+    check(lib::add(vanillaRec, "test"), "写入原版装备");
+
+    ItemRecord legacyCrucibleRec = vanillaRec;
+    legacyCrucibleRec.id = 0;
+    legacyCrucibleRec.seed = 102;
+    legacyCrucibleRec.mod = "survivalmode";
+    check(lib::add(legacyCrucibleRec, "test"), "写入历史遗留 mod=survivalmode 装备");
+
+    ItemRecord customModRec = vanillaRec;
+    customModRec.id = 0;
+    customModRec.seed = 103;
+    customModRec.mod = "other_mod";
+    check(lib::add(customModRec, "test"), "写入第三方 Mod 装备");
+
+    // 2a) 当前在竞技场（survivalmode）：原版装备与历史 survivalmode 装备均可正常取回，第三方 Mod 仍被隔离
+    s_addItemCalls = 0;
+    setMod("survivalmode");
+    check(lib::enqueueInsert(vanillaRec.id), "竞技场排队取回原版装备");
+    processInserts();
+    check(s_addItemCalls == 1 && !lib::contains(vanillaRec.id) && !lib::pendingContains(vanillaRec.id),
+          "竞技场内可正常取回原版装备");
+
+    check(lib::enqueueInsert(legacyCrucibleRec.id), "竞技场排队取回历史 survivalmode 装备");
+    processInserts();
+    check(s_addItemCalls == 2 && !lib::contains(legacyCrucibleRec.id) &&
+              !lib::pendingContains(legacyCrucibleRec.id),
+          "竞技场内可正常取回历史 survivalmode 装备");
+
+    check(lib::enqueueInsert(customModRec.id), "竞技场排队第三方 Mod 装备");
+    processInserts();
+    check(s_addItemCalls == 2 && lib::contains(customModRec.id) && !lib::pendingContains(customModRec.id),
+          "竞技场内仍严格拦截第三方 Mod 装备取回并保留原记录");
+
+    // 2b) 切回主线（""）：历史 mod="survivalmode" 装备同样可正常取回
+    ItemRecord legacyCrucibleRec2 = vanillaRec;
+    legacyCrucibleRec2.id = 0;
+    legacyCrucibleRec2.seed = 104;
+    legacyCrucibleRec2.mod = "survivalmode";
+    check(lib::add(legacyCrucibleRec2, "test"), "写入第二件历史 survivalmode 装备");
+    setMod("");
+    check(lib::enqueueInsert(legacyCrucibleRec2.id), "主线排队取回历史 survivalmode 装备");
+    processInserts();
+    check(s_addItemCalls == 3 && !lib::contains(legacyCrucibleRec2.id),
+          "主线内可正常取回历史 survivalmode 装备");
+
+    // 3) 刷新缓存：挂有效展示文本回调，断言 refreshOne 返回 true 且库存读回新文本，同时第三方 Mod 仍被跳过
+    ItemRecord refreshLegacy = vanillaRec;
+    refreshLegacy.id = 0;
+    refreshLegacy.seed = 105;
+    refreshLegacy.mod = "survivalmode";
+    check(lib::add(refreshLegacy, "test"), "写入待刷新历史 survivalmode 装备");
+    gdia::GetDisplayTextFn mockDisplayFn = [](const void*, const void*, MsvcGameTextVector* vec, bool) {
+        freeGameTextVector(*vec, 64);
+        auto* row = static_cast<GameTextLineW*>(msvcAllocate(sizeof(GameTextLineW)));
+        memset(row, 0, sizeof(GameTextLineW));
+        row->textClass = 3;
+        constexpr wchar_t kName[] = L"Legacy";
+        memcpy(row->text.buf, kName, sizeof(kName));
+        row->text.size = 6;
+        row->text.cap = 7;
+        vec->begin = row;
+        vec->end = row + 1;
+        vec->capEnd = row + 1;
+    };
+    static void* s_refreshVtbl[1] = {};
+    s_refreshVtbl[0] = reinterpret_cast<void*>(mockDisplayFn);
+    static void** s_refreshFakeItem = s_refreshVtbl;
+    const auto savedCreateItem = a.createItem;
+    const int savedDisplaySlot = game::displayTextSlot();
+    a.createItem = [](const Replica* rep) -> void* {
+        s_createdBase.clear();
+        (void)tryReadMsvcString(rep->baseRecord, s_createdBase);
+        s_createdSeed = rep->seed;
+        s_createdStack = rep->stackSize;
+        return &s_refreshFakeItem;
+    };
+    game::setDisplayTextSlotForTest(0);
+    g_refreshMod.clear();
+    const auto skippedBefore = g_refreshPerf.skipped;
+    check(refreshOne(customModRec.id) && g_refreshPerf.skipped == skippedBefore + 1,
+          "原版刷新缓存跳过第三方 Mod 装备");
+    const auto createdBefore = g_refreshPerf.created;
+    const auto skippedMid = g_refreshPerf.skipped;
+    check(refreshOne(refreshLegacy.id) && g_refreshPerf.created == createdBefore + 1 &&
+              g_refreshPerf.skipped == skippedMid,
+          "原版刷新缓存成功刷新历史 survivalmode 装备并返回 true");
+    ItemRecord refreshedBack;
+    check(lib::read(refreshLegacy.id, refreshedBack, true) && refreshedBack.lines.size() == 1 &&
+              refreshedBack.lines[0].text == "Legacy",
+          "刷新后从库存读回历史 survivalmode 装备的新展示文本");
+    freeGameTextVector(g_refreshTextVec, 64);
+    game::setDisplayTextSlotForTest(savedDisplaySlot);
+    a.createItem = savedCreateItem;
+
+    // 3b) P3 回归：批量跨 Mod 拒绝遵循单帧预算（8 件/帧）且超长中文 Mod 名截断保持严格合法 UTF-8
+    std::string longCnMod = "x";
+    for (int i = 0; i < 80; ++i) longCnMod += "\xE6\xB5\x8B";  // 1 + 240 = 241 B 合法 UTF-8
+    const std::string shortened = shortenUtf8ModLabel(longCnMod);
+    check(shortened.size() < longCnMod.size() && shortened.size() > 6 &&
+              shortened.substr(shortened.size() - 3) == "...",
+          "超长中文 Mod 名按字符截断并附加省略号");
+    check(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, shortened.data(),
+                              static_cast<int>(shortened.size()), nullptr, 0) > 0,
+          "超长中文 Mod 名截断结果必须保持严格合法 UTF-8");
+
+    setMod("");
+    std::vector<uint32_t> batchIds;
+    for (int i = 0; i < 12; ++i) {
+        ItemRecord m = vanillaRec;
+        m.id = 0;
+        m.seed = static_cast<uint32_t>(200 + i);
+        m.mod = (i == 0) ? longCnMod : ("test_mod_" + std::to_string(i));
+        check(lib::add(m, "test") && lib::enqueueInsert(m.id), "准备批量跨 Mod 拒绝测试件");
+        batchIds.push_back(m.id);
+    }
+    processInserts();
+    check(lib::pendingCount() == 4, "批量跨 Mod 拒绝遵循单帧上限 8 件，避免单帧阻塞");
+    processInserts();
+    check(lib::pendingCount() == 0, "第二帧排空剩余 4 件跨 Mod 拒绝件");
+    for (uint32_t bid : batchIds) {
+        check(lib::contains(bid), "被拒绝的批量跨 Mod 装备全部安全保留在库存中");
+    }
+
+    // 4) arz::openAll(dir, "survivalmode") 优先级防倒置：本体/资料片记录不得被 mods\survivalmode 二次覆盖
+    const std::string fakeGame = dir + "\\fake_gd";
+    const std::string fakeBaseDb = fakeGame + "\\database";
+    const std::string fakeModsDir = fakeGame + "\\mods";
+    const std::string fakeSurvDir = fakeModsDir + "\\survivalmode";
+    const std::string fakeSurvDb = fakeSurvDir + "\\database";
+    CreateDirectoryA(fakeGame.c_str(), nullptr);
+    CreateDirectoryA(fakeBaseDb.c_str(), nullptr);
+    CreateDirectoryA(fakeModsDir.c_str(), nullptr);
+    CreateDirectoryA(fakeSurvDir.c_str(), nullptr);
+    CreateDirectoryA(fakeSurvDb.c_str(), nullptr);
+    const std::string kSharedRec = "records/items/gearhead/shared_test.dbr";
+    writeSyntheticArz(fakeSurvDb + "\\survivalmode.arz", {{kSharedRec, "OldCrucibleClass", "Rare"}});
+    writeSyntheticArz(fakeBaseDb + "\\database.arz", {{kSharedRec, "ArmorProtective_Head", "Legendary"}});
+    check(arz::openAll(fakeGame, "survivalmode"), "带 survivalmode 参数打开合成 ARZ");
+    check(arz::activeMod().empty(), "arz::openAll 将 survivalmode 归一为空串 activeMod");
+    check(arz::classOf(kSharedRec) == "ArmorProtective_Head" &&
+              arz::classificationOf(kSharedRec) == "Legendary",
+          "mods\\survivalmode 垫底加载且不被二次叠顶覆盖本体/资料片记录");
+    arz::close();
+    freeMsvcString(s_modStr);
+
+    // 还原全局测试状态
+    storeShutdown();
+    g_storeDir = savedStoreDir;
+    g_activeCloudMode = savedCloud;
+    g_storeInitialized = savedStoreInit;
+    g_worldAlive = savedWorld;
+    g_stashOpen = savedStash;
+    g_hardcore = savedHc;
+    g_engine = savedEngine;
+    o_addItem = savedAddItem;
+    game::api() = savedApi;
+}
+
 int main(int argc, char** argv) {
     check(argc == 2, "必须提供空的临时测试目录");
     testStorage(argv[1]);
@@ -949,9 +1667,12 @@ int main(int argc, char** argv) {
     testGridTooltip();
     testDelete();
     testGraphics();
+    testOverlayChainHook();
+    testProcessInstanceGuard();
     testDirectInputFilter();
     testExclusiveFsImePrefs(argv[1]);
     testLootFilterPrefsAndHook(argv[1]);
+    testCrucibleModCompatibility(argv[1]);
     storeShutdown();
     puts("存档、取回、拾取恢复、ImGui 删除和 WARP 渲染回归通过");
     return 0;

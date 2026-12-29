@@ -9,6 +9,7 @@
 #include <memory>
 #include <unordered_map>
 
+#include "core/item.h"
 #include "platform/paths.h"
 #include "platform/win_utf8.h"
 
@@ -164,6 +165,8 @@ size_t entryCount() {
 
 bool openAll(const std::string& gameDir, const std::string& modName) {
     closeArchives();
+    // 生存模式/试炼场（survivalmode）已在下方垫底加载，归一为空串以免在最顶层重复叠加覆盖 gdx<数字>。
+    const std::string normMod = normalizeModName(modName);
     const auto loadResources = [](const std::string& dir) {
         if (auto archive = readArchive(dir + "\\resources\\Items.arc", ""))
             g_archives.push_back(std::move(archive));
@@ -177,9 +180,9 @@ bool openAll(const std::string& gameDir, const std::string& modName) {
     loadResources(gameDir);
     for (const auto& dir : platform::expansionDirs(gameDir))
         loadResources(gameDir + "\\" + dir);
-    if (platform::win_utf8::isSafePathSegment(modName)) {
-        const std::string modResDir = gameDir + "\\mods\\" + modName + "\\resources";
-        loadResources(gameDir + "\\mods\\" + modName);
+    if (platform::win_utf8::isSafePathSegment(normMod)) {
+        const std::string modResDir = gameDir + "\\mods\\" + normMod + "\\resources";
+        loadResources(gameDir + "\\mods\\" + normMod);
         // 兼容第三方 Mod 把自定义装备图标放在除 Items.arc / Level Art.arc 外的其他资源包
         const std::wstring wpat = platform::win_utf8::toWide(modResDir + "\\*.arc");
         if (!wpat.empty()) {
@@ -206,7 +209,7 @@ bool openAll(const std::string& gameDir, const std::string& modName) {
                     g_archives.push_back(std::move(archive));
             }
         }
-        g_activeMod = modName;
+        g_activeMod = normMod;
     }
     return !g_archives.empty();
 }

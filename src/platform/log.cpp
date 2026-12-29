@@ -20,7 +20,9 @@ void logInit() {
     if (n == 0 || n >= MAX_PATH) return;
     std::wstring path(tmp, n);
     path += L"gdib.log";
-    g_log = _wfopen(path.c_str(), L"w");
+    // 先清空旧日志，再以追加模式打开：即使重复实例或其他句柄并发追加告警，主实例后续写入也不会覆盖。
+    if (FILE* trunc = _wfopen(path.c_str(), L"w")) fclose(trunc);
+    g_log = _wfopen(path.c_str(), L"a");
 }
 
 void logf(const char* fmt, ...) {

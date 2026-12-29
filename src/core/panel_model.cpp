@@ -16,7 +16,7 @@ namespace {
 auto groupFields(const ItemRecord& r) {
     return std::tie(r.baseRecord, r.prefixRecord, r.suffixRecord, r.modifierRecord, r.materiaRecord,
                     r.relicBonus, r.enchantmentRecord, r.transmuteRecord, r.ascendant1, r.ascendant2,
-                    r.mod, r.level, r.enchantmentLevel, r.var1, r.materiaCombines, r.hardcore, r.returnState);
+                    r.level, r.enchantmentLevel, r.var1, r.materiaCombines, r.hardcore, r.returnState);
 }
 
 struct GroupHash {
@@ -28,13 +28,15 @@ struct GroupHash {
                      (value << 6) + (value >> 2);
         };
         std::apply([&](const auto&... fields) { (mix(fields), ...); }, groupFields(*item));
+        mix(normalizeModName(item->mod));
         return value;
     }
 };
 
 struct GroupEqual {
     bool operator()(const ItemRecord* a, const ItemRecord* b) const {
-        return (a->stackSize > 1) == (b->stackSize > 1) && groupFields(*a) == groupFields(*b);
+        return (a->stackSize > 1) == (b->stackSize > 1) && groupFields(*a) == groupFields(*b) &&
+               sameModName(a->mod, b->mod);
     }
 };
 

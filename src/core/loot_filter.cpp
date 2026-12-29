@@ -114,7 +114,8 @@ void VaultCountIndex::clear() {
 }
 
 bool VaultCountIndex::matches(uint64_t libVersion, bool hardcore, std::string_view mod) const {
-    return populated_ && libVersion_ == libVersion && hardcore_ == hardcore && mod_ == mod;
+    return populated_ && libVersion_ == libVersion && hardcore_ == hardcore &&
+           mod_ == normalizeModName(mod);
 }
 
 void VaultCountIndex::rebuild(const ItemList& items, uint64_t libVersion, bool hardcore, std::string_view mod,
@@ -124,7 +125,7 @@ void VaultCountIndex::rebuild(const ItemList& items, uint64_t libVersion, bool h
     indexedItems_ = 0;
     libVersion_ = libVersion;
     hardcore_ = hardcore;
-    mod_.assign(mod.begin(), mod.end());
+    mod_ = normalizeModName(mod);
     populated_ = true;
 
     if (!classifyBase) return;
@@ -133,7 +134,7 @@ void VaultCountIndex::rebuild(const ItemList& items, uint64_t libVersion, bool h
         if (!ptr) continue;
         const ItemRecord& r = *ptr;
         if (r.returnState != ReturnState::Available) continue;
-        if (r.hardcore != hardcore || r.mod != mod) continue;
+        if (r.hardcore != hardcore || !sameModName(r.mod, mod_)) continue;
         if (r.baseRecord.empty()) continue;
 
         const BaseRarity rarity = classifyBaseRecord(classifyBase(r.baseRecord));

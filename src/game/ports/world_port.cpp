@@ -1,5 +1,6 @@
 #include "game/ports/world_port.h"
 
+#include "core/item.h"
 #include "game/abi/msvc_abi.h"
 #include "game/api.h"
 #include "game/symbols.h"
@@ -56,10 +57,9 @@ bool queryActiveModName(std::string& outMod) {
     if (!raw) return false;
     std::string mod;
     if (!tryReadMsvcString(*static_cast<const MsvcString*>(raw), mod)) return false;
-    // 游戏原版通常返回空串或 "survivalmode" 之外的常规路径；剔除首尾斜杠保持规范段名
-    while (!mod.empty() && (mod.front() == '/' || mod.front() == '\\')) mod.erase(mod.begin());
-    while (!mod.empty() && (mod.back() == '/' || mod.back() == '\\')) mod.pop_back();
-    outMod = std::move(mod);
+    // 主线原版返回空串，官方生存模式/试炼场（Crucible）返回 "survivalmode"；
+    // 二者共享角色与共享仓库，经 normalizeModName 统一归一化为空串 ""，仅保留第三方 Mod 名。
+    outMod = normalizeModName(mod);
     return true;
 }
 

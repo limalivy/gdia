@@ -13,6 +13,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "core/item.h"
 #include "platform/arc.h"
 #include "platform/arz.h"
 #include "platform/paths.h"
@@ -205,9 +206,10 @@ ID3D11ShaderResourceView* getOrLoadTex(const std::string& key, uint32_t* w, uint
 }  // namespace
 
 void requestModReload(const std::string& modName) {
+    const std::string normMod = normalizeModName(modName);
     std::lock_guard<std::mutex> lk(g_mtx);
-    if (g_requestedMod == modName && !g_modReloadPending) return;
-    g_requestedMod = modName;
+    if (g_modReloadPending && g_requestedMod == normMod) return;
+    g_requestedMod = normMod;
     g_modReloadPending = true;
 }
 

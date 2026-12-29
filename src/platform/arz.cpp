@@ -15,6 +15,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "core/item.h"
 #include "core/text.h"
 #include "platform/arc.h"
 #include "platform/paths.h"
@@ -234,6 +235,8 @@ void close() {
 }
 
 bool openAll(const std::string& gameDir, const std::string& modName) {
+    // 生存模式/试炼场（survivalmode）已在下方垫底加载，严禁在 mods\ 顶层二次加载倒压资料片。
+    const std::string normMod = normalizeModName(modName);
     // 先在局部集合完成全部包验证，坏包不能暴露半张记录表或伪造活跃 Mod。
     decltype(g_dbs) dbs;
     decltype(g_records) records;
@@ -243,12 +246,12 @@ bool openAll(const std::string& gameDir, const std::string& modName) {
     if (!load(gameDir + "\\database\\database.arz")) return false;
     for (const auto& dir : platform::expansionDirs(gameDir))
         if (!loadDirectory(gameDir + "\\" + dir + "\\database", load)) return false;
-    if (!modName.empty() && (!platform::win_utf8::isSafePathSegment(modName) ||
-        !loadDirectory(gameDir + "\\mods\\" + modName + "\\database", load, true))) return false;
+    if (!normMod.empty() && (!platform::win_utf8::isSafePathSegment(normMod) ||
+        !loadDirectory(gameDir + "\\mods\\" + normMod + "\\database", load, true))) return false;
     close();
     g_dbs.swap(dbs);
     g_records.swap(records);
-    g_activeMod = modName;
+    g_activeMod = normMod;
     return true;
 }
 

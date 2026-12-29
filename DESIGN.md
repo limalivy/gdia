@@ -8,7 +8,7 @@ GDIB 由 x64 `d3dcompiler_43.dll` 代理和 `GDIB.dll` 组成。代理随 Grim D
 
 | 层 | 职责 | 主要入口 |
 | --- | --- | --- |
-| `app` | 初始化、同进程防混装、异步托盘告警、共享状态、游戏线程每帧调度 | `main.cpp`、`frame.cpp`、`state.cpp` |
+| `app` | 初始化、同进程单实例防重入（按 PID 内核互斥体）与防混装、异步托盘告警、共享状态、游戏线程每帧调度 | `main.cpp`、`frame.cpp`、`state.cpp` |
 | `game/abi` | 公共 ABI 常量与能力位（SSOT）、MSVC 字符串/副本/文本行布局与 128 B 哨兵 | `abi/version_spec.h`、`abi/msvc_abi.h` |
 | `game/ports` | 按业务能力划分的游戏边界门面（对象生命周期 / 世界状态 / 仓库与自检） | `ports/object_lifecycle.cpp`、`world_port.cpp`、`stash_port.cpp` |
 | `game` | 24 项符号表、6 钩子安装计划与回滚、仓库与地面拾取用例编排 | `api.h`、`symbols.cpp`、`hook_plan.h`、`hooks.cpp`、`bridge.cpp` |
@@ -115,7 +115,7 @@ GDIB 由 x64 `d3dcompiler_43.dll` 代理和 `GDIB.dll` 组成。代理随 Grim D
 3. 通过 `GetDeviceRemovedReason()`、`Present` 和 `Present1` 检测设备丢失或重置。触发后停用本次进程的 GDIB 绘制并释放输入门控。
 4. 保留进程启动满 15 秒的初始化延迟，避免与游戏渲染器和 Steam overlay 同时初始化。
 5. 校验窗口、Update 和 Present 线程一致后再初始化覆盖层。ImGui 后端负责保存和还原视口，外层保存全部颜色输出槽和深度目标，绘制后恢复绑定并释放额外引用。
-6. 交换链 vtable 槽位只要求落在已加载模块的可执行页里：指向 `dxgi.dll` 直接挂钩；被 Steam 叠加层、ReShade 等第三方覆盖层抢先改写成自己的跳转函数时按链式挂钩处理（原槽位作跳板，钩子排在前面），不会因为存在第三方覆盖层而放弃挂载。
+6. 交换链 vtable 槽位校验要求目标落在已加载非自身模块的 `MEM_IMAGE` 可读可执行页（`AllocationBase == module` 且首字节非 `0xCC`/`0x00`），写入采用 `InterlockedCompareExchangePointer` CAS 循环并在重试时重验归属；`hkPresent`/`hkPresent1` 按已绑定主链使用 `thread_local` 嵌套状态守卫，既避免 ReShade、DXVK、Special K 等第三方 COM 包装层内部 `Present1`↔`Present` 互调导致同帧双绘，也保证辅助链在外层时不阻塞主链绘制且主链内层设备丢失不会被外层成功返回值掩盖（Steam 叠加层在 x64 下通常走 `dxgi.dll` 内联挂钩，若改写虚表槽位亦可按同链路兼容；链式挂钩假定第三方覆盖层模块在交换链生命周期内保持驻留）。
 
 [早期 D3D11 测试宿主](research/overlay/README.md) 展示窗口缩放和交换链重建，实机回归应覆盖进出世界、切分辨率和全屏切换。
 
