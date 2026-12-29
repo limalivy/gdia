@@ -115,6 +115,7 @@ GDIB 由 x64 `d3dcompiler_43.dll` 代理和 `GDIB.dll` 组成。代理随 Grim D
 3. 通过 `GetDeviceRemovedReason()`、`Present` 和 `Present1` 检测设备丢失或重置。触发后停用本次进程的 GDIB 绘制并释放输入门控。
 4. 保留进程启动满 15 秒的初始化延迟，避免与游戏渲染器和 Steam overlay 同时初始化。
 5. 校验窗口、Update 和 Present 线程一致后再初始化覆盖层。ImGui 后端负责保存和还原视口，外层保存全部颜色输出槽和深度目标，绘制后恢复绑定并释放额外引用。
+6. 交换链 vtable 槽位只要求落在已加载模块的可执行页里：指向 `dxgi.dll` 直接挂钩；被 Steam 叠加层、ReShade 等第三方覆盖层抢先改写成自己的跳转函数时按链式挂钩处理（原槽位作跳板，钩子排在前面），不会因为存在第三方覆盖层而放弃挂载。
 
 [早期 D3D11 测试宿主](research/overlay/README.md) 展示窗口缩放和交换链重建，实机回归应覆盖进出世界、切分辨率和全屏切换。
 
