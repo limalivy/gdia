@@ -37,9 +37,19 @@ struct DescQueryRow {
     std::string name;
 };
 
+enum class DescQueryError : uint8_t {
+    None = 0,
+    Missing,        // 缓存文件缺失（例如被手动删除）
+    BusyOrLocked,   // 缓存文件被外部程序占用或锁定
+    CorruptOrBad,   // 缓存文件损坏或 schema 不合法
+    IoOrOther,      // 其他读写/权限错误
+};
+
 struct DescQueryIdsResult {
     bool ok = false;
     bool interrupted = false;
+    DescQueryError error = DescQueryError::None;
+    int sqliteRc = 0;
     size_t modeCount = 0;
     std::vector<uint32_t> ids;
 };

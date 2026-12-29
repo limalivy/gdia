@@ -1657,6 +1657,259 @@ static void testCrucibleModCompatibility(const char* workDir) {
     game::api() = savedApi;
 }
 
+static void testPresentWatchdogFailOpen() {
+    using namespace gdia::overlay;
+
+    // 1) 纯状态机：正常游玩（15~60 FPS）绝不误触发
+    PresentWatchdog wd;
+    uint64_t t = 1000;
+    wd.onValidMainThreadPresent(t);
+    for (int i = 0; i < 120; ++i) {
+        t += 66;  // ~15 FPS
+        check(wd.onGameUpdate(t, true, true, true) == PresentWatchdog::Action::None,
+              "正常低帧率（15 FPS）每帧均有 Present，不得误触发停摆");
+        wd.onValidMainThreadPresent(t);
+        check(wd.allowInputBlocking(t, true) && !wd.isStalled(), "正常帧期间租约保持有效");
+    }
+
+    // 2) 切后台暂停世界 10 分钟再切回前台：后台不累计失联，切回首点不穿透面板，首帧 Present 立刻续期
+    const uint64_t beforeBg = t;
+    for (int i = 0; i < 500; ++i) {
+        t += 1200;  // 累计 10 分钟后台
+        check(wd.onGameUpdate(t, true, false, true) == PresentWatchdog::Action::None,
+              "切后台期间即使 Update 推进且无 Present 也不得误触发");
+    }
+    check(!wd.isStalled() && (t - beforeBg) >= 600000, "长后台后未误判停摆");
+    t += 50;
+    check(wd.allowInputBlocking(t, true), "Alt-Tab 切回前台首点享有 2 秒宽限，不穿透面板");
+    t += 50;
+    wd.onValidMainThreadPresent(t);
+    check(!wd.isStalled() && wd.allowInputBlocking(t + 16, true),
+          "切回前台收到首帧 Present 后立即恢复正常心跳");
+
+    // 3) 读图/切场景长卡顿 10 秒（Update 推进不足 30 帧）：绝不误触发
+    const uint64_t loadBase = t;
+    for (int i = 0; i < 10; ++i) {
+        t = loadBase + 10000 + static_cast<uint64_t>(i) * 100;
+        check(wd.onGameUpdate(t, true, true, true) == PresentWatchdog::Action::None,
+              "读图长卡顿（前台 Update 不足 30 帧）不得误触发");
+    }
+    wd.onValidMainThreadPresent(t + 16);
+
+    // 4) 前台 Present 彻底不再回调（Update 正常推进 >= 30 帧且 >= 2000 ms）：静默释放输入拦截，并在 Present 恢复后自愈
+    const uint64_t stallBase = t + 16;
+    PresentWatchdog::Action fired = PresentWatchdog::Action::None;
+    for (uint32_t i = 1; i <= kPresentStallUpdateFrames; ++i) {
+        t = stallBase + static_cast<uint64_t>(i) * 70;  // 30 * 70ms = 2100ms
+        fired = wd.onGameUpdate(t, true, true, true);
+        if (i < kPresentStallUpdateFrames) {
+            check(fired == PresentWatchdog::Action::None, "未满 30 帧且 2 秒前不提前触发");
+        }
+    }
+    check(fired == PresentWatchdog::Action::ReleaseStalled && wd.isStalled() && !wd.allowInputBlocking(t, true),
+          "前台满足 >=30 帧与 >=2000ms 无 Present 时触发静默释放并立即 Fail-Open");
+    check(wd.onGameUpdate(t + 16, true, true, false) == PresentWatchdog::Action::None,
+          "清理完毕后无残留拦截时不再重复触发");
+    wd.onValidMainThreadPresent(t + 500);
+    check(!wd.isStalled() && wd.allowInputBlocking(t + 516, true),
+          "后续 Present 恢复回调后自动解除停摆态");
+
+    // 5) 被动租约兜底：即使 Update 也停跑，前台持续操作满 2000 ms 无 Present 自动 Fail-Open
+    const uint64_t passiveBase = t + 516;
+    check(wd.allowInputBlocking(passiveBase + 3000, true), "超时后首次前台输入开启 2000ms 宽限");
+    check(wd.allowInputBlocking(passiveBase + 4500, true), "宽限期内（1500ms）仍正常拦截");
+    check(!wd.allowInputBlocking(passiveBase + 5000, true) && wd.isStalled(),
+          "前台持续 2000ms 仍无 Present 时被动租约自动 Fail-Open 放行");
+
+    // 6) 端到端集成：异线程调用主链 hkPresent 立即释放 hkPeekMessageA ESC 拦截 + 主线程 tickPresentWatchdog 清理全部状态
+    const auto savedPresent = o_present;
+    const auto savedPeek = o_peekMessageA;
+    const bool savedReady = g_ready;
+    const bool savedDisabled = g_disabled;
+    const bool savedVisible = g_visible;
+    const HWND savedHwnd = g_hwnd;
+    const HWND savedBoundHwnd = g_boundHwnd.load(std::memory_order_acquire);
+    const DWORD savedBoundTid = g_boundWinTid.load(std::memory_order_acquire);
+    const LONG savedUpdateTid = g_updateTid;
+    IDXGISwapChain* const savedSwap = g_swapChain;
+    IDXGISwapChain* const savedBoundSwap = g_boundSwapChain.load(std::memory_order_acquire);
+
+    HWND fakeWin = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 64, 64,
+                                   nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    check(fakeWin != nullptr, "创建看门狗集成测试窗口");
+    auto* fakeMainSc = reinterpret_cast<IDXGISwapChain*>(static_cast<uintptr_t>(0x400010));
+    auto* fakeAuxSc = reinterpret_cast<IDXGISwapChain*>(static_cast<uintptr_t>(0x400020));
+
+    g_presentWatchdog.reset();
+    g_presentWatchdog.onValidMainThreadPresent(GetTickCount64());
+    g_ready = true;
+    g_disabled = false;
+    g_visible = true;
+    g_sessionState = {true, true};
+    g_panelVisible = 1;
+    g_panelBlockInput = 1;
+    g_panelBlockKeyboard = 1;
+    g_captureReady.store(true, std::memory_order_release);
+    g_hwnd = fakeWin;
+    g_boundHwnd.store(fakeWin, std::memory_order_release);
+    g_boundWinTid.store(GetCurrentThreadId(), std::memory_order_release);
+    g_updateTid = static_cast<LONG>(GetCurrentThreadId());
+    g_swapChain = fakeMainSc;
+    g_boundSwapChain.store(fakeMainSc, std::memory_order_release);
+    o_present = [](IDXGISwapChain*, UINT, UINT) -> HRESULT { return S_OK; };
+
+    // 6a) 异线程调用辅助链：绝不误触发主链切线程释放
+    auto auxFut = std::async(std::launch::async, [&]() { return hkPresent(fakeAuxSc, 0, 0); });
+    check(auxFut.get() == S_OK && !isPresentStalled() && isPresentAliveForInput(),
+          "异线程调用辅助交换链不得误判主链切线程");
+
+    // 6b) 异线程调用已绑定主链：0 延迟置位失联，hkPeekMessageA 立即放行 ESC 给游戏
+    auto mainFut = std::async(std::launch::async, [&]() { return hkPresent(fakeMainSc, 0, 0); });
+    check(mainFut.get() == S_OK && isPresentStalled() && !isPresentAliveForInput(),
+          "异线程调用已绑定主交换链立即触发切线程失联且输入租约 Fail-Open");
+
+    static HWND s_escHwnd = nullptr;
+    static int s_peekFeeds = 0;
+    s_escHwnd = fakeWin;
+    s_peekFeeds = 0;
+    o_peekMessageA = [](LPMSG msg, HWND, UINT, UINT, UINT) -> BOOL {
+        if (s_peekFeeds++ == 0 && msg) {
+            memset(msg, 0, sizeof(*msg));
+            msg->hwnd = s_escHwnd;
+            msg->message = WM_KEYDOWN;
+            msg->wParam = VK_ESCAPE;
+            return TRUE;
+        }
+        return FALSE;
+    };
+    MSG outMsg{};
+    check(hkPeekMessageA(&outMsg, fakeWin, 0, 0, PM_REMOVE) == TRUE && outMsg.wParam == VK_ESCAPE,
+          "Present 切线程失联后，hkPeekMessageA 必须立即放行 ESC 给游戏而不吞掉");
+
+    // 6c) 主线程 tickPresentWatchdog 静默清理全部面板与输入状态
+    tickPresentWatchdog();
+    check(!g_visible && g_panelVisible == 0 && g_panelBlockInput == 0 && g_panelBlockKeyboard == 0 &&
+              !g_sessionState.wanted && !g_sessionState.visible && !captureReady(),
+          "主线程看门狗收到切线程信号后静默清空面板可见性、会话意图、输入门控与捕获开关");
+
+    // 还原全局状态
+    DestroyWindow(fakeWin);
+    g_presentWatchdog.reset();
+    o_present = savedPresent;
+    o_peekMessageA = savedPeek;
+    g_ready = savedReady;
+    g_disabled = savedDisabled;
+    g_visible = savedVisible;
+    g_sessionState = {};
+    g_hwnd = savedHwnd;
+    g_boundHwnd.store(savedBoundHwnd, std::memory_order_release);
+    g_boundWinTid.store(savedBoundTid, std::memory_order_release);
+    g_updateTid = savedUpdateTid;
+    g_swapChain = savedSwap;
+    g_boundSwapChain.store(savedBoundSwap, std::memory_order_release);
+}
+
+static void testFreshUserAndDescRepair(const char* workDir) {
+    // 1) 全新用户（0 件装备的空目录）：启动后应直接具备合法空 schema=2 索引，查询返回 ok=true、无任何报错
+    const std::string dir = std::string(workDir) + "\\fresh_user_desc_test";
+    CreateDirectoryA(dir.c_str(), nullptr);
+    storeShutdown();
+    const std::string savedDir = g_storeDir;
+    const GameCloudState savedCloud = g_activeCloudMode;
+    const bool savedInit = g_storeInitialized.load();
+    g_storeDir = dir;
+    g_activeCloudMode = GameCloudState::Disabled;
+    const auto initRes = lib::init(prepareStore(dir, g_activeCloudMode));
+    g_storeInitialized = true;
+    check(initRes.storeOk && initRes.loaded == 0, "全新用户空库初始化成功");
+
+    DescQueryParams q;
+    q.hardcore = false;
+    DescQueryIdsResult qr;
+    check(descQueryIds(q, qr) && qr.ok && qr.error == DescQueryError::None && qr.modeCount == 0 && qr.ids.empty(),
+          "全新用户首次打开面板查询返回 ok 且 0 项，绝不误报索引损坏");
+
+    // 写入 2 件测试装备
+    ItemRecord a;
+    a.baseRecord = "records/items/gearweapons/swords1h/fresh_a.dbr";
+    a.name = "测试单手剑A";
+    a.stackSize = 1;
+    a.seed = 11;
+    a.level = 50;
+    ItemRecord b = a;
+    b.baseRecord = "records/items/gearhead/fresh_b.dbr";
+    b.name = "测试头盔B";
+    b.seed = 22;
+    b.level = 75;
+    check(lib::add(a, "test") && lib::add(b, "test"), "向新库写入 2 件装备");
+    check(descQueryIds(q, qr) && qr.ok && qr.modeCount == 2 && qr.ids.size() == 2,
+          "写入 2 件装备后索引可正常查询");
+
+    // 2) 真实损坏：items.desc.db 被覆写为垃圾字节 → 精确报 CorruptOrBad，且 keepUnrefreshed=true 也能优雅降级重建成功
+    const std::string descFile = descPath();
+    check(!descFile.empty(), "取得 items.desc.db 路径");
+    descCloseQueryConn();
+    {
+        FILE* f = fopen(descFile.c_str(), "wb");
+        check(f != nullptr, "覆写损坏的 items.desc.db");
+        const char junk[] = "CORRUPT_GARBAGE_NOT_A_SQLITE_DATABASE_HEADER_1234567890";
+        fwrite(junk, 1, sizeof(junk), f);
+        fclose(f);
+    }
+    check(!descQueryIds(q, qr) && !qr.ok && qr.error == DescQueryError::CorruptOrBad,
+          "真实损坏的 items.desc.db 精确识别为 CorruptOrBad");
+    const auto snap = lib::snapshot(nullptr);
+    check(descRebuild(*snap, "", true), "旧缓存已损坏时 keepUnrefreshed=true 仍能优雅降级重建成功");
+    check(descQueryIds(q, qr) && qr.ok && qr.modeCount == 2 && qr.ids.size() == 2,
+          "降级重建后立刻恢复 2 件完整检索");
+
+    // 3) 真实缺失：删除 items.desc.db → 精确报 Missing，点击 requestRepairDescIndex() 一键恢复
+    descCloseQueryConn();
+    check(DeleteFileW(platform::pathToWide(descFile).c_str()) != 0, "模拟删除 items.desc.db");
+    check(!descQueryIds(q, qr) && !qr.ok && qr.error == DescQueryError::Missing,
+          "缺失的 items.desc.db 精确识别为 Missing");
+    requestRepairDescIndex();
+    for (int i = 0; i < 400; ++i) {
+        processDescRepair();
+        if (descRepairStatus() != DescRepairStatus::Running) break;
+        Sleep(5);
+    }
+    check(descRepairStatus() == DescRepairStatus::Succeeded,
+          "requestRepairDescIndex 成功从内存主档重建缺失的 items.desc.db");
+    check(descQueryIds(q, qr) && qr.ok && qr.modeCount == 2 && qr.ids.size() == 2,
+          "一键重建后查询立刻恢复全部 2 件装备");
+
+    // 4) 真实独占锁定：外部程序独占锁死 items.desc.db → 精确识别为 BusyOrLocked，重建返回 Failed 而不崩溃；解锁后立即恢复
+    descCloseQueryConn();
+    HANDLE lockH = CreateFileW(platform::pathToWide(descFile).c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    check(lockH != INVALID_HANDLE_VALUE, "模拟外部程序独占锁定 items.desc.db");
+    check(!descQueryIds(q, qr) && !qr.ok && qr.error == DescQueryError::BusyOrLocked,
+          "独占锁定的 items.desc.db 精确识别为 BusyOrLocked");
+    requestRepairDescIndex();
+    for (int i = 0; i < 400; ++i) {
+        processDescRepair();
+        if (descRepairStatus() != DescRepairStatus::Running) break;
+        Sleep(5);
+    }
+    check(descRepairStatus() == DescRepairStatus::Failed, "文件被外部独占锁定时重建明确反馈 Failed");
+    CloseHandle(lockH);
+    requestRepairDescIndex();
+    for (int i = 0; i < 400; ++i) {
+        processDescRepair();
+        if (descRepairStatus() != DescRepairStatus::Running) break;
+        Sleep(5);
+    }
+    check(descRepairStatus() == DescRepairStatus::Succeeded &&
+              descQueryIds(q, qr) && qr.ok && qr.modeCount == 2 && qr.ids.size() == 2,
+          "解除外部锁定后再次点击重建检索索引成功恢复");
+
+    storeShutdown();
+    g_storeDir = savedDir;
+    g_activeCloudMode = savedCloud;
+    g_storeInitialized = savedInit;
+}
+
 int main(int argc, char** argv) {
     check(argc == 2, "必须提供空的临时测试目录");
     testStorage(argv[1]);
@@ -1673,6 +1926,8 @@ int main(int argc, char** argv) {
     testExclusiveFsImePrefs(argv[1]);
     testLootFilterPrefsAndHook(argv[1]);
     testCrucibleModCompatibility(argv[1]);
+    testPresentWatchdogFailOpen();
+    testFreshUserAndDescRepair(argv[1]);
     storeShutdown();
     puts("存档、取回、拾取恢复、ImGui 删除和 WARP 渲染回归通过");
     return 0;

@@ -25,6 +25,7 @@ void processStoreConflictResolution();
 void processStoreCheckpoint();
 void startRefresh();
 void stepRefresh();
+void processDescRepair();
 void pollDataStamp();
 void syncActiveModResources();
 void runStartupSelfTestIfNeeded();

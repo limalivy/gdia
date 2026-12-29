@@ -73,13 +73,14 @@ namespace input {
 namespace {
 
 LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (g_ready && isGameMessageContext(hwnd)) {
+    const bool renderAlive = isPresentAliveForInput();
+    if (renderAlive && g_ready && isGameMessageContext(hwnd)) {
         if (!g_visible && ime::isFullscreenSuppressed()) {
             LRESULT imeOut = 0;
             if (ime::handleSuppressedMessage(hwnd, msg, wp, lp, g_origWndProc, imeOut)) return imeOut;
         }
     }
-    if (g_ready && g_visible && isGameMessageContext(hwnd)) {
+    if (renderAlive && g_ready && g_visible && isGameMessageContext(hwnd)) {
         // 输入法消息先交给 ime（它自己决定是否消费）
         LRESULT imeOut = 0;
         if (ime::handleMessage(hwnd, msg, wp, lp, g_origWndProc, imeOut)) return imeOut;
@@ -212,7 +213,7 @@ bool addrInValidExecModule(const void* addr, char* modNameOut, size_t cap) {
 
 // 实时判定指针是否位于盒子面板或弹窗上，避免快速移入面板即刻点击产生 1 帧漏点
 bool shouldBlockDiMouseNow() {
-    if (!g_ready || !g_visible || !g_panelVisible) return false;
+    if (!isPresentAliveForInput() || !g_ready || !g_visible || !g_panelVisible) return false;
     if (g_panelBlockInput != 0) return true;
     if (g_hwnd) {
         POINT pt = {};
@@ -222,7 +223,7 @@ bool shouldBlockDiMouseNow() {
 }
 
 bool shouldBlockDiKeyboardNow() {
-    if (!g_ready || !g_visible || !g_panelVisible) return false;
+    if (!isPresentAliveForInput() || !g_ready || !g_visible || !g_panelVisible) return false;
     return g_panelBlockKeyboard != 0 || shouldBlockDiMouseNow();
 }
 
@@ -288,13 +289,22 @@ HRESULT WINAPI hkDiGetDeviceStateCommon(DiGetDeviceStateFn orig, void* dev, DWOR
     const HRESULT hr = orig(dev, cbData, lpvData);
     if (FAILED(hr) || !lpvData) return hr;
 
+    const bool renderAlive = isPresentAliveForInput();
     // I01：仅在原函数成功返回后按 cbData 登记设备身份
     std::lock_guard<std::mutex> lk(g_diMu);
     if (cbData == 16 || cbData == 20) {
         registerDiDeviceLocked(dev, DiDevKind::Mouse);
+        if (!renderAlive) {
+            if (isPresentStalled()) g_diFilter.reset();
+            return hr;
+        }
         g_diFilter.filterMouseState(cbData, lpvData, shouldBlockDiMouseNow());
     } else if (cbData == 256) {
         registerDiDeviceLocked(dev, DiDevKind::Keyboard);
+        if (!renderAlive) {
+            if (isPresentStalled()) g_diFilter.reset();
+            return hr;
+        }
         g_diFilter.filterKeyboardState(cbData, lpvData, g_ready && g_visible && g_panelVisible,
                                        shouldBlockDiKeyboardNow());
     }
@@ -333,7 +343,12 @@ HRESULT WINAPI hkDiGetDeviceDataCommon(DiGetDeviceDataFn orig, void* dev, DWORD 
     const bool peek = (dwFlags & dinput::kDigddPeek) != 0;
     auto* items = static_cast<dinput::ObjectData*>(rgdod);
 
+    const bool renderAlive = isPresentAliveForInput();
     std::lock_guard<std::mutex> lk(g_diMu);
+    if (!renderAlive) {
+        if (isPresentStalled()) g_diFilter.reset();
+        return hr;
+    }
     if (kind == DiDevKind::Mouse) {
         const bool blockMouse = shouldBlockDiMouseNow();
         if (items && count > 0) {
@@ -564,6 +579,11 @@ void input::resetPanel(HWND hwnd, const char* reason) {
     if (escapeDown || dropped)
         logf("FOCUS 帧=%d 面板键盘重置 原因=%s 重置前ESC按下=%d 清除待处理键盘和文字事件=%d",
              ctx->FrameCount, reason, escapeDown, dropped);
+}
+
+void input::resetDirectInputFilter() {
+    std::lock_guard<std::mutex> lk(g_diMu);
+    g_diFilter.reset();
 }
 
 void input::resetText() {

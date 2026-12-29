@@ -21,6 +21,7 @@
 #include "ui/internal.h"
 #include "ui/panel.h"
 #include "ui/panel_style.h"
+#include "ui/present_watchdog.h"
 #include "ui/toast.h"
 
 #include "imgui.h"
@@ -46,6 +47,9 @@ static ID3D11Device* g_device = nullptr;
 static ID3D11DeviceContext* g_context = nullptr;
 static ID3D11RenderTargetView* g_rtv = nullptr;
 static IDXGISwapChain* g_swapChain = nullptr;  // 已绑定的主交换链身份（避免污染辅助/第三方交换链）
+static std::atomic<IDXGISwapChain*> g_boundSwapChain{nullptr};
+static PresentWatchdog g_presentWatchdog;
+static session::State g_sessionState;
 static ULONGLONG g_nextInitTry = 0;
 static std::atomic<bool> g_captureReady{false};
 static bool g_dxObjectsReady = false;
@@ -71,15 +75,45 @@ static void releaseTarget() {
 }
 
 static void suspendPanel(const char* reason) {
+    const bool wasVisible = g_visible;
     g_captureReady.store(false, std::memory_order_release);
-    // I03：非永久渲染失败暂停绘制时同步解除独占全屏 IME 暂挂，恢复正常帧后再按当前状态重新决策
+    // I03：非永久渲染失败或呈现停摆暂停绘制时同步解除独占全屏 IME 暂挂，恢复正常帧后再按当前状态重新决策
     ime::syncFullscreenSuppression(g_hwnd, false);
     if (g_visible || g_panelVisible || g_panelBlockInput || g_panelBlockKeyboard) {
         logf("FOCUS 暂停绘制并重置输入 原因=%s", reason);
         input::resetPanel(g_hwnd, reason);
     }
     g_visible = false;
+    g_sessionState = {};
+    if (wasVisible) onPanelHidden();
+    input::resetDirectInputFilter();
     inputGate().resetAll();
+}
+
+bool isPresentStalled() {
+    return g_presentWatchdog.isStalled();
+}
+
+bool isPresentAliveForInput() {
+    const HWND hw = g_boundHwnd.load(std::memory_order_acquire);
+    const bool fgActive = (hw != nullptr) && (GetForegroundWindow() == hw) && !IsIconic(hw);
+    return g_presentWatchdog.allowInputBlocking(GetTickCount64(), fgActive);
+}
+
+void tickPresentWatchdog() {
+    if (!g_ready || g_disabled) return;
+    const HWND hw = g_boundHwnd.load(std::memory_order_acquire);
+    const bool fgActive = (hw != nullptr) && (GetForegroundWindow() == hw) && !IsIconic(hw);
+    const bool hasActiveGuard = g_visible || g_panelVisible || g_panelBlockInput || g_panelBlockKeyboard ||
+                                ime::isFullscreenSuppressed() || captureReady();
+    const auto action = g_presentWatchdog.onGameUpdate(GetTickCount64(), true, fgActive, hasActiveGuard);
+    if (action == PresentWatchdog::Action::ReleaseOffThread) {
+        logf("OVERLAY 主交换链 Present 已切换至非主线程，静默释放输入拦截");
+        suspendPanel("Present 切换至非主线程");
+    } else if (action == PresentWatchdog::Action::ReleaseStalled) {
+        logf("OVERLAY 前台持续无 Present 回调，静默释放输入拦截");
+        suspendPanel("前台持续无 Present 回调");
+    }
 }
 
 bool isGameMessageContext(HWND msgHwnd) {
@@ -97,6 +131,8 @@ static void disableOverlay(const char* why, HRESULT hr) {
     logf("OVERLAY 设备丢失 0x%08lX → 永久停手（%s）", (unsigned long)hr, why);
     g_disabled = true;
     g_ready = false;
+    g_boundSwapChain.store(nullptr, std::memory_order_release);
+    g_presentWatchdog.reset();
     ime::syncFullscreenSuppression(g_hwnd, false);
     suspendPanel(why);
     releaseTarget();
@@ -229,6 +265,7 @@ static void initGraphics(IDXGISwapChain* sc) {
     g_boundHwnd.store(g_hwnd, std::memory_order_release);
     logf("OVERLAY 输入已接管 hwnd=%p（原 WndProc=%p）", (void*)g_hwnd, (void*)g_origWndProc);
     g_swapChain = sc;
+    g_boundSwapChain.store(sc, std::memory_order_release);
     g_ready = true;
     logf("THREAD Present=%lu Update=%lu Window=%lu", GetCurrentThreadId(),
          static_cast<DWORD>(g_updateTid), winThread);
@@ -352,7 +389,6 @@ static void drawFrame(IDXGISwapChain* sc) {
 
     // ---- 会话状态：可见性 / F8 / ESC 全部由 core/session 的纯函数决定
     {
-        static session::State s;
         session::World w;
         w.playerAlive = g_worldAlive != 0;
         w.stashOpen = g_stashOpen != 0;
@@ -374,13 +410,13 @@ static void drawFrame(IDXGISwapChain* sc) {
         // ESC：收起面板（游戏菜单不弹出）。重建期间不收，进度要一直看得见
         const bool close = inputGate().consumeClosePanel();
 
-        const bool wasWanted = s.wanted;
-        s = session::step(s, w, toggle, close);
-        if (toggle) logf("F8 → 面板意图=%s", s.wanted ? "开" : "关");
+        const bool wasWanted = g_sessionState.wanted;
+        g_sessionState = session::step(g_sessionState, w, toggle, close);
+        if (toggle) logf("F8 → 面板意图=%s", g_sessionState.wanted ? "开" : "关");
         if (close && !w.refreshBusy && wasWanted) logf("收起面板（ESC / 关闭按钮）");
 
         const bool wasVisible = g_visible;
-        g_visible = s.visible;
+        g_visible = g_sessionState.visible;
         g_panelVisible = g_visible ? 1 : 0;
 
         // 面板切换时清除上一轮残留的按键和输入法组合。
@@ -460,6 +496,7 @@ static void drawFrame(IDXGISwapChain* sc) {
         return;
     }
     ++g_frame;
+    g_presentWatchdog.onValidMainThreadPresent(GetTickCount64());
     if (g_frame <= 3 || g_frame == 60 || g_frame == 300) {
         char extra[96] = {};
         snprintf(extra, sizeof(extra), "frame=%u storeInit=%d iconsLoaded=%d",
@@ -480,7 +517,13 @@ static void drawFrame(IDXGISwapChain* sc) {
 // ---------------------------------------------------------------- 钩子
 
 static void beforePresent(IDXGISwapChain* sc, bool& isBoundOut) {
-    if (static_cast<DWORD>(g_updateTid) != GetCurrentThreadId()) return;
+    if (static_cast<DWORD>(g_updateTid) != GetCurrentThreadId()) {
+        // 已绑定主交换链被外部渲染层/帧生成切到非主线程调用：零延迟记为失联，由输入钩子与游戏主线程静默释放拦截
+        if (sc && sc == g_boundSwapChain.load(std::memory_order_acquire)) {
+            g_presentWatchdog.onBoundSwapChainOffThread();
+        }
+        return;
+    }
     if (!g_disabled && !g_ready && GetTickCount64() >= g_nextInitTry) initGraphics(sc);
     if (g_ready && sc && sc != g_swapChain) {
         // 交换链整体替换时仅接受同一游戏窗口、同一设备的有效新链。
@@ -499,6 +542,7 @@ static void beforePresent(IDXGISwapChain* sc, bool& isBoundOut) {
                 }
                 releaseTarget();
                 g_swapChain = sc;
+                g_boundSwapChain.store(sc, std::memory_order_release);
             }
         }
     }
@@ -513,6 +557,7 @@ static void afterPresent(bool isBound, HRESULT hr, const char* what) {
     } else if (hr != S_OK) {
         suspendPanel("呈现未成功");
     } else {
+        g_presentWatchdog.onValidMainThreadPresent(GetTickCount64());
         g_captureReady.store(g_ready && g_origWndProc && g_dxObjectsReady && g_bb && g_rtv,
                              std::memory_order_release);
     }

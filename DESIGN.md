@@ -114,7 +114,7 @@ GDIB 由 x64 `d3dcompiler_43.dll` 代理和 `GDIB.dll` 组成。代理随 Grim D
 2. 先装 `ResizeBuffers`，再装 `Present` 和可选的 `Present1`。改变尺寸前释放 RTV 和后缓冲引用。输入与渲染资源就绪且首个非探测帧成功呈现后才开放共享仓库和地面拾取的新捕获。失效时继续处理已发生的交付和恢复。
 3. 通过 `GetDeviceRemovedReason()`、`Present` 和 `Present1` 检测设备丢失或重置。触发后停用本次进程的 GDIB 绘制并释放输入门控。
 4. 保留进程启动满 15 秒的初始化延迟，避免与游戏渲染器和 Steam overlay 同时初始化。
-5. 校验窗口、Update 和 Present 线程一致后再初始化覆盖层。ImGui 后端负责保存和还原视口，外层保存全部颜色输出槽和深度目标，绘制后恢复绑定并释放额外引用。
+5. 校验窗口、Update 和 Present 线程一致后再初始化覆盖层。ImGui 后端负责保存和还原视口，外层保存全部颜色输出槽和深度目标，绘制后恢复绑定并释放额外引用。当已绑定主链 `Present` 被外部驱动/帧生成切到非主线程，或在前台未最小化状态下持续无有效 `Present` 回调（`>= 30` 帧 `Update` 且 `>= 2 秒`，切后台暂停不计时）时，看门狗与输入侧无锁租约自动 Fail-Open 静默释放全部键鼠/ESC/DirectInput 拦截与独占全屏 IME 暂挂，防止幽灵面板锁死游戏操作。
 6. 交换链 vtable 槽位校验要求目标落在已加载非自身模块的 `MEM_IMAGE` 可读可执行页（`AllocationBase == module` 且首字节非 `0xCC`/`0x00`），写入采用 `InterlockedCompareExchangePointer` CAS 循环并在重试时重验归属；`hkPresent`/`hkPresent1` 按已绑定主链使用 `thread_local` 嵌套状态守卫，既避免 ReShade、DXVK、Special K 等第三方 COM 包装层内部 `Present1`↔`Present` 互调导致同帧双绘，也保证辅助链在外层时不阻塞主链绘制且主链内层设备丢失不会被外层成功返回值掩盖（Steam 叠加层在 x64 下通常走 `dxgi.dll` 内联挂钩，若改写虚表槽位亦可按同链路兼容；链式挂钩假定第三方覆盖层模块在交换链生命周期内保持驻留）。
 
 [早期 D3D11 测试宿主](research/overlay/README.md) 展示窗口缩放和交换链重建，实机回归应覆盖进出世界、切分辨率和全屏切换。

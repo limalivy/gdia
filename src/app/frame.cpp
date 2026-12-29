@@ -70,6 +70,7 @@ void onGameFrame(void* engine) {
         onWorldAliveChanged(alive != 0);
         logf("世界%s → 面板%s", alive ? "已加载" : "已退出", alive ? "可用" : "不可用（自动收起）");
     }
+    overlay::tickPresentWatchdog();
 
     static int frame = 0;
     ++frame;
@@ -83,6 +84,7 @@ void onGameFrame(void* engine) {
     pollDataStamp();
     startRefresh();
     stepRefresh();
+    processDescRepair();
     processCloudModeSync();
     processStoreConflictResolution();
     processDelete();

@@ -1444,7 +1444,7 @@ static bool refreshOne(uint32_t id) {
 }
 
 void startRefresh() {
-    if (!g_refreshReq || g_refreshBusy) return;
+    if (!g_refreshReq || g_refreshBusy || descRepairStatus() == DescRepairStatus::Running) return;
     g_refreshReq = 0;
     if (!game::hasCapability(game::abi::CapCoreVault) || !game::hasCapability(game::abi::CapDisplayText) ||
         game::ports::abiReadOnlyLock() || !game::ports::mainPlayer(g_engine)) {
@@ -1634,8 +1634,75 @@ long refreshDone() { return g_refreshDone; }
 long refreshTotal() { return g_refreshTotal; }
 long refreshFailed() { return g_refreshFailedLast; }
 
+static std::atomic<int> g_descRepairReq{0};
+static std::atomic<int> g_descRepairState{static_cast<int>(DescRepairStatus::Idle)};
+static bool g_descRepairRunning = false;
+
+DescRepairStatus descRepairStatus() {
+    return static_cast<DescRepairStatus>(g_descRepairState.load(std::memory_order_acquire));
+}
+
+void requestRepairDescIndex() {
+    if (g_refreshBusy || g_descRepairRunning) return;
+    g_descRepairState.store(static_cast<int>(DescRepairStatus::Running), std::memory_order_release);
+    g_descRepairReq.store(1, std::memory_order_release);
+}
+
+void processDescRepair() {
+    if (g_descRepairRunning) {
+        bool running = false;
+        bool ok = false;
+        double writeMs = 0.0;
+        if (!descRebuildPoll(running, ok, &writeMs) || !running) {
+            g_descRepairRunning = false;
+            if (ok) {
+                lib::clearDescIndexFailed();
+                g_dataStampSaved.clear();
+                g_dataChanged = (lib::count() > 0) ? 1 : 0;
+                bumpDataVersion();
+                g_descRepairState.store(static_cast<int>(DescRepairStatus::Succeeded), std::memory_order_release);
+                logf("DESC 检索索引快速重建完成（%zu 件，%.3f ms）", lib::count(), writeMs);
+            } else {
+                g_descRepairState.store(static_cast<int>(DescRepairStatus::Failed), std::memory_order_release);
+                logf("DESC 检索索引快速重建失败（缓存文件可能正被其他程序占用或目录不可写）");
+            }
+        }
+        return;
+    }
+
+    if (!g_descRepairReq.load(std::memory_order_acquire) || g_refreshBusy) return;
+    g_descRepairReq.store(0, std::memory_order_release);
+    if (!storeInitialized()) {
+        g_descRepairState.store(static_cast<int>(DescRepairStatus::Failed), std::memory_order_release);
+        return;
+    }
+    const auto all = lib::snapshot(nullptr);
+    if (!all) {
+        g_descRepairState.store(static_cast<int>(DescRepairStatus::Failed), std::memory_order_release);
+        return;
+    }
+    logf("DESC 开始重建本地检索索引（%zu 件，不改动装备主档）", all->size());
+    if (descRebuildStartAsync(all, "", false)) {
+        g_descRepairRunning = true;
+        return;
+    }
+    const auto started = PerfClock::now();
+    const bool ok = descRebuild(*all, "", false);
+    if (ok) {
+        lib::clearDescIndexFailed();
+        g_dataStampSaved.clear();
+        g_dataChanged = (lib::count() > 0) ? 1 : 0;
+        bumpDataVersion();
+        g_descRepairState.store(static_cast<int>(DescRepairStatus::Succeeded), std::memory_order_release);
+        logf("DESC 检索索引同步重建完成（%zu 件，%.3f ms）", all->size(), perfMs(PerfClock::now() - started));
+    } else {
+        g_descRepairState.store(static_cast<int>(DescRepairStatus::Failed), std::memory_order_release);
+        logf("DESC 检索索引同步重建失败");
+    }
+}
+
 void requestRefresh() {
-    if (!g_refreshBusy) g_refreshReq = 1;
+    if (!g_refreshBusy && !g_descRepairRunning) g_refreshReq = 1;
 }
 
 

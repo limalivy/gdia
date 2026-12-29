@@ -102,6 +102,7 @@ static BOOL WINAPI hkPeekMessageA(LPMSG msg, HWND hwnd, UINT min, UINT max, UINT
         if (!msg) return got;
         if (!(remove & PM_REMOVE)) return got;
         if (!overlay::isGameMessageContext(msg->hwnd)) return got;
+        if (!overlay::isPresentAliveForInput()) return got;
 
         if (g_panelVisible) {
             if (msg->message == WM_IME_STARTCOMPOSITION)

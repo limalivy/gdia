@@ -554,6 +554,8 @@ struct QueryWorkerState {
     uint64_t doneVer = 0;
     bool hasDone = false;
     bool doneOk = true;
+    DescQueryError doneError = DescQueryError::None;
+    int doneSqliteRc = 0;
     bool doneHasTypes = false;
     bool doneGrouped = false;
     int doneMode = -1;
@@ -631,6 +633,8 @@ static void ensureQueryWorkerStarted() {
             g_qWorker.doneVer = ver;
             g_qWorker.hasDone = true;
             g_qWorker.doneOk = ok;
+            g_qWorker.doneError = ok ? DescQueryError::None : res.error;
+            g_qWorker.doneSqliteRc = ok ? 0 : res.sqliteRc;
             g_qWorker.doneHasTypes = gotTypes;
             g_qWorker.doneGrouped = grouped;
             g_qWorker.doneMode = params.hardcore ? 1 : 0;
@@ -663,6 +667,8 @@ static void submitSqlQuery(const DescQueryParams& params, uint64_t ver, bool nee
 static FilterKey g_lastFilter = {};
 static bool g_hasLastFilter = false;
 static bool g_queryFailed = false;
+static DescQueryError g_queryError = DescQueryError::None;
+static int g_querySqliteRc = 0;
 static bool g_debouncePending = false;
 static uint64_t g_debounceDueMs = 0;
 static uint64_t g_submittedSeq = 0;
@@ -2103,9 +2109,13 @@ void drawPanel(bool* visible) {
             if (!g_qWorker.doneOk) {
                 // C05：查询失败时不以空分组覆盖上一次同模式有效列表，明确标示查询异常供重试
                 g_queryFailed = true;
+                g_queryError = g_qWorker.doneError;
+                g_querySqliteRc = g_qWorker.doneSqliteRc;
                 g_qWorker.hasDone = false;
             } else {
                 g_queryFailed = false;
+                g_queryError = DescQueryError::None;
+                g_querySqliteRc = 0;
                 g_appliedGrouped = g_qWorker.doneGrouped;
                 if (g_qWorker.doneHasTypes) {
                     g_types = std::move(g_qWorker.doneTypes);
@@ -2152,6 +2162,24 @@ void drawPanel(bool* visible) {
     const size_t totalCount = lib::count();
     const size_t maxCount = libraryMaxItems();
     const bool libraryFull = totalCount >= maxCount;
+    const DescRepairStatus repairSt = descRepairStatus();
+    const bool repairingIndex = (repairSt == DescRepairStatus::Running);
+    if (totalCount == 0) {
+        // 空库（含全新用户首次安装启动）直接显示干净空列表，绝不向用户弹出「缓存损坏」告警。
+        g_queryFailed = false;
+        g_queryError = DescQueryError::None;
+        g_querySqliteRc = 0;
+        g_groups = {};
+        g_matchedCount = 0;
+        g_modeCount = 0;
+        g_selected = 0;
+        g_selectedInMatches = false;
+        g_types.clear();
+        g_typesMode = modeKey;
+        g_debouncePending = false;
+        g_appliedSeq = g_submittedSeq;
+        g_appliedVer = curVer;
+    }
     drawToolbar(hc, busy, totalCount, maxCount);
 
     if (libraryFull) {
@@ -2178,26 +2206,52 @@ void drawPanel(bool* visible) {
     }
     drawStoreLegacyGuard(busy);
     drawImportNotice();
-    if (g_queryFailed) {
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(panelStyle::color(panelStyle::danger),
-                           "装备索引查询失败（缓存文件可能被占用或损坏），当前列表可能不完整。");
-        ImGui::SameLine();
-        if (ImGui::SmallButton("重试查询##sqlretry")) {
-            g_queryFailed = false;
-            g_hasLastFilter = false;
-        }
-        if (!busy) {
-            ImGui::SameLine();
-            if (ImGui::SmallButton("刷新缓存##sqlrefresh")) requestRefresh();
+    if (g_queryFailed && totalCount > 0) {
+        ImGui::PushTextWrapPos();
+        const char* reasonText =
+            (g_queryError == DescQueryError::BusyOrLocked)
+                ? "本地检索缓存正被其他程序占用（装备本体存档完好，未丢失装备）。请关闭占用程序后重试，或点击重建检索索引。"
+                : (g_queryError == DescQueryError::Missing)
+                      ? "本地检索缓存文件缺失（装备本体存档完好，未丢失装备），点击「重建检索索引」即可立即恢复列表。"
+                      : "本地检索缓存已损坏或版本不兼容（装备本体存档完好，未丢失装备），点击「重建检索索引」即可立即恢复列表。";
+        ImGui::TextColored(panelStyle::color(panelStyle::danger), "%s", reasonText);
+        ImGui::PopTextWrapPos();
+        if (repairingIndex) {
+            ImGui::TextColored(panelStyle::color(panelStyle::goldHot), "正在重建本地检索索引，请稍候…");
+        } else {
+            if (!busy) {
+                if (ImGui::SmallButton("重建检索索引##sqlrepair")) {
+                    g_hasLastFilter = false;
+                    requestRepairDescIndex();
+                }
+                ImGui::SameLine();
+            }
+            if (ImGui::SmallButton("重试连接##sqlretry")) {
+                descCloseQueryConn();
+                g_queryFailed = false;
+                g_hasLastFilter = false;
+            }
+            if (!busy && g_queryError != DescQueryError::BusyOrLocked) {
+                ImGui::SameLine();
+                if (ImGui::SmallButton("刷新完整属性##sqlrefresh")) requestRefresh();
+            }
+            if (repairSt == DescRepairStatus::Failed) {
+                ImGui::PushTextWrapPos();
+                ImGui::TextColored(
+                    panelStyle::color(panelStyle::danger), "%s",
+                    "重建失败：缓存文件可能仍被其他程序锁定或目录无写入权限（详情见 %TEMP%\\gdib.log）。");
+                ImGui::PopTextWrapPos();
+            }
         }
     }
     const size_t failedIdx = lib::descIndexFailedCount();
     if (failedIdx > 0) {
         ImGui::AlignTextToFramePadding();
         ImGui::TextColored(panelStyle::color(panelStyle::goldHot),
-                           "有 %zu 件新装备的检索索引写入失败（装备本体已保存），刷新缓存可补齐。", failedIdx);
-        if (!busy) {
+                           "有 %zu 件新装备的检索索引写入失败（装备本体已保存），重建索引或刷新缓存可补齐。", failedIdx);
+        if (!busy && !repairingIndex) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("重建检索索引##idxrepair")) requestRepairDescIndex();
             ImGui::SameLine();
             if (ImGui::SmallButton("刷新缓存##idxretry")) requestRefresh();
         }
@@ -2260,7 +2314,7 @@ void drawPanel(bool* visible) {
         submitSqlQuery(params, curVer, needTypes, cur.grouped, g_submittedSeq);
         g_submittedVer = curVer;
     };
-    if (!busy && (g_submittedVer != curVer || filterChanged)) {
+    if (totalCount > 0 && !busy && !repairingIndex && (g_submittedVer != curVer || filterChanged)) {
         const bool textOnly = g_submittedVer == curVer && g_hasLastFilter && cur.textOnlyChanged(g_lastFilter);
         g_lastFilter = cur;
         g_hasLastFilter = true;
@@ -2271,12 +2325,13 @@ void drawPanel(bool* visible) {
             g_debouncePending = false;
             dispatchSqlQuery(versionChanged || (g_typesMode != modeKey));
         }
-    } else if (!busy && g_debouncePending && nowMs >= g_debounceDueMs) {
+    } else if (totalCount > 0 && !busy && !repairingIndex && g_debouncePending && nowMs >= g_debounceDueMs) {
         g_debouncePending = false;
         dispatchSqlQuery(g_typesMode != modeKey);
     }
 
-    const bool querying = !busy && (g_debouncePending || g_submittedSeq != g_appliedSeq);
+    const bool querying = (totalCount > 0) && !busy && !repairingIndex &&
+                          (g_debouncePending || g_submittedSeq != g_appliedSeq);
 
     // 结果列表 + 详情：重建期间同样锁定
     if (busy) ImGui::BeginDisabled();

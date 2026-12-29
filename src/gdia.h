@@ -86,6 +86,11 @@ long refreshTotal();    // 本次总件数
 long refreshFailed();   // 上一次重建失败的件数
 void requestRefresh();  // 面板点击 → 游戏线程分帧执行
 
+// 本地检索索引快速修复（直接从内存装备本体重建干净 items.desc.db，不依赖游戏造物、不改动装备主档）
+enum class DescRepairStatus { Idle, Running, Succeeded, Failed };
+DescRepairStatus descRepairStatus();
+void requestRepairDescIndex();
+
 // 面板挡住鼠标/键盘：渲染线程每帧更新，游戏线程的 PeekMessageA 与 DirectInput 钩子读它
 extern volatile long g_panelBlockInput;
 extern volatile long g_panelBlockKeyboard;
@@ -114,6 +119,11 @@ void feedMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
 // P1-03：核对 PeekMessageA 取出的消息是否属于游戏主窗口且位于窗口/渲染线程
 bool isGameMessageContext(HWND msgHwnd);
+
+// 呈现回调存活看门狗与无锁输入租约：主链 Present 切线程或前台停摆时静默释放输入拦截，避免幽灵面板锁死游戏
+void tickPresentWatchdog();
+bool isPresentAliveForInput();
+bool isPresentStalled();
 
 // 游戏内醒目红色警告悬浮提示（面板关闭时画在 swapchain 上，不抢焦点）
 void showAlertToast(const char* title, const char* detail, unsigned long long ms = 4500);

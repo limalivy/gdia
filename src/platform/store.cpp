@@ -602,14 +602,44 @@ std::string formatLocalStampCompact(uint64_t unixMs) {
     return std::to_string(unixMs);
 }
 
-sqlite3* openDescDb(const std::string& path, int flags) {
+sqlite3* openDescDb(const std::string& path, int flags, int* rcOut = nullptr) {
     const std::string utf8 = toUtf8Path(path);
     sqlite3* db = nullptr;
-    if (sqlite3_open_v2(utf8.c_str(), &db, flags, nullptr) != SQLITE_OK) {
+    const int rc = sqlite3_open_v2(utf8.c_str(), &db, flags, nullptr);
+    if (rcOut) *rcOut = rc;
+    if (rc != SQLITE_OK) {
         if (db) sqlite3_close(db);
         return nullptr;
     }
     return db;
+}
+
+DescQueryError classifyDescSqliteError(int rc, const std::string& path) {
+    const int primary = rc & 0xFF;
+    if (primary == SQLITE_BUSY || primary == SQLITE_LOCKED) return DescQueryError::BusyOrLocked;
+    if (primary == SQLITE_CORRUPT || primary == SQLITE_NOTADB || primary == SQLITE_FORMAT ||
+        primary == SQLITE_SCHEMA) {
+        return DescQueryError::CorruptOrBad;
+    }
+    const std::wstring wpath = toWidePath(path);
+    if (!wpath.empty()) {
+        const DWORD attr = GetFileAttributesW(wpath.c_str());
+        if (attr == INVALID_FILE_ATTRIBUTES) {
+            const DWORD we = GetLastError();
+            if (we == ERROR_FILE_NOT_FOUND || we == ERROR_PATH_NOT_FOUND) return DescQueryError::Missing;
+            if (we == ERROR_SHARING_VIOLATION || we == ERROR_LOCK_VIOLATION) return DescQueryError::BusyOrLocked;
+            return DescQueryError::IoOrOther;
+        }
+        HANDLE probe = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (probe == INVALID_HANDLE_VALUE) {
+            const DWORD we = GetLastError();
+            if (we == ERROR_SHARING_VIOLATION || we == ERROR_LOCK_VIOLATION) return DescQueryError::BusyOrLocked;
+            return DescQueryError::IoOrOther;
+        }
+        CloseHandle(probe);
+    }
+    return DescQueryError::IoOrOther;
 }
 
 uint32_t crc32Update(uint32_t state, const uint8_t* p, size_t n) {
@@ -5461,12 +5491,17 @@ bool execId(sqlite3* db, const char* sql, uint32_t id) {
     return ok;
 }
 
-int readDescSchemaVersion(sqlite3* db) {
+int readDescSchemaVersion(sqlite3* db, int* rcOut = nullptr) {
     sqlite3_stmt* st = nullptr;
-    if (sqlite3_prepare_v2(db, "SELECT v FROM meta WHERE k='schema'", -1, &st, nullptr) != SQLITE_OK)
+    const int prepRc = sqlite3_prepare_v2(db, "SELECT v FROM meta WHERE k='schema'", -1, &st, nullptr);
+    if (prepRc != SQLITE_OK) {
+        if (rcOut) *rcOut = prepRc;
         return 0;
+    }
     int ver = 0;
-    if (sqlite3_step(st) == SQLITE_ROW) {
+    const int stepRc = sqlite3_step(st);
+    if (rcOut) *rcOut = stepRc;
+    if (stepRc == SQLITE_ROW) {
         if (const unsigned char* v = sqlite3_column_text(st, 0)) ver = atoi(reinterpret_cast<const char*>(v));
     }
     sqlite3_finalize(st);
@@ -5593,22 +5628,46 @@ void invalidateDescRowsForVaultChange(uint64_t oldVaultId, uint64_t newVaultId,
     }
 }
 
-// 调用方必须已持有 g_queryExecMu
-sqlite3* ensureQueryConnLocked() {
-    if (g_descIdentityBlocked.load() || g_descFile.empty()) return nullptr;
-    if (g_queryDb && g_queryDbPath == g_descFile) return g_queryDb;
-    {
-        std::lock_guard<std::mutex> handleLock(g_queryHandleMu);
-        if (g_queryDb) {
-            sqlite3_close(g_queryDb);
-            g_queryDb = nullptr;
-        }
-        g_queryDbPath.clear();
+void dropQueryConnLocked() {
+    std::lock_guard<std::mutex> handleLock(g_queryHandleMu);
+    if (g_queryDb) {
+        sqlite3_close(g_queryDb);
+        g_queryDb = nullptr;
     }
-    sqlite3* db = openDescDb(g_descFile, SQLITE_OPEN_READONLY);
-    if (!db) return nullptr;
-    if (readDescSchemaVersion(db) != 2) {
+    g_queryDbPath.clear();
+}
+
+// 调用方必须已持有 g_queryExecMu
+sqlite3* ensureQueryConnLocked(DescQueryError* errOut = nullptr, int* rcOut = nullptr) {
+    if (errOut) *errOut = DescQueryError::None;
+    if (rcOut) *rcOut = SQLITE_OK;
+    if (g_descIdentityBlocked.load()) {
+        if (errOut) *errOut = DescQueryError::CorruptOrBad;
+        return nullptr;
+    }
+    if (g_descFile.empty()) {
+        if (errOut) *errOut = DescQueryError::Missing;
+        return nullptr;
+    }
+    if (g_queryDb && g_queryDbPath == g_descFile) return g_queryDb;
+    dropQueryConnLocked();
+    int openRc = SQLITE_OK;
+    sqlite3* db = openDescDb(g_descFile, SQLITE_OPEN_READONLY, &openRc);
+    if (!db) {
+        if (rcOut) *rcOut = openRc;
+        if (errOut) *errOut = classifyDescSqliteError(openRc, g_descFile);
+        return nullptr;
+    }
+    int schemaRc = SQLITE_OK;
+    if (readDescSchemaVersion(db, &schemaRc) != 2) {
         sqlite3_close(db);
+        if (rcOut) *rcOut = schemaRc;
+        if (errOut) {
+            const int primary = schemaRc & 0xFF;
+            *errOut = (primary == SQLITE_BUSY || primary == SQLITE_LOCKED)
+                          ? DescQueryError::BusyOrLocked
+                          : DescQueryError::CorruptOrBad;
+        }
         return nullptr;
     }
     sqlite3_create_function(db, "gdib_stat_match", 5, SQLITE_UTF8 | SQLITE_DETERMINISTIC, nullptr,
@@ -5763,16 +5822,24 @@ bool writeSchemaV2TempAndReplace(const std::string& targetPath, size_t count, It
 
     size_t written = 0;
     size_t totalLines = 0;
-    // 部分刷新时复制旧缓存中的三张表，不按当前世界重新计算其他来源的属性。
+    // 部分刷新时复制旧缓存中的三张表，不按当前世界重新计算其他来源的属性；
+    // 若旧缓存缺失或已损坏，优雅降级为从内存装备本体生成干净骨架，绝不因旧坏库拖死重建。
     sqlite3* old = nullptr;
     sqlite3_stmt* prior = nullptr;
     if (ok && keepUnrefreshed) {
         old = openDescDb(targetPath, SQLITE_OPEN_READONLY);
-        ok = old && sqlite3_prepare_v2(old,
+        if (old && sqlite3_prepare_v2(old,
             "SELECT d.id,d.hardcore,d.level_req,d.rarity_idx,d.rarity_cls,d.type_label,d.flags,"
             "d.name,d.name_lines,d.bitmap,d.search_text,s.stats_blob,t.lines_blob FROM item_desc d "
             "JOIN item_stats s ON s.id=d.id JOIN item_detail t ON t.id=d.id WHERE d.id=? AND d.content_key=?",
-            -1, &prior, nullptr) == SQLITE_OK;
+            -1, &prior, nullptr) != SQLITE_OK) {
+            sqlite3_close(old);
+            old = nullptr;
+            prior = nullptr;
+        }
+        if (!prior) {
+            logf("DESC 旧缓存缺失或已损坏，跳过旧表复用并从内存装备本体重建干净骨架");
+        }
     }
     if (ok) {
         for (size_t i = 0; i < count && ok; ++i) {
@@ -5799,7 +5866,13 @@ bool writeSchemaV2TempAndReplace(const std::string& targetPath, size_t count, It
                     continue;
                 }
                 sqlite3_reset(prior);
-                if (rc != SQLITE_DONE) { ok = false; break; }
+                if (rc != SQLITE_DONE) {
+                    // 旧缓存中途读坏：停止复用，当前与后续条目改从内存装备本体重新生成干净骨架
+                    sqlite3_finalize(prior);
+                    prior = nullptr;
+                    if (old) { sqlite3_close(old); old = nullptr; }
+                    logf("DESC 旧缓存读取异常 rc=%d，后续改从内存装备本体生成干净骨架", rc);
+                }
             }
             const std::string dispName = text::displayName(r);
             const uint32_t rarCls = text::rarityOf(r);
@@ -8204,7 +8277,23 @@ bool descFill(std::vector<ItemRecord>& items, std::string& stamp) {
         }
         logPerfMem("desc.prune", perfMs(PerfClock::now() - tPrune));
     }
-    if (items.empty()) return false;
+    if (items.empty()) {
+        // 全新用户首次启动或空库重启：主动确保存在干净的空 schema=2 items.desc.db，
+        // 避免面板首帧查询因缓存文件尚未创建而误报「索引查询失败（缓存文件可能被占用或损坏）」。
+        bool ready = false;
+        if (!g_descFile.empty()) {
+            if (sqlite3* existing = openDescDb(g_descFile, SQLITE_OPEN_READONLY)) {
+                ready = (readDescSchemaVersion(existing) == 2);
+                sqlite3_close(existing);
+            }
+            if (!ready) {
+                ready = writeSchemaV2TempAndReplace(
+                    g_descFile, 0, [](size_t) -> const ItemRecord* { return nullptr; }, "");
+            }
+        }
+        g_descIdentityBlocked.store(false);
+        return ready;
+    }
     g_descIdentityBlocked.store(true);
 
     // items 由 lib::init 按 id 升序传入，正常直接二分定位（零 50 万项哈希表开销）；无序时回退哈希表
@@ -8967,13 +9056,23 @@ bool descListTypes(bool hardcore, std::vector<std::string>& outTypes, size_t* mo
 bool descQueryIds(const DescQueryParams& params, DescQueryIdsResult& out) {
     out = {};
     std::lock_guard<std::mutex> execLock(g_queryExecMu);
-    sqlite3* db = ensureQueryConnLocked();
+    sqlite3* db = ensureQueryConnLocked(&out.error, &out.sqliteRc);
     if (!db) return false;
+
+    auto failQuery = [&](int rc, const char* stage) {
+        out.ids.clear();
+        out.sqliteRc = rc;
+        out.error = classifyDescSqliteError(rc, g_descFile);
+        logf("DESC 查询%s失败 rc=%d err=%d：%s", stage, rc, static_cast<int>(out.error), sqlite3_errmsg(db));
+        dropQueryConnLocked();
+        return false;
+    };
 
     // 统计当前模式总件数（走 idx_hc_* 覆盖索引，极快）
     {
         sqlite3_stmt* st = nullptr;
-        if (sqlite3_prepare_v2(db, "SELECT count(*) FROM item_desc WHERE hardcore=?", -1, &st, nullptr) == SQLITE_OK) {
+        const int prepRc = sqlite3_prepare_v2(db, "SELECT count(*) FROM item_desc WHERE hardcore=?", -1, &st, nullptr);
+        if (prepRc == SQLITE_OK) {
             sqlite3_bind_int(st, 1, params.hardcore ? 1 : 0);
             const int rc = sqlite3_step(st);
             if (rc == SQLITE_ROW) {
@@ -8982,10 +9081,13 @@ bool descQueryIds(const DescQueryParams& params, DescQueryIdsResult& out) {
                 out.interrupted = true;
                 sqlite3_finalize(st);
                 return false;
+            } else {
+                sqlite3_finalize(st);
+                return failQuery(rc, "计数");
             }
             sqlite3_finalize(st);
         } else {
-            return false;
+            return failQuery(prepRc, "计数prepare");
         }
     }
 
@@ -9063,9 +9165,9 @@ bool descQueryIds(const DescQueryParams& params, DescQueryIdsResult& out) {
     }
 
     sqlite3_stmt* st = nullptr;
-    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) {
-        logf("DESC 查询 prepare 失败：%s", sqlite3_errmsg(db));
-        return false;
+    const int prepRc = sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr);
+    if (prepRc != SQLITE_OK) {
+        return failQuery(prepRc, "prepare");
     }
 
     int b = 1;
@@ -9101,8 +9203,11 @@ bool descQueryIds(const DescQueryParams& params, DescQueryIdsResult& out) {
         out.interrupted = true;
         return false;
     }
-    out.ok = (rc == SQLITE_DONE);
-    return out.ok;
+    if (rc != SQLITE_DONE) {
+        return failQuery(rc, "执行");
+    }
+    out.ok = true;
+    return true;
 }
 
 bool descFetchRows(const std::vector<uint32_t>& ids, std::vector<DescQueryRow>& outRows) {

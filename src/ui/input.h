@@ -13,6 +13,7 @@ WNDPROC install(HWND hwnd);
 bool installDirectInputHooks();
 // 只在面板切换和异常挂起时使用，普通的输入法取消不应清空键盘。
 void resetPanel(HWND hwnd, const char* reason);
+void resetDirectInputFilter();
 void resetText();
 void commitImeResult(const std::wstring& text);
 
