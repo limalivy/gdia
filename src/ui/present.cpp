@@ -18,6 +18,7 @@
 #include "ui/input.h"
 #include "ui/input_gate.h"
 #include "ui/internal.h"
+#include "ui/overlay_diag.h"
 #include "ui/panel.h"
 #include "ui/panel_style.h"
 #include "ui/toast.h"
@@ -70,6 +71,7 @@ static void releaseTarget() {
 }
 
 static void suspendPanel(const char* reason) {
+    GDIB_DIAG(diag::m.suspended.add(); diag::m.visible = 0; ++diag::m.generation);
     g_captureReady.store(false, std::memory_order_release);
     // I03：非永久渲染失败暂停绘制时同步解除独占全屏 IME 暂挂，恢复正常帧后再按当前状态重新决策
     ime::syncFullscreenSuppression(g_hwnd, false);
@@ -95,6 +97,7 @@ static void disableOverlay(const char* why, HRESULT hr) {
     if (g_disabled) return;
     logf("OVERLAY 设备丢失 0x%08lX → 永久停手（%s）", (unsigned long)hr, why);
     g_disabled = true;
+    GDIB_DIAG(diag::m.ready = 0; diag::m.lastFailure = hr);
     g_ready = false;
     ime::syncFullscreenSuppression(g_hwnd, false);
     suspendPanel(why);
@@ -161,6 +164,7 @@ static HRESULT ensureTarget(IDXGISwapChain* sc) {
     }
     g_bb = bb;
     g_rtv = view;
+    GDIB_DIAG(diag::m.newBuffer.add(); ++diag::m.generation);
     return S_OK;
 }
 
@@ -229,6 +233,13 @@ static void initGraphics(IDXGISwapChain* sc) {
     logf("OVERLAY 输入已接管 hwnd=%p（原 WndProc=%p）", (void*)g_hwnd, (void*)g_origWndProc);
     g_swapChain = sc;
     g_ready = true;
+#ifdef GDIB_OVERLAY_DIAGNOSTICS
+    diag::m.chain = diag::objectId(sc);
+    diag::m.device = diag::objectId(g_device);
+    diag::m.window = g_hwnd;
+    diag::m.ready = 1;
+    diag::adapterInfo(g_device);
+#endif
     logf("THREAD Present=%lu Update=%lu Window=%lu", GetCurrentThreadId(),
          static_cast<DWORD>(g_updateTid), winThread);
     toast::showFor(6000);  // 注入成功提示：6 秒
@@ -297,6 +308,7 @@ static bool escapeHasOwner() {
 
 static void finishEscape(bool wasIme, bool escapeOwned, bool popupAfter) {
     if (!inputGate().consumeEscape()) return;
+    GDIB_DIAG(if (wasIme || escapeOwned || popupAfter) diag::m.escOwned.add());
     if (wasIme) ime::reset(g_hwnd);
     else if (!escapeOwned && !popupAfter) inputGate().requestClosePanel();
 }
@@ -314,37 +326,49 @@ static void renderOverlayDrawData(ImDrawData* data) {
     if (depth) depth->Release();
 }
 
-static void drawFrame(IDXGISwapChain* sc) {
+static bool drawFrame(IDXGISwapChain* sc) {
+    GDIB_DIAG(diag::m.draw.add());
     const auto frameStarted = PerfClock::now();
     if (sc) {
         BOOL fs = FALSE;
-        if (SUCCEEDED(sc->GetFullscreenState(&fs, nullptr))) g_exclusiveFs = fs ? 1 : 0;
+        const HRESULT fsHr = sc->GetFullscreenState(&fs, nullptr);
+        if (SUCCEEDED(fsHr)) g_exclusiveFs = fs ? 1 : 0;
+        GDIB_DIAG(diag::m.exclusive.store(SUCCEEDED(fsHr) ? int(fs != FALSE) : -1, std::memory_order_relaxed));
     }
-    if (!g_ready || g_disabled) return;
+    if (!g_ready || g_disabled) return false;
     const HRESULT targetHr = ensureTarget(sc);
     if (FAILED(targetHr)) {
+        GDIB_DIAG(diag::m.lastFailure = targetHr);
         const HRESULT dr = g_device->GetDeviceRemovedReason();
         if (FAILED(dr) || targetHr == DXGI_ERROR_DEVICE_REMOVED || targetHr == DXGI_ERROR_DEVICE_RESET)
             disableOverlay("后缓冲不可用", FAILED(dr) ? dr : targetHr);
         else
             suspendPanel("后缓冲不可用");  // 下一次 Present 即使缓冲身份相同也会重试
-        return;
+        return false;
     }
 
     DXGI_SWAP_CHAIN_DESC bd = {};
-    if (FAILED(sc->GetDesc(&bd)) || bd.OutputWindow != g_hwnd ||
+    const HRESULT descHr = sc->GetDesc(&bd);
+    if (FAILED(descHr) || bd.OutputWindow != g_hwnd ||
         !bd.BufferDesc.Width || !bd.BufferDesc.Height) {
+        GDIB_DIAG(if (FAILED(descHr)) diag::m.lastFailure = descHr);
         releaseTarget();
         suspendPanel("交换链窗口或尺寸无效");
-        return;
+        return false;
     }
+#ifdef GDIB_OVERLAY_DIAGNOSTICS
+    diag::m.width.store(bd.BufferDesc.Width, std::memory_order_relaxed);
+    diag::m.height.store(bd.BufferDesc.Height, std::memory_order_relaxed);
+    diag::m.effect.store(bd.SwapEffect, std::memory_order_relaxed);
+    diag::m.buffers.store(bd.BufferCount, std::memory_order_relaxed);
+#endif
     // 后端的 NewFrame 会忽略着色器创建失败。在处理输入前确认资源，失败后下一帧重试。
     if (!g_dxObjectsReady) {
         if (!ImGui_ImplDX11_CreateDeviceObjects()) {
             ImGui_ImplDX11_InvalidateDeviceObjects();
             releaseTarget();
             suspendPanel("绘制资源创建失败");
-            return;
+            return false;
         }
         g_dxObjectsReady = true;
     }
@@ -362,6 +386,7 @@ static void drawFrame(IDXGISwapChain* sc) {
         {
             static bool f8Held = false;
             const bool down = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
+            GDIB_DIAG(diag::m.poll.add(); if (down) diag::m.down.add());
             if (f8Pressed(f8Held, down, GetForegroundWindow() == g_hwnd) && w.playerAlive && !w.refreshBusy) {
                 if (w.stashOpen) {
                     logf("F8 被忽略：共享仓库打开中（面板保持关闭）");
@@ -375,6 +400,9 @@ static void drawFrame(IDXGISwapChain* sc) {
 
         const bool wasWanted = s.wanted;
         s = session::step(s, w, toggle, close);
+        GDIB_DIAG(diag::m.wanted.store(s.wanted, std::memory_order_relaxed);
+                  if (toggle) diag::m.toggled.add();
+                  if (close) diag::m.closeHandled.add());
         if (toggle) logf("F8 → 面板意图=%s", s.wanted ? "开" : "关");
         if (close && !w.refreshBusy && wasWanted) logf("收起面板（ESC / 关闭按钮）");
 
@@ -438,7 +466,9 @@ static void drawFrame(IDXGISwapChain* sc) {
         toast::cancel();  // 面板打开过就不再提示
         const bool wasIme = ime::active() || imeComposing();
         drawPanel(&g_visible);
+        GDIB_DIAG(diag::m.panel.add());
         const bool hadPopupAfter = popupOpen();
+        GDIB_DIAG(diag::m.popup.store(hadPopupAfter, std::memory_order_relaxed));
         finishEscape(wasIme, escapeOwned, hadPopupAfter);
         // 键盘与弹窗鼠标拦截与主面板矩形解耦：输入框/弹窗/下拉框活跃期间按键与弹窗点击均不穿透给游戏
         const ImGuiIO& io = ImGui::GetIO();
@@ -446,19 +476,26 @@ static void drawFrame(IDXGISwapChain* sc) {
         if (io.WantCaptureMouse || hadPopupAfter) g_panelBlockInput = 1;
     } else {
         (void)inputGate().consumeEscape();
+        GDIB_DIAG(diag::m.popup.store(0, std::memory_order_relaxed));
         g_panelBlockKeyboard = 0;
         toast::drawIfDue((long)g_exclusiveFs);
     }
     ImGui::Render();
 
+#ifdef GDIB_OVERLAY_DIAGNOSTICS
+    diag::m.visible.store(g_visible, std::memory_order_relaxed);
+    diag::m.text.store(ImGui::GetIO().WantTextInput, std::memory_order_relaxed);
+    diag::m.vertices.store(ImGui::GetDrawData()->TotalVtxCount, std::memory_order_relaxed);
+#endif
     renderOverlayDrawData(ImGui::GetDrawData());
 
     const HRESULT dr = g_device->GetDeviceRemovedReason();
     if (dr != S_OK) {
         disableOverlay("Present 绘制后设备丢失", dr);
-        return;
+        return false;
     }
     ++g_frame;
+    GDIB_DIAG(diag::m.drawn.add(); diag::m.lastDraw.store(GetTickCount64(), std::memory_order_relaxed));
     if (g_frame <= 3 || g_frame == 60 || g_frame == 300) {
         char extra[96] = {};
         snprintf(extra, sizeof(extra), "frame=%u storeInit=%d iconsLoaded=%d",
@@ -474,35 +511,55 @@ static void drawFrame(IDXGISwapChain* sc) {
             logf("OVERLAY 已绘制 %u 帧", g_frame);
         }
     }
+    return true;
 }
 
 // ---------------------------------------------------------------- 钩子
 
-static void beforePresent(IDXGISwapChain* sc, bool& isBoundOut) {
-    if (static_cast<DWORD>(g_updateTid) != GetCurrentThreadId()) return;
+// 返回本次绘制是否完整执行，绑定结果仍单独用于原有的错误处理。
+static bool beforePresent(IDXGISwapChain* sc, bool& isBoundOut) {
+    if (static_cast<DWORD>(g_updateTid) != GetCurrentThreadId()) {
+        GDIB_DIAG(diag::m.wrongThread.add(); diag::m.rejectedTid = GetCurrentThreadId();
+                  diag::m.rejectedChain = diag::objectId(sc));
+        return false;
+    }
     if (!g_disabled && !g_ready && GetTickCount64() >= g_nextInitTry) initGraphics(sc);
     if (g_ready && sc && sc != g_swapChain) {
         // 交换链整体替换时仅接受同一游戏窗口、同一设备的有效新链。
         DXGI_SWAP_CHAIN_DESC desc = {};
-        if (SUCCEEDED(sc->GetDesc(&desc)) && desc.OutputWindow == g_hwnd &&
-            desc.BufferDesc.Width >= 64 && desc.BufferDesc.Height >= 64) {
+        const HRESULT descHr = sc->GetDesc(&desc);
+        if (FAILED(descHr)) {
+            GDIB_DIAG(diag::m.badDesc.add(); diag::m.lastFailure = descHr);
+        } else if (desc.OutputWindow != g_hwnd) {
+            GDIB_DIAG(diag::m.wrongWindow.add());
+        } else if (desc.BufferDesc.Width < 64 || desc.BufferDesc.Height < 64) {
+            GDIB_DIAG(diag::m.tiny.add());
+        } else {
             ID3D11Device* device = nullptr;
-            if (SUCCEEDED(sc->GetDevice(IID_ID3D11Device, (void**)&device)) && device) {
+            const HRESULT deviceHr = sc->GetDevice(IID_ID3D11Device, (void**)&device);
+            if (FAILED(deviceHr) || !device) {
+                GDIB_DIAG(diag::m.noDevice.add(); diag::m.lastFailure = FAILED(deviceHr) ? deviceHr : E_FAIL);
+            } else {
                 const bool sameDevice = device == g_device;
                 device->Release();
                 if (!sameDevice) {
+                    GDIB_DIAG(diag::m.wrongDevice.add(); diag::m.rejectedChain = diag::objectId(sc));
                     // 同一窗口也可能有其他设备的辅助链，只有原设备确实丢失才永久停用。
                     const HRESULT reason = g_device->GetDeviceRemovedReason();
                     if (FAILED(reason)) disableOverlay("原设备已丢失", reason);
-                    return;
+                    return false;
                 }
                 releaseTarget();
                 g_swapChain = sc;
+                GDIB_DIAG(diag::m.rebind.add(); ++diag::m.generation; diag::m.chain = diag::objectId(sc));
             }
         }
+        GDIB_DIAG(if (sc != g_swapChain) diag::m.rejectedChain = diag::objectId(sc));
     }
     isBoundOut = (sc != nullptr && sc == g_swapChain);
-    if (isBoundOut && g_ready && !g_disabled) drawFrame(sc);
+    if (isBoundOut && g_ready && !g_disabled) return drawFrame(sc);
+    GDIB_DIAG(if (!g_ready || g_disabled || !sc) diag::m.notReady.add());
+    return false;
 }
 
 static void afterPresent(bool isBound, HRESULT hr, const char* what) {
@@ -517,33 +574,48 @@ static void afterPresent(bool isBound, HRESULT hr, const char* what) {
     }
 }
 
-static HRESULT WINAPI hkPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
-    if (flags & DXGI_PRESENT_TEST) return o_present(sc, sync, flags);
+template <typename Forward>
+static HRESULT presentCommon(IDXGISwapChain* sc, UINT sync, UINT flags, bool present1, Forward forward) {
+#ifdef GDIB_OVERLAY_DIAGNOSTICS
+    diag::PresentSample sample(sc, present1, sync, flags);
+#endif
+    const bool test = (flags & DXGI_PRESENT_TEST) != 0;
     bool isBound = false;
-    beforePresent(sc, isBound);
-    const HRESULT hr = o_present(sc, sync, flags);
-    afterPresent(isBound, hr, "Present 返回设备丢失");
+    [[maybe_unused]] const bool drawn = !test && beforePresent(sc, isBound);
+    GDIB_DIAG(sample.generation = diag::m.generation.load());
+    const HRESULT hr = forward();
+    GDIB_DIAG(sample.finish(isBound, drawn, hr));
+    if (!test) afterPresent(isBound, hr, present1 ? "Present1 返回设备丢失" : "Present 返回设备丢失");
     return hr;
+}
+
+static HRESULT WINAPI hkPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
+    return presentCommon(sc, sync, flags, false, [&] { return o_present(sc, sync, flags); });
 }
 
 static HRESULT WINAPI hkPresent1(IDXGISwapChain1* sc, UINT sync, UINT flags,
                                  const DXGI_PRESENT_PARAMETERS* params) {
-    if (flags & DXGI_PRESENT_TEST) return o_present1(sc, sync, flags, params);
-    bool isBound = false;
-    beforePresent(sc, isBound);
-    const HRESULT hr = o_present1(sc, sync, flags, params);
-    afterPresent(isBound, hr, "Present1 返回设备丢失");
-    return hr;
+    return presentCommon(sc, sync, flags, true, [&] { return o_present1(sc, sync, flags, params); });
 }
 
 static HRESULT WINAPI hkResize(IDXGISwapChain* sc, UINT count, UINT w, UINT h, DXGI_FORMAT fmt,
                                UINT flags) {
     const bool isBound = (sc != nullptr && sc == g_swapChain);
+    GDIB_DIAG(diag::m.resize.add());
     if (!isBound) return o_resize(sc, count, w, h, fmt, flags);
+#ifdef GDIB_OVERLAY_DIAGNOSTICS
+    diag::m.boundResize.add();
+    ++diag::m.generation;
+    diag::m.resizeTid = GetCurrentThreadId();
+    diag::m.resizeWidth = w;
+    diag::m.resizeHeight = h;
+#endif
     releaseTarget();
     if (g_ready) ImGui_ImplDX11_InvalidateDeviceObjects();
     g_dxObjectsReady = false;
     const HRESULT hr = o_resize(sc, count, w, h, fmt, flags);
+    GDIB_DIAG(diag::m.resizeDone.add(); diag::m.resizeResult = hr;
+              if (FAILED(hr)) diag::m.resizeFail.add());
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
         disableOverlay("ResizeBuffers", hr);
     else if (FAILED(hr))

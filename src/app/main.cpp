@@ -70,6 +70,9 @@ static DWORD WINAPI worker(LPVOID) {
     gdia::setIncompatibleNotifier(notifyRuntimeIncompatibleAsync);
     gdia::logInit();
     gdia::logf("=== GDIB 载入 pid=%lu ===", GetCurrentProcessId());
+#ifdef GDIB_OVERLAY_DIAGNOSTICS
+    gdia::logf("OVL-D1 呈现和输入诊断版 编译=%s %s 每秒按 Update 汇总，时长单位为毫秒，-1 表示暂无样本", __DATE__, __TIME__);
+#endif
 
     // 同进程防混装保护：禁止 GDIB.dll 与旧版 GDIA.dll 在同一游戏进程内同时运行
     if (GetModuleHandleW(L"GDIA.dll") != nullptr) {

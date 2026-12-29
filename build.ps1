@@ -3,12 +3,14 @@
 param(
     [string]$Compiler = 'C:\ProgramData\mingw64\mingw64\bin\g++.exe',
     [string]$Gcc      = 'C:\ProgramData\mingw64\mingw64\bin\gcc.exe',
-    [switch]$Test     # 额外编译并运行离线测试
+    [switch]$Test,    # 额外编译并运行离线测试
+    [switch]$OverlayDiagnostics  # 单独输出呈现与输入诊断包所需的 DLL
 )
 
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $build = Join-Path $root 'build'
+if ($OverlayDiagnostics) { $build = Join-Path $build 'overlay-diag' }
 $objDir = Join-Path $root '.build\obj'
 New-Item -ItemType Directory -Force -Path $build, $objDir | Out-Null
 
@@ -85,6 +87,11 @@ $flags = @(
     '-std=c++17', '-O2', '-DNDEBUG', '-Wall', '-Wno-unused-parameter',
     "-I$imgui", "-I$imguiBackends", "-I$root\.build\minhook-1.3.3\include", "-I$root\src", "-I$sqliteDir"
 )
+
+if ($OverlayDiagnostics) {
+    $flags += '-DGDIB_OVERLAY_DIAGNOSTICS'
+    $sources += (Join-Path $root 'src\ui\overlay_diag.cpp')
+}
 
 # ---------- 架构门禁：core 层必须与平台/UI 无关；业务编排层不得直触底层偏移或 game::api()
 $coreFiles = @(Get-ChildItem (Join-Path $root 'src\core') -File -Include *.cpp, *.h -Recurse)

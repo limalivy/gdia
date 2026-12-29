@@ -16,6 +16,7 @@
 #include "game/symbols.h"
 #include "gdia.h"
 #include "ui/input_gate.h"
+#include "ui/overlay_diag.h"
 
 namespace gdia {
 // 跳板：MinHook 填，钩子里调原函数
@@ -85,8 +86,10 @@ static bool hkAddItemDrop(void* sack, void* item, bool findPosition, bool skipSo
 }
 
 static void hkUpdate(void* engine, int unk) {
+    GDIB_DIAG(overlay::diag::onUpdate());
     app::onGameFrame(engine);
     o_update(engine, unk);
+    GDIB_DIAG(overlay::diag::m.updateDone.add());
 }
 
 static PeekMessageAFn o_peekMessageA = nullptr;
@@ -103,6 +106,8 @@ static BOOL WINAPI hkPeekMessageA(LPMSG msg, HWND hwnd, UINT min, UINT max, UINT
         if (!(remove & PM_REMOVE)) return got;
         if (!overlay::isGameMessageContext(msg->hwnd)) return got;
 
+        GDIB_DIAG(if ((msg->message == WM_KEYDOWN || msg->message == WM_SYSKEYDOWN) &&
+                      msg->wParam == VK_F8 && !(msg->lParam & 0x40000000)) overlay::diag::m.queueF8.add());
         if (g_panelVisible) {
             if (msg->message == WM_IME_STARTCOMPOSITION)
                 overlay::inputGate().markImeStart();
@@ -114,6 +119,7 @@ static BOOL WINAPI hkPeekMessageA(LPMSG msg, HWND hwnd, UINT min, UINT max, UINT
             (msg->message == WM_KEYDOWN || msg->message == WM_SYSKEYDOWN || msg->message == WM_KEYUP ||
              msg->message == WM_SYSKEYUP) &&
             msg->wParam == VK_ESCAPE) {
+            GDIB_DIAG(overlay::diag::m.queueKey.add());
             overlay::feedMessage(msg->hwnd, msg->message, msg->wParam, msg->lParam);
             continue;
         }
@@ -123,12 +129,14 @@ static BOOL WINAPI hkPeekMessageA(LPMSG msg, HWND hwnd, UINT min, UINT max, UINT
             (msg->message == WM_CHAR || msg->message == WM_IME_CHAR ||
              msg->message == WM_KEYDOWN || msg->message == WM_KEYUP || msg->message == WM_SYSKEYDOWN ||
              msg->message == WM_SYSKEYUP)) {
+            GDIB_DIAG(overlay::diag::m.queueKey.add());
             if (msg->message == WM_KEYDOWN || msg->message == WM_SYSKEYDOWN) TranslateMessage(msg);
             overlay::feedMessage(msg->hwnd, msg->message, msg->wParam, msg->lParam);
             continue;
         }
         if (!g_panelBlockInput || !isMouseMessage(msg->message)) return got;
 
+        GDIB_DIAG(overlay::diag::m.queueMouse.add());
         overlay::feedMessage(msg->hwnd, msg->message, msg->wParam, msg->lParam);
     }
     if (g_panelVisible) logf("FOCUS 队列连续拦截达到 256 条，下一条直接放行");

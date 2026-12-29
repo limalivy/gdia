@@ -9,6 +9,7 @@
 #include <cstdint>
 
 #include "gdia.h"
+#include "ui/overlay_diag.h"
 
 namespace gdia::overlay {
 
@@ -29,11 +30,14 @@ struct InputGate {
     }
 
     void requestEscape() {
-        InterlockedExchange(&g_requestEscape, 1);
+        [[maybe_unused]] const auto pending = InterlockedExchange(&g_requestEscape, 1);
+        GDIB_DIAG(diag::m.escAsked.add(); if (!pending) diag::m.escStart = GetTickCount64());
     }
 
     bool consumeEscape() {
-        return InterlockedExchange(&g_requestEscape, 0) != 0;
+        const bool taken = InterlockedExchange(&g_requestEscape, 0) != 0;
+        GDIB_DIAG(if (taken) diag::m.escHandled.add());
+        return taken;
     }
 
     void requestClosePanel() {

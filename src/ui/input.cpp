@@ -19,6 +19,7 @@
 #include "ui/ime.h"
 #include "ui/input_gate.h"
 #include "ui/internal.h"
+#include "ui/overlay_diag.h"
 
 // imgui 的头文件里刻意把这条声明放进了 #if 0（避免拖入 <windows.h>），
 // 官方注释要求使用方自己复制一份声明：
@@ -74,6 +75,12 @@ namespace {
 
 LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (g_ready && isGameMessageContext(hwnd)) {
+#ifdef GDIB_OVERLAY_DIAGNOSTICS
+        if (msg == WM_KILLFOCUS) diag::m.focusLost.add();
+        if (msg == WM_SETFOCUS) diag::m.focusGained.add();
+        if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && wp == VK_F8 && !(lp & 0x40000000))
+            diag::m.windowF8.add();
+#endif
         if (!g_visible && ime::isFullscreenSuppressed()) {
             LRESULT imeOut = 0;
             if (ime::handleSuppressedMessage(hwnd, msg, wp, lp, g_origWndProc, imeOut)) return imeOut;
@@ -85,7 +92,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (ime::handleMessage(hwnd, msg, wp, lp, g_origWndProc, imeOut)) return imeOut;
 
         feedMessage(hwnd, msg, wp, lp);
-        if (msg == WM_IME_CHAR || msg == WM_CHAR) return 1;
+        if (msg == WM_IME_CHAR || msg == WM_CHAR) {
+            GDIB_DIAG(diag::m.windowKey.add());
+            return 1;
+        }
         ImGuiIO& io = ImGui::GetIO();
 
         if (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) {
@@ -99,16 +109,22 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 y = pt.y;
             }
             // 只要指针在面板上，一律不往游戏那边传（避免拖动角色/触发技能）
-            if (io.WantCaptureMouse || pointInPanel(x, y)) return 1;
+            if (io.WantCaptureMouse || pointInPanel(x, y)) {
+                GDIB_DIAG(diag::m.windowMouse.add());
+                return 1;
+            }
         }
         // 面板开着时 ESC 不传给游戏；交给渲染帧按「IME组合 → 弹窗 → 主面板」逐层消费
         if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYUP) &&
             wp == VK_ESCAPE) {
+            GDIB_DIAG(diag::m.windowKey.add());
             return 1;
         }
         if (io.WantCaptureKeyboard &&
-            (msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP))
+            (msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP)) {
+            GDIB_DIAG(diag::m.windowKey.add());
             return 1;
+        }
     }
     return CallWindowProcW(g_origWndProc, hwnd, msg, wp, lp);
 }
@@ -292,11 +308,14 @@ HRESULT WINAPI hkDiGetDeviceStateCommon(DiGetDeviceStateFn orig, void* dev, DWOR
     std::lock_guard<std::mutex> lk(g_diMu);
     if (cbData == 16 || cbData == 20) {
         registerDiDeviceLocked(dev, DiDevKind::Mouse);
-        g_diFilter.filterMouseState(cbData, lpvData, shouldBlockDiMouseNow());
+        const bool block = shouldBlockDiMouseNow();
+        GDIB_DIAG(diag::m.diMouse.add(); if (block) diag::m.diMouseGate.add());
+        g_diFilter.filterMouseState(cbData, lpvData, block);
     } else if (cbData == 256) {
         registerDiDeviceLocked(dev, DiDevKind::Keyboard);
-        g_diFilter.filterKeyboardState(cbData, lpvData, g_ready && g_visible && g_panelVisible,
-                                       shouldBlockDiKeyboardNow());
+        const bool block = shouldBlockDiKeyboardNow();
+        GDIB_DIAG(diag::m.diKey.add(); if (block) diag::m.diKeyGate.add());
+        g_diFilter.filterKeyboardState(cbData, lpvData, g_ready && g_visible && g_panelVisible, block);
     }
     return hr;
 }
@@ -332,12 +351,14 @@ HRESULT WINAPI hkDiGetDeviceDataCommon(DiGetDeviceDataFn orig, void* dev, DWORD 
     const DWORD count = *pdwInOut;
     const bool peek = (dwFlags & dinput::kDigddPeek) != 0;
     auto* items = static_cast<dinput::ObjectData*>(rgdod);
+    GDIB_DIAG(diag::m.diData.add());
 
     std::lock_guard<std::mutex> lk(g_diMu);
     if (kind == DiDevKind::Mouse) {
         const bool blockMouse = shouldBlockDiMouseNow();
         if (items && count > 0) {
             *pdwInOut = g_diFilter.filterMouseData(items, count, blockMouse, peek);
+            GDIB_DIAG((peek ? diag::m.diPeekRemoved : diag::m.diRemoved).add(count - *pdwInOut));
         }
         if (blockMouse && hr == kDiBufferOverflow) return S_OK;
     } else if (kind == DiDevKind::Keyboard) {
@@ -345,6 +366,7 @@ HRESULT WINAPI hkDiGetDeviceDataCommon(DiGetDeviceDataFn orig, void* dev, DWORD 
         const bool blockKbd = shouldBlockDiKeyboardNow();
         if (items && count > 0) {
             *pdwInOut = g_diFilter.filterKeyboardData(items, count, visible, blockKbd, peek);
+            GDIB_DIAG((peek ? diag::m.diPeekRemoved : diag::m.diRemoved).add(count - *pdwInOut));
         }
         if (blockKbd && hr == kDiBufferOverflow) return S_OK;
     }

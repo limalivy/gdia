@@ -1,11 +1,14 @@
 ﻿# 使用构建产物生成可直接解压安装的 ZIP。成功时输出 ZIP 的绝对路径。
+param([switch]$OverlayDiagnostics)
 $ErrorActionPreference = 'Stop'
 $gdiaRoot = Split-Path -Parent $PSScriptRoot
 $gdiaVersion = & (Join-Path $PSScriptRoot 'check-game-version.ps1')
-$gdiaPackage = Join-Path $gdiaRoot "build/GDIB-v$gdiaVersion.zip"
+$gdiaBuild = if ($OverlayDiagnostics) { 'build/overlay-diag' } else { 'build' }
+$gdiaSuffix = if ($OverlayDiagnostics) { '-overlay-diag.1' } else { '' }
+$gdiaPackage = Join-Path $gdiaRoot "$gdiaBuild/GDIB-v$gdiaVersion$gdiaSuffix.zip"
 $gdiaFiles = [ordered]@{
-    'GDIB.dll'                   = 'build/GDIB.dll'
-    'd3dcompiler_43.dll'         = 'build/d3dcompiler_43.dll'
+    'GDIB.dll'                   = "$gdiaBuild/GDIB.dll"
+    'd3dcompiler_43.dll'         = "$gdiaBuild/d3dcompiler_43.dll"
     'README.md'                  = 'README.md'
     'game-version.json'          = 'game-version.json'
     'docs/images/gdia-panel.png' = 'docs/images/gdia-panel.png'
