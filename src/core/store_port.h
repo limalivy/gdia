@@ -61,12 +61,19 @@ uint32_t storeAppend(ItemRecord& r);               // 分配 id + 写一块；�
 bool storeRemove(uint32_t id);                     // 释放槽位（取回或删除时调用）
 const std::string& storePath();
 
+struct DescRebuildInfo {
+    bool staleRejected = false;      // 异步重建期间因并发入库/删除/切库而主动放弃覆盖
+    bool allDetailsPresent = false;  // 重建后的全部装备均具备非空属性文本
+    std::string effectiveStamp;      // 实际写入 meta.data_stamp 的指纹（保留旧健康指纹时非空）
+};
+
 // ---- items.desc.db（描述缓存与 SQLite 查询引擎，可重建）
 void descSetTypeResolver(DescTypeResolver resolver);
 bool descFill(std::vector<ItemRecord>& items, std::string& stamp);   // 同步/升级 schema=2，填轻量元数据（不再常驻 lines）
-bool descRebuild(const ItemList& items, const std::string& stamp, bool keepUnrefreshed = false);
+bool descRebuild(const ItemList& items, const std::string& stamp, bool keepUnrefreshed = false,
+                 DescRebuildInfo* infoOut = nullptr);
 bool descRebuildStartAsync(std::shared_ptr<const ItemList> items, const std::string& stamp, bool keepUnrefreshed = false);
-bool descRebuildPoll(bool& running, bool& ok, double* elapsedMs = nullptr);
+bool descRebuildPoll(bool& running, bool& ok, double* elapsedMs = nullptr, DescRebuildInfo* infoOut = nullptr);
 bool descUpsert(const ItemRecord& r, const std::string& stamp);      // 增量写一条（捕获时）
 bool descDelete(uint32_t id);                                        // 删一条（取回或删除时）
 bool descListTypes(bool hardcore, std::vector<std::string>& outTypes, size_t* modeCount = nullptr);

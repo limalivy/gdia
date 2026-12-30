@@ -30,8 +30,11 @@ std::string storeDir();   // %LOCALAPPDATA%\GDIB
 uint64_t dataVersion();
 size_t libraryMaxItems();
 void requestInsert(uint32_t id);
+void cancelPendingInserts();
 size_t pendingInsertCount();
 const char* storeIssue();
+bool activeWorldModKnown();
+std::string activeWorldMod();
 
 struct UnifiedConflictUiState {
     StoreConflictReport report;
@@ -67,6 +70,7 @@ void requestStoreLegacyRelock();
 enum class DeleteStatus { Ready, Pending, Failed };
 DeleteStatus deleteStatus();
 void requestDelete(uint32_t id);
+void clearDeleteFailed();
 
 bool groundPickupAvailable();
 bool groundPickupEnabled();
@@ -79,11 +83,14 @@ bool setLootFilterConfig(const loot_filter::Config& cfg);  // 立即生效，返
 // ---- 游戏数据指纹 / 缓存重建（面板「刷新缓存」）
 // 库里的名称和属性行是捕获那一刻游戏生成的快照；ARZ 或 Text_*.arc 变了就得重建。
 bool dataChanged();     // 磁盘数据与本库文本对应的版本不一致
+bool canRefreshCache(); // 当前是否满足刷新缓存的全部前置条件（有本 Mod 装备、非只读且接口就绪）
 bool refreshBusy();     // 正在重建（期间面板锁定输入）
 bool refreshWriting();  // 文本已生成完毕，正在后台写入缓存数据库
 long refreshDone();     // 本次已重建件数
 long refreshTotal();    // 本次总件数
 long refreshFailed();   // 上一次重建失败的件数
+bool refreshWriteFailed(); // 上一次后台写盘失败
+void clearRefreshFailed(); // 关闭上次刷新失败提示
 void requestRefresh();  // 面板点击 → 游戏线程分帧执行
 
 // 本地检索索引快速修复（直接从内存装备本体重建干净 items.desc.db，不依赖游戏造物、不改动装备主档）
@@ -125,7 +132,9 @@ void tickPresentWatchdog();
 bool isPresentAliveForInput();
 bool isPresentStalled();
 
-// 游戏内醒目红色警告悬浮提示（面板关闭时画在 swapchain 上，不抢焦点）
+// 游戏内顶部悬浮提示（面板关闭时画在 swapchain 上，不抢焦点；分 Info / Warn / Error 三级样式）
+void showInfoToast(const char* title, const char* detail, unsigned long long ms = 4500);
+void showWarnToast(const char* title, const char* detail, unsigned long long ms = 4500);
 void showAlertToast(const char* title, const char* detail, unsigned long long ms = 4500);
 }  // namespace overlay
 

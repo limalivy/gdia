@@ -1,6 +1,7 @@
 // 只在独立测试进程中构造边界快照、历史以及文件拒写，不向 DLL 增加测试入口。
 #include "core/library.h"
 #include "platform/store.cpp"
+#include <fstream>
 #include <future>
 
 using namespace gdia;
@@ -52,16 +53,17 @@ void testStorage(const std::string& root) {
     }
     storeShutdown();
     openLocal(root + "\\return", rows);
-    check(storeAppend(item) == 1 && storeBeginReturn(1), "本地交付前记录取回意图");
-    closeLocalWalFile();
-    HANDLE lock = CreateFileW(toWidePath(walPath()).c_str(), GENERIC_READ, 0, nullptr,
-                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    check(lock != INVALID_HANDLE_VALUE, "独占本地日志");
-    check(!storeRemove(1) && !storeWritable(), "交付后日志拒写，禁止重领");
-    CloseHandle(lock);
+    check(storeAppend(item) == 1 && storeCanRemove(1), "本地入库后只读前置校验通过");
+    check(GetFileAttributesW(toWidePath(root + "\\return\\return.pending").c_str()) == INVALID_FILE_ATTRIBUTES,
+          "纯内存取回绝不创建 return.pending");
+    // 即使磁盘残留旧版或损坏的 return.pending，重启后也完全无视并保持可写
+    {
+        std::ofstream legacyPending(root + "\\return\\return.pending", std::ios::binary | std::ios::trunc);
+        legacyPending << "LEGACY_CORRUPT_RETURN_PENDING";
+    }
     storeShutdown();
     openLocal(root + "\\return", rows);
-    check(rows.size() == 1 && !storeWritable() && !storeBeginReturn(1), "重启后保留待核对状态");
+    check(rows.size() == 1 && storeWritable() && storeCanRemove(1), "重启后完全无视旧版 return.pending 且保持可写");
     storeShutdown();
 
     openLocal(root + "\\size", rows);

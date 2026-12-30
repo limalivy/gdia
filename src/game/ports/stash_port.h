@@ -30,6 +30,7 @@ bool gameTextLineStrideProbed();
 void setGameTextLineStrideForTest(size_t stride, bool probed = true);
 bool selfTestFailed();
 bool abiReadOnlyLock();
+const char* abiLockCode();  // 返回首个触发只读保护的唯一问题编号（E105~E110），未触发返回 nullptr
 void resetAbiGuardsForTest();
 
 struct SelfTestResult {

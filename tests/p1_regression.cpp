@@ -108,12 +108,15 @@ static void testRecovery(const std::string& root) {
     check(!lib::pendingContains(1) && lib::contains(1), "跨 Mod 取消取回并保留原件");
     check(lib::enqueueInsert(1), "未交付队首恢复可取回");
     lib::pendingPop();
-    check(storeBeginReturn(1) && lib::markReturned(1), "交付后在内存中禁用重领");
+    check(lib::markReturned(1), "交付后在内存中禁用重领");
     g_pendingRemoval = {1, storeVaultId(), g_activeCloudMode, itemContentSignature(now)};
+    refreshStoreIssueFromState();
+    check(storeIssue() != nullptr && std::string(storeIssue()).find("[E505]") != std::string::npos,
+          "内存补交移除期间展示 E505 提示");
     g_stashOpen = 0;
     processInserts();
-    check(!lib::contains(1) && !g_pendingRemoval && !storeInterruptedReturn() && storeWritable(),
-          "关仓后仍能补交原件移除并清理凭据");
+    check(!lib::contains(1) && !g_pendingRemoval && storeIssue() == nullptr && storeWritable(),
+          "关仓后仍能在当前进程内存补交原件移除并自动恢复可写");
     StoreConflictReport compared;
     check(storeBuildHistoryCompare(history, compared) && compared.diff.onlyInBCount == 1 &&
           compared.diff.mergeableCount == 0 && compared.diff.skippedOldCount == 1 &&
@@ -122,22 +125,118 @@ static void testRecovery(const std::string& root) {
     check(!storeApplyHistoryAction(history, StoreConflictAction::MergeUniqueAdds, unchanged) &&
           !lib::contains(1), "零新增合并不发布");
 
-    ItemRecord held = y;
-    check(lib::add(held, "test") && storeBeginReturn(held.id), "S06 准备未决取回");
-    storeShutdown();
-    check(lib::init(prepareStore(root, g_activeCloudMode)).storeOk, "S06 重开本地库");
-    syncUnifiedConflictState();
-    HANDLE hold = CreateFileA((root + "\\return.pending").c_str(), GENERIC_READ,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-    check(hold != INVALID_HANDLE_VALUE, "S06 暂时占用凭据");
-    requestUnifiedConflictAction(StoreConflictAction::ResolvePendingRemove);
-    processStoreConflictResolution();
-    CloseHandle(hold);
-    check(!lib::contains(held.id) && g_unifiedUiState.report.pendingReturn.cleanupOnly && storeIssue(),
-          "S06 清理失败时立即同步列表，界面只提供清理重试");
-    requestUnifiedConflictAction(StoreConflictAction::ResolvePendingRemove);
-    processStoreConflictResolution();
-    check(!g_unifiedUiState.report.active && !storeIssue() && storeWritable(), "S06 重试后恢复正常操作");
+    // 端到端纯内存取回链路与边界回归：点击取回/仓库满/AddItem 拒收均零改档，仅真实转移成功后落盘，重启清空队列
+    {
+        ItemRecord pItem = y;
+        pItem.id = 0;
+        pItem.mod.clear();
+        pItem.seed = 777;
+        check(lib::add(pItem, "test") && storeCheckpointNow(), "纯内存取回测试：写入 1 件并合并主档");
+        const uint32_t retId = pItem.id;
+        const std::string mainPath = storePath();
+        const std::string walFile = walPath();
+        const std::string pendingFile = root + "\\return.pending";
+        auto readRaw = [](const std::string& p) {
+            std::vector<uint8_t> out;
+            FILE* f = fopen(p.c_str(), "rb");
+            if (!f) return out;
+            fseek(f, 0, SEEK_END);
+            const long sz = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            if (sz > 0) {
+                out.resize(static_cast<size_t>(sz));
+                fread(out.data(), 1, out.size(), f);
+            }
+            fclose(f);
+            return out;
+        };
+        const auto mainBefore = readRaw(mainPath);
+        const auto walBefore = readRaw(walFile);
+
+        // 1) 点击取回：仅改内存队列，GDIB 存档字节零变化、不生成 return.pending
+        requestInsert(retId);
+        check(lib::pendingContains(retId) && readRaw(mainPath) == mainBefore && readRaw(walFile) == walBefore &&
+                  GetFileAttributesA(pendingFile.c_str()) == INVALID_FILE_ATTRIBUTES,
+              "点击取回仅写入内存队列，不改动主档/WAL 且不创建 return.pending");
+
+        // 准备假游戏仓库接口以覆盖满仓 / AddItem 拒收 / AddItem 成功
+        static int s_createdCnt = 0, s_recycledCnt = 0, s_addItemCalls = 0;
+        static bool s_findPosOk = false, s_addItemRet = false;
+        static int s_fakeObj = 0;
+        static void* s_sacks[2] = {reinterpret_cast<void*>(0x3001), reinterpret_cast<void*>(0x3002)};
+        static MsvcVectorView<void*> s_transferVec{s_sacks, s_sacks + 2, s_sacks + 2};
+        s_createdCnt = s_recycledCnt = s_addItemCalls = 0;
+        s_findPosOk = false;
+        s_addItemRet = false;
+        const auto savedApiRet = a;
+        const auto savedAddItemRet = o_addItem;
+        writeMsvcString(mod, "");
+        a.getPlayerTransfer = [](void*) -> MsvcVectorView<void*>* { return &s_transferVec; };
+        a.createItem = [](const Replica*) -> void* { ++s_createdCnt; return &s_fakeObj; };
+        a.destroyObjectEx = [](void*, void*, const char*, int) { ++s_recycledCnt; };
+        a.getReplica = [](const void*, Replica* out) {
+            writeMsvcString(out->baseRecord, "records/items/test/yb.dbr");
+            out->seed = 777;
+            out->stackSize = 1;
+        };
+        a.findNextPosition = [](const void*, const void*, void* rect, bool) -> bool {
+            if (!s_findPosOk) return false;
+            auto* pos = static_cast<float*>(rect);
+            pos[0] = 1.0f; pos[1] = 2.0f; pos[2] = 1.0f; pos[3] = 1.0f;
+            return true;
+        };
+        o_addItem = [](void*, const void*, void*, bool) -> bool {
+            ++s_addItemCalls;
+            return s_addItemRet;
+        };
+        g_stashOpen = 1;
+        g_worldAlive = 1;
+        g_insertRetryAtMs = 0;
+
+        // 2) 共享仓库取货页已满：临时对象立即回收、不调用 AddItem、装备留在队首、主档/WAL 零修改
+        processInserts();
+        check(s_createdCnt == 1 && s_recycledCnt == 1 && s_addItemCalls == 0 &&
+                  lib::pendingContains(retId) && lib::contains(retId) &&
+                  readRaw(mainPath) == mainBefore && readRaw(walFile) == walBefore &&
+                  GetFileAttributesA(pendingFile.c_str()) == INVALID_FILE_ATTRIBUTES,
+              "共享仓库满页时回收临时对象、零修改存档并保留内存队首");
+
+        // 3) 仓库有空位但 AddItem 拒收：临时对象立即回收、主档/WAL 零修改、装备留在队首
+        s_findPosOk = true;
+        s_addItemRet = false;
+        g_insertRetryAtMs = 0;
+        processInserts();
+        check(s_createdCnt == 2 && s_recycledCnt == 2 && s_addItemCalls == 1 &&
+                  lib::pendingContains(retId) && lib::contains(retId) &&
+                  readRaw(mainPath) == mainBefore && readRaw(walFile) == walBefore &&
+                  GetFileAttributesA(pendingFile.c_str()) == INVALID_FILE_ATTRIBUTES,
+              "AddItem 拒收时回收临时对象、零修改存档并保留内存队首");
+
+        // 4) 仓库有空位且 AddItem 真实接收：不回收对象（归游戏所有）、立即从内存与存档移除、零 return.pending
+        s_addItemRet = true;
+        g_insertRetryAtMs = 0;
+        processInserts();
+        check(s_createdCnt == 3 && s_recycledCnt == 2 && s_addItemCalls == 2 &&
+                  !lib::pendingContains(retId) && !lib::contains(retId) &&
+                  GetFileAttributesA(pendingFile.c_str()) == INVALID_FILE_ATTRIBUTES,
+              "AddItem 真实转移成功后才修改存档移除装备且不写 return.pending");
+
+        // 5) 进程重启后队列不跨进程延续：重新排队一件后重启，装备安全留在库中且队列为空
+        ItemRecord restartItem = y;
+        restartItem.id = 0;
+        restartItem.mod.clear();
+        restartItem.seed = 888;
+        check(lib::add(restartItem, "test"), "纯内存取回测试：准备重启校验装备");
+        requestInsert(restartItem.id);
+        check(lib::pendingContains(restartItem.id), "重启前在内存队列中");
+        storeShutdown();
+        check(lib::init(prepareStore(root, g_activeCloudMode)).storeOk &&
+                  lib::pendingCount() == 0 && lib::contains(restartItem.id) && storeWritable(),
+              "进程重启后纯内存取回队列自动清空，装备安全保留在库中且可写");
+
+        a = savedApiRet;
+        o_addItem = savedAddItemRet;
+    }
 
     now.id = 0;
     check(lib::add(now, "test"), "建立删除回归记录");
@@ -1910,6 +2009,173 @@ static void testFreshUserAndDescRepair(const char* workDir) {
     g_storeInitialized = savedInit;
 }
 
+static void testUxPromptsAndStateRegressions(const char* workDir) {
+    const std::string dir = std::string(workDir) + "\\ux_prompts_state_test";
+    CreateDirectoryA(dir.c_str(), nullptr);
+    storeShutdown();
+
+    const std::string savedDir = g_storeDir;
+    const GameCloudState savedCloud = g_activeCloudMode;
+    const bool savedInit = g_storeInitialized.load();
+    const auto savedApi = game::api();
+    const LONG savedWorld = g_worldAlive;
+    const std::string savedStampCur = g_dataStampCurrent;
+    const std::string savedStampSaved = g_dataStampSaved;
+    const LONG savedDataChanged = g_dataChanged;
+
+    static int fakeEngine = 0;
+    static MsvcString s_modStr;
+    initMsvcString(s_modStr);
+    auto setWorldMod = [](const std::string& m) {
+        writeMsvcString(s_modStr, m);
+        updateCachedWorldMod();
+    };
+    g_engine = &fakeEngine;
+    auto& a = game::api();
+    a.getGameInfo = [](void* e) { return e; };
+    a.getMainPlayer = [](const void* e) { return const_cast<void*>(e); };
+    a.getModName = [](const void*) -> const void* { return &s_modStr; };
+    a.getCloudStorage = [](const void*) { return false; };
+    a.isHardcore = [](const void*) { return false; };
+
+    g_storeDir = dir;
+    g_activeCloudMode = GameCloudState::Disabled;
+    g_worldAlive = 1;
+    setWorldMod("");
+    const auto initRes = lib::init(prepareStore(dir, g_activeCloudMode));
+    g_storeInitialized = true;
+    check(initRes.storeOk && initRes.loaded == 0, "UX1: 空库初始化成功");
+
+    // 1) 新用户 0 件装备与首次入库：不误报 dataChanged；只有跨 Mod 装备时 dataChanged=false 且 canRefreshCache=false
+    g_dataStampCurrent = "stamp_v1";
+    g_dataStampSaved.clear();
+    g_dataChanged = 0;
+    {
+        const bool hasCurMod = lib::count() > 0 && lib::hasItemsInMod(activeWorldMod());
+        g_dataChanged = (hasCurMod && g_dataStampCurrent != g_dataStampSaved) ? 1 : 0;
+    }
+    check(!dataChanged() && !canRefreshCache(), "UX1: 空库新用户绝不触发缓存更新提示且禁用刷新按钮");
+
+    ItemRecord modOnly;
+    modOnly.baseRecord = "records/items/test/ux_mod_only.dbr";
+    modOnly.name = "Mod装备";
+    modOnly.mod = "grim_mod_x";
+    modOnly.stackSize = 1;
+    modOnly.seed = 10;
+    check(lib::add(modOnly, "old_stamp"), "UX1: 添加仅属于第三方 Mod 的装备");
+    check(!lib::hasItemsInMod("") && lib::hasItemsInMod("grim_mod_x") && !canRefreshCache(),
+          "UX1: 原版世界下库内仅有跨 Mod 装备时 canRefreshCache 为 false");
+    check(overlay::isCrossModItem(modOnly), "UX1: 面板精准识别第三方 Mod 装备为跨 Mod");
+    ItemRecord crucibleItem = modOnly;
+    crucibleItem.mod = "survivalmode";
+    check(!overlay::isCrossModItem(crucibleItem), "UX1: 生存模式（survivalmode）归属原版，不误标为跨 Mod");
+
+    // 2) 首次空库捕获同步 g_dataStampSaved，且 queuedIds vs nonAvailableIds 区分 + cancelPendingInserts
+    storeShutdown();
+    const std::string dir2 = std::string(workDir) + "\\ux_queue_state_test";
+    CreateDirectoryA(dir2.c_str(), nullptr);
+    g_storeDir = dir2;
+    check(lib::init(prepareStore(dir2, g_activeCloudMode)).storeOk, "UX2: 初始化空库");
+    g_dataStampCurrent = "stamp_fresh_1";
+    g_dataStampSaved.clear();
+    g_dataChanged = 0;
+    ItemRecord first;
+    first.baseRecord = "records/items/test/ux_first.dbr";
+    first.name = "首件装备";
+    first.stackSize = 1;
+    first.seed = 1;
+    first.lines = {{7, "首件装备"}, {0, "+50% 火焰伤害"}};
+    check(saveCapturedRecord(first, "测试"), "UX2: 首件入库");
+    check(!dataChanged() && g_dataStampSaved == "stamp_fresh_1", "UX2: 首件入库后自动对齐数据指纹，不弹缓存更新提示");
+
+    ItemRecord second = first;
+    second.id = 0;
+    second.seed = 2;
+    second.name = "第二件装备";
+    second.lines = {{6, "第二件装备"}, {0, "+40% 冰冷伤害"}};
+    check(lib::add(second, "stamp_fresh_1"), "UX2: 添加第二件装备");
+
+    check(lib::enqueueInsert(first.id) && lib::markReturned(second.id), "UX2: 1号排队待入仓、2号标记已取回");
+    const auto qIds = lib::queuedIds();
+    const auto naIds = lib::nonAvailableIds();
+    check(qIds.size() == 1 && qIds[0] == first.id && naIds.size() == 2,
+          "UX2: queuedIds 与 nonAvailableIds 精确区分[待入仓]与[已取回]");
+    cancelPendingInserts();
+    ItemRecord checkFirst, checkSecond;
+    check(pendingInsertCount() == 0 && lib::read(first.id, checkFirst) &&
+              checkFirst.returnState == ReturnState::Available &&
+              lib::read(second.id, checkSecond) && checkSecond.returnState == ReturnState::Returned,
+          "UX2: 取消排队仅恢复 Queued 装备，绝不影响已取回装备");
+
+    // 3) processDescRepair() 默认保留健康属性与指纹
+    requestRepairDescIndex();
+    for (int i = 0; i < 400; ++i) {
+        processDescRepair();
+        if (descRepairStatus() != DescRepairStatus::Running) break;
+        Sleep(5);
+    }
+    std::vector<TextLine> repairedLines;
+    check(descRepairStatus() == DescRepairStatus::Succeeded &&
+              descLoadLines(first.id, repairedLines) && repairedLines.size() == 2 && !dataChanged(),
+          "UX3: processDescRepair 保留完整属性行并保持 dataChanged=false");
+
+    // 4) 精确 ABI 错误码（E108）透传至 abiLockCode 与 storeIssue
+    {
+        gdia::GetDisplayTextFn badDisplayFn = [](const void*, const void*, MsvcGameTextVector* v, bool) {
+            static gdia::GameTextLineW dummy{};
+            v->begin = &dummy;
+            v->end = nullptr;
+        };
+        static void* badSlots[] = {reinterpret_cast<void*>(badDisplayFn)};
+        static void** badItem = badSlots;
+        const int savedSlot = game::displayTextSlot();
+        game::setDisplayTextSlotForTest(0);
+        game::ports::resetAbiGuardsForTest();
+        game::ports::setGameTextLineStrideForTest(64, true);
+        ItemRecord dummyRec;
+        const auto st = game::ports::fillDisplayText(&fakeEngine, &badItem, dummyRec);
+        const char* issue = storeIssue();
+        check(st == game::ports::DisplayTextStatus::LayoutMismatch &&
+                  game::ports::abiReadOnlyLock() &&
+                  std::string(game::ports::abiLockCode()) == "E108" &&
+                  issue != nullptr && std::string(issue).find("[E108]") != std::string::npos,
+              "UX4: ABI 布局异常精确记录 E108 并透传到面板 storeIssue");
+        game::setDisplayTextSlotForTest(savedSlot);
+        game::ports::resetAbiGuardsForTest();
+    }
+
+    // 5) 历史对比弹窗打开期间触发 onPanelHidden() 自动调用 clearHistoryCompare()，避免冲突状态卡死
+    {
+        {
+            std::lock_guard<std::mutex> lk(g_unifiedMu);
+            g_unifiedUiState = {};
+            g_unifiedUiState.report.active = true;
+            g_unifiedUiState.activeHistoryId = "hist_mock_1";
+            g_restoreReportRequested = false;
+        }
+        overlay::g_conflictPopupWasOpen = true;
+        overlay::onPanelHidden();
+        {
+            std::lock_guard<std::mutex> lk(g_unifiedMu);
+            check(!overlay::g_conflictPopupWasOpen && g_unifiedUiState.activeHistoryId.empty() &&
+                      g_restoreReportRequested,
+                  "UX5: 历史对比弹窗期间关闭面板自动还原底层冲突状态");
+            g_restoreReportRequested = false;
+        }
+    }
+
+    freeMsvcString(s_modStr);
+    storeShutdown();
+    g_storeDir = savedDir;
+    g_activeCloudMode = savedCloud;
+    g_storeInitialized = savedInit;
+    game::api() = savedApi;
+    g_worldAlive = savedWorld;
+    g_dataStampCurrent = savedStampCur;
+    g_dataStampSaved = savedStampSaved;
+    g_dataChanged = savedDataChanged;
+}
+
 int main(int argc, char** argv) {
     check(argc == 2, "必须提供空的临时测试目录");
     testStorage(argv[1]);
@@ -1928,6 +2194,7 @@ int main(int argc, char** argv) {
     testCrucibleModCompatibility(argv[1]);
     testPresentWatchdogFailOpen();
     testFreshUserAndDescRepair(argv[1]);
+    testUxPromptsAndStateRegressions(argv[1]);
     storeShutdown();
     puts("存档、取回、拾取恢复、ImGui 删除和 WARP 渲染回归通过");
     return 0;

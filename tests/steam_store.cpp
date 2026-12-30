@@ -442,10 +442,8 @@ void testIagdInbox(const std::string& dir, bool cloud) {
         checkNotice("重启游戏后会自动重试");
         writeWalFails = false;
     } else {
+        // 遗留 return.pending 不再阻塞本地导入（仅靠文件锁定验证原子替换失败保留整批）
         writeRawFile(dir + "\\return.pending", {1});
-        require(openStore(dir, false, items) && items.size() == 1 && exists(pending), "取回未完成时暂缓导入");
-        checkNotice("导入暂缓");
-        require(DeleteFileA((dir + "\\return.pending").c_str()), "清理模拟取回标记");
         HANDLE lock = CreateFileA(gdia::walPath().c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         require(lock != INVALID_HANDLE_VALUE && openStore(dir, false, items) && items.size() == 1 &&
@@ -513,8 +511,7 @@ void testStoreChurn(const std::string& root, bool cloud) {
     require(isGsv2Bytes(fileBytes(store)) && peak < 4096, "36 件装备的 GSV2 主库高度紧凑（< 4 KiB，旧版为 74 KiB）");
 
     const auto remove = [](uint32_t id) {
-        require(gdia::storeBeginReturn(id) && gdia::storeRemove(id) && gdia::descDelete(id), "测试取回");
-        gdia::storeFinishReturn();
+        require(gdia::storeCanRemove(id) && gdia::storeRemove(id) && gdia::descDelete(id), "测试取回");
     };
     HANDLE blocker = INVALID_HANDLE_VALUE;
     if (cloud) {
@@ -553,9 +550,8 @@ void testStoreChurn(const std::string& root, bool cloud) {
     require(sqlite3_open_v2(desc.c_str(), &writer, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK &&
                 sqlite3_exec(writer, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK,
             "模拟描述库写入占用");
-    require(gdia::storeBeginReturn(gear.id) && gdia::storeRemove(gear.id) && !gdia::descDelete(gear.id),
+    require(gdia::storeCanRemove(gear.id) && gdia::storeRemove(gear.id) && !gdia::descDelete(gear.id),
             "取回成功后记录描述清理失败");
-    gdia::storeFinishReturn();
     sqlite3_close(writer);
 
     for (uint32_t cycle = 0; cycle < cycles; ++cycle) {
@@ -570,7 +566,7 @@ void testStoreChurn(const std::string& root, bool cloud) {
         const auto beforeDeleteWal = steamWalFile;
         writeFails = true;
         require(!gdia::storeRemove(35) && steamWalFile == beforeDeleteWal && fileBytes(wal) == beforeDeleteWal &&
-                    gdia::storeWritable() && gdia::storeInterruptedReturn() == 0,
+                    gdia::storeWritable(),
                 "直接删除提交失败时保留装备和 WAL 备份，仍可重试");
         writeFails = false;
         require(fileBytes(wal) == steamWalFile, "Steam WAL 增量备份在多轮存取后与云快照一致");
@@ -1334,9 +1330,9 @@ void testV1AutoUpgradeAndOneWay(const std::string& root, bool cloud) {
                 "v2 持久化后重启稳定保持 v2，绝不退回 v1");
     }
 
-    // 2) Steam 存在未确认 v1 return.pending 时：暂缓自动升级，原 v1 文件一字不改
+    // 2) Steam 存在旧版 v1 return.pending 时：直接无视并正常自动升级到 GSV2
     if (cloud) {
-        const std::string dir = root + "\\v1-return-guard";
+        const std::string dir = root + "\\v1-legacy-return-ignored";
         createDir(dir);
         auto v1Item = item("records/items/test/ret.dbr", 99);
         v1Item.id = 1;
@@ -1345,7 +1341,6 @@ void testV1AutoUpgradeAndOneWay(const std::string& root, bool cloud) {
         steamFile = v1Main;
         steamWalFile.clear();
 
-        // 提前在账号目录放置绑定 v1 槽位 CRC 的 return.pending
         const std::string accDir = dir + "\\steam\\" + std::to_string(steamAccount);
         createDir(dir + "\\steam");
         createDir(accDir);
@@ -1355,9 +1350,9 @@ void testV1AutoUpgradeAndOneWay(const std::string& root, bool cloud) {
         writeRawFile(accDir + "\\return.pending", intentBytes);
 
         std::vector<gdia::ItemRecord> items;
-        require(openStore(dir, true, items) && items.size() == 1 && !gdia::storeWritable() &&
-                    gdia::storeInterruptedReturn() == 1 && steamFile == v1Main,
-                "存在未确认 v1 return.pending 时暂缓自动升级，保护原 v1 主档且锁定取回");
+        require(openStore(dir, true, items) && items.size() == 1 && gdia::storeWritable() &&
+                    isGsv2Bytes(steamFile),
+                "存在旧版 v1 return.pending 时直接无视并正常升级到 GSV2");
     }
 
     printf("%s v1 自动单向升级测试通过\n", cloud ? "Steam" : "本地");
@@ -2150,59 +2145,23 @@ void edgeMixedOperations(const std::string& path) {
     printf("  模型种子 61729，新增 %u、删除 %u、主动检查点 %u、重开核对 %u\n", adds, removes, checkpoints, reloads);
 }
 
-void edgeV1ConflictWithPendingReturn(const std::string& path) {
-    EdgeStore trial(path, true);
-    auto base = item("pending");
-    base.id = 3;
-    std::vector<uint32_t> slotCrcs;
-    const auto main = makeV1MainFile({base}, 70, 15000, &slotCrcs);
-    auto wal = makeV1WalHeader(14999, testCrc32(main.data(), main.size()), 1, 70);
-    auto added = item("foreign-add");
-    added.id = 70;
-    appendV1WalRecord(wal, 1, 1, 70, encodeV1ItemPayload(added));
-    const auto accountDir = gdia::prepareStore(path, gdia::GameCloudState::Enabled);
-    std::vector<uint8_t> pending;
-    putU32(pending, base.id);
-    putU32(pending, slotCrcs[0]);
-    writeRawFile(accountDir + "\\return.pending", pending);
-    trial.setMain(main);
-    trial.setWal(wal);
-    trial.open();
-    const auto interruptedId = gdia::storeInterruptedReturn();
-    std::vector<gdia::ItemRecord> rescued;
-    const bool accepted = gdia::storeResolveConflict(gdia::StoreConflictAction::AdoptA, rescued);
-    const bool published = isGsv2Bytes(trial.mainBytes());
-    printf("  观察：待确认取回 ID=%u，冲突处理成功=%d，已发布 v2=%d\n", interruptedId, accepted, published);
-    expectEdge(interruptedId == 3 && !accepted && trial.mainBytes() == main && trial.walBytes() == wal,
-               "v1 WAL 冲突不得绕过在途取回保护并升级");
-    if (published) {
-        trial.open();
-        printf("  再开：ID 3 可见=%d，可写=%d，原 v1 标记存在=%d\n", hasIds(trial.items, {3}),
-               gdia::storeWritable(), exists(accountDir + "\\return.pending"));
-    }
-}
-
-void edgePendingReturnWithBrokenFrame(const std::string& path) {
+void edgeLegacyReturnPendingIgnored(const std::string& path) {
     EdgeStore trial(path, true);
     trial.makeMain(2);
-    const auto original = trial.mainBytes();
-    require(gdia::storeBeginReturn(1), "创建已落盘的待确认取回");
-    const auto pending = gdia::storePath().substr(0, gdia::storePath().find_last_of('\\')) + "\\return.pending";
-    const auto marker = fileBytes(pending);
-    auto damaged = original;
-    damaged[findGsv2FrameOffset(damaged, 0) + 16] ^= 1;
-    require(DeleteFileA(gdia::storePath().c_str()), "模拟健康本机主档备份暂不可用");
-    trial.setMain(damaged);
+    const auto accountDir = gdia::storePath().substr(0, gdia::storePath().find_last_of('\\'));
+    const std::string pending = accountDir + "\\return.pending";
+    // 写入损坏字节与伪造 8B 旧版 return.pending 均必须完全无视
+    writeRawFile(pending, {0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02});
     trial.open();
-    const bool markerPreserved = exists(pending) && fileBytes(pending) == marker;
-    expectEdge(isRescueActive() && markerPreserved,
-               "不完整抢救结果不能据装备缺失清除待确认取回");
-    trial.setMain(original);
+    expectEdge(hasIds(trial.items, {1, 2}) && gdia::storeWritable() && !gdia::storeConflictReport().active,
+               "损坏的旧版 return.pending 必须完全无视且不影响可写");
+    std::vector<uint8_t> v1Pending;
+    putU32(v1Pending, 1);
+    putU32(v1Pending, 0x12345678u);
+    writeRawFile(pending, v1Pending);
     trial.open();
-    printf("  观察：抢救时标记仍存在=%d，原档恢复后待确认 ID=%u，可写=%d\n",
-           markerPreserved, gdia::storeInterruptedReturn(), gdia::storeWritable());
-    expectEdge(hasIds(trial.items, {1, 2}) && gdia::storeInterruptedReturn() == 1 && !gdia::storeWritable(),
-               "主档恢复后待确认的装备仍须禁止第二次取回");
+    expectEdge(hasIds(trial.items, {1, 2}) && gdia::storeWritable() && !gdia::storeConflictReport().active,
+               "8 字节旧版 return.pending 必须完全无视且不影响可写");
 }
 
 int runEdgeCases(const std::string& root, const char* selected) {
@@ -2223,7 +2182,6 @@ int runEdgeCases(const std::string& root, const char* selected) {
         {"M08", edgeV1TransitionIdentity},
         {"M09", edgeV1BackupBlocked},
         {"M10", edgeV1EmptySlots},
-        {"M11", edgeV1ConflictWithPendingReturn},
         {"W01", edgeWalSameCheckpointOnRetry},
         {"W02", edgeWalPrefix<false>},
         {"W03", edgeWalPrefix<true>},
@@ -2235,7 +2193,7 @@ int runEdgeCases(const std::string& root, const char* selected) {
         {"W09", edgeWalPostCheckpointSuffix},
         {"W10", edgeWalRescueResetFailure},
         {"W11", edgeCloudSnapshotRollback},
-        {"W12", edgePendingReturnWithBrokenFrame},
+        {"W12", edgeLegacyReturnPendingIgnored},
     };
 
     quiet = true;
@@ -2445,16 +2403,26 @@ void testGdibRebrandAndMigration(const std::string& base) {
                     steamLegacyMain.size() == 128 && memcmp(steamLegacyMain.data() + 16, "GDIBTOMB", 8) == 0,
                 "G5a: 有凭据时旧云键消失自动恢复墓碑");
 
-        // 5a2: 无迁移凭据且旧云键消失 → 标记 TombstoneMissing 待核对
+        // 5a2-pure: 无迁移凭据且旧云键缺失 → 视同纯 GDIB 用户，绝不误报 TombstoneMissing
+        const auto savedMigMeta = steamMigrationMeta;
         steamLegacyMain.clear();
         steamMigrationMeta.clear();
         DeleteFileA((gdibRoot + "\\steam\\" + std::to_string(steamAccount) + "\\migration.receipt").c_str());
+        require(openStore(gdibRoot, true, items, gdiaRoot) && gdia::storeWritable() &&
+                    !gdia::storeLegacyGuardInfo().active,
+                "G5a2-pure: 无迁移凭据且旧云键为空时不误报 TombstoneMissing");
+
+        // 5a2-migrated: 存在迁移凭据且旧云键缺失、同时 Steam 写保护标记失败 → 标记 TombstoneMissing 待核对
+        steamMigrationMeta = savedMigMeta;
+        steamLegacyMain.clear();
+        failWriteKeys.insert(gdia::steam_cloud::kLegacyMainFile);
         require(openStore(gdibRoot, true, items, gdiaRoot) && gdia::storeLegacyGuardInfo().active &&
                     gdia::storeLegacyGuardInfo().kind == gdia::LegacyGuardKind::TombstoneMissing,
-                "G5a2: 无凭据时旧云键消失标记 TombstoneMissing");
+                "G5a2-migrated: 有迁移凭据且无法自动补写墓碑时标记 TombstoneMissing");
+        failWriteKeys.erase(gdia::steam_cloud::kLegacyMainFile);
         require(gdia::storeRelockLegacyTombstone() && !gdia::storeLegacyGuardInfo().active &&
                     steamLegacyMain.size() == 128,
-                "G5a2: 确认后重锁墓碑成功");
+                "G5a2-migrated: 确认后重锁墓碑成功");
 
         // 5b: 旧云键被活跃旧版 v1 会话覆盖为 2 件（新增 b）
         auto b = item("records/items/test/g5_b_old_v1.dbr", 902); b.id = 2;
@@ -2521,7 +2489,7 @@ void testGdibRebrandAndMigration(const std::string& base) {
         require(gdia::storeAppend(i4) == 4, "G6: 迁移后 nextId 单调递增");
     }
 
-    // G7 + G8：pickup.pending 绝不自动合入（走人工核对 + pickup.handled 防复现）；return.pending 匹配时暂缓迁移
+    // G7 + G8：pickup.pending 绝不自动合入；旧版 return.pending 直接无视且不阻塞迁移
     {
         const std::string dir = base + "\\g7-g8-pending";
         const std::string gdibRoot = dir + "\\GDIB";
@@ -2548,31 +2516,27 @@ void testGdibRebrandAndMigration(const std::string& base) {
         v1File.insert(v1File.end(), slot.begin(), slot.end());
         steamLegacyMain = v1File;
 
-        // 先放一个匹配旧槽 CRC 的 return.pending → 必须暂缓迁移并锁只读
+        // 同时放置旧版 return.pending 与 pickup.pending：return.pending 直接无视，pickup.pending 不自动合入
         std::vector<uint8_t> retIntent(8, 0);
         setBytes<uint32_t>(retIntent, 0, baseItem.id);
         setBytes<uint32_t>(retIntent, 4, baseSlotCrc);
         writeRawFile(oldAccDir + "\\return.pending", retIntent);
-        std::vector<gdia::ItemRecord> items;
-        require(openStore(gdibRoot, true, items, gdiaRoot) && !gdia::storeWritable() &&
-                    gdia::storeInterruptedReturn() == 7 && steamFile.empty(),
-                "G8: 旧目录存在匹配的 return.pending 时暂缓迁移并锁定条目");
-
-        // 模拟在途取回已核对清理，改为测试旧目录 pickup.pending（绝不自动合入，也不复制到 GDIB 形成无法结案的死文件）
-        DeleteFileA((oldAccDir + "\\return.pending").c_str());
         auto staged = item("records/items/test/g7_pickup.dbr", 502);
         staged.id = 1;
         staged.cloudId = "pickup:{11111111-2222-3333-4444-555555555555}";
         const auto v1PickupBlk = makeV1Slot(1, encodeV1ItemPayload(staged));
         writeRawFile(oldAccDir + "\\pickup.pending", v1PickupBlk);
 
+        std::vector<gdia::ItemRecord> items;
         const std::string newAccDir = gdibRoot + "\\steam\\" + std::to_string(steamAccount);
-        require(openStore(gdibRoot, true, items, gdiaRoot) && gdia::storeWritable(), "G7: 迁移成功");
+        require(openStore(gdibRoot, true, items, gdiaRoot) && gdia::storeWritable(),
+                "G7/G8: 旧目录存在 return.pending 与 pickup.pending 时仍正常迁移并可写");
         require(items.size() == 1 && items[0].id == 7, "G7: pickup.pending 绝不自动合入正式库（防复制装备）");
         require(exists(oldAccDir + "\\pickup.pending"), "G7: 旧目录保持只读未删除");
-        require(!exists(newAccDir + "\\pickup.pending"), "G7: 不再复制生成已废弃的 GDIB pickup.pending");
+        require(!exists(newAccDir + "\\pickup.pending") && !exists(newAccDir + "\\return.pending"),
+                "G7/G8: 不再复制或生成已废弃的 pickup.pending 与 return.pending");
         require(openStore(gdibRoot, true, items, gdiaRoot) && items.size() == 1 && gdia::storeWritable(),
-                "G7: 重启后仍只含 1 件且保持可写，绝不导入旧目录残留 pickup.pending");
+                "G7/G8: 重启后仍只含 1 件且保持可写");
     }
 
     // G9：全新空库首次入库，若空主档成功但首条 ADD 写 WAL 失败，绝不提前写墓碑；重试成功后才写墓碑
@@ -2687,27 +2651,24 @@ void testCheckpointContinue(const std::string& dir) {
             "连续重启保留正确的剩余记录");
 }
 
-void testLocalReturnRecovery(const std::string& dir) {
+void testPureMemoryReturnAndLegacyPendingIgnored(const std::string& dir) {
     createDir(dir);
     std::vector<gdia::ItemRecord> items;
     auto a = item("records/items/test/return.dbr");
     require(openStore(dir, false, items) && gdia::storeAppend(a) == 1 && gdia::storeCheckpointNow(),
-            "建立本地取回测试库");
-    require(gdia::storeBeginReturn(1) && !gdia::storeWritable() && !gdia::storeBeginReturn(1),
-            "本地交付前已持久化取回凭据并禁止重复取回");
-    gdia::storeFinishReturn();
-    require(gdia::storeWritable() && !gdia::storeInterruptedReturn(), "游戏拒收后可再次发起");
-    require(gdia::storeBeginReturn(1) && openStore(dir, false, items) && !gdia::storeWritable() &&
-            gdia::storeConflictReport().pendingReturn.active, "重启后待核对");
-    require(gdia::storeResolveConflict(gdia::StoreConflictAction::ResolvePendingKeep, items) &&
-            gdia::storeWritable() && hasIds(items, {1}), "未交付时核对保留");
-    require(gdia::storeBeginReturn(1), "再次尝试交付");
-    // 模拟游戏已接受、尚未写入 REMOVE 就退出。
-    require(openStore(dir, false, items) && gdia::storeInterruptedReturn() == 1 &&
-            !gdia::storeWritable(), "已交付但未记账不能再领");
-    require(gdia::storeResolveConflict(gdia::StoreConflictAction::ResolvePendingRemove, items) &&
-            items.empty() && openStore(dir, false, items) && gdia::storeWritable() && items.empty() &&
-            !gdia::storeInterruptedReturn(), "已交付时核对移除且不会复活");
+            "建立本地纯内存取回测试库");
+    const auto mainBefore = fileBytes(gdia::storePath());
+    const auto walBefore = fileBytes(gdia::walPath());
+    bool cloudDisabled = true;
+    require(gdia::storeCanRemove(1, &cloudDisabled) && !cloudDisabled && gdia::storeWritable(),
+            "只读前置校验通过且不修改可写状态");
+    require(!exists(dir + "\\return.pending") && fileBytes(gdia::storePath()) == mainBefore &&
+                fileBytes(gdia::walPath()) == walBefore,
+            "取回前前置校验不写盘、不创建 return.pending");
+    require(gdia::storeRemove(1) && !gdia::storeCanRemove(1) && gdia::storeWritable(),
+            "真实转移成功后移除记录并保持可写");
+    require(openStore(dir, false, items) && gdia::storeWritable() && items.empty(),
+            "重启后保持空库可写");
 }
 
 // 两个目录复用一份模拟云端，固定同库分叉、确认与发布的先后顺序。
@@ -2738,93 +2699,6 @@ void testDuplicateMerge(const std::string& base) {
                 rows.back().seed == 20, "S01 合并再重启只补 Y");
         storeShutdown();
     }
-}
-
-void testReceiptMerge(const std::string& base) {
-    using namespace gdia;
-    using Action = StoreConflictAction;
-    for (bool remove : {true, false}) {
-        clearAllSteamCloudKeys();
-        const auto dir = base + (remove ? "-remove" : "-keep");
-        createDir(dir);
-        createDir(dir + "-peer");
-        std::vector<ItemRecord> rows;
-        auto x = item("records/items/test/common.dbr", 10);
-        auto y = item("records/items/test/local.dbr", 20);
-        auto z = item("records/items/test/cloud.dbr", 30);
-        require(openStore(dir, true, rows) && storeAppend(x) == 1 && storeCheckpointNow(), "S02 共同起点");
-        const auto main = steamFile, wal = steamWalFile;
-        const auto receipt = storePath().substr(0, storePath().find_last_of("\\/")) + "\\return.pending";
-        require(storeAppend(y) == 2 && storeCheckpointNow() && storeBeginReturn(2), "S02 B 留下 Y 交付凭据");
-        steamFile = main;
-        steamWalFile = wal;
-        require(openStore(dir + "-peer", true, rows) && storeAppend(z) == 2 && storeCheckpointNow() &&
-                storeAppend(x) == 3, "S02 A 同号为 Z");
-        steamWalFile[40] ^= 1;
-        setBytes(steamWalFile, 12, uint32_t{0});
-        setBytes(steamWalFile, 12, testCrc32(steamWalFile.data(), 64));
-        openStore(dir, true, rows);
-        const auto rep = storeConflictReport();
-        require(rep.blocking && rep.pendingReturn.crossBranch && rep.canMergeUniqueAdds &&
-                storeResolveConflict(remove ? Action::ResolvePendingRemove : Action::ResolvePendingKeep, rows) &&
-                exists(receipt), "S02 先登记跨分支决定，发布前保留凭据");
-        require(storeResolveConflict(Action::MergeUniqueAdds, rows) && !exists(receipt) &&
-                openStore(dir, true, rows) && rows.size() == (remove ? 2u : 3u) &&
-                rows[1].id == 2 && rows[1].seed == 30 && (remove || rows.back().seed == 20),
-                "S02 不误删 Z，换号前排除已交付的 Y，选择保留时只保留一件");
-        storeShutdown();
-    }
-}
-
-void testPendingRescue(const std::string& dir) {
-    using namespace gdia;
-    using Action = StoreConflictAction;
-    clearAllSteamCloudKeys();
-    createDir(dir);
-    std::vector<ItemRecord> rows;
-    auto x = item("records/items/test/receipt.dbr", 99);
-    auto y = item("records/items/test/late.dbr", 98);
-    x.id = 1;
-    y.id = 2;
-    std::vector<uint32_t> crcs;
-    steamFile = makeV1MainFile({x, y}, 3, 123456ULL, &crcs);
-    steamFile.pop_back();
-    const auto acc = dir + "\\steam\\" + std::to_string(steamAccount);
-    createDir(dir + "\\steam");
-    createDir(acc);
-    std::vector<uint8_t> receipt(8);
-    setBytes(receipt, 0, uint32_t{1});
-    setBytes(receipt, 4, crcs[0]);
-    writeRawFile(acc + "\\return.pending", receipt);
-    require(openStore(dir, true, rows) && storeConflictReport().pendingReturn.presentInCurrent &&
-            storeResolveConflict(Action::ResolvePendingRemove, rows) &&
-            storeResolveConflict(Action::AdoptA, rows) && rows.empty(), "S02 旧槽凭据能移除抢救后重新编码的装备");
-    storeShutdown();
-
-    auto c = dir + "\\C";
-    createDir(c);
-    auto z = item("records/items/test/a.dbr", 30);
-    auto other = item("records/items/test/a2.dbr", 40);
-    require(openStore(c, false, rows) && storeAppend(x) == 1 && storeCheckpointNow(), "S02 本地共同起点");
-    const auto mainPath = storePath(), logPath = c + "\\items.wal";
-    const auto main = fileBytes(mainPath), wal = fileBytes(logPath);
-    require(storeAppend(z) == 2 && storeAppend(other) == 3 && storeCheckpointNow(), "S02 A 推进一代");
-    auto alt = fileBytes(mainPath);
-    storeShutdown();
-    writeRawFile(mainPath, main);
-    writeRawFile(logPath, wal);
-    require(openStore(c, false, rows) && storeAppend(z) == 2 && storeCheckpointNow() &&
-            storeAppend(y) == 3 && storeBeginReturn(3), "S02 B 日志在同号记录 Y");
-    storeShutdown();
-    writeRawFile(mainPath, alt);
-    openStore(c, false, rows);
-    const auto q = storeConflictReport();
-    const bool mark = storeResolveConflict(StoreConflictAction::ResolvePendingRemove, rows);
-    const bool merged = storeResolveConflict(StoreConflictAction::MergeUniqueAdds, rows);
-    require(q.pendingReturn.crossBranch && mark && merged && rows.size() == 3 &&
-            rows[0].seed == 99 && rows[1].seed == 30 && rows[2].seed == 40,
-            "S02 无镜像时按原日志编号认领抢救候选，避免换号复活");
-    storeShutdown();
 }
 
 void testMirrorIntegrity(const std::string& dir, bool archive) {
@@ -2890,33 +2764,6 @@ void testMirrorIntegrity(const std::string& dir, bool archive) {
         require(storeApplyHistoryAction(id, Action::AdoptB, rows) && rows.size() == 1 && rows[0].seed == 20,
                 "S04 恢复完整日志后重新允许采用");
     }
-    storeShutdown();
-}
-
-void testReceiptCleanup(const std::string& dir) {
-    using namespace gdia;
-    using Action = StoreConflictAction;
-    clearAllSteamCloudKeys();
-    createDir(dir);
-    std::vector<ItemRecord> rows;
-    auto x = item("records/items/test/return.dbr", 10);
-    require(openStore(dir, true, rows) && storeAppend(x) == 1 && storeCheckpointNow() &&
-            storeBeginReturn(1) && openStore(dir, true, rows), "S06 重启后待核对");
-    const auto receipt = storePath().substr(0, storePath().find_last_of("\\/")) + "\\return.pending";
-    HANDLE hold = CreateFileA(receipt.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                              nullptr, OPEN_EXISTING, 0, nullptr);
-    require(hold != INVALID_HANDLE_VALUE && !storeResolveConflict(Action::ResolvePendingRemove, rows),
-            "S06 模拟 WAL 已成功但凭据无法清理");
-    CloseHandle(hold);
-    const auto pending = storeConflictReport().pendingReturn;
-    const auto committed = steamWalFile;
-    require(pending.active && !pending.presentInCurrent && !storeWritable() &&
-            !storeResolveConflict(Action::ResolvePendingKeep, rows) && exists(receipt),
-            "S06 只允许重试清理，禁止反向确认");
-    require(storeResolveConflict(Action::ResolvePendingRemove, rows) && rows.empty() &&
-            steamWalFile == committed && !exists(receipt) && storeWritable() &&
-            openStore(dir, true, rows) && rows.empty() && !storeConflictReport().active,
-            "S06 原进程重试只清理凭据，重启仍为空库");
     storeShutdown();
 }
 
@@ -3205,28 +3052,19 @@ void testUnifiedConflictAndHistory(const std::string& base) {
                 "P0-7: 从历史备份一键恢复成功");
     }
 
-    // 6) P0-8 + CloudMainMissing + 云/本地热切换（storeShutdown）
+    // 6) CloudMainMissing 游戏内一键恢复 + 云/本地热切换（storeShutdown）
     {
         const std::string dir = base + "\\p0-8-and-hotswitch";
         createDir(dir);
         clearAllSteamCloudKeys();
         std::vector<gdia::ItemRecord> items;
-        require(openStore(dir, true, items), "P0-8: 打开云库");
-        auto c1 = item("records/items/test/cloud_ret.dbr", 501); c1.timeMs = kWallBase + 500;
-        require(gdia::storeAppend(c1) == 1 && gdia::storeBeginReturn(1), "P0-8: 写 v2 return.pending");
-        require(openStore(dir, true, items) && !gdia::storeWritable() &&
-                    gdia::storeConflictReport().kind == gdia::StoreConflictKind::PendingReturnUnresolved &&
-                    gdia::storeConflictReport().pendingReturn.active &&
-                    gdia::storeConflictReport().pendingReturn.presentInCurrent,
-                "P0-8: 同分支未决取回进入统一弹窗等待核对");
-        std::vector<gdia::ItemRecord> afterRet;
-        require(gdia::storeResolveConflict(gdia::StoreConflictAction::ResolvePendingRemove, afterRet) &&
-                    gdia::storeWritable() && afterRet.empty(),
-                "P0-8: 玩家确认游戏里已有原件后安全移除并解除只读");
+        require(openStore(dir, true, items), "CloudMainMissing: 打开云库");
 
-        // CloudMainMissing 游戏内一键恢复
+        // CloudMainMissing 游戏内一键恢复（即使存在旧版 return.pending 也直接无视，不阻断恢复）
         auto c2 = item("records/items/test/cloud_keep.dbr", 502); c2.timeMs = kWallBase + 600;
-        require(gdia::storeAppend(c2) == 2 && gdia::storeCheckpointNow(), "CloudMainMissing: 落盘 1 件");
+        require(gdia::storeAppend(c2) == 1 && gdia::storeCheckpointNow(), "CloudMainMissing: 落盘 1 件");
+        const std::string accDir = gdia::storePath().substr(0, gdia::storePath().find_last_of("\\/"));
+        writeRawFile(accDir + "\\return.pending", {0x01, 0x02, 0x03, 0x04});
         steamFile.clear();
         steamWalFile.clear();
         require(!openStore(dir, true, items) && !gdia::storeWritable() &&
@@ -3236,7 +3074,7 @@ void testUnifiedConflictAndHistory(const std::string& base) {
         std::vector<gdia::ItemRecord> repPublished;
         require(gdia::storeResolveConflict(gdia::StoreConflictAction::AdoptB, repPublished) &&
                     gdia::storeWritable() && repPublished.size() == 1 && !steamFile.empty(),
-                "CloudMainMissing: 游戏内选择 AdoptB 将本机备份重新发布到云端");
+                "CloudMainMissing: 忽略遗留 return.pending，直接 AdoptB 恢复云端");
 
         // 模拟主菜单热切换：Steam 云库 → 本地库 → Steam 云库
         gdia::storeShutdown();
@@ -3254,7 +3092,7 @@ void testUnifiedConflictAndHistory(const std::string& base) {
                 "热切: 再次切回本地库完整保留本地装备");
     }
 
-    puts("统一冲突裁决、Steam 选择对齐、滚动历史归档、return.pending v2 与主菜单热切换离线测试全部通过");
+    puts("统一冲突裁决、Steam 选择对齐、滚动历史归档与主菜单热切换离线测试全部通过");
 }
 
 void testReviewRegressions20261218(const std::string& base) {
@@ -3338,9 +3176,9 @@ void testReviewRegressions20261218(const std::string& base) {
                 "P0-02: 恢复合并前备份保留 40 且未复活 10");
     }
 
-    // 2) P0-03：CloudMainMissing + return.pending，不得跳过未决取回核对（覆盖已交付移除 & 未交付保留）
+    // 2) P0-03：CloudMainMissing 忽略旧版 return.pending，直接允许恢复本机备份
     {
-        const std::string dir = base + "\\p0-03-missing-main-pending";
+        const std::string dir = base + "\\p0-03-missing-main-ignore-pending";
         createDir(dir);
         clearAllSteamCloudKeys();
         std::vector<gdia::ItemRecord> items;
@@ -3349,45 +3187,19 @@ void testReviewRegressions20261218(const std::string& base) {
         auto g2 = item("records/items/test/p03_keep.dbr", 302); g2.timeMs = kWallBase + 110;
         require(gdia::storeAppend(g1) == 1 && gdia::storeAppend(g2) == 2 && gdia::storeCheckpointNow(),
                 "P0-03: 落盘 2 件并建立检查点");
-        require(gdia::storeBeginReturn(1), "P0-03: 落盘 return.pending(1)");
         const std::string retFile = gdia::storePath().substr(0, gdia::storePath().find_last_of("\\/")) + "\\return.pending";
-        const auto savedRetBytes = fileBytes(retFile);
+        writeRawFile(retFile, {0x01, 0x00, 0x00, 0x00, 0xAA, 0xBB, 0xCC, 0xDD});
 
-        // 清空云主档与云 WAL
         steamFile.clear();
         steamWalFile.clear();
         require(!openStore(dir, true, items) && !gdia::storeWritable(), "P0-03: 云主档缺失进入只读");
         auto rep = gdia::storeConflictReport();
-        require(rep.active && rep.blocking && rep.kind == gdia::StoreConflictKind::CloudMainMissing &&
-                    rep.pendingReturn.active && rep.pendingReturn.itemId == 1,
-                "P0-03: 镜像恢复路径正确识别并暴露 return.pending");
+        require(rep.active && rep.blocking && rep.kind == gdia::StoreConflictKind::CloudMainMissing && rep.canAdoptB,
+                "P0-03: 镜像恢复路径忽略旧版 return.pending，直接允许 AdoptB");
         std::vector<gdia::ItemRecord> tmp;
-        require(!gdia::storeResolveConflict(gdia::StoreConflictAction::AdoptB, tmp),
-                "P0-03: 未核对 return.pending 前禁止直接 AdoptB");
-
-        // 2a) 已交付场景：确认移除 + AdoptB → 1 号被移除、return.pending 清理、不可重复取回
-        require(gdia::storeResolveConflict(gdia::StoreConflictAction::ResolvePendingRemove, tmp) &&
-                    exists(retFile) && !gdia::storeConflictReport().pendingReturn.active &&
-                    gdia::storeConflictReport().pendingReturn.stagedDecision == -1,
-                "P0-03: 暂存移除决定并在真正发布前保留 return.pending");
         require(gdia::storeResolveConflict(gdia::StoreConflictAction::AdoptB, tmp) &&
-                    gdia::storeWritable() && hasSeeds(tmp, {302}) && !exists(retFile),
-                "P0-03: AdoptB 同步移除 1 号并清理 return.pending");
-        require(openStore(dir, true, items) && gdia::storeWritable() && hasSeeds(items, {302}) &&
-                    !gdia::storeBeginReturn(1),
-                "P0-03: 重启后 1 号已不存在，无法再次发起取回");
-
-        // 2b) 未交付场景：确认保留 + AdoptB → 装备保留且可写
-        require(gdia::storeBeginReturn(2), "P0-03b: 落盘 return.pending(2)");
-        steamFile.clear();
-        steamWalFile.clear();
-        require(!openStore(dir, true, items) && gdia::storeConflictReport().pendingReturn.active,
-                "P0-03b: 再次进入 CloudMainMissing + pendingReturn");
-        require(gdia::storeResolveConflict(gdia::StoreConflictAction::ResolvePendingKeep, tmp) &&
-                    gdia::storeResolveConflict(gdia::StoreConflictAction::AdoptB, tmp) &&
-                    gdia::storeWritable() && hasSeeds(tmp, {302}),
-                "P0-03b: 确认未交付保留后 AdoptB 完整保留装备并恢复可写");
-        (void)savedRetBytes;
+                    gdia::storeWritable() && hasSeeds(tmp, {301, 302}),
+                "P0-03: 直接 AdoptB 恢复 2 件并恢复可写");
     }
 
     // 3) P0-04：WAL 末帧 REMOVE 的操作码 / 长度 / 校验 / 魔数损坏（分别验证空主档与非空主档，无本地镜像）
@@ -3496,9 +3308,9 @@ void testReviewRegressions20261218(const std::string& base) {
                 "P1-05: 重启复核可写且库存完整");
     }
 
-    // 6) P1-06：CloudWalMissing 与 return.pending 并存，已交付可移除结案、未交付可保留结案（无互锁死锁）
+    // 6) P1-06：CloudWalMissing 忽略旧版 return.pending，直接采用本机备份 B 恢复
     {
-        const std::string dir = base + "\\p1-06-wal-missing-pending";
+        const std::string dir = base + "\\p1-06-wal-missing-ignore-pending";
         createDir(dir);
         clearAllSteamCloudKeys();
         std::vector<gdia::ItemRecord> items;
@@ -3507,23 +3319,21 @@ void testReviewRegressions20261218(const std::string& base) {
         require(gdia::storeAppend(k1) == 1 && gdia::storeCheckpointNow(), "P1-06: 主档 1 件");
         auto k2 = item("records/items/test/p16_2.dbr", 162); k2.timeMs = kWallBase + 200;
         require(gdia::storeAppend(k2) == 2, "P1-06: 本地 WAL 新增 2 号");
-        require(gdia::storeBeginReturn(1), "P1-06: 写 return.pending(1)");
+        const std::string retFile = gdia::storePath().substr(0, gdia::storePath().find_last_of("\\/")) + "\\return.pending";
+        writeRawFile(retFile, {0x01, 0x00, 0x00, 0x00, 0x11, 0x22, 0x33, 0x44});
         steamWalFile.clear(); // 模拟云端 WAL 缺失
 
         require(openStore(dir, true, items) && !gdia::storeWritable(), "P1-06: 进入 CloudWalMissing 只读");
         auto rep = gdia::storeConflictReport();
-        require(rep.active && rep.blocking && rep.kind == gdia::StoreConflictKind::CloudWalMissing &&
-                    rep.pendingReturn.active && rep.pendingReturn.presentInCurrent && rep.pendingReturn.itemId == 1,
-                "P1-06: 同时暴露 CloudWalMissing 与未决取回");
+        require(rep.active && rep.blocking && rep.kind == gdia::StoreConflictKind::CloudWalMissing && rep.canAdoptB,
+                "P1-06: 忽略旧版 return.pending 并直接暴露 CloudWalMissing 恢复选项");
 
         std::vector<gdia::ItemRecord> resolved;
-        require(gdia::storeResolveConflict(gdia::StoreConflictAction::ResolvePendingRemove, resolved),
-                "P1-06: 登记已交付移除决定成功（无死锁）");
         require(gdia::storeResolveConflict(gdia::StoreConflictAction::AdoptB, resolved) &&
-                    gdia::storeWritable() && hasSeeds(resolved, {162}),
-                "P1-06: 采用本机备份 B 同时移除已交付的 1 号，保留 2 号并恢复可写");
-        require(openStore(dir, true, items) && gdia::storeWritable() && hasSeeds(items, {162}),
-                "P1-06: 重启后无重复且可写");
+                    gdia::storeWritable() && hasSeeds(resolved, {161, 162}),
+                "P1-06: 采用本机备份 B 完整恢复 2 件并恢复可写");
+        require(openStore(dir, true, items) && gdia::storeWritable() && hasSeeds(items, {161, 162}),
+                "P1-06: 重启后完整可写");
     }
 
     // 7) P1-07：采用另一版本后，同号同类异种子装备绝不套用旧 SQLite 描述/图标
@@ -3660,9 +3470,9 @@ int runInteropCli(int argc, char** argv) {
 
     const auto guard = gdia::storeLegacyGuardInfo();
     const bool rescueActive = isRescueActive();
-    printf("OPENED=%d WRITABLE=%d STEAM=%d COUNT=%zu INTERRUPTED_RET=%u RESCUE=%d GUARD=%d GUARD_KIND=%d GUARD_ADD=%zu GUARD_MISS=%zu WRITES=%d\n",
+    printf("OPENED=%d WRITABLE=%d STEAM=%d COUNT=%zu RESCUE=%d GUARD=%d GUARD_KIND=%d GUARD_ADD=%zu GUARD_MISS=%zu WRITES=%d\n",
            opened ? 1 : 0, gdia::storeWritable() ? 1 : 0, gdia::storeUsesSteam() ? 1 : 0, items.size(),
-           gdia::storeInterruptedReturn(), rescueActive ? 1 : 0, guard.active ? 1 : 0,
+           rescueActive ? 1 : 0, guard.active ? 1 : 0,
            static_cast<int>(guard.kind), guard.addedCount, guard.missingCount, writes);
     printf("IDS=");
     for (size_t i = 0; i < items.size(); ++i) printf("%s%u", i ? "," : "", items[i].id);
@@ -3995,19 +3805,18 @@ void testReviewRegressions20261227(const std::string& root) {
         gdia::storeShutdown();
     }
 
-    // S05：带未决取回凭据的本地库首次切空云库 → 必须阻断迁移并禁止第二次 storeBeginReturn
+    // S05：遗留旧版 return.pending 的本地库首次切空云库 → 直接无视旧文件并正常上云
     {
         clearAllSteamCloudKeys();
         const std::string dir = root + "\\s05";
         createDir(dir);
         require(openStore(dir, false, rows), "S05: 新建本地库");
         auto g = item("records/items/test/s05.dbr", 501);
-        require(gdia::storeAppend(g) == 1 && gdia::storeBeginReturn(1), "S05: 留下本地 return.pending");
+        require(gdia::storeAppend(g) == 1, "S05: 本地入库 1 件");
+        writeRawFile(dir + "\\return.pending", {0x01, 0x00, 0x00, 0x00, 0xDE, 0xAD, 0xBE, 0xEF});
         gdia::storeShutdown();
-        require(openStore(dir, true, rows), "S05: 首次切空云库");
-        require(!gdia::storeWritable() && gdia::storeInterruptedReturn() == 1 && !gdia::storeBeginReturn(1),
-                "S05: 源目录存在未决取回凭据时锁定只读且禁止重复取回");
-        require(steamFile.empty(), "S05: 未发布到云端");
+        require(openStore(dir, true, rows) && gdia::storeWritable() && rows.size() == 1 && !steamFile.empty(),
+                "S05: 无视遗留本地 return.pending，正常上传至云端并保持可写");
         gdia::storeShutdown();
     }
 
@@ -4089,24 +3898,22 @@ void testReviewRegressions20261227(const std::string& root) {
         gdia::storeShutdown();
     }
 
-    // S08：冲突与未决取回凭据并存（物品仅在冲突 WAL 中）→ 面板暴露核对状态且登记决定后可顺利采用 B 解锁
+    // S08：WAL 冲突且磁盘存在遗留 return.pending → 直接无视旧文件并允许直接采用 B 解锁
     {
         const std::string dir = root + "\\s08";
         createDir(dir);
         require(openStore(dir, false, rows), "S08: 新建库");
         auto g1 = item("records/items/test/s08.dbr", 801);
-        require(gdia::storeAppend(g1) == 1 && gdia::storeBeginReturn(1), "S08: WAL 写入并留取回凭据");
+        require(gdia::storeAppend(g1) == 1, "S08: WAL 写入 1 件");
+        writeRawFile(dir + "\\return.pending", {0x01, 0x00, 0x00, 0x00, 0x12, 0x34, 0x56, 0x78});
         const std::string wal = gdia::walPath();
         gdia::storeShutdown();
         makeMismatchWal(wal);
-        require(openStore(dir, false, rows) && !gdia::storeWritable(), "S08: 重开进入冲突+未决取回");
+        require(openStore(dir, false, rows) && !gdia::storeWritable(), "S08: 重开进入 WAL 冲突");
         const auto rep = gdia::storeConflictReport();
-        require(rep.active && rep.pendingReturn.active && rep.canAdoptB,
-                "S08: 必须激活可见未决取回核对状态");
-        require(!gdia::storeResolveConflict(Action::AdoptB, rows), "S08: 核对前禁止直接采用 B");
-        require(gdia::storeResolveConflict(Action::ResolvePendingKeep, rows), "S08: 登记保留未决物品成功");
-        require(gdia::storeResolveConflict(Action::AdoptB, rows) && rows.size() == 1 && gdia::storeWritable() &&
-                !exists(dir + "\\return.pending"), "S08: 采用 B 解锁并清理凭据，无死锁");
+        require(rep.active && rep.blocking && rep.canAdoptB, "S08: 忽略遗留 return.pending 直接暴露 AdoptB");
+        require(gdia::storeResolveConflict(Action::AdoptB, rows) && rows.size() == 1 && gdia::storeWritable(),
+                "S08: 直接采用 B 解锁无死锁");
         gdia::storeShutdown();
     }
 
@@ -4207,6 +4014,201 @@ void testReviewRegressions20261227(const std::string& root) {
     puts("2026-12-27 审查缺陷回归（S01-S10、C01-C03）全部通过");
 }
 
+void testUxAndPureGdibRegressions20261230(const std::string& base) {
+    createDir(base);
+
+    // U1：纯 GDIB 用户在 Steam 云模式下绝不受旧版 GDIA 迁移/保护逻辑误伤
+    {
+        const std::string dir = base + "\\u1-pure-gdib-steam";
+        createDir(dir);
+        clearAllSteamCloudKeys();
+        std::vector<gdia::ItemRecord> items;
+
+        // 1a: 纯 GDIB 首次开启 Steam，旧云键为空且旧云键读取瞬时失败也不得阻断或告警
+        failReadKeys.insert(gdia::steam_cloud::kLegacyMainFile);
+        require(openStore(dir, true, items) && gdia::storeWritable() && !gdia::storeLegacyGuardInfo().active &&
+                    gdia::storeBlockReason() == nullptr,
+                "U1a: 纯 GDIB 用户旧云键瞬时读失败不误阻断也不报 LegacyGuard");
+        auto it1 = item("records/items/test/u1_item.dbr", 77);
+        require(gdia::storeAppend(it1) == 1 && gdia::storeCheckpointNow(), "U1a: 纯 GDIB 正常写入并合并");
+        failReadKeys.clear();
+
+        // 1b: 重开时即使旧云键为同账号不同 targetVaultId 的真实 GDIBTOMB，也不应误触发告警且不产生多余写操作
+        const auto savedMain = steamFile;
+        const auto savedWal = steamWalFile;
+        const uint64_t vault1 = gdia::storeVaultId();
+        gdia::storeShutdown();
+        clearAllSteamCloudKeys();
+        const std::string dirOther = base + "\\u1-pure-gdib-other-vault";
+        createDir(dirOther);
+        require(openStore(dirOther, true, items) && gdia::storeAppend(it1) == 1 && gdia::storeVaultId() != vault1 &&
+                    steamLegacyMain.size() == 128 && memcmp(steamLegacyMain.data() + 16, "GDIBTOMB", 8) == 0,
+                "U1b: 用另一份同账号新库生成不同 targetVaultId 的真实 GDIBTOMB");
+        const auto otherTomb = steamLegacyMain;
+        gdia::storeShutdown();
+
+        clearAllSteamCloudKeys();
+        steamFile = savedMain;
+        steamWalFile = savedWal;
+        steamLegacyMain = otherTomb;
+        const int writesBeforeU1b = writes;
+        require(openStore(dir, true, items) && gdia::storeWritable() && !gdia::storeLegacyGuardInfo().active &&
+                    writes == writesBeforeU1b,
+                "U1b: 同账号不同 targetVaultId 的旧墓碑静默兼容，不写云键也不向纯 GDIB 用户弹窗告警");
+        gdia::storeShutdown();
+    }
+
+    // U2：旧版或损坏的 return.pending（无论单独存在还是与 WAL 冲突并存）均完全无视，绝不阻断也不生成未决取回弹窗
+    {
+        const std::string dir = base + "\\u2-legacy-pending-ignored";
+        createDir(dir);
+        std::vector<gdia::ItemRecord> items;
+        require(openStore(dir, false, items), "U2: 初始化本地库");
+        auto it = item("records/items/test/u2_item.dbr", 88);
+        require(gdia::storeAppend(it) == 1 && gdia::storeCheckpointNow(), "U2: 写入测试装备");
+        gdia::storeShutdown();
+
+        // 2a: 单独残留损坏的 return.pending → 完全无视，正常可写
+        writeRawFile(dir + "\\return.pending", {0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02});
+        require(openStore(dir, false, items) && gdia::storeWritable() && !gdia::storeConflictReport().active &&
+                    items.size() == 1,
+                "U2a: 损坏的旧版 return.pending 完全无视，库正常可写");
+        gdia::storeShutdown();
+
+        // 2b: 损坏的 return.pending 与 WAL 冲突并存 → 仅按 WAL 冲突处理，直接允许 AdoptA 解锁
+        const auto mainA = fileBytes(dir + "\\items.gsv");
+        require(openStore(dir, false, items), "U2b: 重开本地库以构造分叉 WAL");
+        auto it2 = item("records/items/test/u2_wal.dbr", 89);
+        require(gdia::storeAppend(it2) == 2 && gdia::storeCheckpointNow(), "U2b: 升代主档");
+        auto it3 = item("records/items/test/u2_wal3.dbr", 90);
+        require(gdia::storeAppend(it3) == 3, "U2b: 产生新版 WAL");
+        const auto walNew = fileBytes(dir + "\\items.wal");
+        gdia::storeShutdown();
+        writeRawFile(dir + "\\items.gsv", mainA);
+        writeRawFile(dir + "\\items.wal", walNew);
+        writeRawFile(dir + "\\return.pending", {0x00, 0x11, 0x22});
+
+        require(openStore(dir, false, items) && !gdia::storeWritable(), "U2b: 仅由 WAL 冲突进入只读");
+        const auto rep2 = gdia::storeConflictReport();
+        require(rep2.active && rep2.blocking && rep2.kind == gdia::StoreConflictKind::WalNewerThanMain &&
+                    rep2.canAdoptA,
+                "U2b: 直接暴露 WalNewerThanMain 冲突且不被遗留 return.pending 锁死");
+        gdia::StoreResolveMeta meta{};
+        std::vector<gdia::ItemRecord> resolved;
+        require(gdia::storeResolveConflict(gdia::StoreConflictAction::AdoptA, resolved, &meta) &&
+                    gdia::storeWritable() && !gdia::storeConflictReport().active,
+                "U2b: 直接采用存档 A 完成冲突处理");
+        gdia::storeShutdown();
+    }
+
+    // U3：本地模式 WAL 读取失败（E309）不得把 canWaitForSync 设为 true
+    {
+        const std::string dir = base + "\\u3-local-wal-read-err";
+        createDir(dir);
+        std::vector<gdia::ItemRecord> items;
+        require(openStore(dir, false, items), "U3: 初始化本地库");
+        auto it = item("records/items/test/u3_item.dbr", 91);
+        require(gdia::storeAppend(it) == 1, "U3: 写入一条 WAL");
+        gdia::storeShutdown();
+
+        HANDLE lockWal = CreateFileA((dir + "\\items.wal").c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        require(lockWal != INVALID_HANDLE_VALUE, "U3: 独占锁定本地 items.wal");
+        require(openStore(dir, false, items) && !gdia::storeWritable(), "U3: WAL 读取受阻时进入只读");
+        const auto rep = gdia::storeConflictReport();
+        require(rep.active && rep.blocking && !rep.canWaitForSync &&
+                    rep.title.find("[E309]") != std::string::npos,
+                "U3: 本地模式 WAL 读失败带 [E309] 且绝不显示 Steam 同步等待按钮");
+        CloseHandle(lockWal);
+        gdia::storeShutdown();
+    }
+
+    // U4：冲突裁决半提交（新主档写入成功但重置 WAL 失败 → E312）必须回报 meta.mainCommitted=true 与最新库存
+    {
+        const std::string dir = base + "\\u4-half-commit-e312";
+        createDir(dir);
+        clearAllSteamCloudKeys();
+        std::vector<gdia::ItemRecord> items;
+        require(openStore(dir, true, items), "U4: 初始化 Steam 库");
+        auto a = item("records/items/test/u4_a.dbr", 101);
+        require(gdia::storeAppend(a) == 1 && gdia::storeCheckpointNow(), "U4: 提交 gen1");
+        const auto mainGen1 = steamFile;
+        auto b = item("records/items/test/u4_b.dbr", 102);
+        require(gdia::storeAppend(b) == 2 && gdia::storeCheckpointNow(), "U4: 提交 gen2");
+        auto c = item("records/items/test/u4_c.dbr", 103);
+        require(gdia::storeAppend(c) == 3, "U4: 生成 gen2 WAL");
+        const auto walGen2 = steamWalFile;
+
+        // 构造 gen1 主档 + gen2 WAL 的半同步冲突，并让后续重设 WAL 失败
+        steamFile = mainGen1;
+        steamWalFile = walGen2;
+        require(openStore(dir, true, items) && isWalConflictActive(), "U4: 进入 WAL 冲突");
+        failWriteKeys.insert(gdia::steam_cloud::kWalFile);
+        std::vector<gdia::ItemRecord> outItems;
+        gdia::StoreResolveMeta meta{};
+        const bool ok = gdia::storeResolveConflict(gdia::StoreConflictAction::AdoptA, outItems, &meta);
+        failWriteKeys.clear();
+        const auto rep = gdia::storeConflictReport();
+        require(!ok && meta.mainCommitted && outItems.size() == 1 && rep.active && rep.blocking &&
+                    rep.title.find("[E312]") != std::string::npos,
+                "U4: 主档已切但重置 WAL 失败时返回 mainCommitted=true、最新库存和 [E312] 报告");
+        gdia::storeShutdown();
+    }
+
+    // U5：descRebuild(keepUnrefreshed=true) 保留健康属性行与有效 data_stamp，并正确填写 DescRebuildInfo
+    {
+        const std::string dir = base + "\\u5-desc-repair-preserve";
+        createDir(dir);
+        std::vector<gdia::ItemRecord> items;
+        require(openStore(dir, false, items), "U5: 初始化本地库");
+        auto i1 = item("records/items/test/u5_one.dbr", 201);
+        i1.name = "测试火剑";
+        i1.level = 94;
+        i1.lines = {{7, "测试火剑"}, {0, "+120% 火焰伤害"}};
+        auto i2 = item("records/items/test/u5_two.dbr", 202);
+        i2.name = "测试冰盾";
+        i2.level = 94;
+        i2.lines = {{6, "测试冰盾"}, {0, "+80% 冰冷抗性"}};
+        require(gdia::storeAppend(i1) == 1 && gdia::storeAppend(i2) == 2, "U5: 写入 2 件装备");
+
+        gdia::ItemList fullList = {std::make_shared<const gdia::ItemRecord>(i1),
+                                   std::make_shared<const gdia::ItemRecord>(i2)};
+        gdia::DescRebuildInfo initInfo;
+        require(gdia::descRebuild(fullList, "stamp_healthy_v1", false, &initInfo) &&
+                    initInfo.allDetailsPresent && initInfo.effectiveStamp == "stamp_healthy_v1",
+                "U5: 写入完整描述缓存与健康指纹");
+
+        // 模拟内存仅含轻量元数据（lines 为空）时触发索引修复（keepUnrefreshed=true）
+        auto light1 = i1; light1.lines.clear();
+        auto light2 = i2; light2.lines.clear();
+        gdia::ItemList lightList = {std::make_shared<const gdia::ItemRecord>(light1),
+                                    std::make_shared<const gdia::ItemRecord>(light2)};
+        gdia::DescRebuildInfo repairInfo;
+        require(gdia::descRebuild(lightList, "", true, &repairInfo) &&
+                    repairInfo.allDetailsPresent && repairInfo.effectiveStamp == "stamp_healthy_v1",
+                "U5: keepUnrefreshed=true 完整保留旧属性并保留有效 data_stamp");
+        std::vector<gdia::TextLine> loadedLines;
+        require(gdia::descLoadLines(1, loadedLines) && loadedLines.size() == 2 &&
+                    loadedLines[1].text == "+120% 火焰伤害",
+                "U5: 修复索引后既有装备的完整属性行未丢失");
+
+        // 再新增第 3 件缺属性的装备 → allDetailsPresent=false 且不伪造 stamp
+        auto i3 = item("records/items/test/u5_three.dbr", 203);
+        require(gdia::storeAppend(i3) == 3, "U5: 写入第 3 件无描述装备");
+        lightList.push_back(std::make_shared<const gdia::ItemRecord>(i3));
+        gdia::DescRebuildInfo partialInfo;
+        require(gdia::descRebuild(lightList, "", true, &partialInfo) &&
+                    !partialInfo.allDetailsPresent && partialInfo.effectiveStamp.empty(),
+                "U5: 存在缺失详情的装备时 allDetailsPresent=false 且不保留旧全库 stamp");
+        loadedLines.clear();
+        require(gdia::descLoadLines(1, loadedLines) && loadedLines.size() == 2,
+                "U5: 部分缺失时健康装备的属性行依然完整保留");
+        gdia::storeShutdown();
+    }
+
+    puts("2026-12-30 纯 GDIB 隔离、遗留 return.pending 忽略、E312 半提交与保留属性索引修复回归全部通过");
+}
+
 int main(int argc, char** argv) {
     if (argc >= 2 && strcmp(argv[1], "--interop") == 0) return runInteropCli(argc, argv);
     const bool edge = argc >= 3 && strcmp(argv[2], "--edge") == 0;
@@ -4252,26 +4254,27 @@ int main(int argc, char** argv) {
             "正式入库（WAL）后重启完整保留字段且不改动 Steam 库");
 
     steamEnabled = false;
-    require(!gdia::storeBeginReturn(captured.id) && gdia::storeWritable(), "Steam 关闭时拒绝开始取回");
+    bool cloudDisabledFlag = false;
+    require(!gdia::storeCanRemove(captured.id, &cloudDisabledFlag) && cloudDisabledFlag && gdia::storeWritable(),
+            "Steam 云同步中途关闭时只读前置校验拒绝取回，且不改动存档与可写状态");
     steamEnabled = true;
-    require(gdia::storeBeginReturn(captured.id) && !gdia::storeWritable(), "先落盘 WAL 装备的取回记录");
+    cloudDisabledFlag = true;
+    require(gdia::storeCanRemove(captured.id, &cloudDisabledFlag) && !cloudDisabledFlag && gdia::storeWritable(),
+            "Steam 云开启时前置校验通过且不写 return.pending");
     writeFails = true;
-    require(!gdia::storeRemove(captured.id) && steamWalFile == withCaptureWal && !gdia::storeWritable(),
-            "取回提交失败时保留库并锁定其他操作");
+    require(!gdia::storeRemove(captured.id) && steamWalFile == withCaptureWal && gdia::storeWritable(),
+            "取回提交失败时保留原库，不锁定磁盘凭据");
     writeFails = false;
-    require(gdia::storeRemove(captured.id), "同一会话只补交清除");
-    gdia::storeFinishReturn();
+    require(gdia::storeRemove(captured.id), "同一会话重试移除成功");
     require(gdia::storeWritable() && gdia::storeLoadAll(items) == 1 && items[0].id == legacy.id,
-            "补交后清理取回记录");
+            "移除后重载只剩剩余装备");
 
-    auto interrupted = item("records/items/test/interrupted.dbr");
-    require(gdia::storeAppend(interrupted) == 3 && gdia::storeBeginReturn(interrupted.id),
-            "记录下一次 WAL 装备的取回意图");
+    auto extraItem = item("records/items/test/interrupted.dbr");
+    require(gdia::storeAppend(extraItem) == 3, "追加第 3 件测试装备");
     const int writesBeforeRestart = writes;
-    require(openStore(root, true, items) && items.size() == 2 &&
-                gdia::storeInterruptedReturn() == interrupted.id && !gdia::storeWritable() &&
+    require(openStore(root, true, items) && items.size() == 2 && gdia::storeWritable() &&
                 writes == writesBeforeRestart,
-            "未确认取回重启后禁止重复投递");
+            "正常重启保留 2 件且零额外写操作");
 
     const auto peerRoot = root + "\\peer";
     createDir(peerRoot);
@@ -4287,17 +4290,11 @@ int main(int argc, char** argv) {
     const std::string accountDir = root + "\\steam\\" + std::to_string(steamAccount);
     const auto oldDesc = accountDir + "\\items.desc.db";
     { std::ofstream(oldDesc) << "stale"; }
-    require(openStore(root, true, items) && !gdia::storeWritable() && items.size() == 3 &&
+    require(openStore(root, true, items) && gdia::storeWritable() && items.size() == 3 &&
                 items[2].baseRecord == peer.baseRecord && writes == writesBeforeRestart &&
-                fileBytes(backupPath) == selected && fileBytes(legacyPath) == legacyBytes &&
-                gdia::storeConflictReport().pendingReturn.active &&
-                gdia::storeConflictReport().pendingReturn.crossBranch,
-            "切换分支后保留跨快照未决取回凭据待游戏内确认，同时不覆盖 Steam 已选副本");
+                fileBytes(backupPath) == selected && fileBytes(legacyPath) == legacyBytes,
+            "切换分支后直接对齐 Steam 已选副本并可写，不产生多余云写");
     require(!exists(oldDesc), "Steam 副本不同后清理过期描述缓存");
-    std::vector<gdia::ItemRecord> afterPending;
-    require(gdia::storeResolveConflict(gdia::StoreConflictAction::ResolvePendingKeep, afterPending) &&
-                gdia::storeWritable() && afterPending.size() == 3 && writes == writesBeforeRestart,
-            "游戏内确认跨分支未决取回后恢复可写且不改动 Steam 副本");
 
     // 陌生快照损坏且无同快照本机健康备份 → 只读抢救，不覆盖本机备份也不自动提交
     auto foreignDamaged = selected;
@@ -4375,22 +4372,21 @@ int main(int argc, char** argv) {
     testGdibRebrandAndMigration(root + "\\gdib-migration");
     clearAllSteamCloudKeys();
     testCheckpointContinue(root + "\\continue-after-reset");
-    testLocalReturnRecovery(root + "\\return-local");
+    testPureMemoryReturnAndLegacyPendingIgnored(root + "\\return-local");
     testUnifiedConflictAndHistory(root + "\\unified-conflict");
     clearAllSteamCloudKeys();
     testReviewRegressions20261218(root + "\\review-regressions-20261218");
     clearAllSteamCloudKeys();
     testUnicodeAndBatchRegressions20261219(root + "\\unicode-batch-20261219");
     testDuplicateMerge(root + "\\dup-merge");
-    testReceiptMerge(root + "\\receipt-merge");
-    testPendingRescue(root + "\\pending-rescue");
     testMirrorIntegrity(root + "\\mirror-integrity", false);
     testMirrorIntegrity(root + "\\history-integrity", true);
-    testReceiptCleanup(root + "\\receipt-cleanup");
     testDescriptionIdentity(root + "\\desc-identity");
-    puts("S01-S06 和 D01 存档复审回归通过");
+    puts("S01-S04 和 D01 存档复审回归通过");
     clearAllSteamCloudKeys();
     testReviewRegressions20261227(root + "\\review-20261227");
+    clearAllSteamCloudKeys();
+    testUxAndPureGdibRegressions20261230(root + "\\ux-pure-gdib-20261230");
     require(batchDepth == 0 && unmatchedEndBatch == 0, "Steam 批处理嵌套必须成对关闭");
     puts("GSV2 主库、WAL v2、v1 自动升级、高版本拦截与 GDIA→GDIB 迁移离线测试全部通过");
     return 0;

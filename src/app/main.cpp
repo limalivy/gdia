@@ -130,9 +130,9 @@ static DWORD WINAPI worker(LPVOID) {
 
     // 同进程防混装保护：禁止 GDIB.dll 与旧版 GDIA.dll 在同一游戏进程内同时运行
     if (GetModuleHandleW(L"GDIA.dll") != nullptr) {
-        gdia::logf("FATAL 检测到同进程已载入旧版 GDIA.dll，已中止 GDIB 初始化以防双版本冲突");
-        notifyStartupIncompatible(L"GDIB 已停用（检测到旧版冲突）",
-                                  L"检测到同进程已载入旧版 GDIA.dll，请先卸载旧版再启动游戏。");
+        gdia::logf("FATAL 检测到同进程已载入旧版 GDIA.dll，已中止 GDIB 初始化以防双版本冲突 [E101]");
+        notifyStartupIncompatible(L"装备盒子已停用（旧版冲突）[E101]",
+                                  L"检测到同时安装了旧版盒子（GDIA），请先卸载旧版再启动游戏。");
         return 0;
     }
 
@@ -174,9 +174,9 @@ static DWORD WINAPI worker(LPVOID) {
 
     const auto tPreflight = gdia::PerfClock::now();
     if (!gdia::preflight()) {
-        gdia::logf("预检未通过：GDIB 本次不启用");
-        notifyStartupIncompatible(L"GDIB 暂不兼容当前游戏版本",
-                                  L"检测到游戏核心接口变更，已安全停用盒子以保护存档（请更新 GDIB，详情见 %TEMP%\\gdib.log）。");
+        gdia::logf("预检未通过：GDIB 本次不启用 [E102]");
+        notifyStartupIncompatible(L"装备盒子暂不支持当前游戏版本 [E102]",
+                                  L"游戏可能已更新，盒子已安全停用（不影响正常游戏与已有装备），请更新盒子。");
         return 0;
     }
     gdia::logPerfMem("worker.preflight", gdia::perfMs(gdia::PerfClock::now() - tPreflight));
@@ -185,9 +185,9 @@ static DWORD WINAPI worker(LPVOID) {
     const bool symbolsOk = gdia::resolveSymbols();
     gdia::logPerfMem("worker.resolveSymbols", gdia::perfMs(gdia::PerfClock::now() - tSymbols));
     if (!symbolsOk) {
-        gdia::logf("符号解析失败：停止初始化，不安装钩子与 overlay");
-        notifyStartupIncompatible(L"GDIB 符号解析失败",
-                                  L"当前游戏版本核心接口不完整，已安全停用盒子以保护存档（详情见 %TEMP%\\gdib.log）。");
+        gdia::logf("符号解析失败：停止初始化，不安装钩子与 overlay [E103]");
+        notifyStartupIncompatible(L"装备盒子暂不支持当前游戏版本 [E103]",
+                                  L"当前游戏版本暂未适配，盒子已安全停用（不影响正常游戏与已有装备），请更新盒子。");
         return 0;
     }
     gdia::logf("符号解析完成");
@@ -196,9 +196,9 @@ static DWORD WINAPI worker(LPVOID) {
     const bool hooksOk = gdia::installHooks();
     gdia::logPerfMem("worker.installHooks", gdia::perfMs(gdia::PerfClock::now() - tHooks));
     if (!hooksOk) {
-        gdia::logf("钩子安装失败：已撤销本轮钩子，停止初始化且不挂载 overlay");
-        notifyStartupIncompatible(L"GDIB 钩子安装失败",
-                                  L"未能安全挂载游戏接口，已回滚并停用盒子（详情见 %TEMP%\\gdib.log）。");
+        gdia::logf("钩子安装失败：已撤销本轮钩子，停止初始化且不挂载 overlay [E104]");
+        notifyStartupIncompatible(L"装备盒子启动受阻 [E104]",
+                                  L"可能被安全软件拦截或与其他插件冲突，盒子已安全停用，游戏可正常游玩。");
         return 0;
     }
     gdia::logf("钩子安装完成");

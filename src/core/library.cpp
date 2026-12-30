@@ -150,6 +150,14 @@ void countByMode(size_t& normal, size_t& hardcore) {
     }
 }
 
+bool hasItemsInMod(std::string_view mod) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (const auto& r : g_records) {
+        if (r && sameModName(r->mod, mod)) return true;
+    }
+    return false;
+}
+
 bool contains(uint32_t id) {
     std::lock_guard<std::mutex> lock(g_mutex);
     return findRecordLocked(id) != g_records.end();
@@ -176,6 +184,14 @@ std::vector<uint32_t> nonAvailableIds() {
     std::vector<uint32_t> v;
     for (const auto& r : g_records)
         if (r->returnState != ReturnState::Available) v.push_back(r->id);
+    return v;
+}
+
+std::vector<uint32_t> queuedIds() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    std::vector<uint32_t> v;
+    for (const auto& r : g_records)
+        if (r->returnState == ReturnState::Queued) v.push_back(r->id);
     return v;
 }
 
@@ -313,6 +329,21 @@ void pendingPop() {
 void pendingDrop(uint32_t id) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_pending.empty() && g_pending.front() == id) dropFrontLocked();
+}
+
+void cancelAllQueued() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_pending.empty()) return;
+    while (!g_pending.empty()) {
+        const auto it = findRecordLocked(g_pending.front());
+        if (it != g_records.end() && (*it)->returnState == ReturnState::Queued) {
+            auto updated = std::make_shared<ItemRecord>(**it);
+            updated->returnState = ReturnState::Available;
+            *it = std::move(updated);
+        }
+        g_pending.pop_front();
+    }
+    bumpLocked();
 }
 
 bool pendingContains(uint32_t id) {

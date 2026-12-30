@@ -19,10 +19,8 @@ bool storeWritable();
 uint64_t storeVaultId();
 const std::string& storeImportMessage();   // 本次启动的导入结果，未发现任务时为空
 
-// 先记下本地或云模式的取回意图，再把装备交给游戏。中断后避免再次取回同一件。
-bool storeBeginReturn(uint32_t id);
-void storeFinishReturn();
-uint32_t storeInterruptedReturn();
+// 纯只读前置检查：交付游戏前确认当前装备库可写、Steam 云未关闭且装备仍在库中（零文件/云写入）。
+bool storeCanRemove(uint32_t id, bool* steamCloudDisabledOut = nullptr);
 
 // WAL（预写日志）：满 500 条标记待合并，关仓且空闲时合并回主库；满 600 条强制合并。
 const std::string& walPath();
@@ -40,16 +38,13 @@ enum class StoreConflictKind {
     WalMismatch,            // 阻塞：主档与 WAL 基线不匹配（无已完成检查点证明）
     CloudWalMissing,        // 阻塞：云主档存在但云 WAL 缺失，本机镜像含绑定该主档的未合并 WAL
     CloudMainMissing,       // 阻塞：云端主档缺失（或仅剩 WAL），但本机保留有效镜像
-    DamagedRescue,          // 阻塞：主档或 WAL 存在损坏/序号断档/未明残片，需人工确认
-    PendingReturnUnresolved // 阻塞：存在未核对的取回意图（含跨分支/跨快照取回意图）
+    DamagedRescue           // 阻塞：主档或 WAL 存在损坏/序号断档/未明残片，需人工确认
 };
 
 enum class StoreConflictAction {
     AdoptA,                 // 采用存档 A（Steam / 当前版本）
     AdoptB,                 // 采用存档 B（本机镜像 / 冲突 WAL 历史 / 选定历史备份）
-    MergeUniqueAdds,        // 以 A 为基线，按多集合计数合并 B 中独有存活新增（绝不复活旧删除）
-    ResolvePendingRemove,   // 未决取回：游戏里已有原件 → 从盒子移除并结案
-    ResolvePendingKeep      // 未决取回：游戏里没有原件 → 保留在盒子中并结案
+    MergeUniqueAdds         // 以 A 为基线，按多集合计数合并 B 中独有存活新增（绝不复活旧删除）
 };
 
 struct StoreItemPreview {
@@ -94,19 +89,6 @@ struct StoreDiffSummary {
     std::vector<StoreItemPreview> sameIdDiffPreview;
 };
 
-struct StorePendingReturnInfo {
-    bool active = false;
-    bool crossBranch = false;
-    uint32_t itemId = 0;
-    bool hardcore = false;
-    uint64_t timeMs = 0;
-    std::string baseRecord;
-    std::string displayName;
-    bool presentInCurrent = false;
-    bool cleanupOnly = false; // 移除已持久化，只能重试清理取回凭据
-    int stagedDecision = 0; // 阻塞冲突并存时已登记的核对决定：0=未决，-1=随裁决移除，+1=随裁决保留
-};
-
 struct StoreConflictReport {
     bool active = false;
     bool blocking = false;
@@ -118,7 +100,6 @@ struct StoreConflictReport {
     StoreVaultSummary sideA;
     StoreVaultSummary sideB;
     StoreDiffSummary diff;
-    StorePendingReturnInfo pendingReturn;
     bool canWaitForSync = false;
     bool canAdoptA = false;
     bool canAdoptB = false;
@@ -132,19 +113,24 @@ struct StoreHistoryEntry {
     StoreVaultSummary summary;
 };
 
+struct StoreResolveMeta {
+    bool mainCommitted = false; // 新主档已成功落盘（即便后续重置日志失败也应同步内存库存）
+};
+
 // 获取当前统一的冲突/版本切换报告（只读快照，无副作用）。
 StoreConflictReport storeConflictReport();
 // 关闭非阻塞的版本切换提示条（不影响已落盘的 history 归档）。
 void storeDismissVersionNotice();
 // 执行统一冲突裁决：成功后 outItems 返回最新完整库存（供 lib::replaceAll 同步内存）。
-bool storeResolveConflict(StoreConflictAction action, std::vector<ItemRecord>& outItems);
+bool storeResolveConflict(StoreConflictAction action, std::vector<ItemRecord>& outItems,
+                          StoreResolveMeta* metaOut = nullptr);
 // 列出当前模式的滚动历史归档（按时间倒序，最多保留最近 10 份）。
 std::vector<StoreHistoryEntry> storeListHistory();
 // 只读对比当前库存与指定历史归档，生成用于游戏内对比弹窗的报告（不修改任何文件）。
 bool storeBuildHistoryCompare(const std::string& historyId, StoreConflictReport& outReport);
 // 从指定历史归档执行切换/合并（AdoptB=切回该历史，MergeUniqueAdds=合并该历史独有新增）。
 bool storeApplyHistoryAction(const std::string& historyId, StoreConflictAction action,
-                             std::vector<ItemRecord>& outItems);
+                             std::vector<ItemRecord>& outItems, StoreResolveMeta* metaOut = nullptr);
 // 关闭本地文件句柄与库锁（供主菜单切换云存档模式前安全收尾）。
 void storeShutdown();
 

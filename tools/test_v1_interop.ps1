@@ -320,17 +320,19 @@ $r = Parse-KV (& $gdibTestExe --interop $c4 $gdib4 $gdia4 steam $accA open)
 Assert-True ($r.COUNT -eq '1' -and $r.WRITABLE -eq '1') "I4: 重启后仍只含 1 件，绝不重复导入旧目录残留 pickup.pending"
 Write-Host "[I4] PASS"
 
-# ---------- I5: 真实 v1 return.pending → 暂缓迁移锁定只读 ----------
-Write-Host "[I5] 真实 v1 return.pending 迁移护栏"
+# ---------- I5: 真实 v1 遗留 return.pending → 直接无视并正常迁移 ----------
+Write-Host "[I5] 真实 v1 遗留 return.pending 忽略验证"
 $d5 = Join-Path $work 'i5'
 $c5 = Join-Path $d5 'cloud'; $gdia5 = Join-Path $d5 'GDIA'; $gdib5 = Join-Path $d5 'GDIB'
 New-Item -ItemType Directory -Force -Path $c5, $gdia5, $gdib5 | Out-Null
 
 $r = Parse-KV (& $v1Exe $c5 $gdia5 steam $accA begin_return)
-Assert-True ($r.BEGIN_RET -eq '1' -and $r.RET_ID -eq '2') "I5: 线上 v1 记录在途取回 id=2"
+Assert-True ($r.BEGIN_RET -eq '1' -and $r.RET_ID -eq '2') "I5: 线上 v1 生成遗留 return.pending"
 $r = Parse-KV (& $gdibTestExe --interop $c5 $gdib5 $gdia5 steam $accA open)
-Assert-True ($r.WRITABLE -eq '0' -and $r.INTERRUPTED_RET -eq '2' -and -not (Test-Path (Join-Path $c5 'gdib_items.gsv'))) `
-    "I5: GDIB 检出真实旧版 return.pending，暂缓迁移且未创建新云主档"
+Assert-True ($r.OPENED -eq '1' -and $r.WRITABLE -eq '1' -and $r.COUNT -eq '2' -and (Test-Path (Join-Path $c5 'gdib_items.gsv'))) `
+    "I5: GDIB 直接无视旧版 return.pending，正常完成迁移并保持可写"
+Assert-True (-not (Test-Path (Join-Path $gdib5 "steam\$accA\return.pending"))) `
+    "I5: GDIB 目录绝不生成 return.pending"
 Write-Host "[I5] PASS"
 
 # ---------- I6: 真实 v1 legacy-owner 跨账号防盗领 + Disabled 只读展示 + Unknown 拒回落 ----------

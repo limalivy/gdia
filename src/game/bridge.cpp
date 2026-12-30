@@ -51,6 +51,12 @@ static bool g_inserting = false;   // 取回时抑制捕获（见 processInserts
 static std::atomic<bool> g_storeInitialized{false};
 static std::atomic<const char*> g_storeIssue{nullptr};
 static char g_unsupportedMsg[192] = "";
+static char g_abiIssueMsg[256] = "";
+static char g_conflictIssueMsg[320] = "";
+static std::mutex g_worldModMu;
+static bool g_worldModKnown = false;
+static std::string g_worldModName;
+static std::atomic<bool> g_refreshWriteFailed{false};
 static std::mutex g_legacyGuardMu;
 static StoreLegacyGuardView g_legacyGuardView;
 static std::atomic<bool> g_legacyRelockPending{false};
@@ -72,6 +78,15 @@ static bool g_conflictToastShown = false;
 static std::atomic<uint32_t> g_deleteRequest{0};
 static uint64_t g_deleteGeneration = 0, g_deleteSignature = 0;
 static std::atomic<bool> g_deleteFailed{false};
+struct PendingRemoval {
+    uint32_t id = 0;
+    uint64_t vaultId = 0;
+    GameCloudState mode = GameCloudState::Unknown;
+    uint64_t contentSig = 0;
+    void clear() { id = 0; vaultId = 0; mode = GameCloudState::Unknown; contentSig = 0; }
+    explicit operator bool() const { return id != 0; }
+};
+static PendingRemoval g_pendingRemoval;  // 仅本次进程内存：AddItem 成功但 lib::remove 瞬时失败时的短时重试
 static GameCloudState g_activeCloudMode = GameCloudState::Unknown;
 static bool g_cloudModePaused = false;
 static std::atomic<bool> g_groundPickupEnabled{false};
@@ -148,19 +163,37 @@ static void bumpDataVersion() { lib::bumpVersion(); }
 static std::string g_dataStampSaved;     // 库里的文本对应的指纹（data_stamp 内容）
 static std::string g_dataStampCurrent;   // 当前游戏数据的最近指纹（启动与每 2 秒更新，入库复用）
 static volatile int g_dataChanged = 0;   // 磁盘数据 ≠ 库文本 → 面板提示「刷新缓存」
+static bool updateCachedWorldMod(std::string* outMod = nullptr) {
+    std::string mod;
+    const bool ok = game::ports::queryActiveModName(mod);
+    {
+        std::lock_guard<std::mutex> lk(g_worldModMu);
+        g_worldModKnown = ok;
+        if (ok) g_worldModName = mod;
+    }
+    if (outMod && ok) *outMod = std::move(mod);
+    return ok;
+}
+
 static std::string currentDataStamp() {
     std::string mod;
-    if (!game::ports::queryActiveModName(mod)) return {};
+    if (!updateCachedWorldMod(&mod)) return {};
     return "mod|" + mod + "\n" + platform::buildDataStamp();
 }
 static unsigned long long g_stampNextMs = 0;
 void pollDataStamp() {
-    if (platform::gameRoot().empty() || refreshBusy()) return;
+    if (!storeInitialized() || platform::gameRoot().empty() || refreshBusy()) return;
     const unsigned long long now = GetTickCount64();
     if (now < g_stampNextMs) return;
     g_stampNextMs = now + 2000;
-    const std::string cur = currentDataStamp();
+    std::string mod;
+    if (!updateCachedWorldMod(&mod)) return;
+    const std::string cur = "mod|" + mod + "\n" + platform::buildDataStamp();
     g_dataStampCurrent = cur;
+    if (lib::count() == 0 || !lib::hasItemsInMod(mod)) {
+        g_dataChanged = 0;
+        return;
+    }
     const int changed = (cur != g_dataStampSaved) ? 1 : 0;
     if (changed != g_dataChanged) {
         g_dataChanged = changed;
@@ -186,49 +219,34 @@ static void syncLegacyGuardView(bool failed = false) {
 
 static void refreshStoreIssueFromState() {
     if (g_cloudModePaused) {
-        g_storeIssue.store("云存档设置已变更，返回主菜单后将自动切换装备库", std::memory_order_release);
+        g_storeIssue.store("游戏云存档设置已变更，返回主菜单后将自动切换装备库 [W106]", std::memory_order_release);
         return;
     }
     if (const uint32_t unsupported = storeUnsupportedVersion()) {
         snprintf(g_unsupportedMsg, sizeof(g_unsupportedMsg),
-                 "检测到更新版本的装备存档（v%u），当前盒子仅支持到 v2，请升级盒子后再使用（已保护现有存档）",
+                 "当前盒子版本过旧，无法读取新版存档（v%u），请升级盒子后再使用（原存档已保护）[E204]",
                  unsupported);
         g_storeIssue.store(g_unsupportedMsg, std::memory_order_release);
         return;
     }
     const StoreConflictReport report = storeConflictReport();
     if (report.active && report.blocking) {
-        switch (report.kind) {
-        case StoreConflictKind::WalNewerThanMain:
-            g_storeIssue.store("检测到更新代数日志但主存档未同步到位，已只读保护。请点击「处理存档冲突」",
-                               std::memory_order_release);
-            return;
-        case StoreConflictKind::CloudWalMissing:
-            g_storeIssue.store("云端缺少未合并的改动日志，已保留本机备份并只读保护。请点击「处理存档冲突」",
-                               std::memory_order_release);
-            return;
-        case StoreConflictKind::CloudMainMissing:
-            g_storeIssue.store("Steam 云端主存档缺失，已保留本机备份。请点击「处理存档冲突」",
-                               std::memory_order_release);
-            return;
-        case StoreConflictKind::PendingReturnUnresolved:
-            g_storeIssue.store("存在未核对完成的取回记录，当前只读。请点击「处理存档冲突」核对结案",
-                               std::memory_order_release);
-            return;
-        case StoreConflictKind::DamagedRescue:
-            g_storeIssue.store("装备存档存在损坏或序号断档，已只读抢救并保护原文件。请点击「处理存档冲突」",
-                               std::memory_order_release);
-            return;
-        case StoreConflictKind::WalMismatch:
-        default:
-            g_storeIssue.store("装备库与最近的改动不一致，当前只能查看。请点击「处理存档冲突」",
-                               std::memory_order_release);
-            return;
-        }
+        const char* title = report.title.empty() ? "装备存档存在冲突 [E310]" : report.title.c_str();
+        snprintf(g_conflictIssueMsg, sizeof(g_conflictIssueMsg),
+                 "%s（已锁定只读，请点击下方「处理存档冲突」）", title);
+        g_storeIssue.store(g_conflictIssueMsg, std::memory_order_release);
+        return;
     }
     if (!storeWritable()) {
         const char* reason = storeBlockReason();
-        g_storeIssue.store(reason ? reason : (storeUsesSteam() ? "Steam 装备库暂不可写，请检查日志" : "本地装备库暂不可写"),
+        g_storeIssue.store(reason ? reason
+                                  : (storeUsesSteam() ? "Steam 云存档暂不可写，请检查 Steam 同步状态后重启游戏 [E218]"
+                                                      : "本地装备存档暂不可写，请检查文件权限后重启游戏 [E219]"),
+                           std::memory_order_release);
+        return;
+    }
+    if (g_pendingRemoval) {
+        g_storeIssue.store("装备已放入共享仓库，正在等待盒子同步移除记录（如一直未恢复可重启游戏）[E505]",
                            std::memory_order_release);
         return;
     }
@@ -264,8 +282,8 @@ void initStore(GameCloudState gameCloudState) {
     g_conflictToastShown = false;
     const std::string local = readLocalAppDataUtf8();
     if (local.empty()) {
-        logf("FATAL 取不到 LOCALAPPDATA");
-        g_storeIssue.store("打开装备库失败");
+        logf("FATAL 取不到 LOCALAPPDATA [E201]");
+        g_storeIssue.store("打开装备库失败（无法读取系统用户目录）[E201]");
         return;
     }
     g_storeDir = local + "\\GDIB";
@@ -276,7 +294,8 @@ void initStore(GameCloudState gameCloudState) {
     logPerfMem("initStore.prepareStore", perfMs(PerfClock::now() - tPrepare));
 
     // 提前打开 ARZ（叠加当前活跃 Mod）并注入类型解析器，使描述索引、过滤器与面板 100% 一致
-    const std::string activeMod = game::ports::activeModName();
+    std::string activeMod;
+    if (!updateCachedWorldMod(&activeMod)) activeMod = game::ports::activeModName();
     if (!arz::isOpen() || arz::activeMod() != activeMod) {
         const std::string& root = platform::gameRoot();
         if (!root.empty()) {
@@ -299,7 +318,6 @@ void initStore(GameCloudState gameCloudState) {
         logPerfMem("initStore.libInit", perfMs(PerfClock::now() - tLibInit), extra);
     }
     const std::string& descStamp = loaded.descStamp;
-    if (const uint32_t id = storeInterruptedReturn()) lib::markReturned(id);
     g_legacyRelockPending.store(false, std::memory_order_relaxed);
     syncLegacyGuardView(false);
     syncUnifiedConflictState(false);
@@ -313,9 +331,12 @@ void initStore(GameCloudState gameCloudState) {
         const std::string cur = currentDataStamp();
         g_dataStampCurrent = cur;
         g_dataStampSaved = descStamp;
-        if (lib::count() == 0 || descStamp.empty()) {
-            g_dataChanged = lib::count() == 0 ? 0 : 1;
-            if (g_dataChanged) logf("数据指纹：描述缓存缺失，面板会提示「刷新缓存」");
+        const bool hasCurrentModItems = lib::count() > 0 && lib::hasItemsInMod(activeMod);
+        if (!hasCurrentModItems) {
+            g_dataChanged = 0;
+        } else if (descStamp.empty()) {
+            g_dataChanged = 1;
+            logf("数据指纹：描述缓存缺失，面板会提示「刷新缓存」");
         } else {
             g_dataChanged = (descStamp != cur) ? 1 : 0;
             if (g_dataChanged) {
@@ -360,9 +381,23 @@ void initStore(GameCloudState gameCloudState) {
 bool storeInitialized() { return g_storeInitialized.load(std::memory_order_acquire); }
 const char* storeIssue() {
     if (game::ports::abiReadOnlyLock()) {
-        return "检测到新版游戏装备结构或接口不兼容，仓库已自动切换为只读保护模式（仍可浏览与搜索，请升级盒子）";
+        const char* code = game::ports::abiLockCode();
+        snprintf(g_abiIssueMsg, sizeof(g_abiIssueMsg),
+                 "游戏版本不兼容，盒子已切换为只读保护（仍可查看和搜索，请更新盒子）[%s]",
+                 code ? code : "E105");
+        return g_abiIssueMsg;
     }
     return g_storeIssue.load(std::memory_order_acquire);
+}
+
+bool activeWorldModKnown() {
+    std::lock_guard<std::mutex> lk(g_worldModMu);
+    return g_worldModKnown;
+}
+
+std::string activeWorldMod() {
+    std::lock_guard<std::mutex> lk(g_worldModMu);
+    return g_worldModName;
 }
 
 StoreLegacyGuardView storeLegacyGuardView() {
@@ -470,7 +505,7 @@ static bool storeModeUnchanged() {
     const GameCloudState cur = game::ports::queryCloudStorage(g_engine);
     if (cur == GameCloudState::Unknown) {
         g_cloudModePaused = true;
-        g_storeIssue.store("无法读取云存档开关，已暂停装备操作", std::memory_order_release);
+        g_storeIssue.store("无法读取游戏云存档设置，已暂停装备操作 [E203]", std::memory_order_release);
         return false;
     }
     if (cur == g_activeCloudMode) {
@@ -496,7 +531,7 @@ void processCloudModeSync() {
     if (!storeInitialized() || !g_engine) return;
     if (g_activeCloudMode == GameCloudState::Unknown) return;
 
-    // 首次进入角色世界时，若有阻塞型存档冲突，弹醒目提示提醒玩家按 F8 处理
+    // 首次进入角色世界时，若有阻塞型存档冲突或只读保护，弹醒目提示提醒玩家按 F8 查看处理
     if (g_worldAlive != 0 && !g_conflictToastShown) {
         bool blocking = false;
         std::string title;
@@ -507,8 +542,12 @@ void processCloudModeSync() {
         }
         if (blocking) {
             g_conflictToastShown = true;
-            overlay::showAlertToast(title.empty() ? "检测到装备存档冲突" : title.c_str(),
-                                    "请按 F8 打开盒子面板核对存档信息并选择处理方式", 6000);
+            overlay::showAlertToast(title.empty() ? "检测到装备存档冲突 [E310]" : title.c_str(),
+                                    "请按 F8 打开盒子核对存档信息并选择处理方式", 6000);
+        } else if (storeIssue() != nullptr && !game::ports::abiReadOnlyLock()) {
+            g_conflictToastShown = true;
+            overlay::showWarnToast("装备盒子当前处于只读保护 [W107]",
+                                   "暂不能存入或取出装备，请按 F8 打开盒子查看原因", 6000);
         }
     }
 
@@ -544,11 +583,10 @@ void processCloudModeSync() {
     logf("STEAM 主菜单检测到游戏云存档开关切换（%s → %s），开始自动热切换装备库",
          g_activeCloudMode == GameCloudState::Enabled ? "开" : "关",
          cur == GameCloudState::Enabled ? "开" : "关");
-    // P0-01 / P1-03：切库前释放未交付临时对象并清空原库内存重试；
-    // 原库磁盘上的 return.pending 完整保留在原目录，切回或重启后按原库结案。
+    // P0-01 / P1-03：切库前释放未交付临时对象并清空原库内存取回队列与内存重试
     discardPendingItem("切换装备库");
-    while (lib::pendingCount()) lib::pendingPop();  // 仅取消未交付队列，不触碰已交付凭据
-    clearPendingRemoval("切换装备库（原库 return.pending 已保留）");
+    lib::cancelAllQueued();
+    clearPendingRemoval("切换装备库");
     if (storeWritable() && storeNeedsCheckpoint()) {
         storeCheckpointIfNeeded();
     }
@@ -564,7 +602,7 @@ void processCloudModeSync() {
         std::lock_guard<std::mutex> lk(g_noticeMu);
         g_switchNotice = notice;
     }
-    overlay::showAlertToast("装备库已随游戏切换", notice, 4500);
+    overlay::showInfoToast("装备库已随游戏切换", notice, 4500);
 }
 
 bool groundPickupEnabled() { return g_groundPickupEnabled.load(); }
@@ -682,7 +720,7 @@ static void notifyLibraryFull(const char* source) {
     char detail[192] = {};
     snprintf(detail, sizeof(detail),
              "当前库存已达 %zu 件上限，本次装备已留在游戏中，请先取回或删除部分装备", limit);
-    overlay::showAlertToast("装备数量已达到上限", detail, 4500);
+    overlay::showWarnToast("装备数量已达到上限 [W101]", detail, 4500);
 }
 
 static bool readCaptureRecord(void* item, ItemRecord& r) {
@@ -730,9 +768,14 @@ static bool saveCapturedRecord(ItemRecord& r, const char* source) {
         g_dataStampCurrent = currentDataStamp();
     const std::string& stamp = g_dataStampCurrent;
     const auto stamped = PerfClock::now();
+    const bool wasEmpty = (lib::count() == 0);
     logf("PERF CAPTURE 开始写入 来源=%s itemId=%u 指纹=%.3fms", source, r.itemId, perfMs(stamped - started));
     const auto writing = PerfClock::now();
     const bool ok = lib::add(r, stamp);
+    if (ok && wasEmpty && !stamp.empty() && lib::descIndexFailedCount() == 0) {
+        g_dataStampSaved = stamp;
+        g_dataChanged = 0;
+    }
     logf("PERF CAPTURE 写入结束 来源=%s itemId=%u id=%u 成功=%d 库存写入=%.3fms",
          source, r.itemId, r.id, ok, perfMs(PerfClock::now() - writing));
     return ok;
@@ -745,7 +788,9 @@ static bool captureItem(void* item) {
 
     // 本体 + 描述一起落盘（id 由存储层单调分配）；写失败就把物品让回游戏。
     if (!saveCapturedRecord(r, "共享仓库")) {
-        logf("CAPTURE 跳过：存储写入失败，物品留在仓库");
+        logf("CAPTURE 跳过：存储写入失败，物品留在仓库 [E501]");
+        overlay::showAlertToast("装备存入盒子失败 [E501]",
+                                "本次装备已留在共享仓库中，请按 F8 查看盒子状态", 4500);
         return false;
     }
     // 图标已由 r.bitmapName / r.baseRecord 按需从 ARC（含活跃 Mod 资源包）懒加载，无需二次调虚函数或扫描 SRV。
@@ -766,7 +811,7 @@ static bool captureItem(void* item) {
 // ---------------------------------------------------------------- 地面拾取直存（进包前拦截，无 pickup.pending）
 bool canObserveGroundPickup() {
     return overlay::captureReady() && groundPickupAvailable() && groundPickupEnabled() &&
-           !game::ports::abiReadOnlyLock() &&
+           !game::ports::abiReadOnlyLock() && !g_pendingRemoval &&
            static_cast<DWORD>(InterlockedCompareExchange(&g_updateTid, 0, 0)) == GetCurrentThreadId() &&
            g_engine && g_worldAlive && !refreshBusy() &&
            game::ports::isSinglePlayer() && storeModeUnchanged() && storeWritable();
@@ -783,7 +828,9 @@ bool tryCaptureGroundPickup(void* player, void* item) {
     ItemRecord record;
     if (!readCaptureRecord(item, record)) return false;
     if (!saveCapturedRecord(record, "地面拾取")) {
-        logf("CAPTURE 地面拾取：存储写入失败，装备退回角色背包");
+        logf("CAPTURE 地面拾取：存储写入失败，装备退回角色背包 [E502]");
+        overlay::showAlertToast("地面自动入库失败 [E502]",
+                                "本次装备已改回角色背包，请按 F8 查看盒子状态", 4500);
         return false;
     }
     InterlockedIncrement(&g_captured);
@@ -800,7 +847,7 @@ void processDelete() {
     ItemRecord item;
     const int mode = currentMode();
     const bool deleted = g_deleteGeneration == lib::generation() && mode >= 0 && storeModeUnchanged() && storeWritable() &&
-                         !game::ports::abiReadOnlyLock() && lib::read(id, item) &&
+                         !g_pendingRemoval && !game::ports::abiReadOnlyLock() && lib::read(id, item) &&
                          itemContentSignature(item) == g_deleteSignature &&
                          item.hardcore == (mode == 1) && item.returnState == ReturnState::Available &&
                          lib::remove(id);
@@ -873,7 +920,7 @@ void processStoreConflictResolution() {
                     g_unifiedUiState.activeHistoryId = compareId;
                 } else {
                     g_unifiedUiState.failed = true;
-                    g_unifiedUiState.failReason = "无法读取所选历史备份，可能已轮换或文件损坏。请刷新历史列表。";
+                    g_unifiedUiState.failReason = "无法读取所选历史备份（可能已被清理或文件受损），请刷新历史列表 [E314]";
                 }
             }
         }
@@ -895,21 +942,34 @@ void processStoreConflictResolution() {
         }
         if (runAction) {
             if (game::ports::abiReadOnlyLock()) {
-                syncUnifiedConflictState(true, "当前处于 ABI 只读保护模式，已禁止修改或切换存档。");
+                syncUnifiedConflictState(true, "当前游戏版本不兼容，已锁定只读以保护装备，请先更新盒子 [E316]");
                 return;
             }
             if (!storeModeUnchanged()) {
-                syncUnifiedConflictState(true, "云存档设置已变更，请先返回主菜单完成切换后再操作。");
+                syncUnifiedConflictState(true, "游戏云存档设置已变更，请先返回主菜单完成切换后再操作 [E317]");
                 return;
             }
             std::vector<ItemRecord> newItems;
+            StoreResolveMeta meta{};
             const bool ok = histId.empty()
-                                ? storeResolveConflict(action, newItems)
-                                : storeApplyHistoryAction(histId, action, newItems);
-            const bool cleanupOnly = !ok && action == StoreConflictAction::ResolvePendingRemove &&
-                                     storeConflictReport().pendingReturn.cleanupOnly;
-            if (!ok && !cleanupOnly) {
-                syncUnifiedConflictState(true, "操作失败，请检查日志、Steam 云状态或先结案待核对取回。");
+                                ? storeResolveConflict(action, newItems, &meta)
+                                : storeApplyHistoryAction(histId, action, newItems, &meta);
+            if (!ok) {
+                if (meta.mainCommitted) {
+                    // 主存档已成功切换到新版本，但最后一步清理旧改动记录失败（E312）：
+                    // 仍须立刻同步内存库存，避免面板显示旧存档而磁盘已是新存档
+                    discardPendingItem("装备库已替换");
+                    clearPendingRemoval("装备库已替换");
+                    std::string descStamp;
+                    lib::replaceAll(std::move(newItems), descStamp);
+                    if (g_dataStampCurrent.empty() && !platform::gameRoot().empty())
+                        g_dataStampCurrent = currentDataStamp();
+                    const bool hasCurMod = lib::count() > 0 && lib::hasItemsInMod(activeWorldMod());
+                    g_dataChanged = (hasCurMod && (descStamp.empty() || descStamp != g_dataStampCurrent)) ? 1 : 0;
+                    syncUnifiedConflictState(false);
+                    return;
+                }
+                syncUnifiedConflictState(true, "存档处理失败，请关闭可能占用文件的程序后重试，或检查 Steam 同步状态 [E318]");
                 return;
             }
             // P1-03：整库替换前必须回收未交付的满仓缓存临时对象，防止同号新记录误复用旧 Item*
@@ -919,21 +979,20 @@ void processStoreConflictResolution() {
             lib::replaceAll(std::move(newItems), descStamp);
             if (g_dataStampCurrent.empty() && !platform::gameRoot().empty())
                 g_dataStampCurrent = currentDataStamp();
-            g_dataChanged = (lib::count() > 0 && (descStamp.empty() || descStamp != g_dataStampCurrent)) ? 1 : 0;
+            const bool hasCurMod = lib::count() > 0 && lib::hasItemsInMod(activeWorldMod());
+            g_dataChanged = (hasCurMod && (descStamp.empty() || descStamp != g_dataStampCurrent)) ? 1 : 0;
             auto entries = storeListHistory();
             {
                 std::lock_guard<std::mutex> lk(g_unifiedMu);
                 g_historyCache = std::move(entries);
             }
-            if (cleanupOnly) {
-                syncUnifiedConflictState(true, "装备已移除，请重试清理取回凭据。");
-                return;
-            }
             syncUnifiedConflictState(false);
-            overlay::showAlertToast("存档处理已完成",
-                                    g_dataChanged ? "已切换/更新装备库，如需完整属性可点击「刷新缓存」"
-                                                  : "装备库已恢复正常可写状态",
-                                    4000);
+            {
+                std::lock_guard<std::mutex> lk(g_noticeMu);
+                g_switchNotice = g_dataChanged
+                                     ? "存档处理已完成，装备库已恢复正常。如需查看完整属性可点击「刷新缓存」。"
+                                     : "存档处理已完成，装备库已恢复正常使用。";
+            }
             return;
         }
     }
@@ -958,17 +1017,9 @@ static uint64_t g_insertRetryAtMs = 0;        // 满仓时 200ms 有界重试（
 static uint64_t g_removalRetryAtMs = 0;  // 补交清块退避（5 秒）
 static uint64_t g_lastInsertSoundMs = 0;      // 连续回填音效去重：同批只响一声，避免爆音
 static bool g_fullToastShown = false;         // 满页提示是否已弹出（按开仓会话/队首/剩余件数去重）
+static bool g_cloudDisabledToastShown = false; // Steam 云同步中途关闭提示（按开仓会话去重）
 static size_t g_fullToastPendingCount = 0;    // 上次满页提示时的剩余队列件数
 static uint32_t g_fullToastFrontId = 0;       // 上次满页提示时的队首装备 ID
-struct PendingRemoval {
-    uint32_t id = 0;
-    uint64_t vaultId = 0;
-    GameCloudState mode = GameCloudState::Unknown;
-    uint64_t contentSig = 0;
-    void clear() { id = 0; vaultId = 0; mode = GameCloudState::Unknown; contentSig = 0; }
-    explicit operator bool() const { return id != 0; }
-};
-static PendingRemoval g_pendingRemoval;  // 已交付游戏，重试时只提交原库清块
 // 满页重试期间仅在同一共享仓库开启且同一角色会话内短暂复用临时对象；
 // 关仓、离世、切角色或队列变更时立即交还 ObjectManager 回收，杜绝 G03 跨世界悬空指针。
 static void* g_pendingItem = nullptr;
@@ -980,9 +1031,12 @@ static uint64_t g_lastInsertFailLogMs = 0;
 
 static void clearPendingRemoval(const char* reason) {
     if (g_pendingRemoval) {
-        logf("STORE 暂停内存取回补交 id=%u（%s）", g_pendingRemoval.id, reason);
+        logf("STORE 停止内存取回补交 id=%u（%s）", g_pendingRemoval.id, reason);
+        g_pendingRemoval.clear();
+        g_removalRetryAtMs = 0;
+        refreshStoreIssueFromState();
+        return;
     }
-    g_pendingRemoval.clear();
     g_removalRetryAtMs = 0;
 }
 
@@ -1049,8 +1103,7 @@ void processInserts() {
             logf("STORE 已补交取回 id=%u", pendingId);
             g_pendingRemoval.clear();
             g_removalRetryAtMs = 0;
-            storeFinishReturn();
-            g_storeIssue.store(storeWritable() ? nullptr : "取回记录暂未清理，请重启游戏");
+            refreshStoreIssueFromState();
         }
         return;
     }
@@ -1061,6 +1114,7 @@ void processInserts() {
         discardPendingItem("共享仓库已关闭");
         g_insertRetryAtMs = 0;
         g_fullToastShown = false;
+        g_cloudDisabledToastShown = false;
         uint32_t id = 0;
         if (lib::pendingFront(id)) {
             const uint64_t now = GetTickCount64();
@@ -1176,15 +1230,19 @@ void processInserts() {
         game::ports::ManagedItem created = game::ports::createTempItem(r);
         logf("INSERT[2/4] CreateItem -> %p", created.get());
         if (!created) {
-            logf("INSERT 失败：CreateItem 返回空或 Replica 构造失败");
+            logf("INSERT 失败：CreateItem 返回空或 Replica 构造失败 [E503]");
             lib::pendingDrop(id);
+            overlay::showAlertToast("装备取出失败 [E503]",
+                                    "当前世界无法重建该装备（可能缺少对应 Mod 或资料片），装备仍安全留在盒子中", 5000);
             g_insertRetryAtMs = now + 1000;
             break;
         }
         // G07：交付游戏前回读副本核对核心身份字段，严防残缺词缀装备写入仓库后删除原记录
         if (!game::ports::verifyReconstructedItem(created.get(), r)) {
-            logf("INSERT 失败：重建物品回读校验不一致 id=%u，已回收并保留库存记录", id);
+            logf("INSERT 失败：重建物品回读校验不一致 id=%u，已回收并保留库存记录 [E504]", id);
             lib::pendingDrop(id);
+            overlay::showAlertToast("装备校验未通过，已取消取出 [E504]",
+                                    "为防止装备属性残缺已拦截本次取出，装备仍安全留在盒子中", 5000);
             g_insertRetryAtMs = now + 1000;
             break;
         }
@@ -1222,16 +1280,35 @@ void processInserts() {
                              "倒数第二页（第 %zu 页）空间不足，剩余 %zu 件待取回装备仍在盒子中，请清理该页后自动继续",
                              pages - 1, remain);
                 }
-                overlay::showAlertToast("共享仓库取货页已满", detail, 4000);
+                overlay::showWarnToast("共享仓库取货页已满 [W102]", detail, 4000);
             }
             g_insertRetryAtMs = now + 200;
             break;  // created 析构自动交还 ObjectManager，绝不跨帧/跨世界滞留 Item*（R02）
         }
 
-        if (!storeBeginReturn(id)) {
-            g_insertRetryAtMs = now + 1000;
-            break;
+        // 纯只读前置校验（零文件/云写入）：交付游戏前确认存储可写、Steam 云未关闭且装备仍在库中
+        bool steamCloudDisabled = false;
+        if (!storeCanRemove(id, &steamCloudDisabled)) {
+            if (steamCloudDisabled) {
+                if (!g_cloudDisabledToastShown) {
+                    g_cloudDisabledToastShown = true;
+                    overlay::showWarnToast("Steam 云同步已关闭，暂无法取出装备 [W110]",
+                                           "请在 Steam 中开启云同步后再打开共享仓库取回，装备仍安全留在盒子中", 5000);
+                }
+                g_insertRetryAtMs = now + 1000;
+                break;
+            }
+            if (!storeWritable()) {
+                g_insertRetryAtMs = now + 1000;
+                break;
+            }
+            lib::pendingDrop(id);
+            ++processedThisFrame;
+            if ((PerfClock::now() - frameStarted) >= kInsertFrameBudget) break;
+            continue;
         }
+        g_cloudDisabledToastShown = false;
+
         // 连续回填音效去重：300ms 内只播一声，避免同批多件入仓音效叠加
         const bool skipSound = (now - g_lastInsertSoundMs) < 300;
         g_inserting = true;
@@ -1239,37 +1316,29 @@ void processInserts() {
         g_inserting = false;
         logf("INSERT[4/4] AddItem -> %d (skipSound=%d)", added ? 1 : 0, skipSound ? 1 : 0);
         if (!added) {
-            storeFinishReturn();
-            if (!storeWritable()) g_storeIssue.store("取回记录暂未清理，请重启游戏");
             if (now - g_lastInsertFailLogMs > 10000) {
                 g_lastInsertFailLogMs = now;
-                logf("INSERT 失败：AddItem 拒绝，物品留在库里（临时对象当帧已回收）");
+                logf("INSERT 失败：AddItem 拒绝，物品留在库里（临时对象当帧已回收，未修改存档）");
             }
             g_insertRetryAtMs = now + 1000;
             break;
         }
         if (!skipSound) g_lastInsertSoundMs = now;
 
-        // 已经交给游戏，转移所有权（对象归游戏所有）
+        // 装备已真实进入游戏共享仓库：转移所有权，随后修改盒子存档移除记录
         created.release();
 
         lib::markReturned(id);
         InterlockedIncrement(&g_returned);
         if (!lib::remove(id)) {
-            // 游戏已经接手，只能重试同库同件的 REMOVE。中断后由 return.pending 接管。
+            // 仅在本次进程内存短时重试移除，不写盘不跨进程
             g_pendingRemoval.id = id;
             g_pendingRemoval.vaultId = curVaultId;
             g_pendingRemoval.mode = g_activeCloudMode;
             g_pendingRemoval.contentSig = itemSig;
             g_removalRetryAtMs = now + 5000;
-            g_storeIssue.store("装备已交给共享仓库，等待装备库确认取回");
-            logf("STORE 取回待提交 id=%u，已交给游戏，只重试清块", id);
-            break;
-        }
-        storeFinishReturn();
-        if (!storeWritable()) {
-            g_storeIssue.store("取回记录暂未清理，请重启游戏");
-            g_insertRetryAtMs = now + 1000;
+            refreshStoreIssueFromState();
+            logf("STORE 装备已放入共享仓库，正在内存等待补交移除 id=%u [E505]", id);
             break;
         }
         g_fullToastShown = false;   // 成功回填了一件：如果后面还有件放不下，允许再提醒一次
@@ -1285,30 +1354,30 @@ void processInserts() {
         if (rejectedModeCount > 0 && rejectedModCount > 0) {
             const std::string detail = "本批跳过 " + std::to_string(totalRejected) +
                                        " 件不匹配装备（跨模式 " + std::to_string(rejectedModeCount) +
-                                       " 件，跨 Mod " + std::to_string(rejectedModCount) + " 件），详情见日志";
-            overlay::showAlertToast("部分装备与当前世界不匹配，已跳过", detail.c_str(), 5000);
+                                       " 件，跨 Mod " + std::to_string(rejectedModCount) + " 件），装备仍留在盒子中";
+            overlay::showWarnToast("部分装备与当前世界不匹配，已跳过 [W105]", detail.c_str(), 5000);
         } else if (rejectedModeCount > 0) {
             std::string detail;
             if (rejectedModeCount == 1) {
-                detail = firstRejectedItemHc ? "该装备属于专家模式，当前为普通模式角色"
-                                             : "该装备属于普通模式，当前为专家模式角色";
+                detail = firstRejectedItemHc ? "该装备属于专家模式，当前为普通模式角色（装备仍留在盒子中）"
+                                             : "该装备属于普通模式，当前为专家模式角色（装备仍留在盒子中）";
             } else {
                 detail = "本批共跳过 " + std::to_string(rejectedModeCount) +
                          " 件与当前普通/专家模式不匹配的装备，装备仍保留在盒子中";
             }
-            overlay::showAlertToast("装备模式不匹配，无法取回", detail.c_str(), 5000);
+            overlay::showWarnToast("装备模式不匹配，无法取回 [W103]", detail.c_str(), 5000);
         } else {
             const std::string srcLabel = shortenUtf8ModLabel(firstRejectedItemMod);
             const std::string curLabel = shortenUtf8ModLabel(firstRejectedCurMod);
             std::string detail;
             if (rejectedModCount == 1) {
-                detail = "装备来源 Mod=\"" + srcLabel + "\" 与当前世界 Mod=\"" + curLabel + "\" 不一致";
+                detail = "装备来源 Mod=\"" + srcLabel + "\" 与当前世界 Mod=\"" + curLabel + "\" 不一致，装备仍留在盒子中";
             } else {
                 detail = "本批共跳过 " + std::to_string(rejectedModCount) +
                          " 件跨 Mod 装备（首件来源 Mod=\"" + srcLabel + "\"，当前世界 Mod=\"" + curLabel +
-                         "\"），详情见日志";
+                         "\"），装备仍留在盒子中";
             }
-            overlay::showAlertToast("跨 Mod 装备无法在此世界取回", detail.c_str(), 5000);
+            overlay::showWarnToast("跨 Mod 装备无法在此世界取回 [W104]", detail.c_str(), 5000);
         }
     }
 
@@ -1477,6 +1546,8 @@ void startRefresh() {
     g_refreshIdx = 0;
     g_refreshDone = 0;
     g_refreshFailed = 0;
+    g_refreshFailedLast = 0;
+    g_refreshWriteFailed.store(false, std::memory_order_release);
     g_refreshTotal = (long)g_refreshIds.size();
     g_refreshStartMs = GetTickCount64();
     g_refreshPerf = {};
@@ -1499,10 +1570,12 @@ void stepRefresh() {
             if (ok) {
                 g_dataStampSaved = g_refreshPendingStamp;
                 g_dataChanged = g_refreshPendingStamp.empty() ? 1 : 0;
+                g_refreshWriteFailed.store(false, std::memory_order_release);
                 stampUpdated = true;
                 logf("REFRESH 后台描述库重建完成（%zu 件，%.3f ms）", g_refreshPendingCount, writeMs);
             } else {
-                logf("REFRESH 后台描述库重建失败，保持旧缓存");
+                g_refreshWriteFailed.store(true, std::memory_order_release);
+                logf("REFRESH 后台描述库重建失败，保持旧缓存 [E407]");
             }
             // 落盘完成后释放常驻内存里的全部属性行，详情走 SQLite 按需点查
             finishRefreshState(stampUpdated);
@@ -1587,9 +1660,11 @@ void stepRefresh() {
         if (stampUpdated) {
             g_dataStampSaved = cur;
             g_dataChanged = cur.empty() ? 1 : 0;
+            g_refreshWriteFailed.store(false, std::memory_order_release);
             logf("REFRESH 描述库同步重建完成（%zu 件，%.3f ms）", all->size(), perfMs(PerfClock::now() - rebuilding));
         } else {
-            logf("REFRESH 描述库重建失败，保持旧缓存");
+            g_refreshWriteFailed.store(true, std::memory_order_release);
+            logf("REFRESH 描述库重建失败，保持旧缓存 [E407]");
         }
         finishRefreshState(stampUpdated);
         return;
@@ -1611,6 +1686,12 @@ void requestInsert(uint32_t id) {
     logf("请求取回 id=%u（队列 %zu）", id, lib::pendingCount());
 }
 
+void cancelPendingInserts() {
+    if (g_inserting || refreshBusy()) return;
+    lib::cancelAllQueued();
+    logf("已清空待入仓取回队列");
+}
+
 size_t pendingInsertCount() { return lib::pendingCount(); }
 
 DeleteStatus deleteStatus() {
@@ -1627,16 +1708,36 @@ void requestDelete(uint32_t id) {
     g_deleteRequest.store(id);
 }
 
+void clearDeleteFailed() { g_deleteFailed.store(false, std::memory_order_release); }
+
 bool dataChanged() { return g_dataChanged != 0; }
+
+bool canRefreshCache() {
+    if (!storeInitialized() || g_worldAlive == 0) return false;
+    if (!game::hasCapability(game::abi::CapCoreVault) || !game::hasCapability(game::abi::CapDisplayText))
+        return false;
+    if (game::ports::abiReadOnlyLock() || !game::ports::gameTextLineStrideProbed() ||
+        !game::ports::canCreateManagedItem())
+        return false;
+    if (lib::count() == 0 || !activeWorldModKnown()) return false;
+    return lib::hasItemsInMod(activeWorldMod());
+}
+
 bool refreshBusy() { return g_refreshBusy != 0; }
 bool refreshWriting() { return g_refreshWriting != 0; }
 long refreshDone() { return g_refreshDone; }
 long refreshTotal() { return g_refreshTotal; }
 long refreshFailed() { return g_refreshFailedLast; }
+bool refreshWriteFailed() { return g_refreshWriteFailed.load(std::memory_order_acquire); }
+void clearRefreshFailed() {
+    g_refreshFailedLast = 0;
+    g_refreshWriteFailed.store(false, std::memory_order_release);
+}
 
 static std::atomic<int> g_descRepairReq{0};
 static std::atomic<int> g_descRepairState{static_cast<int>(DescRepairStatus::Idle)};
 static bool g_descRepairRunning = false;
+static int g_descRepairRetries = 0;
 
 DescRepairStatus descRepairStatus() {
     return static_cast<DescRepairStatus>(g_descRepairState.load(std::memory_order_acquire));
@@ -1644,8 +1745,25 @@ DescRepairStatus descRepairStatus() {
 
 void requestRepairDescIndex() {
     if (g_refreshBusy || g_descRepairRunning) return;
+    g_descRepairRetries = 0;
     g_descRepairState.store(static_cast<int>(DescRepairStatus::Running), std::memory_order_release);
     g_descRepairReq.store(1, std::memory_order_release);
+}
+
+static void applyDescRepairSuccess(const DescRebuildInfo& info) {
+    lib::clearDescIndexFailed();
+    if (info.allDetailsPresent && !info.effectiveStamp.empty()) {
+        g_dataStampSaved = info.effectiveStamp;
+        const bool hasCurMod = lib::count() > 0 && lib::hasItemsInMod(activeWorldMod());
+        g_dataChanged = (hasCurMod && !g_dataStampCurrent.empty() && g_dataStampSaved != g_dataStampCurrent) ? 1 : 0;
+    } else {
+        g_dataStampSaved.clear();
+        const bool hasCurMod = lib::count() > 0 && lib::hasItemsInMod(activeWorldMod());
+        g_dataChanged = hasCurMod ? 1 : 0;
+    }
+    bumpDataVersion();
+    g_descRepairRetries = 0;
+    g_descRepairState.store(static_cast<int>(DescRepairStatus::Succeeded), std::memory_order_release);
 }
 
 void processDescRepair() {
@@ -1653,18 +1771,21 @@ void processDescRepair() {
         bool running = false;
         bool ok = false;
         double writeMs = 0.0;
-        if (!descRebuildPoll(running, ok, &writeMs) || !running) {
+        DescRebuildInfo info;
+        if (!descRebuildPoll(running, ok, &writeMs, &info) || !running) {
             g_descRepairRunning = false;
             if (ok) {
-                lib::clearDescIndexFailed();
-                g_dataStampSaved.clear();
-                g_dataChanged = (lib::count() > 0) ? 1 : 0;
-                bumpDataVersion();
-                g_descRepairState.store(static_cast<int>(DescRepairStatus::Succeeded), std::memory_order_release);
-                logf("DESC 检索索引快速重建完成（%zu 件，%.3f ms）", lib::count(), writeMs);
+                applyDescRepairSuccess(info);
+                logf("DESC 检索索引修复完成（%zu 件，全量保留详情=%d，%.3f ms）",
+                     lib::count(), info.allDetailsPresent ? 1 : 0, writeMs);
+            } else if (info.staleRejected && g_descRepairRetries < 2) {
+                ++g_descRepairRetries;
+                logf("DESC 检索索引重建期间发生并发变动，自动重跑（第 %d 次）", g_descRepairRetries);
+                g_descRepairReq.store(1, std::memory_order_release);
             } else {
+                g_descRepairRetries = 0;
                 g_descRepairState.store(static_cast<int>(DescRepairStatus::Failed), std::memory_order_release);
-                logf("DESC 检索索引快速重建失败（缓存文件可能正被其他程序占用或目录不可写）");
+                logf("DESC 检索索引修复失败（缓存文件可能正被其他程序占用或目录不可写）[E404]");
             }
         }
         return;
@@ -1681,28 +1802,26 @@ void processDescRepair() {
         g_descRepairState.store(static_cast<int>(DescRepairStatus::Failed), std::memory_order_release);
         return;
     }
-    logf("DESC 开始重建本地检索索引（%zu 件，不改动装备主档）", all->size());
-    if (descRebuildStartAsync(all, "", false)) {
+    logf("DESC 开始修复本地检索索引（%zu 件，优先保留健康属性，不改动装备主档）", all->size());
+    if (descRebuildStartAsync(all, "", true)) {
         g_descRepairRunning = true;
         return;
     }
     const auto started = PerfClock::now();
-    const bool ok = descRebuild(*all, "", false);
+    DescRebuildInfo info;
+    const bool ok = descRebuild(*all, "", true, &info);
     if (ok) {
-        lib::clearDescIndexFailed();
-        g_dataStampSaved.clear();
-        g_dataChanged = (lib::count() > 0) ? 1 : 0;
-        bumpDataVersion();
-        g_descRepairState.store(static_cast<int>(DescRepairStatus::Succeeded), std::memory_order_release);
-        logf("DESC 检索索引同步重建完成（%zu 件，%.3f ms）", all->size(), perfMs(PerfClock::now() - started));
+        applyDescRepairSuccess(info);
+        logf("DESC 检索索引同步修复完成（%zu 件，全量保留详情=%d，%.3f ms）",
+             all->size(), info.allDetailsPresent ? 1 : 0, perfMs(PerfClock::now() - started));
     } else {
         g_descRepairState.store(static_cast<int>(DescRepairStatus::Failed), std::memory_order_release);
-        logf("DESC 检索索引同步重建失败");
+        logf("DESC 检索索引同步修复失败 [E404]");
     }
 }
 
 void requestRefresh() {
-    if (!g_refreshBusy && !g_descRepairRunning) g_refreshReq = 1;
+    if (!g_refreshBusy && !g_descRepairRunning && canRefreshCache()) g_refreshReq = 1;
 }
 
 
@@ -1714,7 +1833,7 @@ bool tryCapture(void* sack, void* item) {
     const LONG mainTid = InterlockedCompareExchange(&g_updateTid, 0, 0);
     if (mainTid != 0 && static_cast<DWORD>(mainTid) != GetCurrentThreadId()) return false;
     if (!g_worldAlive || !game::ports::isTransferOpen(g_engine)) return false;
-    if (refreshBusy() || !storeModeUnchanged() || !storeWritable() || game::ports::abiReadOnlyLock()) return false;
+    if (refreshBusy() || !storeModeUnchanged() || !storeWritable() || g_pendingRemoval || game::ports::abiReadOnlyLock()) return false;
     if (sack != intakeSack()) return false;
     if (!canArchiveItem(item)) return false;
     if (lib::isFull()) {
@@ -1731,7 +1850,7 @@ void syncActiveModResources() {
     const std::string& root = platform::gameRoot();
     if (root.empty()) return;
     std::string mod;
-    if (!game::ports::queryActiveModName(mod)) return;
+    if (!updateCachedWorldMod(&mod)) return;
     if (!arz::isOpen() || arz::activeMod() != mod) {
         if (arz::openAll(root, mod)) {
             logf("ARZ 已随活跃 Mod 切换重载（mod=\"%s\" 记录=%zu）",

@@ -422,7 +422,9 @@ static void drawFrame(IDXGISwapChain* sc) {
         // 面板切换时清除上一轮残留的按键和输入法组合。
         if (wasVisible != g_visible) {
             input::resetPanel(g_hwnd, g_visible ? "打开" : "收起");
-            if (!g_visible) {
+            if (g_visible) {
+                toast::cancel();  // 仅在面板打开瞬间清掉已有悬浮提示，避免吞掉面板内随后触发的告警
+            } else {
                 onPanelHidden();
                 logf("面板收起 → 已清理输入法状态");
             }
@@ -472,7 +474,6 @@ static void drawFrame(IDXGISwapChain* sc) {
              atlas ? atlas->TexWidth : 0, atlas ? atlas->TexHeight : 0);
     }
     if (g_visible) {
-        toast::cancel();  // 面板打开过就不再提示
         const bool wasIme = ime::active() || imeComposing();
         drawPanel(&g_visible);
         const bool hadPopupAfter = popupOpen();

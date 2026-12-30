@@ -16,8 +16,14 @@ namespace {
 std::atomic<bool> g_replicaLayoutMismatch{false};
 std::atomic<bool> g_displayTextLayoutMismatch{false};
 std::atomic<bool> g_selfTestFailed{false};
+std::atomic<const char*> g_abiLockCode{nullptr};
 std::atomic<size_t> g_gameTextLineStride{kDefaultGameTextLineStride};
 std::atomic<bool> g_gameTextLineStrideProbed{false};
+
+void recordAbiLockCode(const char* code) {
+    const char* expected = nullptr;
+    g_abiLockCode.compare_exchange_strong(expected, code, std::memory_order_acq_rel);
+}
 
 struct StashSacksView {
     void* const* data = nullptr;
@@ -48,13 +54,14 @@ bool sameTextLines(const std::vector<TextLine>& a, const std::vector<TextLine>& 
 void latchSelfTestFailure(const char* reason) {
     const char* text = (reason && reason[0]) ? reason : "接口自检失败";
     if (!g_selfTestFailed.exchange(true, std::memory_order_acq_rel)) {
-        logf("FATAL 进世界接口活体自检未通过（%s），仓库已自动切换为只读保护模式", text);
+        recordAbiLockCode("E105");
+        logf("FATAL 进世界接口活体自检未通过（%s），仓库已自动切换为只读保护模式 [E105]", text);
         overlay::showAlertToast(
-            "检测到新版游戏接口不兼容",
-            "装备结构或展示文本自检未通过，仓库已切换为只读保护模式（仍可浏览与搜索，请更新盒子）", 10000);
+            "游戏版本不兼容，盒子已切换只读保护 [E105]",
+            "仍可查看和搜索已有装备，暂不能存入或取出，请更新盒子。", 10000);
         notifyIncompatibleAlert(
-            "GDIB 接口自检未通过（已切换只读）",
-            "检测到当前游戏版本的装备结构或展示接口已变更，仓库已自动锁定只读以保护存档（请更新 GDIB，详情见 %TEMP%\\gdib.log）。");
+            "装备盒子已切换只读保护 [E105]",
+            "检测到当前游戏版本暂未适配，盒子已自动锁定只读以保护存档，请更新盒子。");
     }
 }
 
@@ -66,6 +73,7 @@ bool replicaLayoutMismatch() {
 
 void resetReplicaLayoutMismatchForTest() {
     g_replicaLayoutMismatch.store(false, std::memory_order_release);
+    if (!abiReadOnlyLock()) g_abiLockCode.store(nullptr, std::memory_order_release);
 }
 
 bool displayTextLayoutMismatch() {
@@ -74,6 +82,7 @@ bool displayTextLayoutMismatch() {
 
 void resetDisplayTextLayoutMismatchForTest() {
     g_displayTextLayoutMismatch.store(false, std::memory_order_release);
+    if (!abiReadOnlyLock()) g_abiLockCode.store(nullptr, std::memory_order_release);
 }
 
 size_t gameTextLineStride() {
@@ -98,10 +107,17 @@ bool abiReadOnlyLock() {
     return replicaLayoutMismatch() || displayTextLayoutMismatch() || selfTestFailed();
 }
 
+const char* abiLockCode() {
+    if (!abiReadOnlyLock()) return nullptr;
+    const char* code = g_abiLockCode.load(std::memory_order_acquire);
+    return code ? code : "E105";
+}
+
 void resetAbiGuardsForTest() {
     g_replicaLayoutMismatch.store(false, std::memory_order_release);
     g_displayTextLayoutMismatch.store(false, std::memory_order_release);
     g_selfTestFailed.store(false, std::memory_order_release);
+    g_abiLockCode.store(nullptr, std::memory_order_release);
     g_gameTextLineStride.store(kDefaultGameTextLineStride, std::memory_order_release);
     g_gameTextLineStrideProbed.store(false, std::memory_order_release);
 }
@@ -150,13 +166,14 @@ bool readItemReplica(const void* item, ItemRecord& r) {
         const size_t mutOff = guarded.highestCanaryMutationOffset();
         guarded.disarm();
         if (!g_replicaLayoutMismatch.exchange(true, std::memory_order_acq_rel)) {
-            logf("FATAL 检测到游戏 ItemReplicaInfo 结构扩容（128B SSO 尾部哨兵在 +0x%zX 被覆写），已自动切换只读保护模式",
+            recordAbiLockCode("E106");
+            logf("FATAL 检测到游戏 ItemReplicaInfo 结构扩容（128B SSO 尾部哨兵在 +0x%zX 被覆写），已自动切换只读保护模式 [E106]",
                  mutOff);
-            overlay::showAlertToast("检测到新版游戏装备结构变化",
-                                    "仓库已自动切换为只读保护模式（仍可浏览与搜索，请升级盒子）", 8000);
+            overlay::showAlertToast("游戏版本不兼容，盒子已切换只读保护 [E106]",
+                                    "仍可查看和搜索已有装备，暂不能存入或取出，请更新盒子。", 8000);
             notifyIncompatibleAlert(
-                "GDIB 检测到装备结构变化（已切换只读）",
-                "检测到游戏 ItemReplicaInfo 结构已扩容，仓库已自动锁定只读以保护存档（请更新 GDIB）。");
+                "装备盒子已切换只读保护 [E106]",
+                "检测到当前游戏版本装备数据变化，盒子已自动锁定只读以保护存档，请更新盒子。");
         }
         return false;
     }
@@ -175,12 +192,13 @@ bool readItemReplica(const void* item, ItemRecord& r) {
     if (!strOk) {
         guarded.disarm();
         if (!g_replicaLayoutMismatch.exchange(true, std::memory_order_acq_rel)) {
-            logf("FATAL 检测到 ItemReplicaInfo 字段布局异常（字符串指针/容量校验失败），已自动切换只读保护模式");
-            overlay::showAlertToast("检测到新版游戏装备结构异常",
-                                    "仓库已自动切换为只读保护模式（仍可浏览与搜索，请升级盒子）", 8000);
+            recordAbiLockCode("E107");
+            logf("FATAL 检测到 ItemReplicaInfo 字段布局异常（字符串指针/容量校验失败），已自动切换只读保护模式 [E107]");
+            overlay::showAlertToast("游戏版本不兼容，盒子已切换只读保护 [E107]",
+                                    "仍可查看和搜索已有装备，暂不能存入或取出，请更新盒子。", 8000);
             notifyIncompatibleAlert(
-                "GDIB 检测到装备结构异常（已切换只读）",
-                "检测到游戏 ItemReplicaInfo 字段布局不兼容，仓库已自动锁定只读以保护存档（请更新 GDIB）。");
+                "装备盒子已切换只读保护 [E107]",
+                "检测到当前游戏版本装备数据异常，盒子已自动锁定只读以保护存档，请更新盒子。");
         }
         return false;
     }
@@ -287,12 +305,13 @@ DisplayTextStatus fillDisplayText(void* engine, void* item, ItemRecord& r, bool 
         // 向量跨度非法（疑似 GameTextLine 步长变化）：绝不调用 free，直接放弃释放并切只读保护
         *vec = {};
         if (!g_displayTextLayoutMismatch.exchange(true, std::memory_order_acq_rel)) {
-            logf("FATAL 检测到 GameTextLine 布局异常（向量跨度非法，当前步长=%zu），仓库已自动切换为只读保护模式", stride);
-            overlay::showAlertToast("检测到新版游戏描述结构变化",
-                                    "仓库已自动切换为只读保护模式（仍可浏览与搜索，请升级盒子）", 8000);
+            recordAbiLockCode("E108");
+            logf("FATAL 检测到 GameTextLine 布局异常（向量跨度非法，当前步长=%zu），仓库已自动切换为只读保护模式 [E108]", stride);
+            overlay::showAlertToast("游戏版本不兼容，盒子已切换只读保护 [E108]",
+                                    "仍可查看和搜索已有装备，暂不能存入或取出，请更新盒子。", 8000);
             notifyIncompatibleAlert(
-                "GDIB 检测到描述结构变化（已切换只读）",
-                "检测到游戏 GameTextLine 展示结构已变更，仓库已自动锁定只读以保护存档（请更新 GDIB）。");
+                "装备盒子已切换只读保护 [E108]",
+                "检测到当前游戏版本属性文本格式变化，盒子已自动锁定只读以保护存档，请更新盒子。");
         }
         return DisplayTextStatus::LayoutMismatch;
     }
@@ -312,12 +331,13 @@ DisplayTextStatus fillDisplayText(void* engine, void* item, ItemRecord& r, bool 
             // 行内宽串布局损坏（疑似 GameTextLine 步长或字段偏移变化）：禁止 free，立刻切只读保护
             *vec = {};
             if (!g_displayTextLayoutMismatch.exchange(true, std::memory_order_acq_rel)) {
-                logf("FATAL 检测到 GameTextLine 行 #%zu 宽串布局异常（步长=%zu），仓库已自动切换为只读保护模式", i, stride);
-                overlay::showAlertToast("检测到新版游戏描述结构变化",
-                                        "仓库已自动切换为只读保护模式（仍可浏览与搜索，请升级盒子）", 8000);
+                recordAbiLockCode("E109");
+                logf("FATAL 检测到 GameTextLine 行 #%zu 宽串布局异常（步长=%zu），仓库已自动切换为只读保护模式 [E109]", i, stride);
+                overlay::showAlertToast("游戏版本不兼容，盒子已切换只读保护 [E109]",
+                                        "仍可查看和搜索已有装备，暂不能存入或取出，请更新盒子。", 8000);
                 notifyIncompatibleAlert(
-                    "GDIB 检测到描述结构变化（已切换只读）",
-                    "检测到游戏 GameTextLine 字段布局不兼容，仓库已自动锁定只读以保护存档（请更新 GDIB）。");
+                    "装备盒子已切换只读保护 [E109]",
+                    "检测到当前游戏版本属性文本格式异常，盒子已自动锁定只读以保护存档，请更新盒子。");
             }
             return DisplayTextStatus::LayoutMismatch;
         }
@@ -329,12 +349,13 @@ DisplayTextStatus fillDisplayText(void* engine, void* item, ItemRecord& r, bool 
         if (!isValidMsvcWStringLayout(gameTextElementWString(elem))) {
             *vec = {};
             if (!g_displayTextLayoutMismatch.exchange(true, std::memory_order_acq_rel)) {
-                logf("FATAL 检测到 GameTextLine 尾部行 #%zu 宽串布局异常（步长=%zu），仓库已自动切换为只读保护模式", i, stride);
-                overlay::showAlertToast("检测到新版游戏描述结构变化",
-                                        "仓库已自动切换为只读保护模式（仍可浏览与搜索，请升级盒子）", 8000);
+                recordAbiLockCode("E110");
+                logf("FATAL 检测到 GameTextLine 尾部行 #%zu 宽串布局异常（步长=%zu），仓库已自动切换为只读保护模式 [E110]", i, stride);
+                overlay::showAlertToast("游戏版本不兼容，盒子已切换只读保护 [E110]",
+                                        "仍可查看和搜索已有装备，暂不能存入或取出，请更新盒子。", 8000);
                 notifyIncompatibleAlert(
-                    "GDIB 检测到描述结构变化（已切换只读）",
-                    "检测到游戏 GameTextLine 字段布局不兼容，仓库已自动锁定只读以保护存档（请更新 GDIB）。");
+                    "装备盒子已切换只读保护 [E110]",
+                    "检测到当前游戏版本属性文本格式异常，盒子已自动锁定只读以保护存档，请更新盒子。");
             }
             return DisplayTextStatus::LayoutMismatch;
         }

@@ -35,10 +35,12 @@ bool isFull();
 // 仅离线单测使用：设置测试上限（传 0 恢复默认 kMaxItems）
 void setMaxItemsForTest(size_t limit);
 void countByMode(size_t& normal, size_t& hardcore);
+bool hasItemsInMod(std::string_view mod);
 bool contains(uint32_t id);
 bool read(uint32_t id, ItemRecord& out, bool withLines = true);
 std::vector<uint32_t> ids();
 std::vector<uint32_t> nonAvailableIds();   // 返回当前 Queued / Returned 的装备 id（通常极少）
+std::vector<uint32_t> queuedIds();         // 仅返回待入仓（Queued）的装备 id
 
 // ---- 写（都会 bump 版本，除 updateDisplay / clearAllLines）
 // add：写 items.gsv + items.desc.db 各一条；磁盘写失败返回 false（调用方让物品留在游戏里）
@@ -63,6 +65,7 @@ bool pendingFront(uint32_t& id);
 void pendingPop();
 // 未交付时取消队首，允许再次取回；已交付的 Returned 保持锁定。
 void pendingDrop(uint32_t id);
+void cancelAllQueued();
 bool pendingContains(uint32_t id);
 
 }  // namespace lib
