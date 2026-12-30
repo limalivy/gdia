@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdio>
 #include <cwchar>
 #include <string>
 #include <vector>
@@ -243,11 +244,23 @@ float barHeight() {
 }
 
 void drawBar(float height) {
+    char commitBuf[48] = {};
+    std::snprintf(commitBuf, sizeof(commitBuf), "版本 %s", gdia::kBuildGitCommit);
+    const float commitW = ImGui::CalcTextSize(commitBuf).x;
+
     // 组合串/候选词自绘条：在独占全屏和窗口化下都由面板统一绘制（文案中性，适配拼音/五笔/仓颉等）
     if (!g_comp.empty() || !g_cands.empty()) {
         ImGui::PushStyleColor(ImGuiCol_ChildBg, panelStyle::color(panelStyle::card));
         ImGui::BeginChild("ime", ImVec2(0.0f, height), true,
                           ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        const ImVec2 winPos = ImGui::GetWindowPos();
+        const float leftStartX = ImGui::GetCursorPosX();
+        const float contentRightX = leftStartX + ImGui::GetContentRegionAvail().x;
+        const float commitX = std::max(leftStartX, contentRightX - commitW);
+        const float textY = ImGui::GetCursorPosY();
+        const float clipRight = winPos.x + std::max(leftStartX, commitX - 12.0f);
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->PushClipRect(ImVec2(winPos.x, winPos.y), ImVec2(clipRight, winPos.y + height), true);
         if (!g_comp.empty()) {
             ImGui::TextColored(panelStyle::color(panelStyle::goldHot), "输入中：%s", w2u(g_comp).c_str());
             if (!g_cands.empty()) ImGui::SameLine(0.0f, 16.0f);
@@ -261,6 +274,14 @@ void drawBar(float height) {
                 ImGui::Text("%d.%s", static_cast<int>(i) + 1, w2u(g_cands[i]).c_str());
             }
         }
+        dl->PopClipRect();
+        if (contentRightX - leftStartX >= commitW) {
+            ImGui::SetCursorPos(ImVec2(commitX, textY));
+            ImGui::TextDisabled("%s", commitBuf);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("当前编译版本（Git Commit）：%s", gdia::kBuildGitCommit);
+            }
+        }
         ImGui::EndChild();
         ImGui::PopStyleColor();
         return;
@@ -269,6 +290,13 @@ void drawBar(float height) {
     ImGui::BeginChild("ime_idle", ImVec2(0.0f, height), false,
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     const float padY = std::max(0.0f, (height - ImGui::GetTextLineHeight()) * 0.5f);
+    const ImVec2 winPos = ImGui::GetWindowPos();
+    const float leftStartX = ImGui::GetCursorPosX();
+    const float contentRightX = leftStartX + ImGui::GetContentRegionAvail().x;
+    const float commitX = std::max(leftStartX, contentRightX - commitW);
+    const float clipRight = winPos.x + std::max(leftStartX, commitX - 12.0f);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->PushClipRect(ImVec2(winPos.x, winPos.y), ImVec2(clipRight, winPos.y + height), true);
     ImGui::SetCursorPosY(padY);
     const int st = imeStateLocal();
     if (st > 0) {
@@ -277,6 +305,14 @@ void drawBar(float height) {
         ImGui::SameLine(0.0f, 24.0f);
     }
     ImGui::TextDisabled("点列表选择 · 搜索支持名称/拼音(仅名称)/词缀/属性/路径 · F8 / ESC 关闭");
+    dl->PopClipRect();
+    if (contentRightX - leftStartX >= commitW) {
+        ImGui::SetCursorPos(ImVec2(commitX, padY));
+        ImGui::TextDisabled("%s", commitBuf);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("当前编译版本（Git Commit）：%s", gdia::kBuildGitCommit);
+        }
+    }
     ImGui::EndChild();
 }
 

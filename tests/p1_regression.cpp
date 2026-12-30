@@ -9,6 +9,7 @@
 #include "game/api.h"
 #include "game/abi/msvc_abi.h"
 #include "imgui_internal.h"
+#include <fstream>
 #include <future>
 
 using namespace gdia;
@@ -2162,6 +2163,72 @@ static void testUxPromptsAndStateRegressions(const char* workDir) {
                   "UX5: 历史对比弹窗期间关闭面板自动还原底层冲突状态");
             g_restoreReportRequested = false;
         }
+    }
+
+    // 6) Fix #3：启动自愈 g_repairPending 挂起时显示 [E224]，processStoreCheckpoint() 合并成功后自动清零 storeIssue
+    {
+        const std::string rpDir = dir + "\\ux6-repair-pending";
+        storeShutdown();
+        CreateDirectoryA(rpDir.c_str(), nullptr);
+        g_storeDir = rpDir;
+        g_activeCloudMode = GameCloudState::Disabled;
+        g_storeInitialized.store(false, std::memory_order_release);
+        prepareStore(rpDir, GameCloudState::Disabled);
+        lib::init(rpDir);
+        ItemRecord rpItem;
+        rpItem.baseRecord = "records/items/test/ux6_rp.dbr";
+        rpItem.name = "自愈测试剑";
+        rpItem.stackSize = 1;
+        rpItem.seed = 606;
+        check(lib::add(rpItem, ""), "UX6: 写入首件装备生成本地 WAL");
+        const std::string mainFile = storePath();
+        const std::string walFile = walPath();
+        storeShutdown();
+
+        // 破坏 WAL 文件头 CRC，并在打开库期间用共享读写句柄阻止替换主档，触发 g_repairPending
+        {
+            std::ifstream in(walFile, std::ios::binary);
+            std::vector<char> buf((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            in.close();
+            check(buf.size() > 64, "UX6: WAL 非空");
+            buf[12] ^= 1;
+            std::ofstream out(walFile, std::ios::binary | std::ios::trunc);
+            out.write(buf.data(), static_cast<std::streamsize>(buf.size()));
+        }
+        HANDLE mainBlocker = CreateFileA(mainFile.c_str(), GENERIC_READ,
+                                         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(mainBlocker != INVALID_HANDLE_VALUE, "UX6: 占用主档阻止启动立即自愈");
+        prepareStore(rpDir, GameCloudState::Disabled);
+        lib::init(rpDir);
+        g_storeInitialized.store(true, std::memory_order_release);
+        refreshStoreIssueFromState();
+        check(!storeWritable() && storeNeedsCheckpoint() && storeIssue() != nullptr &&
+                  std::string(storeIssue()).find("[E224]") != std::string::npos,
+              "UX6: 启动自愈未落盘时精准显示 [E224] 并锁定写入");
+        CloseHandle(mainBlocker);
+
+        g_stashOpen = 0;
+        processStoreCheckpoint();
+        check(storeWritable() && storeIssue() == nullptr,
+              "UX6: processStoreCheckpoint 后台自愈成功后立刻清除 [E224] 并恢复可写");
+
+        // 7) 删除前置条件不满足精确返回 [E512]
+        g_deleteGeneration = lib::generation() + 99;
+        g_deleteRequest.store(1);
+        processDelete();
+        check(deleteStatus() == DeleteStatus::Failed && deleteFailMessage() != nullptr &&
+                  std::string(deleteFailMessage()).find("[E512]") != std::string::npos,
+              "UX7: 删除前置状态变更精确返回 [E512]");
+        clearDeleteFailed();
+        check(deleteFailMessage() == nullptr, "UX7: clearDeleteFailed 清除失败文案");
+    }
+
+    // 8) 编译期 Git Commit ID 已注入（非空且非占位 unknown）
+    {
+        const std::string commit = gdia::kBuildGitCommit;
+        check(!commit.empty() && commit != "unknown" && commit.size() >= 7,
+              "UX8: 编译期 kBuildGitCommit 已注入有效 Git 短哈希");
     }
 
     freeMsvcString(s_modStr);

@@ -16,6 +16,14 @@
 
 namespace gdia {
 
+#define GDIB_STRINGIFY_IMPL(x) #x
+#define GDIB_STRINGIFY(x) GDIB_STRINGIFY_IMPL(x)
+#ifdef GDIB_GIT_COMMIT_RAW
+inline constexpr const char* kBuildGitCommit = GDIB_STRINGIFY(GDIB_GIT_COMMIT_RAW);
+#else
+inline constexpr const char* kBuildGitCommit = "unknown";
+#endif
+
 // ---- 初始化
 bool preflight();       // 必需导出与节区属性自检：不通过就完全不注入
 bool resolveSymbols();
@@ -69,8 +77,11 @@ void requestStoreLegacyRelock();
 
 enum class DeleteStatus { Ready, Pending, Failed };
 DeleteStatus deleteStatus();
+const char* deleteFailMessage();
 void requestDelete(uint32_t id);
 void clearDeleteFailed();
+
+bool gameDataLoaded();  // 当前世界/Mod 的 ARZ 数据库是否已成功打开
 
 bool groundPickupAvailable();
 bool groundPickupEnabled();
@@ -90,12 +101,14 @@ long refreshDone();     // 本次已重建件数
 long refreshTotal();    // 本次总件数
 long refreshFailed();   // 上一次重建失败的件数
 bool refreshWriteFailed(); // 上一次后台写盘失败
+const char* refreshFailMessage(); // 上一次刷新失败或中止的精确提示（含问题编号，无异常返回 nullptr）
 void clearRefreshFailed(); // 关闭上次刷新失败提示
 void requestRefresh();  // 面板点击 → 游戏线程分帧执行
 
 // 本地检索索引快速修复（直接从内存装备本体重建干净 items.desc.db，不依赖游戏造物、不改动装备主档）
 enum class DescRepairStatus { Idle, Running, Succeeded, Failed };
 DescRepairStatus descRepairStatus();
+const char* descRepairFailMessage(); // 检索索引修复失败时的精确提示（含问题编号）
 void requestRepairDescIndex();
 
 // 面板挡住鼠标/键盘：渲染线程每帧更新，游戏线程的 PeekMessageA 与 DirectInput 钩子读它
@@ -118,7 +131,7 @@ extern void* g_engine;
 bool imeComposing();
 
 namespace overlay {
-void install();
+bool install(const char** failCodeOut = nullptr, const char** failReasonOut = nullptr);
 bool captureReady();  // 首帧呈现且窗口输入可用，才允许从游戏接收新装备
 
 // 队列层拦截下来的鼠标消息由这里喂给 ImGui（此时窗口过程收不到）

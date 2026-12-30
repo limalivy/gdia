@@ -331,6 +331,7 @@ bool g_steamAvailable = false;
 bool g_steamLoaded = false;
 bool g_steamMainCommitted = false;
 bool g_steamReadOnly = false;
+bool g_steamClientCloudDisabled = false;
 bool g_walMismatch = false;
 bool g_walReadError = false;
 bool g_localMainLoaded = false;
@@ -380,6 +381,7 @@ std::vector<uint8_t> g_steamDiskBackup;
 std::vector<uint8_t> g_walDiskBackup;
 bool g_steamDiskBackupReadable = false;
 bool g_walDiskBackupReadable = false;
+bool g_walDiskBackupZeroBytes = false;
 bool g_steamBackupSynced = false;
 bool g_walBackupSynced = false;
 bool g_walFileInitialized = false;
@@ -519,6 +521,8 @@ struct UnifiedConflictState {
     bool sideBClean = false;
     bool walRescuePreview = false; // 无本机镜像时，显式构造的冲突日志抢救候选
     bool cloudMainMissingMirror = false;
+    bool cloudRollbackPending = false;
+    bool cloudRollbackWalUnreadable = false;
 };
 UnifiedConflictState g_conflictState;
 
@@ -784,11 +788,36 @@ bool readDiskBytes(const std::string& path, std::vector<uint8_t>& bytes) {
     return missing || !bytes.empty();
 }
 
+bool clearReadOnlyAttr(const std::wstring& wpath) {
+    if (wpath.empty()) return false;
+    const DWORD attrs = GetFileAttributesW(wpath.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) ||
+        !(attrs & FILE_ATTRIBUTE_READONLY)) return false;
+    return SetFileAttributesW(wpath.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY) != 0;
+}
+
+HANDLE acquireLibraryLock(const std::string& path) {
+    const std::wstring wlock = toWidePath(path);
+    if (wlock.empty()) return INVALID_HANDLE_VALUE;
+    HANDLE h = CreateFileW(wlock.c_str(), GENERIC_READ | GENERIC_WRITE,
+                           0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED && clearReadOnlyAttr(wlock)) {
+        logf("STORE 检测到库锁文件带有只读属性，已自动清理并重试：%s", path.c_str());
+        h = CreateFileW(wlock.c_str(), GENERIC_READ | GENERIC_WRITE,
+                        0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+    return h;
+}
+
 bool writeDiskFile(const std::string& path, const void* bytes, DWORD size) {
     const std::wstring wpath = toWidePath(path);
     if (wpath.empty()) return false;
-    const HANDLE file = CreateFileW(wpath.c_str(), GENERIC_WRITE, 0, nullptr,
-                                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE file = CreateFileW(wpath.c_str(), GENERIC_WRITE, 0, nullptr,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED && clearReadOnlyAttr(wpath)) {
+        file = CreateFileW(wpath.c_str(), GENERIC_WRITE, 0, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
     if (file == INVALID_HANDLE_VALUE) return false;
     DWORD put = 0;
     const bool ok = (size == 0 || (WriteFile(file, bytes, size, &put, nullptr) && put == size)) &&
@@ -801,9 +830,13 @@ bool writeDiskBytes(const std::string& path, const void* bytes, DWORD size) {
     const std::string tmp = path + ".tmp";
     const std::wstring wtmp = toWidePath(tmp);
     const std::wstring wpath = toWidePath(path);
-    if (!wtmp.empty() && !wpath.empty() && writeDiskFile(tmp, bytes, size) &&
-        MoveFileExW(wtmp.c_str(), wpath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-        return true;
+    if (!wtmp.empty() && !wpath.empty() && writeDiskFile(tmp, bytes, size)) {
+        if (MoveFileExW(wtmp.c_str(), wpath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            return true;
+        if (GetLastError() == ERROR_ACCESS_DENIED && clearReadOnlyAttr(wpath) &&
+            MoveFileExW(wtmp.c_str(), wpath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            return true;
+    }
     if (!wtmp.empty()) DeleteFileW(wtmp.c_str());
     return false;
 }
@@ -811,7 +844,13 @@ bool writeDiskBytes(const std::string& path, const void* bytes, DWORD size) {
 bool removeDiskFile(const std::string& path) {
     const std::wstring wpath = toWidePath(path);
     if (wpath.empty()) return false;
-    return DeleteFileW(wpath.c_str()) || missingFile(GetLastError());
+    if (DeleteFileW(wpath.c_str())) return true;
+    const DWORD err = GetLastError();
+    if (missingFile(err)) return true;
+    if (err == ERROR_ACCESS_DENIED && clearReadOnlyAttr(wpath)) {
+        return DeleteFileW(wpath.c_str()) || missingFile(GetLastError());
+    }
+    return false;
 }
 
 // ---------------------------------------------------------------- 强摘要、墓碑、迁移凭据与严格归档
@@ -2227,7 +2266,10 @@ bool replaceLocalMainSnapshot(const std::vector<uint8_t>& packed) {
                           MoveFileExW(wtmp.c_str(), wdst.c_str(),
                                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
     g_file = openLocalMainFile(OPEN_EXISTING);
-    if (g_file == INVALID_HANDLE_VALUE) logf("STORE 替换主库后无法重新打开，本次暂停装备操作");
+    if (g_file == INVALID_HANDLE_VALUE) {
+        g_blockReason = "替换本地主存档后无法重新打开，请检查文件占用后重启游戏 [E223]";
+        logf("STORE 替换主库后无法重新打开，本次暂停装备操作 [E223]");
+    }
     if (!replaced) removeDiskFile(tmp);
     return replaced;
 }
@@ -2626,6 +2668,7 @@ bool checkpointStore(bool force) {
         // 若此前处于恢复未落盘状态，在空 WAL 成功持久化前继续保持修复屏障
     } else {
         g_repairPending = false;
+        if (canCheckpointStore()) g_blockReason.clear();
     }
     if (g_damaged == 0 && !g_walMismatch && !g_walReadError && !g_rescue.active && !g_repairPending)
         g_layoutVerified = true;
@@ -2964,9 +3007,11 @@ void reconstructMirrorB(const char* label, uint64_t fileTimeMs) {
     auto& c = g_conflictState;
     reconstructVaultReadOnly(c.rawMainB, c.rawWalB, true, label, fileTimeMs,
                              c.itemsB, c.payloadsB, c.nextIdB, c.report.sideB, c.sideBClean);
-    if (!g_walDiskBackupReadable) {
+    if (!g_walDiskBackupReadable || g_walDiskBackupZeroBytes) {
         c.sideBClean = false;
-        c.report.sideB.status = "本机镜像日志无法读取，暂不能恢复";
+        if (g_walDiskBackupZeroBytes) c.report.sideB.damagedFrames += 1;
+        c.report.sideB.status = g_walDiskBackupZeroBytes ? "本机镜像日志为空（疑被截断），暂不能恢复"
+                                                         : "本机镜像日志无法读取，暂不能恢复";
     }
 }
 
@@ -3360,13 +3405,20 @@ bool publishResolvedInventory(const std::unordered_map<uint32_t, std::vector<uin
                               uint64_t targetGen,
                               uint32_t targetNextId,
                               bool writeCheckpointOnCurrentWal,
-                              bool* outMainCommitted = nullptr) {
+                              bool* outMainCommitted = nullptr,
+                              std::string* outError = nullptr) {
     if (outMainCommitted) *outMainCommitted = false;
-    if (g_unsupportedVersion != 0 || g_walReadError) return false;
-    if (g_steamMode) {
-        if (!g_steamAvailable || g_steamReadOnly || !steam_cloud::enabled()) return false;
-    } else if (g_file == INVALID_HANDLE_VALUE && g_storeLock == INVALID_HANDLE_VALUE) {
+    auto failWith = [&](const char* msg) {
+        if (outError) *outError = msg;
         return false;
+    };
+    if (g_unsupportedVersion != 0 || g_walReadError)
+        return failWith("当前存档状态暂不允许执行该操作，请检查提示后重试 [E342]");
+    if (g_steamMode) {
+        if (!g_steamAvailable || g_steamReadOnly || !steam_cloud::enabled())
+            return failWith("当前 Steam 云同步未就绪或处于只读，暂无法提交存档 [E334]");
+    } else if (g_file == INVALID_HANDLE_VALUE && g_storeLock == INVALID_HANDLE_VALUE) {
+        return failWith("本地装备库句柄未就绪，暂无法提交存档 [E341]");
     }
 
     std::unordered_map<uint32_t, std::vector<uint8_t>> prevPayloads;
@@ -3388,8 +3440,8 @@ bool publishResolvedInventory(const std::unordered_map<uint32_t, std::vector<uin
     const std::vector<uint8_t> packed =
         buildGsv2SnapshotFromTable(nextTable, targetNextId, vaultId, gen, snapId, &contentHash);
     if (packed.size() > steam_cloud::kMaxBytes) {
-        logf("STORE 发布目标主档超过 100 MiB 上限（%zu 字节），中止发布", packed.size());
-        return false;
+        logf("STORE 发布目标主档超过 100 MiB 上限（%zu 字节），中止发布 [E330]", packed.size());
+        return failWith("存档处理失败：目标存档体积超出 100 MB 上限 [E330]");
     }
 
     if (writeCheckpointOnCurrentWal && g_walFileInitialized && g_walRecordCount > 0 &&
@@ -3398,21 +3450,21 @@ bool publishResolvedInventory(const std::unordered_map<uint32_t, std::vector<uin
         std::vector<uint8_t> cpPayload(sizeof(cp));
         memcpy(cpPayload.data(), &cp, sizeof(cp));
         if (!appendWalRecordV2(kWalOpCheckpoint, 0, cpPayload, "裁决合并标记")) {
-            logf("STORE 裁决发布写检查点标记失败，维持原状态");
-            return false;
+            logf("STORE 裁决发布写检查点标记失败，维持原状态 [E332]");
+            return failWith("存档处理失败：写入合并记录失败，请检查文件占用或 Steam 同步状态 [E332]");
         }
     }
 
     steam_cloud::WriteBatchGuard batch(g_steamMode);
     if (g_steamMode) {
         if (!steam_cloud::writeFile(steam_cloud::kMainFile, packed)) {
-            logf("STEAM 裁决发布主档提交失败");
-            return false;
+            logf("STEAM 裁决发布主档提交失败 [E331]");
+            return failWith("存档处理失败：写入目标主存档失败，请检查 Steam 同步状态后重试 [E331]");
         }
     } else {
         if (!replaceLocalMainSnapshot(packed)) {
-            logf("STORE 裁决发布本地主档替换失败");
-            return false;
+            logf("STORE 裁决发布本地主档替换失败 [E338]");
+            return failWith("存档处理失败：写入目标主存档失败，请关闭占用程序并检查磁盘权限后重试 [E338]");
         }
     }
     if (outMainCommitted) *outMainCommitted = true;
@@ -3665,7 +3717,8 @@ int loadAndUpgradeV1(const std::vector<uint8_t>& v1MainRaw, const std::vector<ui
                 g_walConflict.sourceIsV1 = true;
                 collectConflictRescueItems(out, p2.records, g_walConflict.rescueItems, g_walConflict.removeCount);
                 g_nextId = std::max(nextIdUpper, p2.maxSeenItemId + 1);
-                logf("STORE 检测到 v1 主档与含业务操作的 v2 WAL 混配，暂停升级并保留两份原文件");
+                g_blockReason = "检测到旧版主存档与新版改动记录混配，已暂停升级并保护原文件 [E730]";
+                logf("STORE 检测到 v1 主档与含业务操作的 v2 WAL 混配，暂停升级并保留两份原文件 [E730]");
                 return static_cast<int>(out.size());
             }
         } else {
@@ -3693,7 +3746,8 @@ int loadAndUpgradeV1(const std::vector<uint8_t>& v1MainRaw, const std::vector<ui
                     g_walConflict.sourceIsV1 = true;
                     collectConflictRescueItems(out, parsed.records, g_walConflict.rescueItems, g_walConflict.removeCount);
                     g_nextId = nextIdUpper;
-                    logf("WAL v1 与主档不匹配，暂缓升级到 v2（可抢救新增 %zu 件，待忽略删除 %zu 条），请在面板处理冲突",
+                    g_blockReason = "旧版主存档与旧版改动记录不匹配，已暂停升级并保护原文件 [E731]";
+                    logf("WAL v1 与主档不匹配，暂缓升级到 v2（可抢救新增 %zu 件，待忽略删除 %zu 条），请在面板处理冲突 [E731]",
                          g_walConflict.rescueItems.size(), g_walConflict.removeCount);
                     return static_cast<int>(out.size());
                 }
@@ -3805,7 +3859,8 @@ int loadAndUpgradeV1(const std::vector<uint8_t>& v1MainRaw, const std::vector<ui
     const bool mainBakOk = saveV1UpgradeBackup(g_storeFile, effectiveMainRaw);
     const bool walBakOk = !hasV1WalBusiness || saveV1UpgradeBackup(g_walFilePath, v1WalRaw);
     if (!mainBakOk || !walBakOk) {
-        logf("STORE v1 升级前备份失败，暂缓自动升级并维持只读");
+        g_blockReason = "旧版存档升级前留存备份失败，请检查磁盘空间或文件权限后重启游戏 [E732]";
+        logf("STORE v1 升级前备份失败，暂缓自动升级并维持只读 [E732]");
         if (g_steamMode) g_steamReadOnly = true;
         else closeLocalMainFile();
         return static_cast<int>(out.size());
@@ -3818,7 +3873,8 @@ int loadAndUpgradeV1(const std::vector<uint8_t>& v1MainRaw, const std::vector<ui
     const std::vector<uint8_t> v2Bytes = buildGsv2SnapshotFromTable(g_mainPayloads, g_nextId, newVaultId,
                                                                     newGen, newSnapId, &newContentHash);
     if (v2Bytes.size() > steam_cloud::kMaxBytes) {
-        logf("STORE v1 自动升级为 v2 超出 100 MiB 上限（%zu 字节），本次维持只读", v2Bytes.size());
+        g_blockReason = "旧版存档升级后体积超出 100 MB 上限，已维持只读保护 [E733]";
+        logf("STORE v1 自动升级为 v2 超出 100 MiB 上限（%zu 字节），本次维持只读 [E733]", v2Bytes.size());
         if (g_steamMode) g_steamReadOnly = true;
         else closeLocalMainFile();
         return static_cast<int>(out.size());
@@ -3828,7 +3884,8 @@ int loadAndUpgradeV1(const std::vector<uint8_t>& v1MainRaw, const std::vector<ui
     if (hasV1WalBusiness && !v1WalForCp.empty()) {
         const uint32_t transTag = v1TransitionTag(newSnapId, newContentHash);
         if (!appendV1CheckpointRecord(v1WalForCp, v1WalMaxSeq, transTag)) {
-            logf("STORE v1 自动升级写入过渡检查点失败，本次暂停写入（下次启动自动重试）");
+            g_blockReason = "旧版存档升级写入过渡记录失败，已保留原文件并暂停写入 [E734]";
+            logf("STORE v1 自动升级写入过渡检查点失败，本次暂停写入（下次启动自动重试）[E734]");
             if (g_steamMode) g_steamReadOnly = true;
             else closeLocalMainFile();
             return static_cast<int>(out.size());
@@ -3843,7 +3900,8 @@ int loadAndUpgradeV1(const std::vector<uint8_t>& v1MainRaw, const std::vector<ui
         mainOk = replaceLocalMainSnapshot(v2Bytes);
     }
     if (!mainOk) {
-        logf("STORE v1 自动升级提交 v2 主档失败，原 v1 文件保留，本次暂停写入");
+        g_blockReason = "旧版存档升级写入新版主存档失败，原文件已保留，请重启重试 [E735]";
+        logf("STORE v1 自动升级提交 v2 主档失败，原 v1 文件保留，本次暂停写入 [E735]");
         if (g_steamMode) g_steamReadOnly = true;
         else closeLocalMainFile();
         return static_cast<int>(out.size());
@@ -4280,7 +4338,7 @@ int executeLegacyMigration(std::vector<ItemRecord>& out) {
         if (!srcWal.empty()) archiveOriginalBytes(g_storeDir, "legacy_source_wal", ".corrupt", srcWal);
         g_blockReason = (fromLocal && sourceDir == g_root)
                             ? "本地存档无法辨认或缺少主存档，已保留原文件并暂停上云 [E704]"
-                            : "旧版存档无法辨认或缺少主存档，已保留原文件并暂停迁移 [E704]";
+                            : "旧版存档无法辨认或缺少主存档，已保留原文件并暂停迁移 [E729]";
         logf("STORE 旧源状态异常（kind=%d），已保全原件并暂停自动迁移", static_cast<int>(parsed.kind));
         if (g_steamMode) g_steamReadOnly = true;
         return 0;
@@ -4356,7 +4414,7 @@ int executeLegacyMigration(std::vector<ItemRecord>& out) {
                 g_conflictState.report.active = true;
                 g_conflictState.report.blocking = true;
                 g_conflictState.report.kind = StoreConflictKind::WalMismatch;
-                g_conflictState.report.title = "本地主存档与改动记录不一致，暂未自动上云 [E310]";
+                g_conflictState.report.title = "本地主存档与改动记录不一致，暂未自动上云 [E324]";
                 g_conflictState.report.summary = "首次开启 Steam 云同步时，发现本地主存档与最近改动记录不匹配。请核对两份版本后选择要上传到云端的存档。";
                 g_conflictState.report.canWaitForSync = false;
                 g_conflictState.report.canAdoptA = true;
@@ -4399,7 +4457,7 @@ int executeLegacyMigration(std::vector<ItemRecord>& out) {
             g_conflictState.report.blocking = true;
             g_conflictState.report.kind = StoreConflictKind::DamagedRescue;
             g_conflictState.report.title = isPureGdibLocalToCloud
-                                               ? "本地装备存档存在损坏，已只读抢救 [E308]"
+                                               ? "本地装备存档存在损坏，已只读抢救 [E319]"
                                                : "旧版装备存档存在损坏，已只读抢救 [E705]";
             char msg[256] = {};
             snprintf(msg, sizeof(msg),
@@ -4612,6 +4670,7 @@ bool openSteamStore(const std::string& dir) {
     g_walDiskBackup.clear();
     g_steamDiskBackupReadable = false;
     g_walDiskBackupReadable = false;
+    g_walDiskBackupZeroBytes = false;
     g_steamMigratedLegacy = false;
     g_needFirstCommitTombstone = false;
     g_hasCloudMigrationMeta = false;
@@ -4660,11 +4719,13 @@ bool openSteamStore(const std::string& dir) {
         logf("STEAM 本地备份无法读取");
     }
     bool walBakMissing = false;
-    g_walDiskBackupReadable = readDiskBytesAllowEmpty(g_walFilePath, g_walDiskBackup, walBakMissing) &&
-                               (walBakMissing || !g_walDiskBackup.empty());
+    g_walDiskBackupReadable = readDiskBytesAllowEmpty(g_walFilePath, g_walDiskBackup, walBakMissing);
+    g_walDiskBackupZeroBytes = g_walDiskBackupReadable && !walBakMissing && g_walDiskBackup.empty();
     if (!g_walDiskBackupReadable) {
         g_walDiskBackup.clear();
         logf("STEAM 本地 WAL 备份无法读取");
+    } else if (g_walDiskBackupZeroBytes) {
+        logf("STEAM 本地 WAL 备份为 0 字节（疑被截断），将按损坏镜像处理而不阻塞健康云存档");
     }
 
     // 同样检查本机备份是否已由更新版本 GDIB 写过（防止降级运行旧工具覆盖）
@@ -4746,9 +4807,9 @@ bool openSteamStore(const std::string& dir) {
             return false;
         }
         if (!g_steamDiskBackupReadable || !g_steamDiskBackup.empty()) {
-            g_blockReason = "Steam 云端主存档缺失，已保留本机备份并暂停操作 [E304]";
-            logf("STEAM 装备库缺失，已保留本机备份，本次暂停装备操作 [E304]");
             if (g_steamDiskBackupReadable && !g_steamDiskBackup.empty()) {
+                g_blockReason = "Steam 云端主存档缺失，已保留本机备份并暂停操作 [E304]";
+                logf("STEAM 装备库缺失，已保留本机备份，本次暂停装备操作 [E304]");
                 g_conflictState = {};
                 g_conflictState.cloudMainMissingMirror = true;
                 g_conflictState.rawMainB = g_steamDiskBackup;
@@ -4767,6 +4828,9 @@ bool openSteamStore(const std::string& dir) {
                 g_conflictState.report.canAdoptA = false;
                 g_conflictState.report.canAdoptB = canPublishSideB();
                 g_conflictState.report.canMergeUniqueAdds = false;
+            } else {
+                g_blockReason = "Steam 云端主存档缺失且本机备份无法读取，请检查文件占用与 Steam 同步状态后重启游戏 [E335]";
+                logf("STEAM 装备库缺失且本机备份不可读，本次暂停装备操作 [E335]");
             }
             return false;
         }
@@ -5324,7 +5388,7 @@ sqlite3* ensureQueryConnLocked(DescQueryError* errOut = nullptr, int* rcOut = nu
     if (errOut) *errOut = DescQueryError::None;
     if (rcOut) *rcOut = SQLITE_OK;
     if (g_descIdentityBlocked.load()) {
-        if (errOut) *errOut = DescQueryError::CorruptOrBad;
+        if (errOut) *errOut = DescQueryError::IdentityBlocked;
         return nullptr;
     }
     if (g_descFile.empty()) {
@@ -5464,11 +5528,18 @@ bool writeSchemaV2TempAndReplace(const std::string& targetPath, size_t count, It
                                  DescRebuildInfo* infoOut = nullptr) {
     if (infoOut) *infoOut = {};
     const auto started = PerfClock::now();
-    const std::string tmp = targetPath + ".tmp";
+    std::string tmp = targetPath + ".tmp";
     removeDiskFile(tmp);
 
     sqlite3* db = openDescDb(tmp, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
     if (!db) {
+        tmp = targetPath + "." + std::to_string(GetCurrentProcessId()) + "." +
+              std::to_string(GetTickCount64()) + ".tmp";
+        removeDiskFile(tmp);
+        db = openDescDb(tmp, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+    }
+    if (!db) {
+        if (infoOut) infoOut->failReason = DescRebuildFailReason::OpenTempFailed;
         logf("DESC 建库失败：%s", tmp.c_str());
         return false;
     }
@@ -5676,6 +5747,7 @@ bool writeSchemaV2TempAndReplace(const std::string& targetPath, size_t count, It
 
     if (!ok) {
         removeDiskFile(tmp);
+        if (infoOut) infoOut->failReason = DescRebuildFailReason::WriteFailed;
         logf("DESC v2 重建失败，保留旧缓存");
         return false;
     }
@@ -5699,8 +5771,12 @@ bool writeSchemaV2TempAndReplace(const std::string& targetPath, size_t count, It
             closeReadersLocked();
             const std::wstring wtmp = toWidePath(tmp);
             const std::wstring wdst = toWidePath(targetPath);
-            moved = !wtmp.empty() && !wdst.empty() &&
-                    MoveFileExW(wtmp.c_str(), wdst.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+            if (!wtmp.empty() && !wdst.empty()) {
+                moved = MoveFileExW(wtmp.c_str(), wdst.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+                if (!moved && GetLastError() == ERROR_ACCESS_DENIED && clearReadOnlyAttr(wdst)) {
+                    moved = MoveFileExW(wtmp.c_str(), wdst.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+                }
+            }
             if (moved) {
                 ++g_descMutationEpoch;
                 g_descNeedsPrune = false;
@@ -5710,12 +5786,16 @@ bool writeSchemaV2TempAndReplace(const std::string& targetPath, size_t count, It
     }
     if (staleRejected) {
         removeDiskFile(tmp);
-        if (infoOut) infoOut->staleRejected = true;
+        if (infoOut) {
+            infoOut->staleRejected = true;
+            infoOut->failReason = DescRebuildFailReason::StaleRejected;
+        }
         logf("DESC v2 异步重建快照已过期（期间发生增量写入或切库），已丢弃旧临时库以防覆盖新数据");
         return false;
     }
     if (!moved) {
         const DWORD error = GetLastError();
+        if (infoOut) infoOut->failReason = DescRebuildFailReason::ReplaceFailed;
         logf("DESC v2 替换失败 err=%lu 用时=%.3fms", error, perfMs(PerfClock::now() - replacing));
         removeDiskFile(tmp);
         return false;
@@ -5906,6 +5986,7 @@ void storeShutdown() {
     }
     g_steamLoaded = false;
     g_steamAvailable = false;
+    g_steamClientCloudDisabled = false;
     g_localMainLoaded = false;
     g_walReadError = false;
     g_repairPending = false;
@@ -5917,12 +5998,17 @@ bool storeResolveConflict(StoreConflictAction action, std::vector<ItemRecord>& o
                           StoreResolveMeta* metaOut) {
     outItems.clear();
     if (metaOut) *metaOut = {};
-    if (!g_conflictState.report.active) return false;
+    auto failResolve = [&](const char* msg) {
+        if (metaOut && metaOut->errorMessage.empty()) metaOut->errorMessage = msg;
+        return false;
+    };
+    if (!g_conflictState.report.active)
+        return failResolve("当前没有待处理的存档冲突，请关闭窗口后重试 [E343]");
     syncLiveSideAIfStale();
 
     if (g_walReadError) {
-        logf("STORE 改动日志此前无法读取，拒绝执行任何覆盖型裁决，请解除文件占用后重启或重读");
-        return false;
+        logf("STORE 改动日志此前无法读取，拒绝执行任何覆盖型裁决，请解除文件占用后重启或重读 [E342]");
+        return failResolve("最近改动记录当前仍无法读取，为保护存档已禁止覆盖；请解除文件占用后重启游戏 [E342]");
     }
 
     // 1) 非阻塞版本切换提示：选 A 直接关闭提示（0 写入）
@@ -5937,31 +6023,74 @@ bool storeResolveConflict(StoreConflictAction action, std::vector<ItemRecord>& o
                                        uint64_t targetVaultId, uint64_t targetGen, uint32_t targetNextId,
                                        bool writeCp) -> bool {
         bool mainCommitted = false;
-        if (publishResolvedInventory(targetPayloads, targetVaultId, targetGen, targetNextId, writeCp, &mainCommitted)) {
+        std::string pubErr;
+        if (publishResolvedInventory(targetPayloads, targetVaultId, targetGen, targetNextId, writeCp, &mainCommitted,
+                                     &pubErr)) {
             if (metaOut) metaOut->mainCommitted = true;
             return true;
         }
         if (mainCommitted) {
             if (metaOut) metaOut->mainCommitted = true;
             outItems = decodeItemsFromPayloadMap(currentLivePayloadMap());
+        } else if (metaOut && !pubErr.empty()) {
+            metaOut->errorMessage = std::move(pubErr);
         }
         return false;
     };
 
     // 2) 阻塞或历史切回前的统一归档（先验证归档成功，绝不覆写唯一原件）
     if (action == StoreConflictAction::AdoptA) {
-        if (!g_conflictState.report.canAdoptA) return false;
+        if (!g_conflictState.report.canAdoptA)
+            return failResolve("当前冲突状态不允许直接采用存档 A，请按提示处理 [E343]");
+        if (g_conflictState.cloudRollbackPending) {
+            if (g_conflictState.cloudRollbackWalUnreadable) {
+                std::vector<uint8_t> retryWal;
+                bool retryWalMissing = false;
+                if (!readDiskBytesAllowEmpty(g_walFilePath, retryWal, retryWalMissing)) {
+                    logf("STEAM 重试归档本机旧镜像失败：本地 WAL 仍不可读 [E336]");
+                    return failResolve("仍无法读取本机上次的改动记录（可能正被杀毒或同步软件占用），请解除占用后重试 [E336]");
+                }
+                g_walDiskBackup = std::move(retryWal);
+                g_walDiskBackupReadable = true;
+                g_walDiskBackupZeroBytes = !retryWalMissing && g_walDiskBackup.empty();
+                g_conflictState.rawWalB = g_walDiskBackup;
+                g_conflictState.cloudRollbackWalUnreadable = false;
+            }
+            if (!g_conflictState.rawMainB.empty() || !g_conflictState.rawWalB.empty()) {
+                std::string archId;
+                if (!archiveHistorySnapshot("adopt_a_bak_b", "Steam 切换存档前自动备份",
+                                            g_conflictState.rawMainB, g_conflictState.rawWalB,
+                                            g_conflictState.report.sideB, archId)) {
+                    logf("STEAM 重试归档本机旧镜像失败：无法写入历史目录 [E328]");
+                    return failResolve("无法写入本机历史备份目录，请检查磁盘空间或关闭占用程序后重试 [E328]");
+                }
+            }
+            g_steamReadOnly = g_steamClientCloudDisabled || !steam_cloud::enabled();
+            if (!g_steamReadOnly) {
+                g_blockReason.clear();
+                backupSteamSnapshot();
+                backupWalSnapshot();
+                if (g_damaged == 0 && g_walDamaged == 0 && !g_walMismatch && !g_rescue.active) {
+                    g_layoutVerified = true;
+                }
+            }
+            g_conflictState = {};
+            outItems = decodeItemsFromPayloadMap(currentLivePayloadMap());
+            logf("STEAM 补归档本机旧镜像成功，装备库已解除只读保护");
+            return true;
+        }
         if (!g_conflictState.rawMainB.empty() || !g_conflictState.rawWalB.empty()) {
             std::string archId;
             if (!archiveHistorySnapshot("adopt_a_bak_b", "切换存档前自动备份",
                                         g_conflictState.rawMainB, g_conflictState.rawWalB,
                                         g_conflictState.report.sideB, archId)) {
-                logf("STORE 采用存档 A 前归档 B 失败，中止操作");
-                return false;
+                logf("STORE 采用存档 A 前归档 B 失败，中止操作 [E328]");
+                return failResolve("无法写入本机历史备份目录，请检查磁盘空间或关闭占用程序后重试 [E328]");
             }
         }
         if (g_conflictState.report.kind == StoreConflictKind::CloudWalMissing) {
-            if (!resetWalToEmpty()) return false;
+            if (!resetWalToEmpty())
+                return failResolve("存档处理失败：清理云端改动记录失败，请检查 Steam 同步状态后重试 [E339]");
             if (g_steamMode) backupSteamSnapshot();
             g_walMismatch = false;
             g_walNeedsCheckpoint = false;
@@ -5977,8 +6106,8 @@ bool storeResolveConflict(StoreConflictAction action, std::vector<ItemRecord>& o
                 if (!archiveHistorySnapshot("rescue_src", "损坏抢救前自动备份",
                                        g_rescue.rawMain, g_rescue.rawWal,
                                        g_conflictState.report.sideA, archId)) {
-                    logf("STORE 现场归档失败，保留原主档和日志");
-                    return false;
+                    logf("STORE 现场归档失败，保留原主档和日志 [E328]");
+                    return failResolve("无法备份损坏原档到历史目录，请检查磁盘空间或关闭占用程序后重试 [E328]");
                 }
             }
             const uint32_t nextId = std::max(g_nextId, g_conflictState.nextIdA);
@@ -5996,8 +6125,8 @@ bool storeResolveConflict(StoreConflictAction action, std::vector<ItemRecord>& o
                 if (!archiveHistorySnapshot("wal_newer_src", "冲突处理前自动备份",
                                        g_conflictState.rawMainA, g_conflictState.rawWalA,
                                        g_conflictState.report.sideA, archId)) {
-                    logf("STORE 现场归档失败，保留原主档和日志");
-                    return false;
+                    logf("STORE 现场归档失败，保留原主档和日志 [E328]");
+                    return failResolve("无法写入本机历史备份目录，请检查磁盘空间或关闭占用程序后重试 [E328]");
                 }
             }
             uint64_t walGen = g_generation;
@@ -6019,8 +6148,8 @@ bool storeResolveConflict(StoreConflictAction action, std::vector<ItemRecord>& o
             if (!archiveHistorySnapshot("wal_mismatch_src", "冲突处理前自动备份",
                                    g_conflictState.rawMainA, g_conflictState.rawWalA,
                                    g_conflictState.report.sideA, archId)) {
-                logf("STORE 现场归档失败，保留原主档和日志");
-                return false;
+                logf("STORE 现场归档失败，保留原主档和日志 [E328]");
+                return failResolve("无法写入本机历史备份目录，请检查磁盘空间或关闭占用程序后重试 [E328]");
             }
         }
         if (g_walConflict.sourceIsV1 || (g_steamMode && !g_steamMainCommitted)) {
@@ -6028,7 +6157,8 @@ bool storeResolveConflict(StoreConflictAction action, std::vector<ItemRecord>& o
                                          std::max(g_nextId, g_conflictState.nextIdA), false))
                 return false;
         } else {
-            if (!resetWalToEmpty()) return false;
+            if (!resetWalToEmpty())
+                return failResolve("存档处理失败：清理旧改动记录失败，请检查文件占用或 Steam 同步状态后重试 [E339]");
             if (g_steamMode) backupSteamSnapshot();
             g_walMismatch = false;
             g_walNeedsCheckpoint = false;
@@ -6042,21 +6172,22 @@ bool storeResolveConflict(StoreConflictAction action, std::vector<ItemRecord>& o
     }
 
     if (action == StoreConflictAction::AdoptB) {
-        if (!g_conflictState.report.canAdoptB || !canPublishSideB()) return false;
+        if (!g_conflictState.report.canAdoptB || !canPublishSideB())
+            return failResolve("所选存档 B 不完整或当前不可恢复，已取消切换 [E343]");
         // S06：若当前处于非阻塞在用状态切回 B，必须先核验当前 A 原件可读且与在用库存一致，防止生成少件备份
         if (!g_conflictState.report.blocking &&
             !snapshotLiveRawFilesForBackup(g_conflictState.rawMainA, g_conflictState.rawWalA,
                                            g_conflictState.payloadsA)) {
-            logf("STORE 切回存档 B 前未能完整读取当前存档 A 原件，中止切换以保护当前数据");
-            return false;
+            logf("STORE 切回存档 B 前未能完整读取当前存档 A 原件，中止切换以保护当前数据 [E329]");
+            return failResolve("切换前核验当前存档原件失败（文件可能被占用），为防丢失数据已取消切换 [E329]");
         }
         if (!g_conflictState.rawMainA.empty() || !g_conflictState.rawWalA.empty()) {
             std::string archId;
             if (!archiveHistorySnapshot("adopt_b_bak_a", "切换存档前自动备份",
                                         g_conflictState.rawMainA, g_conflictState.rawWalA,
                                         g_conflictState.report.sideA, archId)) {
-                logf("STORE 切回存档 B 前归档 A 失败，中止操作");
-                return false;
+                logf("STORE 切回存档 B 前归档 A 失败，中止操作 [E328]");
+                return failResolve("无法写入本机历史备份目录，请检查磁盘空间或关闭占用程序后重试 [E328]");
             }
         }
         const uint64_t targetVaultId = g_conflictState.report.sideB.vaultId
@@ -6073,27 +6204,30 @@ bool storeResolveConflict(StoreConflictAction action, std::vector<ItemRecord>& o
     }
 
     if (action == StoreConflictAction::MergeUniqueAdds) {
-        if (!g_conflictState.report.canMergeUniqueAdds || !canPublishSideB()) return false;
+        if (!g_conflictState.report.canMergeUniqueAdds || !canPublishSideB())
+            return failResolve("当前无可合并的独有新增或存档状态已变化，请刷新后重试 [E343]");
         if (!g_conflictState.report.blocking &&
             !snapshotLiveRawFilesForBackup(g_conflictState.rawMainA, g_conflictState.rawWalA,
                                            g_conflictState.payloadsA)) {
-            logf("STORE 合并前未能完整读取当前存档 A 原件，中止合并以保护当前数据");
-            return false;
+            logf("STORE 合并前未能完整读取当前存档 A 原件，中止合并以保护当前数据 [E329]");
+            return failResolve("合并前核验当前存档原件失败（文件可能被占用），为防丢失数据已取消合并 [E329]");
         }
         if (!g_conflictState.rawMainA.empty() || !g_conflictState.rawWalA.empty()) {
             std::string archIdA;
             if (!archiveHistorySnapshot("merge_bak_a", "合并装备前自动备份",
                                         g_conflictState.rawMainA, g_conflictState.rawWalA,
-                                        g_conflictState.report.sideA, archIdA))
-                return false;
+                                        g_conflictState.report.sideA, archIdA)) {
+                return failResolve("无法写入本机历史备份目录，请检查磁盘空间或关闭占用程序后重试 [E328]");
+            }
         }
         if (g_conflictState.report.historyArchiveId.empty() &&
             (!g_conflictState.rawMainB.empty() || !g_conflictState.rawWalB.empty())) {
             std::string archIdB;
             if (!archiveHistorySnapshot("merge_bak_b", "合并装备前自动备份",
                                         g_conflictState.rawMainB, g_conflictState.rawWalB,
-                                        g_conflictState.report.sideB, archIdB))
-                return false;
+                                        g_conflictState.report.sideB, archIdB)) {
+                return failResolve("无法写入本机历史备份目录，请检查磁盘空间或关闭占用程序后重试 [E328]");
+            }
         }
 
         auto merged = g_conflictState.payloadsA;
@@ -6105,7 +6239,8 @@ bool storeResolveConflict(StoreConflictAction action, std::vector<ItemRecord>& o
         computeVaultDiff(g_conflictState.itemsA, g_conflictState.payloadsA, branchNextIdA,
                          g_conflictState.itemsB, g_conflictState.payloadsB, g_conflictState.nextIdB,
                          plan, nextId, &ids);
-        if (ids.empty() || ids.size() != g_conflictState.report.diff.mergeableCount) return false;
+        if (ids.empty() || ids.size() != g_conflictState.report.diff.mergeableCount)
+            return failResolve("合并前检测到装备列表已变化，请关闭窗口重新核对后再合并 [E343]");
         size_t addedCount = 0;
         for (uint32_t id : ids) {
             merged.emplace(nextId++, g_conflictState.payloadsB.at(id));
@@ -6122,7 +6257,7 @@ bool storeResolveConflict(StoreConflictAction action, std::vector<ItemRecord>& o
         return true;
     }
 
-    return false;
+    return failResolve("未知的存档处理操作 [E343]");
 }
 
 std::vector<StoreHistoryEntry> storeListHistory() {
@@ -6276,20 +6411,25 @@ bool storeApplyHistoryAction(const std::string& historyId, StoreConflictAction a
                              std::vector<ItemRecord>& outItems, StoreResolveMeta* metaOut) {
     outItems.clear();
     if (metaOut) *metaOut = {};
-    if (!storeWritable()) return false;
+    auto failHist = [&](const char* msg) {
+        if (metaOut && metaOut->errorMessage.empty()) metaOut->errorMessage = msg;
+        return false;
+    };
+    if (!storeWritable())
+        return failHist("当前装备库处于只读保护，暂无法从历史备份恢复 [E333]");
     if (action == StoreConflictAction::AdoptA) {
         outItems = decodeItemsFromPayloadMap(currentLivePayloadMap());
         return true;
     }
     if (action != StoreConflictAction::AdoptB && action != StoreConflictAction::MergeUniqueAdds)
-        return false;
+        return failHist("不支持的历史备份恢复操作 [E343]");
     // 临时构造一次完整的冲突上下文，复用 storeResolveConflict 的归档与发布逻辑
     UnifiedConflictState saved = std::move(g_conflictState);
     g_conflictState = {};
     if (!buildHistoryCompare(historyId, g_conflictState.report, &g_conflictState) ||
         !g_conflictState.sideBClean) {
         g_conflictState = std::move(saved);
-        return false;
+        return failHist("所选历史备份不完整或校验未通过，为防丢失装备已取消恢复 [E340]");
     }
     g_conflictState.nextIdA = g_nextId;
     g_conflictState.initialNextIdA = g_nextId;
@@ -6301,7 +6441,7 @@ bool storeApplyHistoryAction(const std::string& historyId, StoreConflictAction a
     if (!snapshotLiveRawFilesForBackup(g_conflictState.rawMainA, g_conflictState.rawWalA,
                                        g_conflictState.payloadsA)) {
         g_conflictState = std::move(saved);
-        return false;
+        return failHist("恢复前核验当前存档原件失败（文件可能被占用），为防丢失数据已取消恢复 [E329]");
     }
 
     const bool ok = storeResolveConflict(action, outItems, metaOut);
@@ -6401,6 +6541,7 @@ std::string prepareStore(const std::string& root, GameCloudState gameCloudState,
     g_steamLoaded = false;
     g_steamMainCommitted = false;
     g_steamReadOnly = false;
+    g_steamClientCloudDisabled = false;
     g_walMismatch = false;
     g_walReadError = false;
     g_localMainLoaded = false;
@@ -6412,6 +6553,7 @@ std::string prepareStore(const std::string& root, GameCloudState gameCloudState,
     g_walDiskBackup.clear();
     g_steamDiskBackupReadable = false;
     g_walDiskBackupReadable = false;
+    g_walDiskBackupZeroBytes = false;
     g_steamBackupSynced = false;
     g_walBackupSynced = false;
     g_walFileInitialized = false;
@@ -6489,7 +6631,9 @@ std::string prepareStore(const std::string& root, GameCloudState gameCloudState,
             logf("STEAM 装备库模式：本地（Steam Cloud 开关关闭且无本机云库记录）");
             return root;
         }
+        g_steamClientCloudDisabled = true;
         g_steamReadOnly = true;
+        g_blockReason = "游戏开启了云存档，但 Steam 未开启云同步，当前以本机备份只读展示；请在 Steam 开启云同步或在游戏设置中关闭云存档 [E220]";
     }
     g_steamMode = true;
     g_storeDir = dir;
@@ -6498,11 +6642,7 @@ std::string prepareStore(const std::string& root, GameCloudState gameCloudState,
     const std::wstring wdir = toWidePath(dir);
     if (!wsteamDir.empty()) CreateDirectoryW(wsteamDir.c_str(), nullptr);
     if (!wdir.empty()) CreateDirectoryW(wdir.c_str(), nullptr);
-    const std::wstring wlock = toWidePath(dir + "\\library.lock");
-    g_storeLock = wlock.empty()
-                      ? INVALID_HANDLE_VALUE
-                      : CreateFileW(wlock.c_str(), GENERIC_READ | GENERIC_WRITE,
-                                    0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    g_storeLock = acquireLibraryLock(dir + "\\library.lock");
     g_steamAvailable = g_storeLock != INVALID_HANDLE_VALUE;
     if (!g_steamAvailable) {
         g_blockReason = "无法打开 Steam 云存档（可能同时运行了另一个游戏或盒子文件正被占用）[E206]";
@@ -6573,11 +6713,7 @@ bool storeInit(const std::string& dir) {
         return ok;
     }
 
-    const std::wstring wlock = toWidePath(dir + "\\library.lock");
-    g_storeLock = wlock.empty()
-                      ? INVALID_HANDLE_VALUE
-                      : CreateFileW(wlock.c_str(), GENERIC_READ | GENERIC_WRITE,
-                                    0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    g_storeLock = acquireLibraryLock(dir + "\\library.lock");
     if (g_storeLock == INVALID_HANDLE_VALUE) {
         g_blockReason = "无法打开本地存档（可能同时运行了另一个游戏或盒子文件正被占用）[E207]";
         logf("STORE 无法锁定 %s（err=%lu），本次只用内存 [E207]", g_storeFile.c_str(), GetLastError());
@@ -6656,7 +6792,8 @@ bool storeInit(const std::string& dir) {
         const std::vector<uint8_t> emptyGsv2 = buildGsv2Snapshot({}, 1, g_vaultId, g_generation,
                                                                  g_snapshotId, &g_contentHash);
         if (!writeDiskBytes(g_storeFile, emptyGsv2.data(), static_cast<DWORD>(emptyGsv2.size()))) {
-            logf("STORE 创建 GSV2 主档失败（err=%lu）", GetLastError());
+            g_blockReason = "无法创建本地装备主存档，请检查目录写入权限或磁盘空间后重启游戏 [E221]";
+            logf("STORE 创建 GSV2 主档失败（err=%lu）[E221]", GetLastError());
             CloseHandle(g_storeLock);
             g_storeLock = INVALID_HANDLE_VALUE;
             return false;
@@ -6666,7 +6803,8 @@ bool storeInit(const std::string& dir) {
 
     g_file = openLocalMainFile(OPEN_EXISTING);
     if (g_file == INVALID_HANDLE_VALUE) {
-        logf("STORE 打不开 %s（err=%lu），本次只用内存", g_storeFile.c_str(), GetLastError());
+        g_blockReason = "无法打开本地装备主存档，请检查文件是否被其他程序占用后重启游戏 [E222]";
+        logf("STORE 打不开 %s（err=%lu），本次只用内存 [E222]", g_storeFile.c_str(), GetLastError());
         CloseHandle(g_storeLock);
         g_storeLock = INVALID_HANDLE_VALUE;
         return false;
@@ -6857,9 +6995,14 @@ static int loadStoreRecords(std::vector<ItemRecord>& out) {
     }
 
     // 档位 3 判定：有未补齐缺帧/坏帧、或头尾矛盾、或双端锚点均坏无法证明历史 nextId 上界 → 只读抢救态
+    enum class RescueCause { MainDamaged, LocalZeroWal, WalDamagedOrGap };
+    enum class WalMismatchCause { VersionMismatch, LegacyV1Wal, CloudWalForkDamaged, WalHeaderDamaged };
+    RescueCause rescueCause = RescueCause::MainDamaged;
+    WalMismatchCause walMismatchCause = WalMismatchCause::VersionMismatch;
     const bool needReadOnlyRescue = !parsed.exactComplete && !parsed.singleEndRepairable && !restoredFromBackup;
     if (needReadOnlyRescue) {
         g_rescue.active = true;
+        rescueCause = RescueCause::MainDamaged;
         g_rescue.rescuedCount = out.size();
         g_rescue.damagedFrames = parsed.damagedFrames;
         g_rescue.anchorUnverified = !parsed.anchorTrusted;
@@ -6883,12 +7026,13 @@ static int loadStoreRecords(std::vector<ItemRecord>& out) {
     } else if (!g_steamMode && walPresent && walRaw.empty()) {
         // S04：已存在的 0 字节 WAL 文件没有合法 64 B 文件头，不能当作无操作放行，防止已删装备复活
         ++g_walDamaged;
+        if (!g_rescue.active) rescueCause = RescueCause::LocalZeroWal;
         g_rescue.active = true;
         g_rescue.rescuedCount = out.size();
         g_rescue.damagedFrames += 1;
         g_rescue.rawMain = *mainRawPtr;
         g_rescue.rawWal = walRaw;
-        logf("WAL 存在但为 0 字节（%s），无法确认删除记录是否丢失，已锁定只读抢救", g_walFilePath.c_str());
+        logf("WAL 存在但为 0 字节（%s），无法确认删除记录是否丢失，已锁定只读抢救 [E320]", g_walFilePath.c_str());
     } else if (g_steamMode && (!walPresent || walRaw.empty()) &&
                (parsed.exactComplete || parsed.singleEndRepairable || restoredFromBackup) &&
                g_walDiskBackupReadable && !g_walDiskBackup.empty() && g_walDiskBackup.size() >= kWalHeaderSize) {
@@ -6927,12 +7071,13 @@ static int loadStoreRecords(std::vector<ItemRecord>& out) {
                 walCleanAfterCheckpoint = true;
             } else {
                 g_walMismatch = true;
+                walMismatchCause = WalMismatchCause::LegacyV1Wal;
                 g_walConflict = {};
                 g_walConflict.active = true;
                 g_walConflict.rawWal = walRaw;
                 g_walConflict.rawMain = *mainRawPtr;
                 collectConflictRescueItems(out, p1.records, g_walConflict.rescueItems, g_walConflict.removeCount);
-                logf("WAL 检测到未升级的旧 v1 WAL 与当前 v2 主档冲突（可抢救新增 %zu 件，待忽略删除 %zu 条）",
+                logf("WAL 检测到未升级的旧 v1 WAL 与当前 v2 主档冲突（可抢救新增 %zu 件，待忽略删除 %zu 条）[E325]",
                      g_walConflict.rescueItems.size(), g_walConflict.removeCount);
             }
         } else {
@@ -7064,6 +7209,7 @@ static int loadStoreRecords(std::vector<ItemRecord>& out) {
             if (sameBaseForkDamaged) {
                 // 云 WAL 存在无法由本机备份覆盖的损坏尾部：保护本机备份不覆写，进入冲突只读态
                 g_walMismatch = true;
+                walMismatchCause = WalMismatchCause::CloudWalForkDamaged;
                 g_walConflict = {};
                 g_walConflict.active = true;
                 g_walConflict.rawWal = walRaw;
@@ -7071,7 +7217,7 @@ static int loadStoreRecords(std::vector<ItemRecord>& out) {
                 collectConflictRescueItems(out, parsedWal.records, g_walConflict.rescueItems, g_walConflict.removeCount);
                 collectConflictRescueItems(out, localBakWalParsed.records, g_walConflict.rescueItems, g_walConflict.removeCount);
                 nextIdUpper = std::max({nextIdUpper, parsedWal.maxSeenItemId + 1, localBakWalParsed.maxSeenItemId + 1});
-                logf("WAL 检测到云端日志尾部损坏且无法由本机备份解释（gen=%llu snap=%016llx），已保留本机备份并进入冲突保护",
+                logf("WAL 检测到云端日志尾部损坏且无法由本机备份解释（gen=%llu snap=%016llx），已保留本机备份并进入冲突保护 [E326]",
                      static_cast<unsigned long long>(g_generation), static_cast<unsigned long long>(g_snapshotId));
             } else if (wh2Valid && matchesMain && parsedWal.businessRecords == 0 && parsedWal.damaged == 0) {
                 g_walFileInitialized = true;
@@ -7125,12 +7271,13 @@ static int loadStoreRecords(std::vector<ItemRecord>& out) {
                     saveCorruptCopy(g_walFilePath, walRaw, "WAL");
                     if (uncertainDamage) {
                         // W07 + P0-4：删除/取回记录被截断、序号断档或非空主档下出现未知帧头损坏，锁定只读防复活
+                        if (!g_rescue.active) rescueCause = RescueCause::WalDamagedOrGap;
                         g_rescue.active = true;
                         g_rescue.rescuedCount = out.size();
                         g_rescue.damagedFrames += std::max(1, parsedWal.damaged);
                         g_rescue.rawMain = *mainRawPtr;
                         g_rescue.rawWal = walRaw;
-                        logf("WAL 检测到取回/删除记录截断、序号断档或未知损坏，已保留诊断副本并锁定只读");
+                        logf("WAL 检测到取回/删除记录截断、序号断档或未知损坏，已保留诊断副本并锁定只读 [E321]");
                     } else {
                         g_walNeedsCheckpoint = true;
                     }
@@ -7163,12 +7310,13 @@ static int loadStoreRecords(std::vector<ItemRecord>& out) {
                     }
                     if (hasMainRemove || parsedWal.hasUncertainOrRemovedDamage) {
                         g_walMismatch = true;
+                        walMismatchCause = WalMismatchCause::WalHeaderDamaged;
                         g_walConflict = {};
                         g_walConflict.active = true;
                         g_walConflict.rawWal = walRaw;
                         g_walConflict.rawMain = *mainRawPtr;
                         collectConflictRescueItems(out, parsedWal.records, g_walConflict.rescueItems, g_walConflict.removeCount);
-                        logf("WAL 文件头损坏且包含针对主档的删除/不确定记录，已拒绝执行并进入冲突只读保护");
+                        logf("WAL 文件头损坏且包含针对主档的删除/不确定记录，已拒绝执行并进入冲突只读保护 [E327]");
                     } else {
                         applyWalRecords(true);
                         g_walFileInitialized = false;
@@ -7240,14 +7388,19 @@ static int loadStoreRecords(std::vector<ItemRecord>& out) {
                          g_conflictState.itemsB, g_conflictState.payloadsB, g_conflictState.nextIdB,
                          g_conflictState.report.diff);
         std::string archivedId;
-        if (!g_walDiskBackupReadable || !archiveHistorySnapshot(mirrorDiffReasonTag.empty() ? "steam_switch" : mirrorDiffReasonTag,
+        const bool walMirrorUnreadable = !g_walDiskBackupReadable;
+        if (walMirrorUnreadable || !archiveHistorySnapshot(mirrorDiffReasonTag.empty() ? "steam_switch" : mirrorDiffReasonTag,
                                     mirrorDiffReasonText.empty() ? "Steam 版本切换自动归档" : mirrorDiffReasonText,
                                     g_conflictState.rawMainB, g_conflictState.rawWalB,
                                     g_conflictState.report.sideB, archivedId)) {
-            // 归档失败绝不能覆盖本机唯一备份：退回只读保护
+            // 归档失败绝不能覆盖本机唯一备份：退回只读保护，允许解除占用/清理空间后点击「采用存档 A」重试解锁
             cloudRollback = true;
             g_steamReadOnly = true;
-            logf("STEAM 归档本机旧镜像失败，已退回只读保护以避免覆盖唯一副本");
+            g_conflictState.cloudRollbackPending = true;
+            g_conflictState.cloudRollbackWalUnreadable = walMirrorUnreadable;
+            logf("STEAM 归档本机旧镜像失败（%s），已退回只读保护以避免覆盖唯一副本 [%s]",
+                 walMirrorUnreadable ? "本机旧 WAL 不可读" : "history 目录写入失败",
+                 walMirrorUnreadable ? "E337" : "E311");
         } else {
             g_conflictState.report.active = true;
             g_conflictState.report.blocking = false;
@@ -7280,20 +7433,19 @@ static int loadStoreRecords(std::vector<ItemRecord>& out) {
         const bool mainChanged = (g_steamBytes != g_steamDiskBackup);
         const bool walChanged = (g_walBytes != g_walDiskBackup);
         if ((mainChanged || walChanged) && !discardCloudCache()) {
-            logf("STEAM 清理旧描述缓存失败，本次暂停装备操作");
-            g_steamReadOnly = true;
-        } else {
-            // S03：单端可修复主档先保留健康本机镜像，待后续自修复写出完好双端主档后再更新镜像
-            if (mainChanged && !parsed.singleEndRepairable) {
-                backupSteamSnapshot();
-            } else if (!mainChanged) {
-                g_steamBackupSynced = true;
-                // 校验一致后立即释放本机磁盘备份缓冲（省 ~38.5 MiB）
-                std::vector<uint8_t>().swap(g_steamDiskBackup);
-            }
-            if (walChanged && !parsed.singleEndRepairable) backupWalSnapshot();
-            else if (!walChanged) g_walBackupSynced = !g_walBytes.empty();
+            // 描述缓存可按 vault_id 与 content_key 自动重建，绝不因缓存文件短暂占用锁死整个装备库
+            logf("STEAM WARN 清理旧描述缓存失败，将交由描述缓存按库身份自动重建");
         }
+        // S03：单端可修复主档先保留健康本机镜像，待后续自修复写出完好双端主档后再更新镜像
+        if (mainChanged && !parsed.singleEndRepairable) {
+            backupSteamSnapshot();
+        } else if (!mainChanged) {
+            g_steamBackupSynced = true;
+            // 校验一致后立即释放本机磁盘备份缓冲（省 ~38.5 MiB）
+            std::vector<uint8_t>().swap(g_steamDiskBackup);
+        }
+        if (walChanged && !parsed.singleEndRepairable) backupWalSnapshot();
+        else if (!walChanged) g_walBackupSynced = !g_walBytes.empty();
     }
 
     // 4b) 为所有阻塞型冲突/损坏构建统一只读报告供游戏内决策弹窗展示
@@ -7340,7 +7492,12 @@ static int loadStoreRecords(std::vector<ItemRecord>& out) {
             g_conflictState.report.active = true;
             g_conflictState.report.blocking = true;
             g_conflictState.report.kind = StoreConflictKind::DamagedRescue;
-            g_conflictState.report.title = "装备存档存在损坏，已只读抢救 [E308]";
+            g_conflictState.report.title =
+                rescueCause == RescueCause::LocalZeroWal
+                    ? "本地最近改动记录异常为空，已只读抢救 [E320]"
+                    : rescueCause == RescueCause::WalDamagedOrGap
+                          ? "最近改动记录存在截断或损坏，已只读抢救 [E321]"
+                          : "装备存档存在损坏，已只读抢救 [E308]";
             char msg[256] = {};
             snprintf(msg, sizeof(msg),
                      "检测到存档存在 %d 处损坏，已只读救回 %zu 件完好装备并保护原文件。确认采用前会自动备份损坏原件。",
@@ -7377,10 +7534,26 @@ static int loadStoreRecords(std::vector<ItemRecord>& out) {
             g_conflictState.report.active = true;
             g_conflictState.report.blocking = true;
             g_conflictState.report.kind = StoreConflictKind::WalMismatch;
-            g_conflictState.report.title = cloudRollback ? "无法备份本机旧存档，已暂停写入 [E311]" : "主存档与最新改动记录不一致 [E310]";
-            g_conflictState.report.summary =
-                cloudRollback ? "检测到 Steam 切换了存档版本，但本机无法写入历史备份目录。请检查磁盘空间或关闭占用程序后重启游戏，原备份已完整保留。"
-                              : "当前主存档与最近改动记录来自不同版本或存在冲突，已锁定只读。请对比下方两份版本后选择处理方式。";
+            if (cloudRollback) {
+                g_conflictState.report.title = g_conflictState.cloudRollbackWalUnreadable
+                                                   ? "本机旧改动记录无法读取，暂缓切换写入 [E337]"
+                                                   : "无法备份本机旧存档，已暂停写入 [E311]";
+                g_conflictState.report.summary =
+                    g_conflictState.cloudRollbackWalUnreadable
+                        ? "检测到 Steam 切换了存档版本，但本机上次的改动记录正被其他程序占用无法读取备份。请关闭占用程序后点击「采用存档 A」重试，或重启游戏。"
+                        : "检测到 Steam 切换了存档版本，但本机无法写入历史备份目录。请检查磁盘空间或关闭占用程序后点击「采用存档 A」重试，原备份已完整保留。";
+            } else {
+                g_conflictState.report.title =
+                    walMismatchCause == WalMismatchCause::LegacyV1Wal
+                        ? "旧版改动记录与新版主存档冲突 [E325]"
+                        : walMismatchCause == WalMismatchCause::CloudWalForkDamaged
+                              ? "云端改动记录尾部损坏且与本机分叉 [E326]"
+                              : walMismatchCause == WalMismatchCause::WalHeaderDamaged
+                                    ? "改动记录文件头损坏，已暂停写入 [E327]"
+                                    : "主存档与最新改动记录不一致 [E310]";
+                g_conflictState.report.summary =
+                    "当前主存档与最近改动记录来自不同版本或存在冲突，已锁定只读。请对比下方两份版本后选择处理方式。";
+            }
             bool mirrorHasDiff = false;
             if (hasLocalMirror) {
                 g_conflictState.rawMainB = g_steamDiskBackup;
@@ -7431,7 +7604,7 @@ static int loadStoreRecords(std::vector<ItemRecord>& out) {
                 g_conflictState.report.riskHint = hint;
             }
             g_conflictState.report.canWaitForSync = g_steamMode;
-            g_conflictState.report.canAdoptA = !cloudRollback;
+            g_conflictState.report.canAdoptA = cloudRollback ? !g_steamClientCloudDisabled : true;
             g_conflictState.report.canAdoptB = canPublishSideB() && !cloudRollback;
             g_conflictState.report.canMergeUniqueAdds =
                 !cloudRollback && canPublishSideB() &&
@@ -7494,6 +7667,10 @@ static int loadStoreRecords(std::vector<ItemRecord>& out) {
         }
     }
 
+    if (g_repairPending && g_blockReason.empty()) {
+        g_blockReason = "正在等待自动修复存档文件，请稍候或关闭占用程序后重试 [E224]";
+    }
+
     if (g_steamMode && !g_walMismatch && !g_rescue.active && !cloudRollback) {
         inspectAndHandleLegacyCloudKey();
     }
@@ -7523,8 +7700,10 @@ std::string iagdIdentity(const ItemRecord& r) {
 }
 
 const char* importIagd(const std::vector<uint8_t>& bytes, std::vector<ItemRecord>& out, size_t& skipped) {
-    constexpr auto invalid = "导入失败：导入文件损坏或版本不兼容，请退出游戏移走该文件后重新生成 [E607]";
-    if (bytes.size() < kWalHeaderSize) return invalid;
+    constexpr auto invalidHeader = "导入失败：导入文件损坏或版本不兼容（文件头校验未通过），请退出游戏移走该文件后重新生成 [E607]";
+    constexpr auto invalidRecord = "导入失败：导入文件损坏或版本不兼容（装备记录校验未通过），请退出游戏移走该文件后重新生成 [E613]";
+    constexpr auto invalidTail = "导入失败：导入文件损坏或版本不兼容（尾部长度异常），请退出游戏移走该文件后重新生成 [E614]";
+    if (bytes.size() < kWalHeaderSize) return invalidHeader;
     WalHeaderV2 h{};
     memcpy(&h, bytes.data(), sizeof(h));
     const auto saved = h.headerCrc;
@@ -7532,7 +7711,7 @@ const char* importIagd(const std::vector<uint8_t>& bytes, std::vector<ItemRecord
     if (memcmp(h.magic, kWalV2HeaderMagic, 8) || h.version != kWalV2Version ||
         memcmp(h.reserved, "IAGDIMP1", 8) || h.baseVaultId || h.baseGeneration || h.baseSnapshotId ||
         h.baseContentHash || h.baseNextId || !h.baseItemCount || h.baseItemCount > lib::kMaxItems ||
-        crc32(reinterpret_cast<const uint8_t*>(&h), sizeof(h)) != saved) return invalid;
+        crc32(reinterpret_cast<const uint8_t*>(&h), sizeof(h)) != saved) return invalidHeader;
 
     std::unordered_map<std::string, size_t> existing;
     for (const auto& item : out) {
@@ -7551,15 +7730,15 @@ const char* importIagd(const std::vector<uint8_t>& bytes, std::vector<ItemRecord
     for (uint32_t i = 1; i <= h.baseItemCount; ++i) {
         WalRecordHeader hdr{};
         if (!validWalRecordHeaderAt(bytes, pos, true, hdr) || hdr.seq != i || hdr.itemId != i ||
-            hdr.op != kWalOpAdd) return invalid;
+            hdr.op != kWalOpAdd) return invalidRecord;
         pos += kWalRecordHeaderSize;
         const auto* p = bytes.data() + pos;
         pos += hdr.payloadLen;
         ParsedWalRecord rec;
         if (pos > bytes.size() || crc32(p, hdr.payloadLen) != hdr.payloadCrc ||
-            !decodeCompactPayload(p, hdr.payloadLen, i, rec.item) || rec.item.stackSize != 1) return invalid;
+            !decodeCompactPayload(p, hdr.payloadLen, i, rec.item) || rec.item.stackSize != 1) return invalidRecord;
         const auto key = iagdIdentity(rec.item);
-        if (key.empty()) return invalid;
+        if (key.empty()) return invalidRecord;
         auto it = existing.find(key);
         if (it != existing.end() && it->second) {
             --it->second;
@@ -7576,11 +7755,11 @@ const char* importIagd(const std::vector<uint8_t>& bytes, std::vector<ItemRecord
         mainSize += kFrameOverhead + rec.payload.size();
         const auto frame = encodeWalRecordRaw(kWalV2RecordMagic, g_walSeq + offset + 1, kWalOpAdd,
                                                rec.item.id, rec.payload, kMaxPayloadLen);
-        if (frame.empty()) return invalid;
+        if (frame.empty()) return invalidRecord;
         frames.insert(frames.end(), frame.begin(), frame.end());
         adds.push_back(std::move(rec));
     }
-    if (pos != bytes.size()) return invalid;
+    if (pos != bytes.size()) return invalidTail;
     if (adds.empty()) return nullptr;
     const size_t walSize = g_steamMode && g_walFileInitialized ? g_walBytes.size() : kWalHeaderSize;
     if (mainSize > steam_cloud::kMaxBytes ||
@@ -8052,8 +8231,17 @@ bool descFill(std::vector<ItemRecord>& items, std::string& stamp) {
                 }
             }
             if (!synced) {
+                logf("DESC 路径1就地同步失败，尝试通过临时库原子重建并保留健康详情");
+                DescRebuildInfo fbInfo;
+                if (writeSchemaV2TempAndReplace(
+                        g_descFile, items.size(), [&](size_t i) { return &items[i]; }, "", true,
+                        nullptr, nullptr, 0, &fbInfo)) {
+                    stamp = fbInfo.allDetailsPresent ? fbInfo.effectiveStamp : std::string();
+                    logf("DESC 路径1回退重建成功（全量保留详情=%d）", fbInfo.allDetailsPresent ? 1 : 0);
+                    return !stamp.empty();
+                }
                 stamp.clear();
-                logf("DESC 缓存身份同步失败，暂停读取旧索引，请刷新缓存");
+                logf("DESC 缓存身份同步与回退重建均失败，暂停读取旧索引，请点击修复检索索引");
                 return false;
             }
             g_descIdentityBlocked.store(false);

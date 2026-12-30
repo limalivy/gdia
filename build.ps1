@@ -81,8 +81,19 @@ $sources = @(
     (Join-Path $imguiBackends 'imgui_impl_win32.cpp')
 ) + $pinyinSources + @($compareSource) + $portSources
 
+$gitCommit = 'unknown'
+try {
+    $sha = (& git -C $root rev-parse --short HEAD 2>$null | Out-String).Trim()
+    if ($LASTEXITCODE -eq 0 -and $sha -match '^[0-9a-fA-F]{7,40}$') {
+        $gitCommit = $sha
+    }
+} catch {
+    $gitCommit = 'unknown'
+}
+
 $flags = @(
     '-std=c++17', '-O2', '-DNDEBUG', '-Wall', '-Wno-unused-parameter',
+    "-DGDIB_GIT_COMMIT_RAW=$gitCommit",
     "-I$imgui", "-I$imguiBackends", "-I$root\.build\minhook-1.3.3\include", "-I$root\src", "-I$sqliteDir"
 )
 
@@ -103,7 +114,7 @@ if ($abiLeak) {
     throw '业务编排层（bridge/frame）禁止直调 game::api() 或定义裸偏移'
 }
 
-Write-Host "== 编译 GDIB.dll =="
+Write-Host "== 编译 GDIB.dll (commit=$gitCommit) =="
 & $Compiler @flags -shared -static -static-libgcc -static-libstdc++ `
     -o (Join-Path $build 'GDIB.dll') @sources @mhObjs $sqliteObj `
     -ld3d11 -ldxgi -ld3dcompiler -lole32 -loleaut32 -luuid -lgdi32 -luser32 -ldwmapi -limm32 -lshell32

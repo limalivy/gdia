@@ -788,7 +788,14 @@ static bool patchSlot(void** vtbl, UINT index, void* hook, const char* name, voi
     return true;
 }
 
-void install() {
+bool install(const char** failCodeOut, const char** failReasonOut) {
+    if (failCodeOut) *failCodeOut = nullptr;
+    if (failReasonOut) *failReasonOut = nullptr;
+    auto failInstall = [&](const char* code, const char* reason) {
+        if (failCodeOut) *failCodeOut = code;
+        if (failReasonOut) *failReasonOut = reason;
+        return false;
+    };
     // 早期注入（Steam 启动时由 d3dcompiler_43 代理带入）时游戏的 d3d11.dll 还没加载：
     // 等它出现再取 vtable，免得在进程初始化阶段就初始化显卡驱动。
     // 手动注入（游戏已在跑）时这里几乎立即返回。
@@ -805,8 +812,8 @@ void install() {
     HWND hwnd = CreateWindowExA(0, "GDIB_Dummy", "", WS_POPUP, 0, 0, 2, 2, nullptr, nullptr, wc.hInstance,
                                 nullptr);
     if (!hwnd) {
-        logf("OVERLAY 假窗口创建失败");
-        return;
+        logf("OVERLAY 假窗口创建失败 [E111]");
+        return failInstall("E111", "无法初始化画面辅助窗口，盒子界面暂不可用（不影响正常游戏）。");
     }
 
     DXGI_SWAP_CHAIN_DESC sd = {};
@@ -826,22 +833,22 @@ void install() {
     HRESULT hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
                                                D3D11_SDK_VERSION, &sd, &sc, &dev, &fl, &ctx);
     if (FAILED(hr) || !sc) {
-        logf("OVERLAY 假 swapchain 创建失败 hr=0x%08lX", (unsigned long)hr);
+        logf("OVERLAY 假 swapchain 创建失败 hr=0x%08lX [E112]", (unsigned long)hr);
         DestroyWindow(hwnd);
-        return;
+        return failInstall("E112", "未能检测到 DirectX 11 渲染环境（如使用 DX9 启动请切回默认 64 位 DX11），盒子界面已安全停用。");
     }
 
     void** vtbl = *(void***)sc;
     SlotOwner presentOwner, resizeOwner;
     if (!slotInLinkableModule(vtbl, kIdxPresent, presentOwner) ||
         !slotInLinkableModule(vtbl, kIdxResize, resizeOwner)) {
-        logf("OVERLAY 预检失败：swapchain vtable 槽位不在可挂钩模块可执行页（Present=%p ResizeBuffers=%p），放弃挂载",
+        logf("OVERLAY 预检失败：swapchain vtable 槽位不在可挂钩模块可执行页（Present=%p ResizeBuffers=%p），放弃挂载 [E113]",
              vtbl ? vtbl[kIdxPresent] : nullptr, vtbl ? vtbl[kIdxResize] : nullptr);
         sc->Release();
         ctx->Release();
         dev->Release();
         DestroyWindow(hwnd);
-        return;
+        return failInstall("E113", "检测到异常画面渲染层冲突，盒子界面已安全停用（不影响正常游戏）。");
     }
     const HMODULE dxgi = GetModuleHandleW(L"dxgi.dll");
     if (presentOwner.module != dxgi || resizeOwner.module != dxgi) {
@@ -877,8 +884,13 @@ void install() {
     ctx->Release();
     dev->Release();
     DestroyWindow(hwnd);
-    if (installed) input::installDirectInputHooks();
-    logf(installed ? "OVERLAY 钩子就绪" : "OVERLAY 必需钩子安装失败，关闭绘制与新捕获");
+    if (installed) {
+        input::installDirectInputHooks();
+        logf("OVERLAY 钩子就绪");
+        return true;
+    }
+    logf("OVERLAY 必需钩子安装失败，关闭绘制与新捕获 [E114]");
+    return failInstall("E114", "画面挂载受阻（可能与其他画面插件冲突），盒子界面已安全停用（不影响正常游戏）。");
 }
 
 }  // namespace overlay

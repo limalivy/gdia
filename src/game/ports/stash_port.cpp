@@ -1,6 +1,7 @@
 #include "game/ports/stash_port.h"
 
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 
 #include "gdia.h"
@@ -51,16 +52,23 @@ bool sameTextLines(const std::vector<TextLine>& a, const std::vector<TextLine>& 
     return true;
 }
 
-void latchSelfTestFailure(const char* reason) {
+void latchSelfTestFailure(const char* code, const char* reason) {
     const char* text = (reason && reason[0]) ? reason : "接口自检失败";
+    const char* effCode = (code && code[0]) ? code : "E105";
     if (!g_selfTestFailed.exchange(true, std::memory_order_acq_rel)) {
-        recordAbiLockCode("E105");
-        logf("FATAL 进世界接口活体自检未通过（%s），仓库已自动切换为只读保护模式 [E105]", text);
+        recordAbiLockCode(effCode);
+        const char* activeCode = g_abiLockCode.load(std::memory_order_acquire);
+        if (!activeCode || !activeCode[0]) activeCode = effCode;
+        logf("FATAL 进世界接口活体自检未通过（%s），仓库已自动切换为只读保护模式 [%s]", text, activeCode);
+        char toastTitle[96] = {};
+        std::snprintf(toastTitle, sizeof(toastTitle), "游戏版本不兼容，盒子已切换只读保护 [%s]", activeCode);
         overlay::showAlertToast(
-            "游戏版本不兼容，盒子已切换只读保护 [E105]",
+            toastTitle,
             "仍可查看和搜索已有装备，暂不能存入或取出，请更新盒子。", 10000);
+        char trayTitle[96] = {};
+        std::snprintf(trayTitle, sizeof(trayTitle), "装备盒子已切换只读保护 [%s]", activeCode);
         notifyIncompatibleAlert(
-            "装备盒子已切换只读保护 [E105]",
+            trayTitle,
             "检测到当前游戏版本暂未适配，盒子已自动锁定只读以保护存档，请更新盒子。");
     }
 }
@@ -110,7 +118,7 @@ bool abiReadOnlyLock() {
 const char* abiLockCode() {
     if (!abiReadOnlyLock()) return nullptr;
     const char* code = g_abiLockCode.load(std::memory_order_acquire);
-    return code ? code : "E105";
+    return code ? code : "E132";
 }
 
 void resetAbiGuardsForTest() {
@@ -384,16 +392,16 @@ SelfTestResult runStartupSelfTest(void* engine, const arz::SelfTestSamples& samp
         res.failReason = "已处于 ABI 只读熔断状态";
         return res;
     }
-    auto fail = [&](const char* reason) {
+    auto fail = [&](const char* code, const char* reason) {
         res.ok = false;
         res.failReason = reason ? reason : "接口自检失败";
-        latchSelfTestFailure(res.failReason.c_str());
+        latchSelfTestFailure(code, res.failReason.c_str());
         return res;
     };
 
     const int dtSlot = game::displayTextSlot();
     if (!game::hasCapability(abi::CapDisplayText) || dtSlot < 0) {
-        return fail("ItemEquipment::GetUIDisplayText 主虚表槽位未定位");
+        return fail("E105", "ItemEquipment::GetUIDisplayText 主虚表槽位未定位");
     }
 
     auto callRawDisplayText = [&](void* item, MsvcGameTextVector& outVec) -> bool {
@@ -427,16 +435,16 @@ SelfTestResult runStartupSelfTest(void* engine, const arz::SelfTestSamples& samp
     expA.stackSize = 1;
 
     ManagedItem itemA = createTempItem(expA);
-    if (!itemA) return fail("CreateItem 无法构建基础探针装备");
+    if (!itemA) return fail("E115", "CreateItem 无法构建基础探针装备");
 
     ItemRecord gotA;
-    if (!readItemReplica(itemA.get(), gotA)) return fail("GetItemReplicaInfo 读取基础探针失败或布局异常");
+    if (!readItemReplica(itemA.get(), gotA)) return fail("E116", "GetItemReplicaInfo 读取基础探针失败或布局异常");
     if (gotA.itemId == 0 || gotA.baseRecord != expA.baseRecord ||
         gotA.seed != expA.seed || gotA.stackSize > 1) {
-        return fail("ItemReplicaInfo 基础探针回环字段不一致");
+        return fail("E117", "ItemReplicaInfo 基础探针回环字段不一致");
     }
     if (a.isSoulbound(itemA.get())) {
-        return fail("Item::IsSoulbound 对非绑定基础探针误返回 true");
+        return fail("E118", "Item::IsSoulbound 对非绑定基础探针误返回 true");
     }
 
     // 双色涂抹写足迹校验（仅在基础回环校验通过后运行，绝不触碰前 10 个 MsvcString 槽位）：
@@ -454,18 +462,18 @@ SelfTestResult runStartupSelfTest(void* engine, const arz::SelfTestSamples& samp
             paint55.disarm();
             g_replicaLayoutMismatch.store(true, std::memory_order_release);
             if (fp.canaryOverflow) {
-                logf("FATAL SELFTEST 写足迹检测到 ItemReplicaInfo 扩容（最高写入偏移=+0x%zX）",
+                logf("FATAL SELFTEST 写足迹检测到 ItemReplicaInfo 扩容（最高写入偏移=+0x%zX）[E119]",
                      fp.maxWrittenOffset);
-                return fail("ItemReplicaInfo 写足迹检测到尾部扩容");
+                return fail("E119", "ItemReplicaInfo 写足迹检测到尾部扩容");
             }
             if (fp.paddingHoleWritten) {
-                logf("FATAL SELFTEST 写足迹检测到 +0x18C..+0x18F 尾对齐空洞被写入（最高写入偏移=+0x%zX）",
+                logf("FATAL SELFTEST 写足迹检测到 +0x18C..+0x18F 尾对齐空洞被写入（最高写入偏移=+0x%zX）[E120]",
                      fp.maxWrittenOffset);
-                return fail("ItemReplicaInfo 尾对齐空洞疑似新增字段");
+                return fail("E120", "ItemReplicaInfo 尾对齐空洞疑似新增字段");
             }
-            logf("FATAL SELFTEST 写足迹检测到末字段 +0x188..+0x18B 未被写入（最高写入偏移=+0x%zX，疑似结构缩容）",
+            logf("FATAL SELFTEST 写足迹检测到末字段 +0x188..+0x18B 未被写入（最高写入偏移=+0x%zX，疑似结构缩容）[E121]",
                  fp.maxWrittenOffset);
-            return fail("ItemReplicaInfo 写足迹检测到结构缩容或尾偏移变化");
+            return fail("E121", "ItemReplicaInfo 写足迹检测到结构缩容或尾偏移变化");
         }
     }
 
@@ -473,11 +481,11 @@ SelfTestResult runStartupSelfTest(void* engine, const arz::SelfTestSamples& samp
     MsvcGameTextVector probeVecs[2] = {};
     size_t probeCount = 0;
     if (!callRawDisplayText(itemA.get(), probeVecs[0])) {
-        return fail("GetUIDisplayText 基础探针主虚表调用失败");
+        return fail("E122", "GetUIDisplayText 基础探针主虚表调用失败");
     }
     if (probeGameTextLineStride(&probeVecs[0], 1) == 0) {
         g_displayTextLayoutMismatch.store(true, std::memory_order_release);
-        return fail("GetUIDisplayText 或 GameTextLine 基础探针步长探测失败（布局异常或返回空）");
+        return fail("E123", "GetUIDisplayText 或 GameTextLine 基础探针步长探测失败（布局异常或返回空）");
     }
     probeCount = 1;
 
@@ -492,15 +500,15 @@ SelfTestResult runStartupSelfTest(void* engine, const arz::SelfTestSamples& samp
         if (hasEnchant) expB.enchantmentSeed = 0x24681357u;
 
         ManagedItem itemB = createTempItem(expB);
-        if (!itemB) return fail("CreateItem 无法构建词缀/附魔探针装备");
+        if (!itemB) return fail("E124", "CreateItem 无法构建词缀/附魔探针装备");
         if (!verifyReconstructedItem(itemB.get(), expB)) {
-            return fail("ItemReplicaInfo 词缀/附魔探针回环字段不一致");
+            return fail("E125", "ItemReplicaInfo 词缀/附魔探针回环字段不一致");
         }
         if (hasEnchant && !a.isSoulbound(itemB.get())) {
-            return fail("附魔探针未触发 Item::IsSoulbound=true（疑似 enchantmentRecord 偏移或绑定接口变化）");
+            return fail("E126", "附魔探针未触发 Item::IsSoulbound=true（疑似 enchantmentRecord 偏移或绑定接口变化）");
         }
         if (!callRawDisplayText(itemB.get(), probeVecs[1])) {
-            return fail("GetUIDisplayText 词缀/附魔探针主虚表调用失败");
+            return fail("E127", "GetUIDisplayText 词缀/附魔探针主虚表调用失败");
         }
         probeCount = 2;
     }
@@ -508,21 +516,21 @@ SelfTestResult runStartupSelfTest(void* engine, const arz::SelfTestSamples& samp
     const size_t probedStride = probeGameTextLineStride(probeVecs, probeCount);
     if (probedStride == 0) {
         g_displayTextLayoutMismatch.store(true, std::memory_order_release);
-        return fail("GetUIDisplayText 或 GameTextLine 步长自动探测失败（布局异常或返回空）");
+        return fail("E128", "GetUIDisplayText 或 GameTextLine 步长自动探测失败（布局异常或返回空）");
     }
 
     if (!decodeProbeVec(probeVecs[0], probedStride, gotA.lines)) {
         g_displayTextLayoutMismatch.store(true, std::memory_order_release);
-        return fail("GetUIDisplayText 或 GameTextLine 基础探针输出异常");
+        return fail("E129", "GetUIDisplayText 或 GameTextLine 基础探针输出异常");
     }
     if (probeCount == 2) {
         std::vector<TextLine> linesB;
         if (!decodeProbeVec(probeVecs[1], probedStride, linesB)) {
             g_displayTextLayoutMismatch.store(true, std::memory_order_release);
-            return fail("GetUIDisplayText 词缀/附魔探针输出异常");
+            return fail("E130", "GetUIDisplayText 词缀/附魔探针输出异常");
         }
         if (sameTextLines(gotA.lines, linesB)) {
-            return fail("词缀/附魔探针未产生任何展示文本变化（疑似 ItemReplicaInfo 偏移漂移）");
+            return fail("E131", "词缀/附魔探针未产生任何展示文本变化（疑似 ItemReplicaInfo 偏移漂移）");
         }
     }
 

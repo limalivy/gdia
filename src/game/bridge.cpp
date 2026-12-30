@@ -57,6 +57,9 @@ static std::mutex g_worldModMu;
 static bool g_worldModKnown = false;
 static std::string g_worldModName;
 static std::atomic<bool> g_refreshWriteFailed{false};
+static std::atomic<const char*> g_refreshFailMsg{nullptr};
+static std::atomic<const char*> g_deleteFailMsg{nullptr};
+static std::atomic<const char*> g_descRepairFailMsg{nullptr};
 static std::mutex g_legacyGuardMu;
 static StoreLegacyGuardView g_legacyGuardView;
 static std::atomic<bool> g_legacyRelockPending{false};
@@ -231,7 +234,7 @@ static void refreshStoreIssueFromState() {
     }
     const StoreConflictReport report = storeConflictReport();
     if (report.active && report.blocking) {
-        const char* title = report.title.empty() ? "装备存档存在冲突 [E310]" : report.title.c_str();
+        const char* title = report.title.empty() ? "装备存档存在冲突 [E322]" : report.title.c_str();
         snprintf(g_conflictIssueMsg, sizeof(g_conflictIssueMsg),
                  "%s（已锁定只读，请点击下方「处理存档冲突」）", title);
         g_storeIssue.store(g_conflictIssueMsg, std::memory_order_release);
@@ -384,7 +387,7 @@ const char* storeIssue() {
         const char* code = game::ports::abiLockCode();
         snprintf(g_abiIssueMsg, sizeof(g_abiIssueMsg),
                  "游戏版本不兼容，盒子已切换为只读保护（仍可查看和搜索，请更新盒子）[%s]",
-                 code ? code : "E105");
+                 code ? code : "E132");
         return g_abiIssueMsg;
     }
     return g_storeIssue.load(std::memory_order_acquire);
@@ -542,7 +545,7 @@ void processCloudModeSync() {
         }
         if (blocking) {
             g_conflictToastShown = true;
-            overlay::showAlertToast(title.empty() ? "检测到装备存档冲突 [E310]" : title.c_str(),
+            overlay::showAlertToast(title.empty() ? "检测到装备存档冲突 [E323]" : title.c_str(),
                                     "请按 F8 打开盒子核对存档信息并选择处理方式", 6000);
         } else if (storeIssue() != nullptr && !game::ports::abiReadOnlyLock()) {
             g_conflictToastShown = true;
@@ -846,15 +849,24 @@ void processDelete() {
 
     ItemRecord item;
     const int mode = currentMode();
-    const bool deleted = g_deleteGeneration == lib::generation() && mode >= 0 && storeModeUnchanged() && storeWritable() &&
-                         !g_pendingRemoval && !game::ports::abiReadOnlyLock() && lib::read(id, item) &&
-                         itemContentSignature(item) == g_deleteSignature &&
-                         item.hardcore == (mode == 1) && item.returnState == ReturnState::Available &&
-                         lib::remove(id);
-    if (deleted) {
-        logf("已删除装备 id=%u", id);
+    const bool preOk = g_deleteGeneration == lib::generation() && mode >= 0 && storeModeUnchanged() &&
+                       storeWritable() && !g_pendingRemoval && !game::ports::abiReadOnlyLock() &&
+                       lib::read(id, item) && itemContentSignature(item) == g_deleteSignature &&
+                       item.hardcore == (mode == 1) && item.returnState == ReturnState::Available;
+    bool deleted = false;
+    if (!preOk) {
+        g_deleteFailMsg.store("装备状态或当前模式已变更，本次删除已取消 [E512]", std::memory_order_release);
+        logf("删除装备取消 id=%u：前置状态不满足（genMatch=%d mode=%d writable=%d pendingRm=%d abiLock=%d）[E512]",
+             id, g_deleteGeneration == lib::generation() ? 1 : 0, mode, storeWritable() ? 1 : 0,
+             g_pendingRemoval ? 1 : 0, game::ports::abiReadOnlyLock() ? 1 : 0);
+    } else if (!lib::remove(id)) {
+        g_deleteFailMsg.store("删除装备写入存档失败，请检查文件占用或 Steam 同步状态后重试 [E507]",
+                              std::memory_order_release);
+        logf("删除装备失败 id=%u：lib::remove 写入失败 [E507]", id);
     } else {
-        logf("删除装备失败 id=%u", id);
+        deleted = true;
+        g_deleteFailMsg.store(nullptr, std::memory_order_release);
+        logf("已删除装备 id=%u", id);
     }
     g_deleteFailed.store(!deleted);
     g_deleteRequest.store(0);
@@ -969,7 +981,11 @@ void processStoreConflictResolution() {
                     syncUnifiedConflictState(false);
                     return;
                 }
-                syncUnifiedConflictState(true, "存档处理失败，请关闭可能占用文件的程序后重试，或检查 Steam 同步状态 [E318]");
+                syncUnifiedConflictState(
+                    true,
+                    meta.errorMessage.empty()
+                        ? "存档处理失败，请关闭可能占用文件的程序后重试，或检查 Steam 同步状态 [E318]"
+                        : meta.errorMessage);
                 return;
             }
             // P1-03：整库替换前必须回收未交付的满仓缓存临时对象，防止同号新记录误复用旧 Item*
@@ -1010,7 +1026,12 @@ void processStoreCheckpoint() {
     static uint64_t nextRetryMs = 0;
     const uint64_t now = GetTickCount64();
     if (now < nextRetryMs) return;
-    if (!storeCheckpointIfNeeded()) nextRetryMs = now + 5000;
+    const bool wasBlocked = !storeWritable() || storeIssue() != nullptr;
+    if (!storeCheckpointIfNeeded()) {
+        nextRetryMs = now + 5000;
+    } else if (wasBlocked) {
+        refreshStoreIssueFromState();
+    }
 }
 
 static uint64_t g_insertRetryAtMs = 0;        // 满仓时 200ms 有界重试（取消红黑树遍历），其他失败 1000ms 退避
@@ -1018,6 +1039,7 @@ static uint64_t g_removalRetryAtMs = 0;  // 补交清块退避（5 秒）
 static uint64_t g_lastInsertSoundMs = 0;      // 连续回填音效去重：同批只响一声，避免爆音
 static bool g_fullToastShown = false;         // 满页提示是否已弹出（按开仓会话/队首/剩余件数去重）
 static bool g_cloudDisabledToastShown = false; // Steam 云同步中途关闭提示（按开仓会话去重）
+static uint32_t g_addRejectToastId = 0;        // AddItem 拒绝提示去重（按开仓会话与队首 ID）
 static size_t g_fullToastPendingCount = 0;    // 上次满页提示时的剩余队列件数
 static uint32_t g_fullToastFrontId = 0;       // 上次满页提示时的队首装备 ID
 // 满页重试期间仅在同一共享仓库开启且同一角色会话内短暂复用临时对象；
@@ -1115,6 +1137,7 @@ void processInserts() {
         g_insertRetryAtMs = 0;
         g_fullToastShown = false;
         g_cloudDisabledToastShown = false;
+        g_addRejectToastId = 0;
         uint32_t id = 0;
         if (lib::pendingFront(id)) {
             const uint64_t now = GetTickCount64();
@@ -1318,11 +1341,17 @@ void processInserts() {
         if (!added) {
             if (now - g_lastInsertFailLogMs > 10000) {
                 g_lastInsertFailLogMs = now;
-                logf("INSERT 失败：AddItem 拒绝，物品留在库里（临时对象当帧已回收，未修改存档）");
+                logf("INSERT 失败：AddItem 拒绝，物品留在库里（临时对象当帧已回收，未修改存档）[E511]");
+            }
+            if (g_addRejectToastId != id) {
+                g_addRejectToastId = id;
+                overlay::showAlertToast("共享仓库暂未接收该装备 [E511]",
+                                        "装备仍安全留在盒子中，请确认取货页空间正常或重开共享仓库后再试", 4500);
             }
             g_insertRetryAtMs = now + 1000;
             break;
         }
+        g_addRejectToastId = 0;
         if (!skipSound) g_lastInsertSoundMs = now;
 
         // 装备已真实进入游戏共享仓库：转移所有权，随后修改盒子存档移除记录
@@ -1512,6 +1541,38 @@ static bool refreshOne(uint32_t id) {
     return true;
 }
 
+static const char* refreshWriteFailMsgFor(DescRebuildFailReason reason) {
+    switch (reason) {
+    case DescRebuildFailReason::OpenTempFailed:
+        return "装备属性已读取，但无法创建本地临时缓存文件（请检查目录权限或磁盘空间）[E413]";
+    case DescRebuildFailReason::WriteFailed:
+        return "装备属性已读取，但写入本地临时缓存失败（请检查磁盘空间后重试）[E414]";
+    case DescRebuildFailReason::StaleRejected:
+        return "刷新缓存期间装备库发生变动，本次已保留旧缓存，请稍后重试 [E415]";
+    case DescRebuildFailReason::ReplaceFailed:
+    case DescRebuildFailReason::None:
+    default:
+        return "装备属性已读取，但替换本地缓存失败（可能正被其他程序占用），请稍后重试 [E407]";
+    }
+}
+
+static const char* descRepairFailMsgFor(DescRebuildFailReason reason) {
+    switch (reason) {
+    case DescRebuildFailReason::OpenTempFailed:
+        return "检索索引修复失败：无法创建临时缓存文件，请检查目录权限或磁盘空间后重试 [E409]";
+    case DescRebuildFailReason::WriteFailed:
+        return "检索索引修复失败：写入临时缓存库失败，请检查磁盘空间后重试 [E410]";
+    case DescRebuildFailReason::StaleRejected:
+        return "检索索引修复失败：期间装备库持续变动，请等待存取完成后重试 [E411]";
+    case DescRebuildFailReason::ReplaceFailed:
+    case DescRebuildFailReason::None:
+    default:
+        return "检索索引修复失败：目标缓存文件可能正被其他程序占用或无写入权限，请稍后重试 [E404]";
+    }
+}
+
+static long g_refreshTotalLast = 0;
+
 void startRefresh() {
     if (!g_refreshReq || g_refreshBusy || descRepairStatus() == DescRepairStatus::Running) return;
     g_refreshReq = 0;
@@ -1547,7 +1608,9 @@ void startRefresh() {
     g_refreshDone = 0;
     g_refreshFailed = 0;
     g_refreshFailedLast = 0;
+    g_refreshTotalLast = 0;
     g_refreshWriteFailed.store(false, std::memory_order_release);
+    g_refreshFailMsg.store(nullptr, std::memory_order_release);
     g_refreshTotal = (long)g_refreshIds.size();
     g_refreshStartMs = GetTickCount64();
     g_refreshPerf = {};
@@ -1565,17 +1628,22 @@ void stepRefresh() {
         bool running = false;
         bool ok = false;
         double writeMs = 0.0;
-        if (!descRebuildPoll(running, ok, &writeMs) || !running) {
+        DescRebuildInfo info;
+        if (!descRebuildPoll(running, ok, &writeMs, &info) || !running) {
             bool stampUpdated = false;
             if (ok) {
                 g_dataStampSaved = g_refreshPendingStamp;
                 g_dataChanged = g_refreshPendingStamp.empty() ? 1 : 0;
                 g_refreshWriteFailed.store(false, std::memory_order_release);
+                g_refreshFailMsg.store(nullptr, std::memory_order_release);
                 stampUpdated = true;
                 logf("REFRESH 后台描述库重建完成（%zu 件，%.3f ms）", g_refreshPendingCount, writeMs);
             } else {
+                const char* msg = refreshWriteFailMsgFor(info.failReason);
                 g_refreshWriteFailed.store(true, std::memory_order_release);
-                logf("REFRESH 后台描述库重建失败，保持旧缓存 [E407]");
+                g_refreshFailMsg.store(msg, std::memory_order_release);
+                logf("REFRESH 后台描述库重建失败（reason=%d），保持旧缓存：%s",
+                     static_cast<int>(info.failReason), msg);
             }
             // 落盘完成后释放常驻内存里的全部属性行，详情走 SQLite 按需点查
             finishRefreshState(stampUpdated);
@@ -1629,13 +1697,21 @@ void stepRefresh() {
     logRefreshProgress("文本生成结束");
 
     g_refreshFailedLast = g_refreshFailed;
+    g_refreshTotalLast = g_refreshTotal;
     if (game::ports::abiReadOnlyLock()) {
         logf("REFRESH 中止：刷新过程中触发 ABI 只读保护，不发布新缓存或指纹");
         finishRefreshState(false);
         return;
     }
     const auto sourceNow = currentDataStamp();
-    if (g_refreshFailed < g_refreshTotal && g_refreshSourceStamp == sourceNow) {
+    if (g_refreshSourceStamp != sourceNow) {
+        g_refreshFailMsg.store("刷新缓存期间游戏数据或 Mod 发生变化，本轮刷新已放弃，请重试 [E417]",
+                               std::memory_order_release);
+        logf("REFRESH 中止：刷新期间数据指纹变化，保留旧缓存 [E417]");
+        finishRefreshState(false);
+        return;
+    }
+    if (g_refreshFailed < g_refreshTotal) {
         // 整库重建描述缓存交由后台线程异步执行（临时文件 + 原子替换），主线程不卡顿；
         // 直接复用不可变只读快照。
         const auto stampStarted = PerfClock::now();
@@ -1656,15 +1732,20 @@ void stepRefresh() {
         }
         // 极端兜底：异步启动失败时退回同步写盘
         const auto rebuilding = PerfClock::now();
-        const bool stampUpdated = descRebuild(*all, cur, keepUnrefreshed);
+        DescRebuildInfo syncInfo;
+        const bool stampUpdated = descRebuild(*all, cur, keepUnrefreshed, &syncInfo);
         if (stampUpdated) {
             g_dataStampSaved = cur;
             g_dataChanged = cur.empty() ? 1 : 0;
             g_refreshWriteFailed.store(false, std::memory_order_release);
+            g_refreshFailMsg.store(nullptr, std::memory_order_release);
             logf("REFRESH 描述库同步重建完成（%zu 件，%.3f ms）", all->size(), perfMs(PerfClock::now() - rebuilding));
         } else {
+            const char* msg = refreshWriteFailMsgFor(syncInfo.failReason);
             g_refreshWriteFailed.store(true, std::memory_order_release);
-            logf("REFRESH 描述库重建失败，保持旧缓存 [E407]");
+            g_refreshFailMsg.store(msg, std::memory_order_release);
+            logf("REFRESH 描述库同步重建失败（reason=%d），保持旧缓存：%s",
+                 static_cast<int>(syncInfo.failReason), msg);
         }
         finishRefreshState(stampUpdated);
         return;
@@ -1699,6 +1780,12 @@ DeleteStatus deleteStatus() {
     return g_deleteFailed.load() ? DeleteStatus::Failed : DeleteStatus::Ready;
 }
 
+const char* deleteFailMessage() {
+    if (deleteStatus() != DeleteStatus::Failed) return nullptr;
+    const char* msg = g_deleteFailMsg.load(std::memory_order_acquire);
+    return msg ? msg : "删除装备失败，请重试或重启游戏 [E507]";
+}
+
 void requestDelete(uint32_t id) {
     if (!id || storeIssue()) return;
     ItemRecord item;
@@ -1708,7 +1795,12 @@ void requestDelete(uint32_t id) {
     g_deleteRequest.store(id);
 }
 
-void clearDeleteFailed() { g_deleteFailed.store(false, std::memory_order_release); }
+void clearDeleteFailed() {
+    g_deleteFailed.store(false, std::memory_order_release);
+    g_deleteFailMsg.store(nullptr, std::memory_order_release);
+}
+
+bool gameDataLoaded() { return arz::isOpen(); }
 
 bool dataChanged() { return g_dataChanged != 0; }
 
@@ -1729,9 +1821,28 @@ long refreshDone() { return g_refreshDone; }
 long refreshTotal() { return g_refreshTotal; }
 long refreshFailed() { return g_refreshFailedLast; }
 bool refreshWriteFailed() { return g_refreshWriteFailed.load(std::memory_order_acquire); }
+const char* refreshFailMessage() {
+    if (const char* msg = g_refreshFailMsg.load(std::memory_order_acquire)) return msg;
+    if (g_refreshFailedLast > 0) {
+        static char buf[160] = {};
+        if (g_refreshTotalLast > 0 && g_refreshFailedLast >= g_refreshTotalLast) {
+            snprintf(buf, sizeof(buf),
+                     "上次刷新缓存全部 %ld 件装备均未能生成属性，请确认当前角色世界与 Mod 后重试 [E408]",
+                     g_refreshFailedLast);
+        } else {
+            snprintf(buf, sizeof(buf),
+                     "上次刷新缓存有 %ld 件装备未能生成属性，其余装备已更新 [E406]",
+                     g_refreshFailedLast);
+        }
+        return buf;
+    }
+    return nullptr;
+}
 void clearRefreshFailed() {
     g_refreshFailedLast = 0;
+    g_refreshTotalLast = 0;
     g_refreshWriteFailed.store(false, std::memory_order_release);
+    g_refreshFailMsg.store(nullptr, std::memory_order_release);
 }
 
 static std::atomic<int> g_descRepairReq{0};
@@ -1743,9 +1854,16 @@ DescRepairStatus descRepairStatus() {
     return static_cast<DescRepairStatus>(g_descRepairState.load(std::memory_order_acquire));
 }
 
+const char* descRepairFailMessage() {
+    if (descRepairStatus() != DescRepairStatus::Failed) return nullptr;
+    const char* msg = g_descRepairFailMsg.load(std::memory_order_acquire);
+    return msg ? msg : descRepairFailMsgFor(DescRebuildFailReason::ReplaceFailed);
+}
+
 void requestRepairDescIndex() {
     if (g_refreshBusy || g_descRepairRunning) return;
     g_descRepairRetries = 0;
+    g_descRepairFailMsg.store(nullptr, std::memory_order_release);
     g_descRepairState.store(static_cast<int>(DescRepairStatus::Running), std::memory_order_release);
     g_descRepairReq.store(1, std::memory_order_release);
 }
@@ -1763,6 +1881,7 @@ static void applyDescRepairSuccess(const DescRebuildInfo& info) {
     }
     bumpDataVersion();
     g_descRepairRetries = 0;
+    g_descRepairFailMsg.store(nullptr, std::memory_order_release);
     g_descRepairState.store(static_cast<int>(DescRepairStatus::Succeeded), std::memory_order_release);
 }
 
@@ -1783,9 +1902,11 @@ void processDescRepair() {
                 logf("DESC 检索索引重建期间发生并发变动，自动重跑（第 %d 次）", g_descRepairRetries);
                 g_descRepairReq.store(1, std::memory_order_release);
             } else {
+                const char* msg = descRepairFailMsgFor(info.failReason);
                 g_descRepairRetries = 0;
+                g_descRepairFailMsg.store(msg, std::memory_order_release);
                 g_descRepairState.store(static_cast<int>(DescRepairStatus::Failed), std::memory_order_release);
-                logf("DESC 检索索引修复失败（缓存文件可能正被其他程序占用或目录不可写）[E404]");
+                logf("DESC 检索索引修复失败（reason=%d）：%s", static_cast<int>(info.failReason), msg);
             }
         }
         return;
@@ -1794,12 +1915,18 @@ void processDescRepair() {
     if (!g_descRepairReq.load(std::memory_order_acquire) || g_refreshBusy) return;
     g_descRepairReq.store(0, std::memory_order_release);
     if (!storeInitialized()) {
+        const char* msg = "检索索引修复失败：装备库尚未完成初始化，请稍后重试 [E412]";
+        g_descRepairFailMsg.store(msg, std::memory_order_release);
         g_descRepairState.store(static_cast<int>(DescRepairStatus::Failed), std::memory_order_release);
+        logf("DESC %s", msg);
         return;
     }
     const auto all = lib::snapshot(nullptr);
     if (!all) {
+        const char* msg = "检索索引修复失败：装备库快照暂不可用，请稍后重试 [E419]";
+        g_descRepairFailMsg.store(msg, std::memory_order_release);
         g_descRepairState.store(static_cast<int>(DescRepairStatus::Failed), std::memory_order_release);
+        logf("DESC %s", msg);
         return;
     }
     logf("DESC 开始修复本地检索索引（%zu 件，优先保留健康属性，不改动装备主档）", all->size());
@@ -1815,8 +1942,10 @@ void processDescRepair() {
         logf("DESC 检索索引同步修复完成（%zu 件，全量保留详情=%d，%.3f ms）",
              all->size(), info.allDetailsPresent ? 1 : 0, perfMs(PerfClock::now() - started));
     } else {
+        const char* msg = descRepairFailMsgFor(info.failReason);
+        g_descRepairFailMsg.store(msg, std::memory_order_release);
         g_descRepairState.store(static_cast<int>(DescRepairStatus::Failed), std::memory_order_release);
-        logf("DESC 检索索引同步修复失败 [E404]");
+        logf("DESC 检索索引同步修复失败（reason=%d）：%s", static_cast<int>(info.failReason), msg);
     }
 }
 

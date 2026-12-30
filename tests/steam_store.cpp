@@ -4206,7 +4206,227 @@ void testUxAndPureGdibRegressions20261230(const std::string& base) {
         gdia::storeShutdown();
     }
 
-    puts("2026-12-30 纯 GDIB 隔离、遗留 return.pending 忽略、E312 半提交与保留属性索引修复回归全部通过");
+    // U6（Fix #1）：Steam 副本切换时 items.desc.db 被外部独占锁定，绝不锁死 Steam 装备库
+    auto lockExclusive = [](const std::string& path) -> HANDLE {
+        return CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    };
+    {
+        const std::string dir = base + "\\u6-desc-lock-no-ro";
+        const std::string peer = base + "\\u6-peer";
+        createDir(dir);
+        createDir(peer);
+        clearAllSteamCloudKeys();
+        std::vector<gdia::ItemRecord> items;
+        require(openStore(dir, true, items), "U6: 初始化库");
+        auto a = item("records/items/test/u6_a.dbr", 601);
+        require(gdia::storeAppend(a) == 1 && gdia::storeCheckpointNow(), "U6: 提交 v1");
+        const std::string accDir = gdia::storePath().substr(0, gdia::storePath().find_last_of("\\/"));
+        gdia::storeShutdown();
+
+        // 另一台电脑推进到新版本
+        require(openStore(peer, true, items), "U6: 另一台电脑打开");
+        auto b = item("records/items/test/u6_b.dbr", 602);
+        require(gdia::storeAppend(b) == 2 && gdia::storeCheckpointNow(), "U6: 提交 v2");
+        gdia::storeShutdown();
+
+        const std::string descDb = accDir + "\\items.desc.db";
+        writeRawFile(descDb, {'l', 'o', 'c', 'k'});
+        HANDLE descLock = lockExclusive(descDb);
+        require(descLock != INVALID_HANDLE_VALUE, "U6: 独占锁定 items.desc.db");
+        require(openStore(dir, true, items) && items.size() == 2 && gdia::storeWritable(),
+                "U6: items.desc.db 被占用时 Steam 装备库仍保持可写，不锁只读");
+        CloseHandle(descLock);
+        gdia::storeShutdown();
+    }
+
+    // U7（Fix #2a）：本机 Steam 镜像 items.wal 异常为 0 字节时，版本切换不触发永久 E311 零按钮死锁
+    {
+        const std::string dir = base + "\\u7-zero-mirror-wal";
+        const std::string peer = base + "\\u7-peer";
+        createDir(dir);
+        createDir(peer);
+        clearAllSteamCloudKeys();
+        std::vector<gdia::ItemRecord> items;
+        require(openStore(dir, true, items), "U7: 初始化库");
+        auto a = item("records/items/test/u7_a.dbr", 701);
+        require(gdia::storeAppend(a) == 1 && gdia::storeCheckpointNow(), "U7: 提交公共基线");
+        const auto commonMain = steamFile, commonWal = steamWalFile;
+        auto b = item("records/items/test/u7_b.dbr", 702);
+        require(gdia::storeAppend(b) == 2 && gdia::storeCheckpointNow(), "U7: 本机推进 gen2");
+        const std::string accDir = gdia::storePath().substr(0, gdia::storePath().find_last_of("\\/"));
+        gdia::storeShutdown();
+
+        // 另一台电脑基于公共基线推进不同分支
+        steamFile = commonMain;
+        steamWalFile = commonWal;
+        require(openStore(peer, true, items), "U7: 另一台电脑打开");
+        auto c = item("records/items/test/u7_c.dbr", 703);
+        require(gdia::storeAppend(c) == 2 && gdia::storeCheckpointNow(), "U7: 另一台电脑推进不同分支");
+        gdia::storeShutdown();
+
+        // 模拟断电导致本机镜像 items.wal 变成 0 字节
+        writeRawFile(accDir + "\\items.wal", {});
+        require(openStore(dir, true, items) && items.size() == 2 && gdia::storeWritable(),
+                "U7: 0 字节本机镜像 WAL 不阻断健康 Steam 存档且保持可写");
+        const auto rep = gdia::storeConflictReport();
+        require(rep.active && !rep.blocking && rep.kind == gdia::StoreConflictKind::VersionSwitched &&
+                    rep.sideB.damagedFrames > 0 && !rep.canAdoptB && !rep.canMergeUniqueAdds,
+                "U7: 0 字节镜像 WAL 仅以非阻塞 VersionSwitched 展示且标记 B 侧不可恢复");
+        gdia::storeShutdown();
+    }
+
+    // U8（Fix #2b）：history 目录受阻（E311）与本机 WAL 被占用（E337）均允许解除后点「采用存档 A」直接解锁
+    {
+        // 8a: history 被占用 → E311 → 解除占用后点 AdoptA 立刻归档并解锁
+        const std::string dir = base + "\\u8a-history-e311";
+        const std::string peer = base + "\\u8a-peer";
+        createDir(dir);
+        createDir(peer);
+        clearAllSteamCloudKeys();
+        std::vector<gdia::ItemRecord> items;
+        require(openStore(dir, true, items), "U8a: 初始化库");
+        auto a = item("records/items/test/u8a_a.dbr", 801);
+        require(gdia::storeAppend(a) == 1 && gdia::storeCheckpointNow(), "U8a: gen1");
+        const auto commonMain = steamFile, commonWal = steamWalFile;
+        auto b = item("records/items/test/u8a_b.dbr", 802);
+        require(gdia::storeAppend(b) == 2 && gdia::storeCheckpointNow(), "U8a: 本机 gen2");
+        const std::string accDir = gdia::storePath().substr(0, gdia::storePath().find_last_of("\\/"));
+        gdia::storeShutdown();
+
+        steamFile = commonMain;
+        steamWalFile = commonWal;
+        require(openStore(peer, true, items), "U8a: 另一台电脑");
+        auto c = item("records/items/test/u8a_c.dbr", 803);
+        require(gdia::storeAppend(c) == 2 && gdia::storeCheckpointNow(), "U8a: 另一台电脑 gen2");
+        gdia::storeShutdown();
+
+        const std::string histBlocker = accDir + "\\history";
+        writeRawFile(histBlocker, {1});
+        require(openStore(dir, true, items) && !gdia::storeWritable(), "U8a: history 受阻时进入只读保护");
+        const auto rep = gdia::storeConflictReport();
+        require(rep.active && rep.blocking && rep.title.find("[E311]") != std::string::npos && rep.canAdoptA,
+                "U8a: history 受阻报 [E311] 且允许点「采用存档 A」重试");
+        gdia::StoreResolveMeta failMeta{};
+        std::vector<gdia::ItemRecord> outItems;
+        require(!gdia::storeResolveConflict(gdia::StoreConflictAction::AdoptA, outItems, &failMeta) &&
+                    failMeta.errorMessage.find("[E328]") != std::string::npos && !gdia::storeWritable(),
+                "U8a: 未解除占用前点 AdoptA 返回 [E328] 且保护原备份");
+        require(DeleteFileA(histBlocker.c_str()), "U8a: 解除 history 占用");
+        gdia::StoreResolveMeta okMeta{};
+        require(gdia::storeResolveConflict(gdia::StoreConflictAction::AdoptA, outItems, &okMeta) &&
+                    gdia::storeWritable() && !gdia::storeListHistory().empty(),
+                "U8a: 解除占用后点 AdoptA 补归档并立刻恢复可写");
+        gdia::storeShutdown();
+
+        // 8b: 本机镜像 WAL 被占用 → E337 → 解锁后点 AdoptA 立刻归档并解锁
+        const std::string dirB = base + "\\u8b-wal-lock-e337";
+        const std::string peerB = base + "\\u8b-peer";
+        createDir(dirB);
+        createDir(peerB);
+        clearAllSteamCloudKeys();
+        require(openStore(dirB, true, items), "U8b: 初始化库");
+        require(gdia::storeAppend(a) == 1 && gdia::storeCheckpointNow(), "U8b: gen1");
+        const auto cMain2 = steamFile, cWal2 = steamWalFile;
+        require(gdia::storeAppend(b) == 2 && gdia::storeCheckpointNow(), "U8b: 本机 gen2");
+        const std::string accDirB = gdia::storePath().substr(0, gdia::storePath().find_last_of("\\/"));
+        gdia::storeShutdown();
+
+        steamFile = cMain2;
+        steamWalFile = cWal2;
+        require(openStore(peerB, true, items), "U8b: 另一台电脑");
+        require(gdia::storeAppend(c) == 2 && gdia::storeCheckpointNow(), "U8b: 另一台电脑 gen2");
+        gdia::storeShutdown();
+
+        HANDLE walLock = lockExclusive(accDirB + "\\items.wal");
+        require(walLock != INVALID_HANDLE_VALUE, "U8b: 独占锁定本机镜像 WAL");
+        require(openStore(dirB, true, items) && !gdia::storeWritable(), "U8b: 镜像 WAL 不可读时只读保护");
+        const auto repB = gdia::storeConflictReport();
+        require(repB.active && repB.blocking && repB.title.find("[E337]") != std::string::npos && repB.canAdoptA,
+                "U8b: 镜像 WAL 不可读精准报 [E337] 且开放重试按钮");
+        failMeta = {};
+        require(!gdia::storeResolveConflict(gdia::StoreConflictAction::AdoptA, outItems, &failMeta) &&
+                    failMeta.errorMessage.find("[E336]") != std::string::npos,
+                "U8b: 仍被占用时重试精准报 [E336]");
+        CloseHandle(walLock);
+        okMeta = {};
+        require(gdia::storeResolveConflict(gdia::StoreConflictAction::AdoptA, outItems, &okMeta) &&
+                    gdia::storeWritable() && !gdia::storeListHistory().empty(),
+                "U8b: 解除镜像 WAL 占用后点 AdoptA 立刻解锁");
+        gdia::storeShutdown();
+    }
+
+    // U9（Fix #4）：descFill 路径 1 遇到只读 items.desc.db 就地同步失败时自动回退路径 3 重建并清只读
+    {
+        const std::string dir = base + "\\u9-desc-readonly-fallback";
+        createDir(dir);
+        std::vector<gdia::ItemRecord> items;
+        require(openStore(dir, false, items), "U9: 初始化本地库");
+        auto i1 = item("records/items/test/u9_one.dbr", 901);
+        i1.name = "测试只读回退剑";
+        i1.level = 94;
+        i1.lines = {{7, "测试只读回退剑"}, {0, "+100% 物理伤害"}};
+        require(gdia::storeAppend(i1) == 1, "U9: 写入第 1 件");
+        gdia::ItemList list1 = {std::make_shared<const gdia::ItemRecord>(i1)};
+        require(gdia::descRebuild(list1, "u9_stamp", false), "U9: 写入完整描述缓存");
+        // 追加第 2 件但不更新 desc.db，使重启时路径 1 必须写盘补齐缺失行
+        auto i2 = item("records/items/test/u9_two.dbr", 902);
+        require(gdia::storeAppend(i2) == 2, "U9: 写入第 2 件（缺描述）");
+        const std::string descDb = gdia::descPath();
+        gdia::storeShutdown();
+
+        require(SetFileAttributesA(descDb.c_str(), FILE_ATTRIBUTE_READONLY) != 0, "U9: 将 items.desc.db 设为只读");
+        require(openStore(dir, false, items) && items.size() == 2, "U9: 重新加载主档");
+        std::string loadedStamp;
+        gdia::descFill(items, loadedStamp);
+        gdia::DescQueryParams qp;
+        gdia::DescQueryIdsResult qr;
+        require(gdia::descQueryIds(qp, qr) && qr.ok && qr.ids.size() == 2,
+                "U9: 只读 items.desc.db 触发路径 1 回退路径 3 重建后查询正常返回全部 2 件");
+        std::vector<gdia::TextLine> lines1;
+        require(gdia::descLoadLines(1, lines1) && lines1.size() == 2 && lines1[1].text == "+100% 物理伤害",
+                "U9: 路径 1 回退重建后既有装备的健康属性行完整保留");
+        gdia::storeShutdown();
+    }
+
+    // U10（Fix #5）：library.lock 误带 FILE_ATTRIBUTE_READONLY 时自动清只读并正常可写，不误报 E206/E207
+    {
+        const std::string dirLocal = base + "\\u10-lock-ro-local";
+        createDir(dirLocal);
+        writeRawFile(dirLocal + "\\library.lock", {});
+        require(SetFileAttributesA((dirLocal + "\\library.lock").c_str(), FILE_ATTRIBUTE_READONLY) != 0,
+                "U10: 设置本地 library.lock 为只读");
+        std::vector<gdia::ItemRecord> items;
+        require(openStore(dirLocal, false, items) && gdia::storeWritable(),
+                "U10: 本地只读 library.lock 自动恢复并可写");
+        gdia::storeShutdown();
+
+        const std::string dirSteam = base + "\\u10-lock-ro-steam";
+        createDir(dirSteam);
+        clearAllSteamCloudKeys();
+        require(openStore(dirSteam, true, items) && gdia::storeWritable(), "U10: 首次建立 Steam 目录");
+        const std::string steamLock =
+            gdia::storePath().substr(0, gdia::storePath().find_last_of("\\/")) + "\\library.lock";
+        gdia::storeShutdown();
+        require(SetFileAttributesA(steamLock.c_str(), FILE_ATTRIBUTE_READONLY) != 0,
+                "U10: 设置 Steam library.lock 为只读");
+        require(openStore(dirSteam, true, items) && gdia::storeWritable(),
+                "U10: Steam 只读 library.lock 自动恢复并可写");
+
+        // U11：Steam 客户端关闭云同步且存在本机镜像时，storeBlockReason 精准返回 [E220]
+        auto s1 = item("records/items/test/u11_s1.dbr", 1101);
+        require(gdia::storeAppend(s1) == 1 && gdia::storeCheckpointNow(), "U11: 写入并生成本机镜像");
+        gdia::storeShutdown();
+        steamStatus = Status::Disabled;
+        require(openStore(dirSteam, true, items) && !gdia::storeWritable() &&
+                    gdia::storeBlockReason() != nullptr &&
+                    std::string(gdia::storeBlockReason()).find("[E220]") != std::string::npos,
+                "U11: Steam 客户端关闭云同步只读展示时精准返回 [E220]");
+        steamStatus = Status::Ready;
+        gdia::storeShutdown();
+    }
+
+    puts("2026-12-30 纯 GDIB 隔离、遗留 return.pending 忽略、E312 半提交、保留属性索引修复与五项辅助锁死回归全部通过");
 }
 
 int main(int argc, char** argv) {

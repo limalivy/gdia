@@ -126,7 +126,7 @@ static DWORD WINAPI worker(LPVOID) {
     if (!gdia::platform::isX64GameProcess() || !g_processInstanceGuard.owns()) return 0;
     gdia::setIncompatibleNotifier(notifyRuntimeIncompatibleAsync);
     gdia::logInit();
-    gdia::logf("=== GDIB 载入 pid=%lu ===", GetCurrentProcessId());
+    gdia::logf("=== GDIB 载入 pid=%lu commit=%s ===", GetCurrentProcessId(), gdia::kBuildGitCommit);
 
     // 同进程防混装保护：禁止 GDIB.dll 与旧版 GDIA.dll 在同一游戏进程内同时运行
     if (GetModuleHandleW(L"GDIA.dll") != nullptr) {
@@ -204,9 +204,20 @@ static DWORD WINAPI worker(LPVOID) {
     gdia::logf("钩子安装完成");
 
     const auto tOverlay = gdia::PerfClock::now();
-    gdia::overlay::install();
+    const char* overlayFailCode = nullptr;
+    const char* overlayFailReason = nullptr;
+    const bool overlayOk = gdia::overlay::install(&overlayFailCode, &overlayFailReason);
     gdia::logPerfMem("worker.overlayInstall", gdia::perfMs(gdia::PerfClock::now() - tOverlay));
     gdia::logPerfMem("worker.total", gdia::perfMs(gdia::PerfClock::now() - initStarted));
+    if (!overlayOk) {
+        const std::string titleUtf8 =
+            std::string("装备盒子界面启动受阻 [") + (overlayFailCode ? overlayFailCode : "E114") + "]";
+        const std::wstring titleW = gdia::platform::win_utf8::toWide(titleUtf8);
+        const std::wstring detailW = gdia::platform::win_utf8::toWide(
+            overlayFailReason ? overlayFailReason : "画面挂载受阻，盒子界面已安全停用（不影响正常游戏）。");
+        notifyStartupIncompatible(titleW.c_str(), detailW.c_str());
+        return 0;
+    }
     gdia::logf("等待游戏帧（GameEngine::Update / Present）…");
     return 0;
 }

@@ -115,6 +115,7 @@ struct StoreHistoryEntry {
 
 struct StoreResolveMeta {
     bool mainCommitted = false; // 新主档已成功落盘（即便后续重置日志失败也应同步内存库存）
+    std::string errorMessage;   // 失败时附带唯一问题编号的具体中文原因
 };
 
 // 获取当前统一的冲突/版本切换报告（只读快照，无副作用）。

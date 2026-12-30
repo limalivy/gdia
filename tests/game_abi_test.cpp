@@ -1620,10 +1620,14 @@ void testReplicaSsoCanaryAndTailFootprint() {
         return runStartupSelfTest(&engTok, samples);
     };
 
-    CHECK(runWithFault(FpFault::None).ok && !abiReadOnlyLock());
-    CHECK(!runWithFault(FpFault::TailShrink).ok && replicaLayoutMismatch() && abiReadOnlyLock());
-    CHECK(!runWithFault(FpFault::PaddingHoleZero).ok && replicaLayoutMismatch() && abiReadOnlyLock());
-    CHECK(!runWithFault(FpFault::TailNewEmptyString).ok && replicaLayoutMismatch() && abiReadOnlyLock());
+    CHECK(runWithFault(FpFault::None).ok && !abiReadOnlyLock() && abiLockCode() == nullptr);
+    CHECK(!runWithFault(FpFault::TailShrink).ok && replicaLayoutMismatch() && abiReadOnlyLock() &&
+          abiLockCode() != nullptr && std::string(abiLockCode()) == "E121");
+    CHECK(!runWithFault(FpFault::PaddingHoleZero).ok && replicaLayoutMismatch() && abiReadOnlyLock() &&
+          abiLockCode() != nullptr && std::string(abiLockCode()) == "E120");
+    CHECK(!runWithFault(FpFault::TailNewEmptyString).ok && replicaLayoutMismatch() && abiReadOnlyLock() &&
+          abiLockCode() != nullptr &&
+          (std::string(abiLockCode()) == "E106" || std::string(abiLockCode()) == "E119"));
 
     resetAbiGuardsForTest();
     setDisplayTextSlotForTest(savedSlot);

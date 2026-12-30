@@ -1722,7 +1722,7 @@ static void drawGroundPickupOption(bool busy, bool resetFailed) {
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
         ImGui::SetTooltip(available ? "单人模式下捡起地面未绑定装备时直接存入盒子（不占用背包）。"
-                                    : "当前游戏的地面拾取接口不可用。");
+                                    : "当前游戏的地面拾取接口不可用 [W111]。");
     }
     if (saveFailed) {
         ImGui::TextColored(panelStyle::color(panelStyle::danger),
@@ -1762,7 +1762,7 @@ static void drawLootFilterOption(bool busy, bool resetFailed) {
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
         ImGui::SetTooltip(available
                               ? "按当前模式与当前 Mod 的仓库件数及特殊词缀，放行满足条件的地面装备显示。"
-                              : "当前游戏的地面过滤接口不可用。");
+                              : "当前游戏的地面过滤接口不可用 [W112]。");
     }
 
     ImGui::BeginDisabled(!usable || busy || !cfg.enabled);
@@ -2330,6 +2330,12 @@ void drawPanel(bool* visible) {
         ImGui::TextColored(panelStyle::color(panelStyle::danger), "%s", issue);
         ImGui::PopTextWrapPos();
     }
+    if (storeInitialized() && g_worldAlive != 0 && !gameDataLoaded()) {
+        ImGui::PushTextWrapPos();
+        ImGui::TextColored(panelStyle::color(panelStyle::goldHot),
+                           "未能读取当前游戏或 Mod 的装备数据库，自动入库、地面过滤与刷新缓存暂不可用 [E225]");
+        ImGui::PopTextWrapPos();
+    }
     drawUnifiedStoreConflict(busy);
     drawHistoryRestorePopup(busy);
     {
@@ -2343,8 +2349,7 @@ void drawPanel(bool* visible) {
     }
     drawStoreLegacyGuard(busy);
     drawImportNotice();
-    constexpr const char* kDescRepairFailedMsg =
-        "检索索引修复失败，缓存文件可能仍被其他程序占用或目录无写入权限，请稍后重试 [E404]";
+    const char* repairFailMsg = descRepairFailMessage();
     if (g_queryFailed && totalCount > 0) {
         ImGui::PushTextWrapPos();
         const char* reasonText =
@@ -2352,7 +2357,11 @@ void drawPanel(bool* visible) {
                 ? "本地检索缓存正被其他程序占用（装备本体完好，未丢失）。请关闭占用程序后重试，或点击修复检索索引 [E401]"
                 : (g_queryError == DescQueryError::Missing)
                       ? "本地检索缓存文件缺失（装备本体完好，未丢失），点击「修复检索索引」即可恢复列表 [E402]"
-                      : "本地检索缓存已损坏或版本不兼容（装备本体完好，未丢失），点击「修复检索索引」即可恢复列表 [E403]";
+                      : (g_queryError == DescQueryError::IdentityBlocked)
+                            ? "本地检索缓存同步与自动重建未完成（装备本体完好，未丢失），请关闭占用程序后点击「修复检索索引」[E416]"
+                            : (g_queryError == DescQueryError::IoOrOther)
+                                  ? "本地检索缓存读写异常（装备本体完好，未丢失），请检查文件权限或磁盘状态后点击「修复检索索引」[E418]"
+                                  : "本地检索缓存已损坏或版本不兼容（装备本体完好，未丢失），点击「修复检索索引」即可恢复列表 [E403]";
         ImGui::TextColored(panelStyle::color(panelStyle::danger), "%s", reasonText);
         ImGui::PopTextWrapPos();
         if (repairingIndex) {
@@ -2374,9 +2383,9 @@ void drawPanel(bool* visible) {
                 ImGui::SameLine();
                 if (ImGui::SmallButton("重新生成属性##sqlrefresh")) requestRefresh();
             }
-            if (repairSt == DescRepairStatus::Failed) {
+            if (repairSt == DescRepairStatus::Failed && repairFailMsg) {
                 ImGui::PushTextWrapPos();
-                ImGui::TextColored(panelStyle::color(panelStyle::danger), "%s", kDescRepairFailedMsg);
+                ImGui::TextColored(panelStyle::color(panelStyle::danger), "%s", repairFailMsg);
                 ImGui::PopTextWrapPos();
             }
         }
@@ -2395,29 +2404,24 @@ void drawPanel(bool* visible) {
                 ImGui::SameLine();
                 if (ImGui::SmallButton("刷新缓存##idxretry")) requestRefresh();
             }
-            if (repairSt == DescRepairStatus::Failed) {
+            if (repairSt == DescRepairStatus::Failed && repairFailMsg) {
                 ImGui::PushTextWrapPos();
-                ImGui::TextColored(panelStyle::color(panelStyle::danger), "%s", kDescRepairFailedMsg);
+                ImGui::TextColored(panelStyle::color(panelStyle::danger), "%s", repairFailMsg);
                 ImGui::PopTextWrapPos();
             }
         }
     }
     if (deletion == DeleteStatus::Failed) {
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(panelStyle::color(panelStyle::danger), "删除装备失败，请重试或重启游戏 [E507]");
-        ImGui::SameLine();
-        if (ImGui::SmallButton("知道了##delFail")) clearDeleteFailed();
+        if (const char* delMsg = deleteFailMessage()) {
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextColored(panelStyle::color(panelStyle::danger), "%s", delMsg);
+            ImGui::SameLine();
+            if (ImGui::SmallButton("知道了##delFail")) clearDeleteFailed();
+        }
     }
-    if (refreshWriteFailed()) {
+    if (const char* refMsg = refreshFailMessage()) {
         ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(panelStyle::color(panelStyle::danger),
-                           "装备属性已读取，但写入本地缓存失败（可能被其他程序占用），请稍后重试 [E407]");
-        ImGui::SameLine();
-        if (ImGui::SmallButton("知道了##refWriteFail")) clearRefreshFailed();
-    } else if (refreshFailed() > 0) {
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(panelStyle::color(panelStyle::danger),
-                           "上次刷新缓存有 %ld 件装备未能生成属性，其余装备已更新 [E406]", refreshFailed());
+        ImGui::TextColored(panelStyle::color(panelStyle::danger), "%s", refMsg);
         ImGui::SameLine();
         if (ImGui::SmallButton("知道了##refFail")) clearRefreshFailed();
     }
