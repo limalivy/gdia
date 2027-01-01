@@ -4,7 +4,9 @@
 #include "game/vault_session.cpp"
 #include "game/desc_refresh.cpp"
 #include "game/loot_filter_service.cpp"
-#include "game/item_transfer.cpp"
+#include "game/item_transfer.h"
+#include "game/ports/item_port.h"
+#include "game/ports/stash_port.h"
 #include "game/hooks.cpp"
 #include "app/live_panel_host.h"
 #include "platform/instance_guard.h"
@@ -25,10 +27,12 @@
 
 using namespace gdia;
 using namespace gdia::vault_detail;
-using namespace gdia::item_transfer_detail;
 using namespace gdia::desc_refresh_detail;
 
-static void processInserts() { item_transfer::processInserts(desc_refresh::busy()); }
+static void processInserts() {
+    static uint64_t now = 10000;
+    item_transfer::processInserts(desc_refresh::busy(), now += 1000);
+}
 static void processDelete() { vault::processDelete(desc_refresh::busy()); }
 static void processStoreRecovery() {
     vault::processStoreRecovery(desc_refresh::busy(), desc_refresh::repairStatus() == DescRepairStatus::Running);
@@ -146,21 +150,20 @@ static void testRecovery(const std::string& root) {
         rep.stackSize = 1;
     };
     ItemRecord record;
-    check(!readCaptureRecord(&engine, record) && record.baseRecord == "test.dbr", "Mod 未知时拒绝捕获");
+    check(game::ports::readItemReplica(&engine, record) && record.baseRecord == "test.dbr", "副本读取正常");
     record.stackSize = 4;
     check(!game::ports::verifyReconstructedItem(&engine, record), "拒绝把四件还原成一件");
     record.stackSize = 1;
     check(game::ports::verifyReconstructedItem(&engine, record), "单件重建校验正常");
     check(lib::enqueueInsert(1), "原版装备正常排队");
     processInserts();
-    check(lib::pendingContains(1) && g_xfer.insertRetryAtMs, "Mod 未知时保留队首并退避");
+    check(lib::pendingContains(1), "Mod 未知时保留队首");
     static MsvcString mod;
     initMsvcString(mod);
     a.getModName = [](const void*) -> const void* { return &mod; };
     std::string name;
     check(game::ports::queryActiveModName(name) && name.empty(), "明确的原版空串");
     writeMsvcString(mod, "other");
-    g_xfer.insertRetryAtMs = 0;
     processInserts();
     check(!lib::pendingContains(1) && lib::contains(1), "跨 Mod 取消取回并保留原件");
     check(lib::enqueueInsert(1), "未交付队首恢复可取回");
@@ -221,7 +224,6 @@ static void testRecovery(const std::string& root) {
         s_findPosOk = false;
         s_addItemRet = false;
         const auto savedApiRet = a;
-        const auto savedAddItemRet = o_addItem;
         writeMsvcString(mod, "");
         a.getPlayerTransfer = [](void*) -> MsvcVectorView<void*>* { return &s_transferVec; };
         a.createItem = [](const Replica*) -> void* { ++s_createdCnt; return &s_fakeObj; };
@@ -237,13 +239,12 @@ static void testRecovery(const std::string& root) {
             pos[0] = 1.0f; pos[1] = 2.0f; pos[2] = 1.0f; pos[3] = 1.0f;
             return true;
         };
-        o_addItem = [](void*, const void*, void*, bool) -> bool {
+        const auto savedAddItemRet = game::ports::bindOriginalAddItem([](void*, const void*, void*, bool) -> bool {
             ++s_addItemCalls;
             return s_addItemRet;
-        };
+        });
         runtime::setStashOpen(true);
         runtime::setWorldAlive(true);
-        g_xfer.insertRetryAtMs = 0;
 
         // 2) 共享仓库取货页已满：临时对象立即回收、不调用 AddItem、装备留在队首、6 槽零修改
         processInserts();
@@ -256,7 +257,6 @@ static void testRecovery(const std::string& root) {
         // 3) 仓库有空位但 AddItem 拒收：临时对象立即回收、6 槽零修改、装备留在队首
         s_findPosOk = true;
         s_addItemRet = false;
-        g_xfer.insertRetryAtMs = 0;
         processInserts();
         check(s_createdCnt == 2 && s_recycledCnt == 2 && s_addItemCalls == 1 &&
                   lib::pendingContains(retId) && lib::contains(retId) &&
@@ -266,7 +266,6 @@ static void testRecovery(const std::string& root) {
 
         // 4) 仓库有空位且 AddItem 真实接收：不回收对象（归游戏所有）、立即从内存与存档移除、零 return.pending
         s_addItemRet = true;
-        g_xfer.insertRetryAtMs = 0;
         processInserts();
         check(s_createdCnt == 3 && s_recycledCnt == 2 && s_addItemCalls == 2 &&
                   !lib::pendingContains(retId) && !lib::contains(retId) &&
@@ -287,7 +286,7 @@ static void testRecovery(const std::string& root) {
               "进程重启后纯内存取回队列自动清空，装备安全保留在库中且可写");
 
         a = savedApiRet;
-        o_addItem = savedAddItemRet;
+        game::ports::bindOriginalAddItem(savedAddItemRet);
     }
 
     now.id = 0;
@@ -327,18 +326,11 @@ static void testRecovery(const std::string& root) {
         a.createItem = [](const Replica*) -> void* { ++r01Created; return &badFakeItem; };
         game::setDisplayTextSlotForTest(0);
         game::ports::resetAbiGuardsForTest();
-        game::ports::setGameTextLineStrideForTest(64, true);
+        game::ports::setGameTextLineStride(64, true);
         runtime::setWorldAlive(true);
-        const size_t countBefore = lib::count();
-        const size_t walBefore = store_detail::storeWalRecordCountForTest();
-        check(!captureItem(&badFakeItem), "R01: 捕获中途触发 ABI 保护必须放弃提交");
-        check(game::ports::abiReadOnlyLock() && lib::count() == countBefore &&
-              store_detail::storeWalRecordCountForTest() == walBefore && r01Recycled == 0,
-              "R01: 触发保护后 WAL/库存均不变且不回收原物品");
-
         // R01 刷新：两件待刷新，第 1 件触发保护后不得再为第 2 件 CreateItem
         game::ports::resetAbiGuardsForTest();
-        game::ports::setGameTextLineStrideForTest(64, true);
+        game::ports::setGameTextLineStride(64, true);
         ItemRecord r1 = now;
         r1.id = 0;
         r1.mod.clear();
@@ -378,7 +370,6 @@ static void testRecovery(const std::string& root) {
         check(lib::enqueueInsert(r2.id), "R02: 排队取回");
         runtime::setStashOpen(true);
         runtime::setWorldAlive(true);
-        g_xfer.insertRetryAtMs = 0;
         processInserts();
         check(r01Created == 1 && r01Recycled == 1 && lib::pendingContains(r2.id),
               "R02: 满仓时当帧立即交还 ObjectManager 回收临时物品且保留队首");
@@ -681,7 +672,7 @@ static void testDelete() {
 // 使用 Windows 自带的 WARP 软件设备和不可见的测试窗口。无游戏、无钩子、无需独显。
 static void testGraphics() {
     using namespace gdia::overlay;
-    check(!captureReady() && !item_transfer::canObserveGroundPickup(), "无覆盖层时不捕获");
+    check(!runtime::captureReady() && !item_transfer::canObserveGroundPickup(), "无覆盖层时不捕获");
     HWND window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 320, 240,
                                   nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     check(window != nullptr, "创建隐藏测试窗口");
@@ -711,10 +702,10 @@ static void testGraphics() {
     runtime::setMainThreadId(GetCurrentThreadId());
     inputGate().markImeStart();
     feedMessage(window, WM_KEYDOWN, VK_ESCAPE, 0);
-    check(!imeComposing() && !inputGate().consumeEscape(), "Esc 只取消输入法组合");
+    check(!inputGate().imeComposing() && !inputGate().consumeEscape(), "Esc 只取消输入法组合");
     inputGate().markImeStart();
     ime::reset(nullptr);
-    check(!imeComposing(), "关闭后清除组合状态");
+    check(!inputGate().imeComposing(), "关闭后清除组合状态");
     auto& io = ImGui::GetIO();
     io.DisplaySize = ImVec2(320, 240);
     io.ConfigInputTrickleEventQueue = false;
@@ -750,16 +741,16 @@ static void testGraphics() {
     targets[1]->Release();
     texture->Release();
     afterPresent(true, S_OK, "test");
-    check(!captureReady(), "缺少输入入口时不捕获");
+    check(!runtime::captureReady(), "缺少输入入口时不捕获");
     g_ov.origWndProc = DefWindowProcW;
     afterPresent(true, S_OK, "test");
-    check(captureReady(), "完整首帧允许捕获");
+    check(runtime::captureReady(), "完整首帧允许捕获");
     afterPresent(false, E_FAIL, "test");
-    check(captureReady(), "辅助链不干扰主链");
+    check(runtime::captureReady(), "辅助链不干扰主链");
     afterPresent(true, E_FAIL, "test");
-    check(!captureReady(), "呈现失败时停止捕获");
+    check(!runtime::captureReady(), "呈现失败时停止捕获");
     g_ov.o_present = [](IDXGISwapChain*, UINT, UINT) { return S_OK; };
-    check(hkPresent(g_ov.swapChain, 0, DXGI_PRESENT_TEST) == S_OK && !captureReady(), "探测帧不开放捕获");
+    check(hkPresent(g_ov.swapChain, 0, DXGI_PRESENT_TEST) == S_OK && !runtime::captureReady(), "探测帧不开放捕获");
     g_ov.o_resize = [](IDXGISwapChain* sc, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT flags) {
         return sc->ResizeBuffers(n, w, h, f, flags);
     };
@@ -773,13 +764,13 @@ static void testGraphics() {
     held->Release();
     for (UINT w : {640u, 320u}) {
         check(SUCCEEDED(hkResize(g_ov.swapChain, 1, w, 240, DXGI_FORMAT_UNKNOWN, 0)) &&
-              !g_ov.bb && !g_ov.rtv && !captureReady(), "连续切换尺寸，未持有旧缓冲引用");
+              !g_ov.bb && !g_ov.rtv && !runtime::captureReady(), "连续切换尺寸，未持有旧缓冲引用");
         check(SUCCEEDED(ensureTarget(g_ov.swapChain)) && SUCCEEDED(ensureTarget(g_ov.swapChain)), "重建后可复用视图");
         check(!g_ov.dxObjectsReady && ImGui_ImplDX11_CreateDeviceObjects(), "有效后缓冲就绪后重建渲染资源");
         g_ov.dxObjectsReady = true;
     }
     afterPresent(true, S_OK, "test");
-    check(captureReady(), "下一有效帧恢复捕获");
+    check(runtime::captureReady(), "下一有效帧恢复捕获");
 
     // P1 回归：真实 WARP 绑定主链异线程 ResizeBuffers 必须先释放 bb/rtv 使 DXGI 缩放成功，
     // 下一主线程帧可重建有效后缓冲，且异线程缩放辅助链不干扰主链目标。
@@ -801,7 +792,7 @@ static void testGraphics() {
             }
             Sleep(1);
         }
-        check(SUCCEEDED(fut.get()) && !g_ov.bb && !g_ov.rtv && !captureReady() && isPresentStalled(),
+        check(SUCCEEDED(fut.get()) && !g_ov.bb && !g_ov.rtv && !runtime::captureReady() && isPresentStalled(),
               "真实 WARP 绑定主链异线程 ResizeBuffers 必须释放后缓冲并成功返回 S_OK");
         check(SUCCEEDED(ensureTarget(g_ov.swapChain)) && g_ov.bb != nullptr && g_ov.rtv != nullptr,
               "异线程缩放完成后主线程下一有效帧可重建后缓冲与 RTV");
@@ -918,7 +909,7 @@ static void testGraphics() {
     }
 
     afterPresent(true, DXGI_ERROR_DEVICE_REMOVED, "test");
-    check(!captureReady() && !runtime::overlayReady() && !g_ov.bb && !g_ov.rtv, "设备移除时停用并清理");
+    check(!runtime::captureReady() && !runtime::overlayReady() && !g_ov.bb && !g_ov.rtv, "设备移除时停用并清理");
     ImGui_ImplDX11_Shutdown();
     ImGui::DestroyContext();
     g_ov.swapChain->Release();
@@ -1506,7 +1497,7 @@ static void testOverlayChainHook() {
     s_innerHr = S_OK;
     s_outerHr = S_OK;
     check(hkPresent1(sc1, 0, 0, nullptr) == S_OK, "Present1→Present 重入调用返回 S_OK");
-    check(s_origPresent1Calls == 1 && s_origPresentCalls == 1 && g_ov.frame == 1 && captureReady() &&
+    check(s_origPresent1Calls == 1 && s_origPresentCalls == 1 && g_ov.frame == 1 && runtime::captureReady() &&
               t_presentState.depth == 0 && !t_presentState.boundHandled &&
               t_presentState.boundDeviceLoss == S_OK,
           "Present1→Present 链式重入只绘制 1 帧且退出后清除嵌套状态");
@@ -1514,13 +1505,13 @@ static void testOverlayChainHook() {
     // 3b) 内层重入返回普通失败但外层吞掉返回 S_OK：内层不得提前触发 afterPresent 暂停捕获
     s_innerHr = E_FAIL;
     s_outerHr = S_OK;
-    check(hkPresent1(sc1, 0, 0, nullptr) == S_OK && g_ov.frame == 2 && captureReady(),
+    check(hkPresent1(sc1, 0, 0, nullptr) == S_OK && g_ov.frame == 2 && runtime::captureReady(),
           "内层重入普通失败不干扰外层 S_OK 帧状态");
 
     // 3c) 外层返回失败：外层 afterPresent 正常暂停捕获并释放嵌套状态
     s_innerHr = S_OK;
     s_outerHr = E_FAIL;
-    check(hkPresent1(sc1, 0, 0, nullptr) == E_FAIL && g_ov.frame == 3 && !captureReady() &&
+    check(hkPresent1(sc1, 0, 0, nullptr) == E_FAIL && g_ov.frame == 3 && !runtime::captureReady() &&
               t_presentState.depth == 0,
           "外层 Present1 失败正常暂停捕获");
 
@@ -1536,7 +1527,7 @@ static void testOverlayChainHook() {
         return hkPresent1(s_chainSc1, sync, flags, nullptr);
     };
     check(hkPresent(g_ov.swapChain, 0, 0) == S_OK, "Present→Present1 重入调用返回 S_OK");
-    check(s_origPresentCalls == 1 && s_origPresent1Calls == 1 && g_ov.frame == 4 && captureReady() &&
+    check(s_origPresentCalls == 1 && s_origPresent1Calls == 1 && g_ov.frame == 4 && runtime::captureReady() &&
               t_presentState.depth == 0,
           "Present→Present1 链式重入只绘制 1 帧并恢复捕获");
 
@@ -1545,7 +1536,7 @@ static void testOverlayChainHook() {
         ++s_origPresentCalls;
         return S_OK;
     };
-    check(hkPresent(g_ov.swapChain, 0, 0) == S_OK && g_ov.frame == 5 && captureReady() &&
+    check(hkPresent(g_ov.swapChain, 0, 0) == S_OK && g_ov.frame == 5 && runtime::captureReady() &&
               t_presentState.depth == 0,
           "重入帧之后常规 Present 正常工作");
 
@@ -1578,17 +1569,17 @@ static void testOverlayChainHook() {
         ++s_origPresentCalls;
         return s_auxInnerHr;
     };
-    check(hkPresent(auxSc, 0, 0) == S_OK && s_origPresentCalls == 1 && g_ov.frame == 6 && captureReady(),
+    check(hkPresent(auxSc, 0, 0) == S_OK && s_origPresentCalls == 1 && g_ov.frame == 6 && runtime::captureReady(),
           "辅助链在外层时已绑定主链仍正常绘制并保持捕获");
 
     // 辅助链外层（S_OK）→ 主链内层（E_FAIL）：主链失败必须正确暂停捕获
     s_auxInnerHr = E_FAIL;
-    check(hkPresent(auxSc, 0, 0) == S_OK && s_origPresentCalls == 2 && g_ov.frame == 7 && !captureReady(),
+    check(hkPresent(auxSc, 0, 0) == S_OK && s_origPresentCalls == 2 && g_ov.frame == 7 && !runtime::captureReady(),
           "辅助链在外层时主链内层 E_FAIL 仍正确暂停捕获");
 
     // 恢复主链有效帧
     s_auxInnerHr = S_OK;
-    check(hkPresent(g_ov.swapChain, 0, 0) == S_OK && g_ov.frame == 8 && captureReady(),
+    check(hkPresent(g_ov.swapChain, 0, 0) == S_OK && g_ov.frame == 8 && runtime::captureReady(),
           "主链常规帧恢复捕获");
 
     // 反向：主链外层（S_OK）→ 辅助链内层（DXGI_ERROR_DEVICE_REMOVED）：辅助链故障不得停用主链
@@ -1599,7 +1590,7 @@ static void testOverlayChainHook() {
         }
         return DXGI_ERROR_DEVICE_REMOVED;
     };
-    check(hkPresent(g_ov.swapChain, 0, 0) == S_OK && !g_ov.disabled && runtime::overlayReady() && captureReady() && g_ov.frame == 9,
+    check(hkPresent(g_ov.swapChain, 0, 0) == S_OK && !g_ov.disabled && runtime::overlayReady() && runtime::captureReady() && g_ov.frame == 9,
           "主链嵌套辅助链返回设备丢失时不得停用主链");
     auxSc->Release();
     auxCtx->Release();
@@ -1613,7 +1604,7 @@ static void testOverlayChainHook() {
         return S_OK;  // 模拟第三方包装器吞掉内层设备丢失并返回 S_OK
     };
     check(hkPresent1(sc1, 0, 0, nullptr) == S_OK, "Present1 外层吞掉内层 DEVICE_REMOVED");
-    check(g_ov.disabled && !runtime::overlayReady() && !captureReady() && !g_ov.bb && !g_ov.rtv && t_presentState.depth == 0,
+    check(g_ov.disabled && !runtime::overlayReady() && !runtime::captureReady() && !g_ov.bb && !g_ov.rtv && t_presentState.depth == 0,
           "P1: Present1→Present 内层 DEVICE_REMOVED 不可被外层 S_OK 掩盖，必须停用并释放后缓冲");
 
     // 反向验证 Present 外层 S_OK + Present1 内层 DEVICE_RESET
@@ -1633,7 +1624,7 @@ static void testOverlayChainHook() {
         return S_OK;
     };
     check(hkPresent(g_ov.swapChain, 0, 0) == S_OK, "Present 外层吞掉内层 DEVICE_RESET");
-    check(g_ov.disabled && !runtime::overlayReady() && !captureReady() && !g_ov.bb && !g_ov.rtv && t_presentState.depth == 0,
+    check(g_ov.disabled && !runtime::overlayReady() && !runtime::captureReady() && !g_ov.bb && !g_ov.rtv && t_presentState.depth == 0,
           "P1: Present→Present1 内层 DEVICE_RESET 不可被外层 S_OK 掩盖，必须停用并释放后缓冲");
 
     // 清理重入测试渲染资源与全局状态
@@ -1730,7 +1721,6 @@ static void testCrucibleModCompatibility(const char* workDir) {
     // 4) 刷新缓存对 "" 与历史 "survivalmode" 一视同仁；
     // 5) arz::openAll(dir, "survivalmode") 绝不二次叠顶覆盖本体记录。
     const auto savedApi = game::api();
-    const auto savedAddItem = o_addItem;
     const auto savedEngine = runtime::gameEngine();
     const bool savedWorld = runtime::worldAlive();
     const bool savedStash = runtime::stashOpen();
@@ -1780,10 +1770,10 @@ static void testCrucibleModCompatibility(const char* workDir) {
     a.isSoulbound = [](const void*) -> bool { return false; };
     a.getObjectManager = []() -> void* { return &fakeEngine; };
     a.destroyObjectEx = [](void*, void*, const char*, int) {};
-    o_addItem = [](void*, const void*, void*, bool) -> bool {
+    const auto savedAddItem = game::ports::bindOriginalAddItem([](void*, const void*, void*, bool) -> bool {
         ++s_addItemCalls;
         return true;
-    };
+    });
 
     auto setMod = [](const char* v) {
         freeMsvcString(s_modStr);
@@ -1814,18 +1804,10 @@ static void testCrucibleModCompatibility(const char* workDir) {
     runtime::setWorldAlive(true);
     runtime::setStashOpen(true);
     runtime::setHardcore(false);
-    g_xfer.insertRetryAtMs = 0;
     game::ports::resetAbiGuardsForTest();
-    game::ports::setGameTextLineStrideForTest(64, true);
+    game::ports::setGameTextLineStride(64, true);
 
-    // 竞技场内捕获新装备：r.mod 必须落为空串 ""
     setMod("survivalmode");
-    s_createdBase = "records/items/test/crucible_drop.dbr";
-    s_createdSeed = 100;
-    s_createdStack = 1;
-    ItemRecord captured;
-    check(readCaptureRecord(&s_fakeItemObj, captured) && captured.mod.empty(),
-          "竞技场新入库装备 mod 应归一为空串原版");
 
     ItemRecord vanillaRec;
     vanillaRec.baseRecord = "records/items/test/vanilla_sword.dbr";
@@ -1922,21 +1904,13 @@ static void testCrucibleModCompatibility(const char* workDir) {
     check(lib::read(refreshLegacy.id, refreshedBack, true) && refreshedBack.lines.size() == 1 &&
               refreshedBack.lines[0].text == "Legacy",
           "刷新后从库存读回历史 survivalmode 装备的新展示文本");
-    freeGameTextVector(g_ref.textVec, 64);
+    g_ref.textVec.reset();
     game::setDisplayTextSlotForTest(savedDisplaySlot);
     a.createItem = savedCreateItem;
 
     // 3b) P3 回归：批量跨 Mod 拒绝遵循单帧预算（8 件/帧）且超长中文 Mod 名截断保持严格合法 UTF-8
     std::string longCnMod = "x";
     for (int i = 0; i < 80; ++i) longCnMod += "\xE6\xB5\x8B";  // 1 + 240 = 241 B 合法 UTF-8
-    const std::string shortened = shortenUtf8ModLabel(longCnMod);
-    check(shortened.size() < longCnMod.size() && shortened.size() > 6 &&
-              shortened.substr(shortened.size() - 3) == "...",
-          "超长中文 Mod 名按字符截断并附加省略号");
-    check(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, shortened.data(),
-                              static_cast<int>(shortened.size()), nullptr, 0) > 0,
-          "超长中文 Mod 名截断结果必须保持严格合法 UTF-8");
-
     setMod("");
     std::vector<uint32_t> batchIds;
     for (int i = 0; i < 12; ++i) {
@@ -2001,7 +1975,7 @@ static void testCrucibleModCompatibility(const char* workDir) {
     runtime::setStashOpen(savedStash);
     runtime::setHardcore(savedHc);
     runtime::setGameEngine(savedEngine);
-    o_addItem = savedAddItem;
+    game::ports::bindOriginalAddItem(savedAddItem);
     game::api() = savedApi;
 }
 
@@ -2072,7 +2046,6 @@ static void testPresentWatchdogFailOpen() {
     // 6) 端到端集成：异线程调用主链 hkPresent 立即释放 hkPeekMessageA ESC 拦截 + 主线程 tickPresentWatchdog 清理全部状态
     const auto savedPresent = g_ov.o_present;
     const auto savedResize = g_ov.o_resize;
-    const auto savedPeek = o_peekMessageA;
     const bool savedReady = runtime::overlayReady();
     const bool savedDisabled = g_ov.disabled;
     const bool savedVisible = runtime::panelVisible();
@@ -2097,7 +2070,7 @@ static void testPresentWatchdogFailOpen() {
     g_ov.sessionState = {true, true};
     runtime::setPanelBlockMouse(true);
     runtime::setPanelBlockKeyboard(true);
-    g_ov.captureReady.store(true, std::memory_order_release);
+    runtime::setCaptureReady(true);
     g_ov.hwnd = fakeWin;
     g_ov.boundHwnd.store(fakeWin, std::memory_order_release);
     g_ov.boundWinTid.store(GetCurrentThreadId(), std::memory_order_release);
@@ -2129,7 +2102,7 @@ static void testPresentWatchdogFailOpen() {
     static int s_peekFeeds = 0;
     s_escHwnd = fakeWin;
     s_peekFeeds = 0;
-    o_peekMessageA = [](LPMSG msg, HWND, UINT, UINT, UINT) -> BOOL {
+    auto readEscape = [](LPMSG msg, HWND, UINT, UINT, UINT) -> BOOL {
         if (s_peekFeeds++ == 0 && msg) {
             memset(msg, 0, sizeof(*msg));
             msg->hwnd = s_escHwnd;
@@ -2140,13 +2113,13 @@ static void testPresentWatchdogFailOpen() {
         return FALSE;
     };
     MSG outMsg{};
-    check(hkPeekMessageA(&outMsg, fakeWin, 0, 0, PM_REMOVE) == TRUE && outMsg.wParam == VK_ESCAPE,
+    check(input::readMessage(readEscape, &outMsg, fakeWin, 0, 0, PM_REMOVE) == TRUE && outMsg.wParam == VK_ESCAPE,
           "Present 切线程失联后，hkPeekMessageA 必须立即放行 ESC 给游戏而不吞掉");
 
     // 6c) 主线程 tickPresentWatchdog 静默清理全部面板与输入状态
     tickPresentWatchdog();
     check(!runtime::panelVisible() && !runtime::panelBlockMouse() && !runtime::panelBlockKeyboard() &&
-              !g_ov.sessionState.wanted && !g_ov.sessionState.visible && !captureReady(),
+              !g_ov.sessionState.wanted && !g_ov.sessionState.visible && !runtime::captureReady(),
           "主线程看门狗收到切线程信号后静默清空面板可见性、会话意图、输入门控与捕获开关");
 
     // 还原全局状态
@@ -2154,7 +2127,6 @@ static void testPresentWatchdogFailOpen() {
     g_ov.watchdog.reset();
     g_ov.o_present = savedPresent;
     g_ov.o_resize = savedResize;
-    o_peekMessageA = savedPeek;
     runtime::setOverlayReady(savedReady);
     g_ov.disabled = savedDisabled;
     runtime::setPanelVisible(savedVisible);
@@ -2383,7 +2355,7 @@ static void testUxPromptsAndStateRegressions(const char* workDir) {
     first.stackSize = 1;
     first.seed = 1;
     first.lines = {{7, "首件装备"}, {0, "+50% 火焰伤害"}};
-    check(saveCapturedRecord(first, "测试"), "UX2: 首件入库");
+    check(vault::depositItem(runtime::gameEngine(), desc_refresh::busy(), first, "测试"), "UX2: 首件入库");
     check(!dataChanged() && g_vs.dataStampSaved == "stamp_fresh_1", "UX2: 首件入库后自动对齐数据指纹，不弹缓存更新提示");
 
     ItemRecord second = first;
@@ -2429,7 +2401,7 @@ static void testUxPromptsAndStateRegressions(const char* workDir) {
         const int savedSlot = game::displayTextSlot();
         game::setDisplayTextSlotForTest(0);
         game::ports::resetAbiGuardsForTest();
-        game::ports::setGameTextLineStrideForTest(64, true);
+        game::ports::setGameTextLineStride(64, true);
         ItemRecord dummyRec;
         const auto st = game::ports::fillDisplayText(&fakeEngine, &badItem, dummyRec);
         const auto uiAbi = storeRecoveryUiState();

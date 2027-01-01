@@ -28,7 +28,6 @@ typedef void (*GetDisplayTextFn)(const void* item, const void* character, MsvcGa
 typedef void (*GiveItemToCharacterFn)(void* player, void* item, bool skipSound, bool flag);
 typedef uint32_t (*GetObjectIdFn)(const void* obj);
 typedef bool (*PassLootFilterFn)(const void* item, int ignoreMode);
-typedef BOOL(WINAPI* PeekMessageAFn)(LPMSG, HWND, UINT, UINT, UINT);
 
 namespace game {
 
@@ -71,7 +70,6 @@ struct Api {
     PassLootFilterFn passLootFilter = nullptr;
 
     // ---- 输入
-    PeekMessageAFn peekMessageA = nullptr;
 };
 
 inline Api& api() {

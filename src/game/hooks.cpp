@@ -1,4 +1,4 @@
-// 游戏钩子（极简 7 目标版）：AddItem 两个重载、每帧 Update、消息队列输入过滤、2 钩子地面直存与可选地面装备过滤。
+// 游戏与引擎钩子：两个 AddItem 重载、每帧 Update、两个地面直存钩子与可选的地面过滤。
 // 钩子里只做“最短路径”：判定 + 转交 ports/bridge/app，不在钩子里写业务。
 #include <windows.h>
 
@@ -16,7 +16,7 @@
 #include "game/ports/world_port.h"
 #include "game/symbols.h"
 #include "gdia.h"
-#include "ui/input_gate.h"
+#include "game/ports/stash_port.h"
 
 namespace gdia {
 // 跳板：MinHook 填，钩子里调原函数
@@ -26,8 +26,6 @@ static UpdateFn o_update = nullptr;
 static void (*o_executePickup)(void*) = nullptr;
 static GiveItemToCharacterFn o_giveItemToCharacter = nullptr;
 static PassLootFilterFn o_passLootFilter = nullptr;
-static std::atomic<bool> g_groundPickupAvailable{false};
-static std::atomic<bool> g_lootFilterAvailable{false};
 
 // 单人地面拾取作用域：
 // CharPickUpConfigCmd::Execute 内部依次执行 Item::OnPickup → World::RemoveEntity →
@@ -40,9 +38,6 @@ struct GroundPickupScope {
     void* capturedItem = nullptr;
 };
 static thread_local GroundPickupScope* g_groundPickup = nullptr;
-
-bool groundPickupAvailable() { return g_groundPickupAvailable.load(); }
-bool lootFilterAvailable() { return g_lootFilterAvailable.load(); }
 
 // 有限功能地面装备过滤钩子：仅在正常显示模式（ignoreMode == 0）下先走 GDIB，
 // 命中规则强制返回 true，否则一律交回原版 Item::PassLootFilter（保留 Alt 显全/全隐藏快捷键等原生行为）。
@@ -71,10 +66,6 @@ static void hkGiveItemToCharacter(void* player, void* item, bool skipSound, bool
     o_giveItemToCharacter(player, item, skipSound, flag);
 }
 
-bool callOriginalAddItem(void* sack, const void* pos, void* item, bool skipSound) {
-    return o_addItem(sack, pos, item, skipSound);
-}
-
 static bool hkAddItem(void* sack, const void* pos, void* item, bool skipSound) {
     if (item_transfer::tryCapture(sack, item)) return true;
     return o_addItem(sack, pos, item, skipSound);
@@ -91,59 +82,13 @@ static void hkUpdate(void* engine, int unk) {
     o_update(engine, unk);
 }
 
-static PeekMessageAFn o_peekMessageA = nullptr;
-
-static bool isMouseMessage(UINT m) { return m >= WM_MOUSEFIRST && m <= WM_MOUSELAST; }
-
-bool imeComposing() { return overlay::inputGate().imeComposing(); }
-
-static BOOL WINAPI hkPeekMessageA(LPMSG msg, HWND hwnd, UINT min, UINT max, UINT remove) {
-    for (int guard = 0; guard < 256; ++guard) {
-        const BOOL got = o_peekMessageA(msg, hwnd, min, max, remove);
-        if (!got) return got;
-        if (!msg) return got;
-        if (!(remove & PM_REMOVE)) return got;
-        if (!overlay::isGameMessageContext(msg->hwnd)) return got;
-        if (!overlay::isPresentAliveForInput()) return got;
-
-        const bool panelVis = runtime::panelVisible();
-        if (panelVis) {
-            if (msg->message == WM_IME_STARTCOMPOSITION)
-                overlay::inputGate().markImeStart();
-            else if (msg->message == WM_IME_ENDCOMPOSITION)
-                overlay::inputGate().markImeEnd();
-        }
-
-        if (panelVis &&
-            (msg->message == WM_KEYDOWN || msg->message == WM_SYSKEYDOWN || msg->message == WM_KEYUP ||
-             msg->message == WM_SYSKEYUP) &&
-            msg->wParam == VK_ESCAPE) {
-            overlay::feedMessage(msg->hwnd, msg->message, msg->wParam, msg->lParam);
-            continue;
-        }
-
-        const bool blockMouse = runtime::panelBlockMouse();
-        const bool blockKeyboard = panelVis && (blockMouse || runtime::panelBlockKeyboard());
-        if (blockKeyboard &&
-            (msg->message == WM_CHAR || msg->message == WM_IME_CHAR ||
-             msg->message == WM_KEYDOWN || msg->message == WM_KEYUP || msg->message == WM_SYSKEYDOWN ||
-             msg->message == WM_SYSKEYUP)) {
-            if (msg->message == WM_KEYDOWN || msg->message == WM_SYSKEYDOWN) TranslateMessage(msg);
-            overlay::feedMessage(msg->hwnd, msg->message, msg->wParam, msg->lParam);
-            continue;
-        }
-        if (!blockMouse || !isMouseMessage(msg->message)) return got;
-
-        overlay::feedMessage(msg->hwnd, msg->message, msg->wParam, msg->lParam);
-    }
-    if (runtime::panelVisible()) logf("FOCUS 队列连续拦截达到 256 条，下一条直接放行");
-    return o_peekMessageA(msg, hwnd, min, max, remove);
-}
-
 static int mhInitAdapter() { return static_cast<int>(MH_Initialize()); }
 static int mhUninitAdapter() { return static_cast<int>(MH_Uninitialize()); }
 static int mhCreateAdapter(void* target, void* detour, void** orig) {
-    return static_cast<int>(MH_CreateHook(target, detour, orig));
+    const auto result = MH_CreateHook(target, detour, orig);
+    if (result == MH_OK && orig == reinterpret_cast<void**>(&o_addItem))
+        game::ports::bindOriginalAddItem(o_addItem);
+    return static_cast<int>(result);
 }
 static int mhEnableAdapter(void* target) { return static_cast<int>(MH_EnableHook(target)); }
 static int mhDisableAdapter(void* target) { return static_cast<int>(MH_DisableHook(target)); }
@@ -166,7 +111,6 @@ bool installHooks() {
     const bool lootFilterReady = game::lootFilterSymbolsReady();
     if (!lootFilterReady) logf("地面装备过滤不可用：原版接口不完整");
     game::HookSpec optionalHooks[] = {
-        {"PeekMessageA", (void*)a.peekMessageA, (void*)hkPeekMessageA, (void**)&o_peekMessageA},
         {"Item::PassLootFilter", lootFilterReady ? (void*)a.passLootFilter : nullptr, (void*)hkPassLootFilter,
          (void**)&o_passLootFilter},
     };
@@ -202,8 +146,8 @@ bool installHooks() {
         return false;
     }
     if (!r.requiredOk) {
-        g_groundPickupAvailable.store(false);
-        g_lootFilterAvailable.store(false);
+        game::ports::bindOriginalAddItem(nullptr);
+        runtime::setHookAvailability(false, false);
         logf("FATAL 必需钩子安装或启用失败（batch=%d），已全量回滚（rolledBack=%d）",
              r.batchEnableStatus, r.rolledBack ? 1 : 0);
         return false;
@@ -221,19 +165,27 @@ bool installHooks() {
         }
     }
 
-    g_groundPickupAvailable.store(r.atomicGroupEnabled);
     if (r.atomicGroupEnabled) logf("地面拾取直存钩子已就绪（2 钩子进包前直存，无 pickup.pending）");
     else if (pickupReady) logf("地面拾取直存不可用：原子钩子组挂钩失败并已撤销");
 
-    const bool lootFilterEnabled = lootFilterReady && optionalHooks[1].enabled;
-    g_lootFilterAvailable.store(lootFilterEnabled);
+    const bool lootFilterEnabled = lootFilterReady && optionalHooks[0].enabled;
+    runtime::setHookAvailability(r.atomicGroupEnabled, lootFilterEnabled);
     if (lootFilterEnabled) logf("地面装备过滤钩子已就绪（Object::GetObjectId + Item::PassLootFilter）");
     else if (lootFilterReady) logf("地面装备过滤不可用：Item::PassLootFilter 挂钩失败");
 
-    logf("必需钩子已启用：AddItem=%d AddItemDrop=%d Update=%d LootFilter=%d（最多 7 个 MinHook 目标）",
+    logf("必需钩子已启用：AddItem=%d AddItemDrop=%d Update=%d LootFilter=%d（最多 6 个游戏目标）",
          requiredHooks[0].enabled ? 1 : 0, requiredHooks[1].enabled ? 1 : 0,
          requiredHooks[2].enabled ? 1 : 0, lootFilterEnabled ? 1 : 0);
     return true;
+}
+
+void uninstallHooks() {
+    runtime::setHookAvailability(false, false);
+    runtime::setCaptureReady(false);
+    // 仅在本 DLL 的 MinHook 初始化成功后调用，撤销其创建的全部钩子。
+    const auto status = MH_Uninitialize();
+    if (status == MH_OK) game::ports::bindOriginalAddItem(nullptr);
+    logf("覆盖层启动失败，游戏钩子回滚结果=%d", int(status));
 }
 
 }  // namespace gdia

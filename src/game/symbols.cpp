@@ -1,5 +1,5 @@
 // 符号表 + 预检 + ItemEquipment 主虚表初始化定位（Vault-Only 极简零偏移版）。
-// 共 26 个符号（25 游戏/引擎 + 1 user32），零内部偏移、零栈命令对象 ABI、零 PE 指纹强阻断；
+// 共 25 个游戏与引擎符号，零内部偏移、零栈命令对象 ABI、零 PE 指纹强阻断；
 // GetUIDisplayText、ObjectManager、地面拾取、地面装备过滤均为独立可降级能力。
 #include "game/symbols.h"
 
@@ -100,7 +100,7 @@ bool vtableRangeReadable(HMODULE mod, const void* vt, int slots) {
 }  // namespace
 
 // 符号表：rva 恒为 0（严禁硬编码跨版本过期 RVA 兜底）；required = 缺了就不注入。
-// 共 26 项（25 游戏/引擎 + 1 user32），零游戏内部成员偏移、零栈命令对象 ABI、不暂停游戏世界时间。
+// 共 25 项游戏和引擎导出，零游戏内部成员偏移、零栈命令对象 ABI、不暂停游戏世界时间。
 static const SymDef kSymbols[] = {
     // ---- 核心捕获 / 取回（11 项必需 + 2 项可选只读）
     {"Game.dll", "?GetItemReplicaInfo@Item@GAME@@UEBAXAEAUItemReplicaInfo@2@@Z",
@@ -158,7 +158,6 @@ static const SymDef kSymbols[] = {
      (void**)&api().passLootFilter},
 
     // ---- 输入：与游戏版本无关，但需确认可挂钩
-    {"user32.dll", "PeekMessageA", 0, true, (void**)&api().peekMessageA},
 };
 
 int findUniqueSlotInVtable(void* const* vtable, int maxSlots, const void* targetFn) {

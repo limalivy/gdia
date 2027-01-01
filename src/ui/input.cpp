@@ -1,6 +1,7 @@
 // 窗口过程与队列层输入：面板可见时把鼠标/键盘/ESC 从游戏手里截下来喂给 ImGui。
 // DirectInput 8 设备钩子已拆分至 ui/dinput_hook.cpp。
 #include "ui/input.h"
+#include "MinHook.h"
 
 #include <windows.h>
 
@@ -78,7 +79,7 @@ void feedInputChar(unsigned int wp, bool imeChar) {
         return;
     }
     // 组合（拼音）阶段的 ASCII 是按键回显，不是提交的文本
-    if ((imeComposing() || ime::active()) && wp >= 0x20 && wp < 0x7F) return;
+    if ((inputGate().imeComposing() || ime::active()) && wp >= 0x20 && wp < 0x7F) return;
 
     const char b = static_cast<char>(wp);
     const uint64_t now = GetTickCount64();
@@ -112,15 +113,15 @@ bool pointInPanel(int x, int y) {
 void feedMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (!runtime::overlayReady() || !isGameMessageContext(hwnd)) return;
     if (msg == WM_KILLFOCUS) {
-        if (ImGui::GetIO().WantTextInput || ime::active() || imeComposing())
-            logf("FOCUS 帧=%d 输入期间窗口失焦 输入法组合=%d", ImGui::GetFrameCount(), imeComposing());
+        if (ImGui::GetIO().WantTextInput || ime::active() || inputGate().imeComposing())
+            logf("FOCUS 帧=%d 输入期间窗口失焦 输入法组合=%d", ImGui::GetFrameCount(), inputGate().imeComposing());
         ime::reset(hwnd);
     }
     if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
         g_winInput.imeEcho.clear();
         if (wp == VK_ESCAPE) {
             if (lp & 0x40000000) return;
-            if (ime::active() || imeComposing()) {
+            if (ime::active() || inputGate().imeComposing()) {
                 ime::reset(hwnd);
                 (void)inputGate().consumeEscape();
                 return;
@@ -141,18 +142,25 @@ void feedMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 namespace input {
 namespace {
 
+PeekMessageFn originalPeek = nullptr;
+
+bool isKeyMessage(UINT msg) {
+    return msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYUP;
+}
+
+BOOL WINAPI hkPeekMessageA(LPMSG msg, HWND hwnd, UINT min, UINT max, UINT remove) {
+    return readMessage(originalPeek, msg, hwnd, min, max, remove);
+}
+
 LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     const WNDPROC orig = origWndProc();
-    const bool renderAlive = isPresentAliveForInput();
-    const bool ready = runtime::overlayReady();
-    const bool visible = runtime::panelVisible();
-    if (renderAlive && ready && isGameMessageContext(hwnd)) {
-        if (!visible && ime::isFullscreenSuppressed()) {
-            LRESULT imeOut = 0;
-            if (ime::handleSuppressedMessage(hwnd, msg, wp, lp, orig, imeOut)) return imeOut;
-        }
+    const bool active = isPresentAliveForInput() && runtime::overlayReady() && isGameMessageContext(hwnd);
+    auto policy = inputPolicy(active);
+    if (active && !policy.visible && ime::isFullscreenSuppressed()) {
+        LRESULT imeOut = 0;
+        if (ime::handleSuppressedMessage(hwnd, msg, wp, lp, orig, imeOut)) return imeOut;
     }
-    if (renderAlive && ready && visible && isGameMessageContext(hwnd)) {
+    if (policy.visible) {
         // 输入法消息先交给 ime（它自己决定是否消费）
         LRESULT imeOut = 0;
         if (ime::handleMessage(hwnd, msg, wp, lp, orig, imeOut)) return imeOut;
@@ -172,21 +180,46 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 y = pt.y;
             }
             // 只要指针在面板上，一律不往游戏那边传（避免拖动角色/触发技能）
-            if (io.WantCaptureMouse || pointInPanel(x, y)) return 1;
+            policy.includeMouseHit(io.WantCaptureMouse || pointInPanel(x, y));
+            if (policy.mouse) return 1;
         }
-        // 面板开着时 ESC 不传给游戏；交给渲染帧按「IME组合 → 弹窗 → 主面板」逐层消费
-        if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYUP) &&
-            wp == VK_ESCAPE) {
-            return 1;
-        }
-        if (io.WantCaptureKeyboard &&
-            (msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP))
-            return 1;
+        if (isKeyMessage(msg) && (wp == VK_ESCAPE || policy.keyboard || io.WantCaptureKeyboard)) return 1;
     }
     return CallWindowProcW(orig, hwnd, msg, wp, lp);
 }
 
 }  // namespace
+
+BOOL readMessage(PeekMessageFn next, LPMSG msg, HWND hwnd, UINT min, UINT max, UINT remove) {
+    for (int n = 0; n < 256; ++n) {
+        const BOOL got = next(msg, hwnd, min, max, remove);
+        if (!got || !msg || !(remove & PM_REMOVE) || !isGameMessageContext(msg->hwnd)) return got;
+        const auto policy = inputPolicy(isPresentAliveForInput());
+        if (!policy.visible) return got;
+        const UINT m = msg->message;
+        if (m == WM_IME_STARTCOMPOSITION) inputGate().markImeStart();
+        if (m == WM_IME_ENDCOMPOSITION) inputGate().markImeEnd();
+        const bool escape = isKeyMessage(m) && msg->wParam == VK_ESCAPE;
+        const bool key = policy.keyboard && (isKeyMessage(m) || m == WM_CHAR || m == WM_IME_CHAR);
+        const bool mouse = policy.mouse && m >= WM_MOUSEFIRST && m <= WM_MOUSELAST;
+        if (!escape && !key && !mouse) return got;
+        if (!escape && (m == WM_KEYDOWN || m == WM_SYSKEYDOWN)) TranslateMessage(msg);
+        feedMessage(msg->hwnd, m, msg->wParam, msg->lParam);
+    }
+    logf("FOCUS 队列连续拦截达到 256 条，下一条直接放行");
+    return next(msg, hwnd, min, max, remove);
+}
+
+void installMessageHook() {
+    void* target = reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "PeekMessageA"));
+    const auto result = MH_CreateHook(target, reinterpret_cast<void*>(&hkPeekMessageA),
+                                      reinterpret_cast<void**>(&originalPeek));
+    if (result == MH_OK) {
+        if (MH_EnableHook(target) == MH_OK) return;
+        MH_RemoveHook(target);
+    }
+    logf("WARN 消息队列输入过滤未启用，保留窗口过程和 DirectInput 输入处理");
+}
 
 WNDPROC install(HWND hwnd) {
     return reinterpret_cast<WNDPROC>(SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(wndProc)));

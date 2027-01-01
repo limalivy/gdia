@@ -1,5 +1,4 @@
 // 跨模块共享运行态与通知回调唯一存储实现：零裸 extern 全局变量、零 volatile long。
-#include "app/notify.h"
 #include "app/runtime_state.h"
 
 #include <atomic>
@@ -7,8 +6,6 @@
 
 namespace gdia {
 namespace {
-
-std::atomic<IncompatibleNotifierFn> g_incompatibleNotifier{nullptr};
 
 struct RuntimeStateStore {
     std::atomic<void*> engine{nullptr};
@@ -19,6 +16,9 @@ struct RuntimeStateStore {
     std::atomic<long> captured{0};
     std::atomic<long> returned{0};
 
+    std::atomic<bool> captureReady{false};
+    std::atomic<bool> groundPickup{false};
+    std::atomic<bool> lootFilter{false};
     std::atomic<bool> overlayReady{false};
     std::atomic<bool> panelVisible{false};
     std::atomic<bool> blockMouse{false};
@@ -32,17 +32,16 @@ RuntimeStateStore g_rt;
 
 }  // namespace
 
-void setIncompatibleNotifier(IncompatibleNotifierFn fn) {
-    g_incompatibleNotifier.store(fn, std::memory_order_release);
-}
-
-void notifyIncompatibleAlert(const char* titleUtf8, const char* detailUtf8) {
-    if (auto fn = g_incompatibleNotifier.load(std::memory_order_acquire)) {
-        fn(titleUtf8 ? titleUtf8 : "", detailUtf8 ? detailUtf8 : "");
-    }
-}
-
 namespace runtime {
+
+bool groundPickupAvailable() { return g_rt.groundPickup.load(); }
+bool lootFilterAvailable() { return g_rt.lootFilter.load(); }
+void setHookAvailability(bool ground, bool filter) {
+    g_rt.groundPickup.store(ground);
+    g_rt.lootFilter.store(filter);
+}
+bool captureReady() { return g_rt.captureReady.load(); }
+void setCaptureReady(bool ready) { g_rt.captureReady.store(ready); }
 
 void* gameEngine() { return g_rt.engine.load(std::memory_order_acquire); }
 void setGameEngine(void* engine) { g_rt.engine.store(engine, std::memory_order_release); }
@@ -106,7 +105,9 @@ void resetForTest() {
     g_rt.stashOpen.store(false, std::memory_order_release);
     g_rt.captured.store(0, std::memory_order_release);
     g_rt.returned.store(0, std::memory_order_release);
-    g_rt.overlayReady.store(false, std::memory_order_release);
+    setCaptureReady(false);
+    setHookAvailability(false, false);
+    setOverlayReady(false);
     resetOverlayGate();
     setPanelRect({});
 }

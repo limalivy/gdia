@@ -69,10 +69,10 @@ public:
             s.deletion.failMessage = delFail;
         }
 
-        s.settings.groundPickupAvailable = groundPickupAvailable();
+        s.settings.groundPickupAvailable = runtime::groundPickupAvailable();
         s.settings.groundPickupEnabled = item_transfer::groundPickupEnabled();
         s.settings.exclusiveFsImeSuppress = overlay::ime::exclusiveFsSuppressEnabled();
-        s.settings.lootFilterAvailable = lootFilterAvailable();
+        s.settings.lootFilterAvailable = runtime::lootFilterAvailable();
         s.settings.lootFilterConfig = loot_filter_service::config();
         s.settings.prefsInitialized = platform::user_prefs::initialized();
         if (s.settings.prefsInitialized) {

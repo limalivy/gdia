@@ -49,7 +49,8 @@ function Get-SourcePaths([string[]]$Names) {
 $memoryQuery = Join-Path $root 'tools\memory_query.cpp'
 $searchSources = @(Get-SourcePaths 'core\text','core\query','core\pinyin','core\pinyin_data')
 $coreSources = $searchSources + @(Get-SourcePaths 'core\panel_model','core\compare','core\library','core\loot_filter','core\session')
-$portSources = @(Get-SourcePaths 'game\ports\object_lifecycle','game\ports\world_port','game\ports\stash_port')
+$portSources = @(Get-SourcePaths 'game\ports\object_lifecycle','game\ports\world_port','game\ports\stash_port',
+    'game\ports\item_port','game\ports\abi_guard','game\ports\abi_self_test')
 $resourceSources = @(Get-SourcePaths 'platform\arz','platform\arc','platform\paths')
 $vaultSources = @(Get-SourcePaths 'platform\item_codec','platform\store_codec','platform\store_vault',
     'platform\store_legacy','platform\store_import')
@@ -95,16 +96,23 @@ if ($leak) {
     $leak | ForEach-Object { Write-Host "core 越层：$($_.Path):$($_.LineNumber) $($_.Line.Trim())" }
     throw 'core 层禁止依赖平台/UI/游戏头'
 }
-$abiLeak = $bizFiles | Select-String -Pattern 'game::api\(\)|kOff[A-Z]|MsvcSackMap|findSRV'
+$abiLeak = Select-String -LiteralPath $bizFiles -Pattern 'game::api\(\)|kOff[A-Z]|MsvcSackMap|findSRV|game/abi/msvc_abi\.h|MsvcGameTextVector'
 if ($abiLeak) {
     $abiLeak | ForEach-Object { Write-Host "业务层越界访问底层 ABI：$($_.Path):$($_.LineNumber) $($_.Line.Trim())" }
     throw '业务编排层（game/* 与 frame.cpp）禁止直调 game::api() 或定义裸偏移'
+}
+$gameFiles = Get-ChildItem (Join-Path $root 'src\game') -File -Include *.cpp, *.h -Recurse
+$portFiles = Get-ChildItem (Join-Path $root 'src\game\ports') -File -Include *.cpp, *.h -Recurse
+if (($gameFiles | Select-String -Pattern '#\s*include\s*"ui/') -or
+    ($portFiles | Select-String -Pattern '#\s*include\s*"app/') -or
+    (Select-String -LiteralPath $indexSources -Pattern 'store_internal\.h|g_vault\b')) {
+    throw '游戏逻辑禁止依赖 UI，游戏接口禁止依赖 app，检索库禁止读取主档内部状态'
 }
 $storeDecoupleFiles = @($coreFiles) +
     @(Get-ChildItem (Join-Path $root 'src\ui') -File -Include *.cpp, *.h -Recurse) +
     $bizFiles +
     $vaultSources + $indexSources
-$storeLeak = $storeDecoupleFiles | Select-String -Pattern 'storeUsesSteam|steam_cloud::|ISteamRemoteStorage|g_steamMode|\bisSteam\s*\('
+$storeLeak = Select-String -LiteralPath $storeDecoupleFiles -Pattern 'storeUsesSteam|steam_cloud::|ISteamRemoteStorage|g_steamMode|\bisSteam\s*\('
 if ($storeLeak) {
     $storeLeak | ForEach-Object { Write-Host "存储分层越界（禁止感知本地/Steam 分支）：$($_.Path):$($_.LineNumber) $($_.Line.Trim())" }
     throw 'core/ui/game业务层/store_vault 禁止感知本地或 Steam 存储后端'
@@ -153,7 +161,7 @@ Assert-SrcAllowList -Pattern '\b(descSetTypeResolver|descRebuild|descRebuildStar
 
 Assert-SrcAllowList -Pattern '#\s*include\s*"platform/(arz|arc)\.h"' -ErrorTitle 'UI 层与无关业务层禁止直接包含 platform/arz.h 或 platform/arc.h' -AllowedRelativePaths @('src\platform\arz.cpp', 'src\platform\arc.cpp', 'src\platform\icons.cpp',
                             'src\game\world_resources.cpp',
-                            'src\game\ports\stash_port.h', 'src\game\ports\stash_port.cpp')
+                            'src\game\ports\abi_self_test.cpp', 'src\game\ports\item_port.cpp')
 
 $vsSelfLeak = Select-String -LiteralPath (Join-Path $root 'src\game\vault_session.cpp') `
     -Pattern '#\s*include\s*"game/(item_transfer|desc_refresh|loot_filter_service|bridge)\.h"'
@@ -198,7 +206,7 @@ $panelQueryFiles = @(
     (Join-Path $root 'src\ui\panel_query.h'),
     (Join-Path $root 'src\ui\panel_query.cpp')
 )
-$pqImguiLeak = $panelQueryFiles | Select-String -Pattern '#\s*include\s*[<"]imgui'
+$pqImguiLeak = Select-String -LiteralPath $panelQueryFiles -Pattern '#\s*include\s*[<"]imgui'
 if ($pqImguiLeak) {
     $pqImguiLeak | ForEach-Object { Write-Host "面板宿主/查询层越界引入 ImGui：$($_.Path):$($_.LineNumber) $($_.Line.Trim())" }
     throw 'panel_host.h 与 panel_query.{h,cpp} 禁止依赖 ImGui'
@@ -326,10 +334,19 @@ if ($Test) {
         Remove-Item -LiteralPath $sqlWork -Recurse -Force -ErrorAction SilentlyContinue
     }
 
-    # 集成测试可访问四个业务/界面实现文件的内部状态，仅编入测试进程。排除 DLL 入口和重复的翻译单元。
+    Write-Host '== 运行独立装备流转测试（内存存档、模拟游戏，无钩子和绘制） =='
+    $transferExe = Join-Path $build 'gdib_item_transfer_tests.exe'
+    & $Compiler @flags -static -static-libgcc -static-libstdc++ `
+        -o $transferExe (Join-Path $root 'tests\item_transfer_test.cpp') `
+        (Get-Objects (Get-SourcePaths 'game\item_transfer','core\library','core\text','app\state'))
+    if ($LASTEXITCODE -ne 0) { throw '装备流转测试编译失败' }
+    & $transferExe
+    if ($LASTEXITCODE -ne 0) { throw '装备流转测试未通过' }
+
+    # 跳过 DLL 入口及集成测试中直接编译的实现。
     Write-Host "== 运行存档、取回、地面拾取、ImGui 和渲染状态回归 =="
     $included = @('src\app\main.cpp', 'src\game\world_resources.cpp', 'src\game\vault_session.cpp',
-                  'src\game\item_transfer.cpp', 'src\game\desc_refresh.cpp', 'src\game\loot_filter_service.cpp',
+                  'src\game\desc_refresh.cpp', 'src\game\loot_filter_service.cpp',
                   'src\game\hooks.cpp', 'src\ui\present.cpp') | ForEach-Object { Join-Path $root $_ }
     $integrationSources = @(Get-Objects ($sources | Where-Object { $_ -notin $included })) +
         @((Join-Path $root 'tests\p1_regression.cpp'), (Join-Path $root 'tests\p1_storage.cpp'))

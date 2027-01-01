@@ -69,4 +69,21 @@ inline InputGate& inputGate() {
     return gate;
 }
 
+// 每条消息或设备轮询只读取一次。不同输入源可以补充刚刚命中的鼠标位置。
+struct InputPolicy {
+    bool visible = false;
+    bool mouse = false;
+    bool keyboard = false;
+
+    void includeMouseHit(bool hit) {
+        if (visible && hit) mouse = keyboard = true;
+    }
+};
+
+inline InputPolicy inputPolicy(bool renderAlive) {
+    if (!renderAlive || !runtime::overlayReady() || !runtime::panelVisible()) return {};
+    const bool mouse = runtime::panelBlockMouse();
+    return {true, mouse, mouse || runtime::panelBlockKeyboard() || inputGate().imeComposing()};
+}
+
 }  // namespace gdia::overlay

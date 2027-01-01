@@ -5,6 +5,7 @@
 #include <string>
 #include <string_view>
 #include <optional>
+#include <vector>
 #include "core/text.h"
 
 namespace gdia {
@@ -29,13 +30,10 @@ bool isEquipmentClass(std::string_view cls);
 // 离线检查 DBR 是否声明 soulbound=1（替代 Game.dll!Item::IsSoulboundInDBR）。
 bool isSoulboundInDbr(const std::string& recordPath);
 
-// 启动活体自检样本（优先使用原版盐袋 a00_necklace.dbr + 合法前缀 + 适用附魔，兼容 Mod 缺省回退）。
-struct SelfTestSamples {
-    std::string baseItem;        // 必选：非灵魂绑定可装备物品
-    std::string prefixRecord;    // 可选：带名称的前缀（验证 prefixRecord 偏移语义）
-    std::string amuletEnchant;   // 可选：适用项链且 soulbound=1 的附魔（验证 enchantmentRecord + IsSoulbound）
-};
-bool findSelfTestSamples(SelfTestSamples& out);
+// 查询结果按值返回，释放锁后不保留数据库中的引用。
+std::vector<std::string> recordPaths(std::string_view prefix, size_t limit);
+bool hasTextField(const std::string& path, const char* name);
+bool flag(const std::string& path, const char* name);
 
 // 按 GameTextClass 查询游戏字体样式的默认颜色。
 std::optional<text::Color> textStyleColor(uint32_t cls);

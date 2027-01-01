@@ -18,7 +18,7 @@ bool tryCaptureGroundPickup(void* player, void* item);
 size_t sackCount();
 
 // 每帧推进待取回队列（仅游戏线程）
-void processInserts(bool refreshBusy);
+void processInserts(bool refreshBusy, uint64_t nowMs);
 void requestInsert(uint32_t id);
 void cancelPendingInserts();
 

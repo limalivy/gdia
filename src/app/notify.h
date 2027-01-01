@@ -11,9 +11,4 @@ void showWarnToast(const char* title, const char* detail, unsigned long long ms 
 void showAlertToast(const char* title, const char* detail, unsigned long long ms = 4500);
 }  // namespace overlay
 
-// 非阻塞不兼容告警回调（由生产入口 main.cpp 注册为异步 Windows 托盘气泡，离线测试默认空操作）
-using IncompatibleNotifierFn = void (*)(const char* titleUtf8, const char* detailUtf8);
-void setIncompatibleNotifier(IncompatibleNotifierFn fn);
-void notifyIncompatibleAlert(const char* titleUtf8, const char* detailUtf8);
-
 }  // namespace gdia

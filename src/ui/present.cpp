@@ -14,6 +14,7 @@
 #include "platform/win_utf8.h"
 #include "ui/ime.h"
 #include "ui/input.h"
+#include "ui/executable_module.h"
 #include "ui/input_gate.h"
 #include "ui/internal.h"
 #include "ui/panel.h"
@@ -50,7 +51,6 @@ struct OverlayRuntime {
     PresentWatchdog watchdog;
     session::State sessionState;
     ULONGLONG nextInitTry = 0;
-    std::atomic<bool> captureReady{false};
     bool dxObjectsReady = false;
     IPanelHost* panelHost = nullptr;
 
@@ -83,7 +83,7 @@ struct OverlayRuntime {
         watchdog.reset();
         sessionState = {};
         nextInitTry = 0;
-        captureReady.store(false, std::memory_order_release);
+        runtime::setCaptureReady(false);
         dxObjectsReady = false;
         disabled = false;
         pendingDeviceLossHr.store(S_OK, std::memory_order_release);
@@ -112,10 +112,9 @@ HWND boundHwnd() { return g_ov.boundHwnd.load(std::memory_order_acquire); }
 WNDPROC origWndProc() { return g_ov.origWndProc; }
 
 void setPanelHost(IPanelHost* host) { g_ov.panelHost = host; }
-bool captureReady() { return g_ov.captureReady.load(std::memory_order_acquire); }
 
 static void releaseTargetLocked() {
-    g_ov.captureReady.store(false, std::memory_order_release);
+    runtime::setCaptureReady(false);
     if (g_ov.rtv) { g_ov.rtv->Release(); g_ov.rtv = nullptr; }
     if (g_ov.bb) { g_ov.bb->Release(); g_ov.bb = nullptr; }
 }
@@ -127,7 +126,7 @@ static void releaseTarget() {
 
 static void suspendPanel(const char* reason) {
     const bool wasVisible = runtime::panelVisible();
-    g_ov.captureReady.store(false, std::memory_order_release);
+    runtime::setCaptureReady(false);
     // I03：非永久渲染失败或呈现停摆暂停绘制时同步解除独占全屏 IME 暂挂，恢复正常帧后再按当前状态重新决策
     ime::syncFullscreenSuppression(g_ov.hwnd, false);
     if (wasVisible || runtime::panelBlockMouse() || runtime::panelBlockKeyboard()) {
@@ -181,7 +180,7 @@ void tickPresentWatchdog() {
     const bool fgActive = (hw != nullptr) && (GetForegroundWindow() == hw) && !IsIconic(hw);
     const bool hasActiveGuard = runtime::panelVisible() || runtime::panelBlockMouse() ||
                                 runtime::panelBlockKeyboard() ||
-                                ime::isFullscreenSuppressed() || captureReady();
+                                ime::isFullscreenSuppressed() || runtime::captureReady();
     const auto action = g_ov.watchdog.onGameUpdate(GetTickCount64(), true, fgActive, hasActiveGuard);
     if (action == PresentWatchdog::Action::ReleaseOffThread) {
         logf("OVERLAY 主交换链 Present 已切换至非主线程，静默释放输入拦截");
@@ -519,13 +518,13 @@ static void drawFrame(IDXGISwapChain* sc) {
              atlas ? atlas->TexWidth : 0, atlas ? atlas->TexHeight : 0);
     }
     if (visibleNow) {
-        const bool wasIme = ime::active() || imeComposing();
+        const bool wasIme = ime::active() || inputGate().imeComposing();
         if (g_ov.panelHost) drawPanel(*g_ov.panelHost);
         const bool hadPopupAfter = popupOpen();
         finishEscape(wasIme, escapeOwned, hadPopupAfter);
         // 键盘与弹窗鼠标拦截与主面板矩形解耦：输入框/弹窗/下拉框活跃期间按键与弹窗点击均不穿透给游戏
         const ImGuiIO& io = ImGui::GetIO();
-        runtime::setPanelBlockKeyboard(io.WantCaptureKeyboard || io.WantTextInput || ime::active() || hadPopupAfter);
+        runtime::setPanelBlockKeyboard(io.WantCaptureKeyboard || io.WantTextInput || wasIme || hadPopupAfter);
         if (io.WantCaptureMouse || hadPopupAfter) runtime::setPanelBlockMouse(true);
     } else {
         (void)inputGate().consumeEscape();
@@ -609,10 +608,8 @@ static void afterPresent(bool isBound, HRESULT hr, const char* what) {
     } else {
         g_ov.watchdog.onValidMainThreadPresent(GetTickCount64());
         std::lock_guard<std::mutex> lk(g_ov.targetMu);
-        g_ov.captureReady.store(
-            runtime::overlayReady() && g_ov.origWndProc && g_ov.dxObjectsReady &&
-                g_ov.resizeInFlight == 0 && g_ov.bb && g_ov.rtv,
-            std::memory_order_release);
+        runtime::setCaptureReady(runtime::overlayReady() && g_ov.origWndProc && g_ov.dxObjectsReady &&
+                                 g_ov.resizeInFlight == 0 && g_ov.bb && g_ov.rtv);
     }
 }
 
@@ -745,63 +742,6 @@ static_assert(std::is_same<Present1Fn, ComFreeFn<decltype(&IDXGISwapChain1::Pres
 static_assert(std::is_same<ResizeFn, ComFreeFn<decltype(&IDXGISwapChain::ResizeBuffers)>::Type>::value &&
                   std::is_same<decltype(&hkResize), ResizeFn>::value,
               "ResizeFn / hkResize 必须与 IDXGISwapChain::ResizeBuffers 签名完全一致");
-
-// 槽位目标所在模块（仅用于诊断日志）。正常情况下是 dxgi.dll 自己的 Present/ResizeBuffers；
-// ReShade、DXVK、Special K 或 Steam 叠加层等第三方覆盖层可能将槽位指向其自身模块函数。
-struct SlotOwner {
-    HMODULE module = nullptr;
-    char name[64] = {};
-};
-
-static HMODULE currentModule() {
-    HMODULE self = nullptr;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       reinterpret_cast<LPCWSTR>(&currentModule), &self);
-    return self;
-}
-
-// 目标必须位于已加载非自身模块的 MEM_IMAGE 可读可执行页里，且首字节非 0xCC/0x00，才允许挂钩。
-// 注：使用 UNCHANGED_REFCOUNT 假定第三方覆盖层模块在交换链生命周期内保持驻留。
-static bool slotOwner(void* target, SlotOwner& owner) {
-    owner = SlotOwner{};
-    if (!target) return false;
-    MEMORY_BASIC_INFORMATION mbi = {};
-    if (!VirtualQuery(target, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT ||
-        mbi.Type != MEM_IMAGE) {
-        return false;
-    }
-    const DWORD prot = mbi.Protect & 0xFF;
-    if ((mbi.Protect & PAGE_GUARD) != 0 ||
-        (prot != PAGE_EXECUTE_READ && prot != PAGE_EXECUTE_READWRITE &&
-         prot != PAGE_EXECUTE_WRITECOPY)) {
-        return false;
-    }
-    HMODULE mod = nullptr;
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            reinterpret_cast<LPCWSTR>(target), &mod) ||
-        !mod || mbi.AllocationBase != static_cast<void*>(mod)) {
-        return false;
-    }
-    if (mod == currentModule()) return false;
-    const unsigned char first = *reinterpret_cast<const unsigned char*>(target);
-    if (first == 0xCC || first == 0x00) return false;
-    owner.module = mod;
-    wchar_t path[MAX_PATH * 2] = {};
-    const DWORD len = GetModuleFileNameW(mod, path, MAX_PATH * 2);
-    if (len > 0 && len < MAX_PATH * 2) {
-        const wchar_t* base = path;
-        for (const wchar_t* p = path; *p; ++p) {
-            if (*p == L'\\' || *p == L'/') base = p + 1;
-        }
-        const std::string utf8 = gdia::platform::win_utf8::toUtf8(base);
-        snprintf(owner.name, sizeof(owner.name), "%s", utf8.empty() ? "?" : utf8.c_str());
-    } else {
-        snprintf(owner.name, sizeof(owner.name), "?");
-    }
-    return true;
-}
 
 // 槽位可挂钩：目标在已加载非自身模块的 MEM_IMAGE 可执行页里即可。
 // 第三方覆盖层（ReShade / DXVK / Special K / Steam 叠加层等）抢先改写槽位时，
@@ -959,6 +899,7 @@ bool install(const char** failCodeOut, const char** failReasonOut) {
     dev->Release();
     DestroyWindow(hwnd);
     if (installed) {
+        input::installMessageHook();
         input::installDirectInputHooks();
         logf("OVERLAY 钩子就绪");
         return true;

@@ -18,19 +18,17 @@
 #include "game/api.h"
 #include "game/hook_plan.h"
 #include "game/ports/object_lifecycle.h"
+#include "game/ports/abi_guard.h"
+#include "game/ports/abi_self_test.h"
+#include "game/ports/item_port.h"
 #include "game/ports/stash_port.h"
 #include "game/ports/world_port.h"
 #include "game/symbols.h"
 #include "gdia.h"
 #include "platform/arz.h"
 
-// symbols.cpp 与 stash_port.cpp 使用 gdia::logf / overlay::showAlertToast；测试中记录告警次数。
 namespace gdia {
-static int g_testAlertToastCount = 0;
 void logf(const char*, ...) {}
-namespace overlay {
-void showAlertToast(const char*, const char*, unsigned long long) { ++g_testAlertToastCount; }
-}  // namespace overlay
 }  // namespace gdia
 
 namespace {
@@ -313,7 +311,7 @@ void testSymbolTableInvariants() {
     size_t count = 0;
     const SymDef* table = symbolTable(&count);
     CHECK(table != nullptr);
-    CHECK(count == 26);  // 极简 Vault-Only + 2 符号有限过滤：25 游戏/引擎 + 1 user32 = 26
+    CHECK(count == 25);  // 只统计游戏和引擎
 
     std::set<std::pair<std::string, std::string>> seenNames;
     std::set<void**> seenSlots;
@@ -373,7 +371,7 @@ void testSymbolTableInvariants() {
         }
     }
     CHECK(hasIeVtable && hasGiveItemToChar && hasGetObjectId && hasPassLootFilter);
-    CHECK(requiredCount == 12);  // 11 Game.dll 核心 + 1 user32（Engine.dll 全部可选降级）
+    CHECK(requiredCount == 11);  // 11 个必需的游戏导出
     CHECK(dataCount == 2);  // gEngine + vtableItemEquipment
 
     // findUniqueSlotInVtable：唯一命中、ICF 多槽碰撞拒绝、越界与空指针保护
@@ -458,7 +456,7 @@ void testZeroOffsetEquipmentAndReplicaGuard() {
 
     // 5.2 GuardedReplica 128B 运行期越界哨兵检测与熔断锁存（测尾部最后一个 qword）
     Api saved = api();
-    ports::resetReplicaLayoutMismatchForTest();
+    ports::resetAbiGuardsForTest();
     static int dummyItem = 1;
     api().getReplica = [](const void*, Replica* out) {
         writeMsvcString(out->baseRecord, "records/items/test/ok_sword.dbr");
@@ -489,7 +487,7 @@ void testZeroOffsetEquipmentAndReplicaGuard() {
         out->stackSize = 1;
     };
     CHECK(!ports::readItemReplica(&dummyItem, badRec));
-    ports::resetReplicaLayoutMismatchForTest();
+    ports::resetAbiGuardsForTest();
     CHECK(!ports::replicaLayoutMismatch());
 
     // 5.2b 模拟结构体中间插字段导致某个 MsvcString 读到野指针：不崩溃且立即触发只读熔断
@@ -502,10 +500,10 @@ void testZeroOffsetEquipmentAndReplicaGuard() {
     };
     CHECK(!ports::readItemReplica(&dummyItem, badRec));
     CHECK(ports::replicaLayoutMismatch());
-    ports::resetReplicaLayoutMismatchForTest();
+    ports::resetAbiGuardsForTest();
 
     // 5.2c GameTextLineW 布局异常自动熔断降级（不崩溃、不释放损坏指针）
-    ports::resetDisplayTextLayoutMismatchForTest();
+    ports::resetAbiGuardsForTest();
     CHECK(!ports::displayTextLayoutMismatch());
     static void* fakeDtVtable[4] = {};
     static auto fakeBadDisplayText = [](const void*, const void*, MsvcGameTextVector* outVec, bool) {
@@ -534,7 +532,7 @@ void testZeroOffsetEquipmentAndReplicaGuard() {
     badLine.text.ptr = reinterpret_cast<wchar_t*>(uintptr_t(0x34567));
     std::string outUtf8;
     CHECK(!tryReadMsvcWString(badLine.text, outUtf8));
-    ports::resetDisplayTextLayoutMismatchForTest();
+    ports::resetAbiGuardsForTest();
 
     // 5.3 共享仓库页选择：末页入库，严格倒数第二页取回
     static void* fakeSacks[4] = {
@@ -847,8 +845,7 @@ void testStartupCanarySelfTest() {
 
     auto resetEnv = [&]() {
         env = {};
-        g_testAlertToastCount = 0;
-        resetAbiGuardsForTest();
+    resetAbiGuardsForTest();
         api() = Api{};
         static int dummyEngine = 1, dummyPlayer = 2, dummyObjMgr = 3;
         (void)dummyEngine;
@@ -894,10 +891,10 @@ void testStartupCanarySelfTest() {
             return static_cast<const FakeItem*>(itemPtr)->soulbound;
         };
         setDisplayTextSlotForTest(3);
-        setIncompatibleNotifier([](const char*, const char*) { ++env.notifyCount; });
+        setAbiAlert([](const char*) { ++env.notifyCount; });
     };
 
-    arz::SelfTestSamples samples;
+    game::ports::SelfTestSamples samples;
     samples.baseItem = "records/items/gearaccessories/necklaces/a00_necklace.dbr";
     samples.prefixRecord = "records/items/lootaffixes/prefix/aa002a_exp_01.dbr";
     samples.amuletEnchant = "records/items/enchants/a09a_enchant.dbr";
@@ -909,7 +906,7 @@ void testStartupCanarySelfTest() {
         const SelfTestResult r = runStartupSelfTest(&engineTok, samples);
         CHECK(r.ok && !r.skipped && !abiReadOnlyLock());
         CHECK(env.created == 2 && env.destroyed == 2);
-        CHECK(g_testAlertToastCount == 0 && env.notifyCount == 0);
+        CHECK(env.notifyCount == 0);
     }
 
     // 8.2 反例：GetUIDisplayText 主虚表槽位未定位 -> 立即切只读并告警
@@ -918,7 +915,7 @@ void testStartupCanarySelfTest() {
     {
         const SelfTestResult r = runStartupSelfTest(&engineTok, samples);
         CHECK(!r.ok && !r.skipped && abiReadOnlyLock() && selfTestFailed());
-        CHECK(g_testAlertToastCount >= 1 && env.notifyCount >= 1);
+        CHECK(env.notifyCount >= 1);
     }
 
     // 8.3 反例：CreateItem 失败 -> 只读并告警
@@ -927,7 +924,7 @@ void testStartupCanarySelfTest() {
     {
         const SelfTestResult r = runStartupSelfTest(&engineTok, samples);
         CHECK(!r.ok && abiReadOnlyLock() && env.destroyed == 0);
-        CHECK(g_testAlertToastCount >= 1 && env.notifyCount >= 1);
+        CHECK(env.notifyCount >= 1);
     }
 
     // 8.4 反例：ItemReplicaInfo 128B 哨兵越界 -> 只读并告警，且临时探针仍被销毁无泄漏
@@ -937,7 +934,7 @@ void testStartupCanarySelfTest() {
         const SelfTestResult r = runStartupSelfTest(&engineTok, samples);
         CHECK(!r.ok && abiReadOnlyLock() && replicaLayoutMismatch());
         CHECK(env.created == 1 && env.destroyed == 1);
-        CHECK(g_testAlertToastCount >= 1 && env.notifyCount >= 1);
+        CHECK(env.notifyCount >= 1);
     }
 
     // 8.5 反例：IsSoulbound 语义反转（白板盐袋被判为 soulbound=true）-> 只读并告警
@@ -974,7 +971,7 @@ void testStartupCanarySelfTest() {
         const SelfTestResult r = runStartupSelfTest(&engineTok, samples);
         CHECK(!r.ok && abiReadOnlyLock() && displayTextLayoutMismatch());
         CHECK(env.created == 1 && env.destroyed == 1);
-        CHECK(g_testAlertToastCount >= 1 && env.notifyCount >= 1);
+        CHECK(env.notifyCount >= 1);
     }
 
     // 8.9 反例：GetUIDisplayText 返回 0 行 -> 只读并告警
@@ -1010,12 +1007,12 @@ void testStartupCanarySelfTest() {
         void* badVt[1] = {reinterpret_cast<void*>(tailBadFn)};
         struct { void** vt; } fakeObj{badVt};
         setDisplayTextSlotForTest(0);
-        setGameTextLineStrideForTest(64, true);
+        setGameTextLineStride(64, true);
         ItemRecord rec{};
-        MsvcGameTextVector scratch{};
+        DisplayTextBuffer scratch{};
         const auto st = fillDisplayText(&engineTok, &fakeObj, rec, true, &scratch);
         CHECK(st == DisplayTextStatus::LayoutMismatch && displayTextLayoutMismatch() && abiReadOnlyLock());
-        CHECK(scratch.begin == nullptr && scratch.end == nullptr && scratch.capEnd == nullptr);
+        CHECK(!scratch.allocated());
         CHECK(!canCreateManagedItem());  // R01：ABI 只读锁存后禁止继续造物
     }
 
@@ -1031,7 +1028,14 @@ void testStartupCanarySelfTest() {
         CHECK(!readItemReplica(&engineTok, outRec) && replicaLayoutMismatch() && abiReadOnlyLock());
     }
 
-    setIncompatibleNotifier(nullptr);
+    resetAbiGuardsForTest();
+    env.notifyCount = 0;
+    api().getObjectManager = nullptr;
+    CHECK(!recycleObject(&engineTok) && abiReadOnlyLock() && !canCreateManagedItem());
+    CHECK(std::string(abiLockCode()) == "E133" && env.notifyCount == 1);
+    CHECK(!recycleObject(&engineTok) && env.notifyCount == 1);
+    CHECK(!latchAbiFailure(AbiFailure::SelfTest, "E105") && std::string(abiLockCode()) == "E133");
+    setAbiAlert(nullptr);
     resetAbiGuardsForTest();
     setDisplayTextSlotForTest(savedSlot);
     api() = savedApi;
@@ -1330,7 +1334,7 @@ void testGameTextLineAutoStrideProbing() {
     Api savedApi = api();
     const int savedSlot = displayTextSlot();
     static int engTok = 1, plyTok = 2, omTok = 3;
-    gdia::arz::SelfTestSamples samples;
+    gdia::game::ports::SelfTestSamples samples;
     samples.baseItem = "records/items/gearaccessories/necklaces/a00_necklace.dbr";
     samples.prefixRecord = "records/items/lootaffixes/prefix/aa002a_exp_01.dbr";
     samples.amuletEnchant = "records/items/enchants/a09a_enchant.dbr";
@@ -1388,12 +1392,12 @@ void testGameTextLineAutoStrideProbing() {
         CHECK(rec1.lines.size() == 3 && rec1.lines[0].text == "Explorer's Bag of Salt");
         CHECK(rec1.lines[2].cls == 43 && rec1.lines[2].text == "+25% Pierce Resistance [Enchanted]");
 
-        MsvcGameTextVector scratch{};
+        DisplayTextBuffer scratch{};
         ItemRecord rec2{};
         CHECK(fillDisplayText(&engTok, &liveItem, rec2, true, &scratch) == DisplayTextStatus::Ok);
-        CHECK(rec2.lines.size() == 3 && scratch.begin != nullptr && scratch.end == scratch.begin);
-        freeGameTextVector(scratch, gameTextLineStride());
-        CHECK(scratch.begin == nullptr);
+        CHECK(rec2.lines.size() == 3 && scratch.allocated());
+        scratch.reset();
+        CHECK(!scratch.allocated());
     }
 
     // 10.5 端到端反例：text 偏移前插移位 → 自检自动探测失败并锁存只读保护
@@ -1410,7 +1414,7 @@ void testGameTextLineAutoStrideProbing() {
     dynEnv = {72, offsetof(GameTextLineW, text), 0};
     setupDynApi();
     {
-        gdia::arz::SelfTestSamples emptySamples{};
+        gdia::game::ports::SelfTestSamples emptySamples{};
         const SelfTestResult skipped = runStartupSelfTest(&engTok, emptySamples);
         CHECK(skipped.skipped && !skipped.ok && !abiReadOnlyLock() && !gameTextLineStrideProbed());
 
@@ -1570,7 +1574,7 @@ void testReplicaSsoCanaryAndTailFootprint() {
     Api savedApi = api();
     const int savedSlot = displayTextSlot();
     static int engTok = 11, plyTok = 12, omTok = 13;
-    gdia::arz::SelfTestSamples samples;
+    gdia::game::ports::SelfTestSamples samples;
     samples.baseItem = "records/items/gearaccessories/necklaces/a00_necklace.dbr";
     samples.prefixRecord = "records/items/lootaffixes/prefix/aa002a_exp_01.dbr";
     samples.amuletEnchant = "records/items/enchants/a09a_enchant.dbr";

@@ -40,6 +40,11 @@ long returnedCount();
 void incrementReturned();
 
 // ---- 覆盖层渲染与输入门控状态（单一事实源：合并原 g_panelVisible 与 overlay::g_visible）
+bool groundPickupAvailable();
+bool lootFilterAvailable();
+void setHookAvailability(bool ground, bool filter);
+bool captureReady();
+void setCaptureReady(bool ready);
 bool overlayReady();
 void setOverlayReady(bool ready);
 

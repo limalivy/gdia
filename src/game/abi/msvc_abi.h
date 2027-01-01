@@ -325,33 +325,7 @@ inline void freeReplica(Replica& rep) {
     freeMsvcString(rep.ascendant2);
 }
 
-// 严格构建 ItemReplicaInfo：任一身份字符串写入失败即全量释放并返回 false（G07）。
-inline bool tryBuildItemReplica(const ItemRecord& r, Replica& rep) {
-    initReplica(rep);
-    if (r.baseRecord.empty()) return false;
-    rep.id = 0;
-    rep.stackSize = 1;
-    rep.seed = r.seed;
-    rep.gameAffixRerolls = r.seedRerolls;
-    rep.gameSeedRerolls = r.affixRerolls;
-    rep.relicSeed = r.relicSeed;
-    rep.enchantmentLevel = r.enchantmentLevel;
-    rep.enchantmentSeed = r.enchantmentSeed;
-    rep.var1 = r.var1;
-    const bool ok =
-        tryWriteMsvcString(rep.baseRecord, r.baseRecord) &&
-        tryWriteMsvcString(rep.prefixRecord, r.prefixRecord) &&
-        tryWriteMsvcString(rep.suffixRecord, r.suffixRecord) &&
-        tryWriteMsvcString(rep.modifierRecord, r.modifierRecord) &&
-        tryWriteMsvcString(rep.materiaRecord, r.materiaRecord) &&
-        tryWriteMsvcString(rep.relicBonus, r.relicBonus) &&
-        tryWriteMsvcString(rep.enchantmentRecord, r.enchantmentRecord) &&
-        tryWriteMsvcString(rep.transmuteRecord, r.transmuteRecord) &&
-        tryWriteMsvcString(rep.ascendant1, r.ascendant1) &&
-        tryWriteMsvcString(rep.ascendant2, r.ascendant2);
-    if (!ok) freeReplica(rep);
-    return ok;
-}
+bool tryBuildItemReplica(const ItemRecord& record, Replica& replica);
 
 struct ScopedReplica {
     Replica rep;

@@ -15,7 +15,7 @@
 #include "app/notify.h"
 #include "app/runtime_state.h"
 #include "core/library.h"
-#include "game/ports/stash_port.h"
+#include "game/ports/abi_guard.h"
 #include "game/ports/world_port.h"
 #include "game/world_resources.h"
 #include "gdia.h"

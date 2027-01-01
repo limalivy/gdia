@@ -12,14 +12,15 @@
 #include "app/runtime_state.h"
 #include "core/library.h"
 #include "core/text.h"
+#include "core/characters.h"
 #include "game/desc_refresh.h"
-#include "game/hooks.h"
 #include "game/ports/object_lifecycle.h"
+#include "game/ports/abi_guard.h"
+#include "game/ports/item_port.h"
 #include "game/ports/stash_port.h"
 #include "game/ports/world_port.h"
 #include "game/vault_session.h"
 #include "game/world_resources.h"
-#include "gdia.h"
 #include "platform/log.h"
 #include "platform/user_prefs.h"
 
@@ -70,10 +71,6 @@ uint64_t wallClockTimeMs() {
     return ticks > kEpochDiff100ns ? (ticks - kEpochDiff100ns) / 10000ULL : 0ULL;
 }
 
-bool canArchiveItem(void* item) {
-    return game::ports::canCreateManagedItem() && game::ports::canArchiveItem(item);
-}
-
 void notifyLibraryFull(const char* source) {
     const uint64_t now = GetTickCount64();
     const size_t cur = lib::count();
@@ -88,17 +85,9 @@ void notifyLibraryFull(const char* source) {
     overlay::showWarnToast("装备数量已达到上限 [W101]", detail, 4500);
 }
 
-bool readCaptureRecord(void* item, ItemRecord& r) {
+bool completeCaptureRecord(void* item, ItemRecord& r) {
     const auto started = PerfClock::now();
-    if (!game::ports::readItemReplica(item, r)) {
-        logf("CAPTURE 跳过：Replica 副本读取失败或 baseRecord 为空");
-        return false;
-    }
     r.timeMs = wallClockTimeMs();
-    if (r.stackSize > 1) {
-        logf("CAPTURE 跳过：堆叠物品 stackSize=%u（留在游戏里，不入库）", r.stackSize);
-        return false;
-    }
     const int mode = currentMode();
     if (mode < 0) {
         logf("CAPTURE 跳过：拿不到当前模式（角色未加载），物品留在游戏里");
@@ -129,10 +118,19 @@ bool saveCapturedRecord(ItemRecord& r, const char* source) {
     return vault::depositItem(runtime::gameEngine(), desc_refresh::busy(), r, source);
 }
 
+bool prepareCapture(void* item, ItemRecord& record, const char* source) {
+    if (!game::ports::canCreateManagedItem() || !game::ports::readArchivableItem(item, record)) return false;
+    if (lib::isFull()) {
+        notifyLibraryFull(source);
+        return false;
+    }
+    return completeCaptureRecord(item, record);
+}
+
 bool captureItem(void* item) {
     const auto started = PerfClock::now();
     ItemRecord r;
-    if (!readCaptureRecord(item, r)) return false;
+    if (!prepareCapture(item, r, "共享仓库")) return false;
 
     if (!saveCapturedRecord(r, "共享仓库")) {
         logf("CAPTURE 跳过：存储写入失败，物品留在仓库 [E501]");
@@ -159,11 +157,7 @@ std::string shortenUtf8ModLabel(std::string_view mod, size_t maxChars = 32) {
     size_t chars = 0;
     while (i < mod.size() && chars < maxChars) {
         const unsigned char c = static_cast<unsigned char>(mod[i]);
-        size_t step = 1;
-        if ((c & 0x80u) == 0) step = 1;
-        else if ((c & 0xE0u) == 0xC0u) step = 2;
-        else if ((c & 0xF0u) == 0xE0u) step = 3;
-        else if ((c & 0xF8u) == 0xF0u) step = 4;
+        const size_t step = text::utf8Length(c);
         if (i + step > mod.size()) break;
         i += step;
         ++chars;
@@ -196,7 +190,7 @@ bool setGroundPickupEnabled(bool enabled) {
 bool canObserveGroundPickup() {
     if (runtime::mainThreadId() != GetCurrentThreadId()) return false;
     void* const engine = runtime::gameEngine();
-    return overlay::captureReady() && groundPickupAvailable() && groundPickupEnabled() &&
+    return runtime::captureReady() && runtime::groundPickupAvailable() && groundPickupEnabled() &&
            engine && runtime::worldAlive() && game::ports::isSinglePlayer() &&
            vault::canDeposit(engine, desc_refresh::busy());
 }
@@ -204,15 +198,10 @@ bool canObserveGroundPickup() {
 bool tryCaptureGroundPickup(void* player, void* item) {
     using namespace item_transfer_detail;
     if (!canObserveGroundPickup()) return false;
-    if (!player || !item || player != game::ports::mainPlayer(runtime::gameEngine()) || !canArchiveItem(item))
-        return false;
-    if (lib::isFull()) {
-        notifyLibraryFull("地面拾取");
-        return false;
-    }
+    if (!player || !item || player != game::ports::mainPlayer(runtime::gameEngine())) return false;
 
     ItemRecord record;
-    if (!readCaptureRecord(item, record)) return false;
+    if (!prepareCapture(item, record, "地面拾取")) return false;
     if (!saveCapturedRecord(record, "地面拾取")) {
         logf("CAPTURE 地面拾取：存储写入失败，装备退回角色背包 [E502]");
         overlay::showAlertToast("地面自动入库失败 [E502]",
@@ -228,24 +217,19 @@ bool tryCaptureGroundPickup(void* player, void* item) {
 
 bool tryCapture(void* sack, void* item) {
     using namespace item_transfer_detail;
-    if (g_xfer.inserting || !overlay::captureReady() || !item || !sack) return false;
+    if (g_xfer.inserting || !runtime::captureReady() || !item || !sack) return false;
     const uint32_t mainTid = runtime::mainThreadId();
     if (mainTid != 0 && mainTid != GetCurrentThreadId()) return false;
     void* const engine = runtime::gameEngine();
     if (!runtime::worldAlive() || !game::ports::isTransferOpen(engine)) return false;
     if (!vault::canDeposit(engine, desc_refresh::busy())) return false;
     if (sack != intakeSack()) return false;
-    if (!canArchiveItem(item)) return false;
-    if (lib::isFull()) {
-        notifyLibraryFull("共享仓库");
-        return false;
-    }
     return captureItem(item);
 }
 
 size_t sackCount() { return item_transfer_detail::transferSackCount(); }
 
-void processInserts(bool isRefreshBusy) {
+void processInserts(bool isRefreshBusy, uint64_t now) {
     using namespace item_transfer_detail;
     void* const engine = runtime::gameEngine();
     if (!engine) return;
@@ -257,7 +241,6 @@ void processInserts(bool isRefreshBusy) {
         g_xfer.addRejectToastId = 0;
         uint32_t id = 0;
         if (lib::pendingFront(id)) {
-            const uint64_t now = GetTickCount64();
             if (now - g_xfer.lastInsertFailLogMs > 10000) {
                 g_xfer.lastInsertFailLogMs = now;
                 logf("INSERT 等待：共享仓库还没打开（id=%u，打开共享仓库后自动回填）", id);
@@ -267,7 +250,7 @@ void processInserts(bool isRefreshBusy) {
     }
     void* curPlayer = game::ports::mainPlayer(engine);
     if (!curPlayer || !runtime::worldAlive()) return;
-    if (GetTickCount64() < g_xfer.insertRetryAtMs) return;
+    if (now < g_xfer.insertRetryAtMs) return;
 
     constexpr auto kInsertFrameBudget = std::chrono::milliseconds(10);
     constexpr int kMaxItemsPerFrame = 8;
@@ -282,7 +265,6 @@ void processInserts(bool isRefreshBusy) {
 
     while (processedThisFrame < kMaxItemsPerFrame) {
         if (!runtime::stashOpen() || !vault::canProcessInserts(engine, isRefreshBusy)) break;
-        const uint64_t now = GetTickCount64();
 
         uint32_t id = 0;
         if (!lib::pendingFront(id)) {
@@ -424,7 +406,7 @@ void processInserts(bool isRefreshBusy) {
 
         const bool skipSound = (now - g_xfer.lastInsertSoundMs) < 300;
         g_xfer.inserting = true;
-        const bool added = callOriginalAddItem(sack, pos, item, skipSound);
+        const bool added = game::ports::callOriginalAddItem(sack, pos, item, skipSound);
         g_xfer.inserting = false;
         logf("INSERT[4/4] AddItem -> %d (skipSound=%d)", added ? 1 : 0, skipSound ? 1 : 0);
         if (!added) {

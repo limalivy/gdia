@@ -14,6 +14,8 @@
 #include "gdia.h"
 #include "ui/dinput_filter.h"
 #include "ui/internal.h"
+#include "ui/executable_module.h"
+#include "ui/input_gate.h"
 
 namespace gdia {
 namespace overlay {
@@ -82,51 +84,16 @@ struct DirectInputState {
 
 DirectInputState g_di;
 
-// 校验目标地址位于某个已加载 PE 模块的可执行页（兼容原生 dinput8.dll 与 Steam Overlay 等包装层）
-bool addrInValidExecModule(const void* addr, char* modNameOut, size_t cap) {
-    if (modNameOut && cap > 0) modNameOut[0] = '\0';
-    if (!addr) return false;
-    MEMORY_BASIC_INFORMATION mbi = {};
-    if (!VirtualQuery(addr, &mbi, sizeof(mbi))) return false;
-    if (mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_GUARD) != 0) return false;
-    const DWORD prot = mbi.Protect & 0xFF;
-    if (prot != PAGE_EXECUTE && prot != PAGE_EXECUTE_READ && prot != PAGE_EXECUTE_READWRITE &&
-        prot != PAGE_EXECUTE_WRITECOPY) {
-        return false;
-    }
-    const unsigned char b = *static_cast<const unsigned char*>(addr);
-    if (b == 0x00 || b == 0xCC) return false;
-    HMODULE owner = nullptr;
-    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            static_cast<LPCSTR>(addr), &owner) ||
-        !owner || reinterpret_cast<void*>(owner) != mbi.AllocationBase) {
-        return false;
-    }
-    if (modNameOut && cap > 0) {
-        char path[MAX_PATH] = {};
-        if (GetModuleFileNameA(owner, path, MAX_PATH) > 0) {
-            const char* base = std::strrchr(path, '\\');
-            base = base ? (base + 1) : path;
-            std::snprintf(modNameOut, cap, "%s", base);
+InputPolicy devicePolicy(bool alive) {
+    auto policy = inputPolicy(alive);
+    // 捕获两帧之间刚移入面板的鼠标，避免点击穿透。
+    if (policy.visible && !policy.mouse) {
+        if (auto hwnd = boundHwnd()) {
+            POINT pt{};
+            policy.includeMouseHit(GetCursorPos(&pt) && ScreenToClient(hwnd, &pt) && pointInPanel(pt.x, pt.y));
         }
     }
-    return true;
-}
-
-// 实时判定指针是否位于盒子面板或弹窗上，避免快速移入面板即刻点击产生 1 帧漏点
-bool shouldBlockDiMouseNow() {
-    if (!isPresentAliveForInput() || !runtime::overlayReady() || !runtime::panelVisible()) return false;
-    if (runtime::panelBlockMouse()) return true;
-    if (HWND hw = boundHwnd()) {
-        POINT pt = {};
-        if (GetCursorPos(&pt) && ScreenToClient(hw, &pt) && pointInPanel(pt.x, pt.y)) return true;
-    }
-    return false;
-}
-
-bool shouldBlockDiKeyboardNow() {
-    if (!isPresentAliveForInput() || !runtime::overlayReady() || !runtime::panelVisible()) return false;
-    return runtime::panelBlockKeyboard() || shouldBlockDiMouseNow();
+    return policy;
 }
 
 void registerDiDeviceLocked(void* dev, DiDevKind kind) {
@@ -176,7 +143,7 @@ DiDevKind probeDiDeviceKind(void* dev) {
     void** vt = *reinterpret_cast<void***>(dev);
     if (!ptrReadable(vt, (kDiDevSlotGetDeviceInfo + 1) * sizeof(void*))) return DiDevKind::Unknown;
     void* infoFn = vt[kDiDevSlotGetDeviceInfo];
-    if (!addrInValidExecModule(infoFn, nullptr, 0)) return DiDevKind::Unknown;
+    if (!executableTarget(infoFn)) return DiDevKind::Unknown;
     DiDeviceInstanceA inst = {};
     inst.dwSize = sizeof(inst);
     const HRESULT hr = reinterpret_cast<DiGetDeviceInfoFn>(infoFn)(dev, &inst);
@@ -192,6 +159,7 @@ HRESULT WINAPI hkDiGetDeviceStateCommon(DiGetDeviceStateFn orig, void* dev, DWOR
     if (FAILED(hr) || !lpvData) return hr;
 
     const bool renderAlive = isPresentAliveForInput();
+    const auto policy = devicePolicy(renderAlive);
     // I01：仅在原函数成功返回后按 cbData 登记设备身份
     std::lock_guard<std::mutex> lk(g_di.mu);
     if (cbData == 16 || cbData == 20) {
@@ -200,15 +168,14 @@ HRESULT WINAPI hkDiGetDeviceStateCommon(DiGetDeviceStateFn orig, void* dev, DWOR
             if (isPresentStalled()) g_di.filter.reset();
             return hr;
         }
-        g_di.filter.filterMouseState(cbData, lpvData, shouldBlockDiMouseNow());
+        g_di.filter.filterMouseState(cbData, lpvData, policy.mouse);
     } else if (cbData == 256) {
         registerDiDeviceLocked(dev, DiDevKind::Keyboard);
         if (!renderAlive) {
             if (isPresentStalled()) g_di.filter.reset();
             return hr;
         }
-        g_di.filter.filterKeyboardState(cbData, lpvData, runtime::overlayReady() && runtime::panelVisible(),
-                                        shouldBlockDiKeyboardNow());
+        g_di.filter.filterKeyboardState(cbData, lpvData, policy.visible, policy.keyboard);
     }
     return hr;
 }
@@ -246,20 +213,21 @@ HRESULT WINAPI hkDiGetDeviceDataCommon(DiGetDeviceDataFn orig, void* dev, DWORD 
     auto* items = static_cast<dinput::ObjectData*>(rgdod);
 
     const bool renderAlive = isPresentAliveForInput();
+    const auto policy = devicePolicy(renderAlive);
     std::lock_guard<std::mutex> lk(g_di.mu);
     if (!renderAlive) {
         if (isPresentStalled()) g_di.filter.reset();
         return hr;
     }
     if (kind == DiDevKind::Mouse) {
-        const bool blockMouse = shouldBlockDiMouseNow();
+        const bool blockMouse = policy.mouse;
         if (items && count > 0) {
             *pdwInOut = g_di.filter.filterMouseData(items, count, blockMouse, peek);
         }
         if (blockMouse && hr == kDiBufferOverflow) return S_OK;
     } else if (kind == DiDevKind::Keyboard) {
-        const bool visible = runtime::overlayReady() && runtime::panelVisible();
-        const bool blockKbd = shouldBlockDiKeyboardNow();
+        const bool visible = policy.visible;
+        const bool blockKbd = policy.keyboard;
         if (items && count > 0) {
             *pdwInOut = g_di.filter.filterKeyboardData(items, count, visible, blockKbd, peek);
         }
@@ -333,10 +301,8 @@ bool installDirectInputHooks() {
     releaseCom(mouseDev);
     releaseCom(di);
 
-    char modState[64] = {};
-    char modData[64] = {};
-    if (!addrInValidExecModule(targetState, modState, sizeof(modState)) ||
-        !addrInValidExecModule(targetData, modData, sizeof(modData))) {
+    SlotOwner modState, modData;
+    if (!slotOwner(targetState, modState) || !slotOwner(targetData, modData)) {
         logf("WARN DirectInput8 虚表槽位校验未通过（state=%p data=%p），放弃挂载", targetState, targetData);
         return false;
     }
@@ -377,18 +343,18 @@ bool installDirectInputHooks() {
                   reinterpret_cast<void*>(hkDiGetDeviceData),
                   reinterpret_cast<void**>(&g_di.origGetDeviceState),
                   reinterpret_cast<void**>(&g_di.origGetDeviceData))) {
-        logf("WARN DirectInput8 MinHook 挂载失败（%s!%p / %s!%p）", modState, targetState, modData, targetData);
+        logf("WARN DirectInput8 MinHook 挂载失败（%s!%p / %s!%p）", modState.name, targetState, modData.name, targetData);
         return false;
     }
 
     // I01：独立检查键鼠各自方法地址，兼容只共享 GetDeviceState 或只共享 GetDeviceData 的封装层
     bool kbdStateHooked = (kbdState == targetState);
     bool kbdDataHooked = (kbdData == targetData);
-    if (!kbdStateHooked && kbdState && addrInValidExecModule(kbdState, nullptr, 0)) {
+    if (!kbdStateHooked && kbdState && executableTarget(kbdState)) {
         kbdStateHooked = hookOne(kbdState, reinterpret_cast<void*>(hkDiKbdGetDeviceState),
                                  reinterpret_cast<void**>(&g_di.origKbdGetDeviceState));
     }
-    if (!kbdDataHooked && kbdData && addrInValidExecModule(kbdData, nullptr, 0)) {
+    if (!kbdDataHooked && kbdData && executableTarget(kbdData)) {
         kbdDataHooked = hookOne(kbdData, reinterpret_cast<void*>(hkDiKbdGetDeviceData),
                                 reinterpret_cast<void**>(&g_di.origKbdGetDeviceData));
     }
@@ -396,7 +362,7 @@ bool installDirectInputHooks() {
 
     g_di.installed.store(true, std::memory_order_release);
     logf("DINPUT8 输入拦截就绪（state=%s!%p data=%s!%p 键鼠共享虚表=%d 键盘拦截=%d）",
-         modState, targetState, modData, targetData, sameKbdVtable ? 1 : 0, kbdHooked ? 1 : 0);
+         modState.name, targetState, modData.name, targetData, sameKbdVtable ? 1 : 0, kbdHooked ? 1 : 0);
     return true;
 }
 

@@ -15,9 +15,9 @@
 #include "core/library.h"
 #include "core/store_port.h"
 #include "core/text.h"
-#include "game/abi/msvc_abi.h"
 #include "game/ports/object_lifecycle.h"
-#include "game/ports/stash_port.h"
+#include "game/ports/abi_guard.h"
+#include "game/ports/item_port.h"
 #include "game/ports/world_port.h"
 #include "game/symbols.h"
 #include "game/vault_session.h"
@@ -57,7 +57,7 @@ struct RefreshState {
     std::string sourceStamp;
     size_t pendingCount = 0;
     uint64_t writeStartMutationEpoch = 0;
-    MsvcGameTextVector textVec = {};
+    game::ports::DisplayTextBuffer textVec;
     RefreshPerf perf;
 
     void reset() {
@@ -78,7 +78,7 @@ struct RefreshState {
         sourceStamp.clear();
         pendingCount = 0;
         writeStartMutationEpoch = 0;
-        textVec = {};
+        textVec.reset();
         perf = {};
     }
 };
@@ -394,7 +394,7 @@ void stepRefresh() {
     // G05：世界或角色退出时立即中止本轮刷新，防止带空角色调用 GetUIDisplayText
     std::string mod;
     if (!game::ports::mainPlayer(runtime::gameEngine()) || !game::ports::queryActiveModName(mod) || mod != g_ref.mod) {
-        freeGameTextVector(g_ref.textVec, game::ports::gameTextLineStride());
+        g_ref.textVec.reset();
         logf("REFRESH 中止：角色已离开世界，保持旧描述缓存");
         finishRefreshState(false);
         return;
@@ -429,7 +429,7 @@ void stepRefresh() {
         return;
     }
 
-    freeGameTextVector(g_ref.textVec, game::ports::gameTextLineStride());
+    g_ref.textVec.reset();
     logRefreshProgress("文本生成结束");
 
     const long failedCnt = g_ref.failed.load(std::memory_order_relaxed);

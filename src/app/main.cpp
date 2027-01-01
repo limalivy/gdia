@@ -1,5 +1,7 @@
 // GDIB.dll 入口：一切初始化都放到独立线程（DllMain 里不能建 D3D 设备）
 #include "gdia.h"
+#include "game/hooks.h"
+#include "game/ports/abi_guard.h"
 #include "app/live_panel_host.h"
 #include "game/symbols.h"
 #include "platform/game_executable.h"
@@ -122,11 +124,20 @@ void notifyRuntimeIncompatibleAsync(const char* titleUtf8, const char* detailUtf
     }
 }
 
+void onAbiFailure(const char* code) {
+    const bool recycle = std::strcmp(code, "E133") == 0;
+    const char* detail = recycle ? "临时装备未能交还引擎，请重启游戏后再试。"
+                                 : "仍可查看和搜索已有装备，暂不能存入或取出，请更新盒子。";
+    char title[128]{};
+    std::snprintf(title, sizeof(title), "装备盒子已切换只读保护 [%s]", code);
+    gdia::overlay::showAlertToast(title, detail, 10000);
+    notifyRuntimeIncompatibleAsync(title, detail);
+}
 }  // namespace
 
 static DWORD WINAPI worker(LPVOID) {
     if (!gdia::platform::isX64GameProcess() || !g_processInstanceGuard.owns()) return 0;
-    gdia::setIncompatibleNotifier(notifyRuntimeIncompatibleAsync);
+    gdia::game::ports::setAbiAlert(onAbiFailure);
     gdia::logInit();
     gdia::logf("=== GDIB 载入 pid=%lu commit=%s ===", GetCurrentProcessId(), gdia::kBuildGitCommit);
 
@@ -213,6 +224,7 @@ static DWORD WINAPI worker(LPVOID) {
     gdia::logPerfMem("worker.overlayInstall", gdia::perfMs(gdia::PerfClock::now() - tOverlay));
     gdia::logPerfMem("worker.total", gdia::perfMs(gdia::PerfClock::now() - initStarted));
     if (!overlayOk) {
+        gdia::uninstallHooks();
         const std::string titleUtf8 =
             std::string("装备盒子界面启动受阻 [") + (overlayFailCode ? overlayFailCode : "E114") + "]";
         const std::wstring titleW = gdia::platform::win_utf8::toWide(titleUtf8);

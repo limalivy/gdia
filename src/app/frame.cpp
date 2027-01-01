@@ -130,7 +130,7 @@ void onGameFrame(void* engine) {
     vault::processCloudModeSync(refBusyNow, repRunning);
     vault::processStoreRecovery(refBusyNow, repRunning);
     vault::processDelete(refBusyNow);
-    item_transfer::processInserts(refBusyNow);
+    item_transfer::processInserts(refBusyNow, GetTickCount64());
     vault::processStoreCheckpoint(refBusyNow);
 }
 

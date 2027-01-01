@@ -26,15 +26,9 @@ inline constexpr const char* kBuildGitCommit = "unknown";
 #endif
 
 // ---- 初始化与运行期跨层入口
-bool installHooks();
 bool storeInitialized();
 bool refreshBusy();       // 正在重建缓存（Present 帧状态机期间禁止收起面板）
 void pumpGameIcons(ID3D11Device* device);
-
-// ---- 可选游戏钩子能力位与输入法组合态（由 game/hooks.cpp 提供）
-bool groundPickupAvailable();
-bool lootFilterAvailable();
-bool imeComposing();
 
 namespace overlay {
 
@@ -42,7 +36,6 @@ class IPanelHost;
 
 void setPanelHost(IPanelHost* host);
 bool install(const char** failCodeOut = nullptr, const char** failReasonOut = nullptr);
-bool captureReady();  // 首帧呈现且窗口输入可用，才允许从游戏接收新装备
 
 // 队列层拦截下来的鼠标消息由这里喂给 ImGui（此时窗口过程收不到）
 void feedMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);

@@ -6,6 +6,10 @@ namespace gdia {
 namespace overlay {
 namespace input {
 
+using PeekMessageFn = decltype(&PeekMessageA);
+void installMessageHook();
+BOOL readMessage(PeekMessageFn next, LPMSG msg, HWND hwnd, UINT min, UINT max, UINT remove);
+
 // 子类化游戏窗口过程，返回原过程（面板的鼠标/键盘/ESC 拦截都在这里）
 WNDPROC install(HWND hwnd);
 // 挂钩系统 dinput8.dll 的 IDirectInputDevice8A::GetDeviceState / GetDeviceData，

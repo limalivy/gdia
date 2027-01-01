@@ -63,7 +63,7 @@ std::unordered_map<std::string, Loc> g_records;
 std::unordered_map<std::string, std::string> g_itemClasses;
 std::unordered_map<std::string, std::string> g_itemClassifications;
 // 读记录时同时保护目录、缓存和文件偏移。新数据库在锁外读完，再整体替换。
-std::recursive_mutex g_dbMutex;
+std::mutex g_dbMutex;
 
 // 1.3.1.2 的 GameEngine::GetGameTextStyleName 所用的 gameengine.dbr 字段顺序。
 constexpr std::string_view kTextStyleFields[] = {
@@ -217,14 +217,18 @@ bool loadDirectory(const std::string& dir, Load load, bool requireAny = false) {
 bool isOpen() { std::lock_guard lock(g_dbMutex); return !g_dbs.empty(); }
 size_t recordCount() { std::lock_guard lock(g_dbMutex); return g_records.size(); }
 
-void close() {
-    std::lock_guard lock(g_dbMutex);
+static void clearLocked() {
     g_textStyles = {};
     g_textStylesLoaded = false;
     g_itemClasses.clear();
     g_itemClassifications.clear();
     g_dbs.clear();
     g_records.clear();
+}
+
+void close() {
+    std::lock_guard lock(g_dbMutex);
+    clearLocked();
 }
 
 bool openAll(const std::string& gameDir, const std::string& modName) {
@@ -244,7 +248,7 @@ bool openAll(const std::string& gameDir, const std::string& modName) {
         }
     }
     std::lock_guard lock(g_dbMutex);
-    close();
+    clearLocked();
     g_dbs.swap(dbs);
     g_records.swap(records);
     return true;
@@ -387,78 +391,24 @@ bool isSoulboundInDbr(const std::string& recordPath) {
     return !g_dbs.empty() && !recordPath.empty() && boolFlagOf(recordPath, "soulbound");
 }
 
-bool findSelfTestSamples(SelfTestSamples& out) {
+std::vector<std::string> recordPaths(std::string_view prefix, size_t limit) {
     std::lock_guard lock(g_dbMutex);
-    out = {};
-    if (g_dbs.empty()) return false;
-
-    auto startsWith = [](const std::string& s, const char* pfx) {
-        const size_t n = std::strlen(pfx);
-        return s.size() >= n && s.compare(0, n, pfx) == 0;
-    };
-
-    // 1) 基础样本：优先使用原版出生盐袋，不存在时从 ARZ 中挑一件非绑定可装备项
-    const std::string kSaltBag = "records/items/gearaccessories/necklaces/a00_necklace.dbr";
-    if (g_records.find(kSaltBag) != g_records.end() &&
-        isEquipmentClass(classOf(kSaltBag)) && !isSoulboundInDbr(kSaltBag)) {
-        out.baseItem = kSaltBag;
-    } else {
-        size_t checked = 0;
-        for (const auto& kv : g_records) {
-            if (!startsWith(kv.first, "records/items/gear")) continue;
-            if (++checked > 256) break;
-            if (isEquipmentClass(classOf(kv.first)) && !isSoulboundInDbr(kv.first)) {
-                out.baseItem = kv.first;
-                break;
-            }
-        }
+    std::vector<std::string> paths;
+    for (const auto& entry : g_records) {
+        if (paths.size() == limit) break;
+        if (entry.first.compare(0, prefix.size(), prefix) == 0) paths.push_back(entry.first);
     }
-    if (out.baseItem.empty()) return false;
+    return paths;
+}
 
-    // 2) 可选前缀样本：用于语义验证 prefixRecord 偏移 (+0x28)
-    auto isUsablePrefix = [](const std::string& recPath) {
-        if (recPath.find("blank") != std::string::npos) return false;
-        if (classOf(recPath) != "LootRandomizer") return false;
-        return !stringFieldOf(recPath, "lootRandomizerName").empty();
-    };
-    const std::string kDefaultPrefix = "records/items/lootaffixes/prefix/aa002a_exp_01.dbr";
-    if (g_records.find(kDefaultPrefix) != g_records.end() && isUsablePrefix(kDefaultPrefix)) {
-        out.prefixRecord = kDefaultPrefix;
-    } else {
-        size_t checked = 0;
-        for (const auto& kv : g_records) {
-            if (!startsWith(kv.first, "records/items/lootaffixes/prefix/")) continue;
-            if (++checked > 64) break;
-            if (isUsablePrefix(kv.first)) {
-                out.prefixRecord = kv.first;
-                break;
-            }
-        }
-    }
+bool hasTextField(const std::string& path, const char* name) {
+    std::lock_guard lock(g_dbMutex);
+    return !stringFieldOf(path, name).empty();
+}
 
-    // 3) 可选附魔样本：仅当基础样本为项链时匹配适用项链的灵魂绑定附魔，保证零部位误报
-    if (classOf(out.baseItem) == "ArmorJewelry_Amulet") {
-        auto isUsableAmuletEnchant = [](const std::string& recPath) {
-            return classOf(recPath) == "ItemEnchantment" &&
-                   boolFlagOf(recPath, "amulet") &&
-                   isSoulboundInDbr(recPath);
-        };
-        const std::string kDefaultEnchant = "records/items/enchants/a09a_enchant.dbr";
-        if (g_records.find(kDefaultEnchant) != g_records.end() && isUsableAmuletEnchant(kDefaultEnchant)) {
-            out.amuletEnchant = kDefaultEnchant;
-        } else {
-            size_t checked = 0;
-            for (const auto& kv : g_records) {
-                if (!startsWith(kv.first, "records/items/enchants/")) continue;
-                if (++checked > 64) break;
-                if (isUsableAmuletEnchant(kv.first)) {
-                    out.amuletEnchant = kv.first;
-                    break;
-                }
-            }
-        }
-    }
-    return true;
+bool flag(const std::string& path, const char* name) {
+    std::lock_guard lock(g_dbMutex);
+    return boolFlagOf(path, name);
 }
 
 std::optional<text::Color> textStyleColor(uint32_t cls) {
