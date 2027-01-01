@@ -21,6 +21,9 @@ std::vector<std::string> expansionDirs(const std::string& root);
 // 试炼场目录（mods\survivalmode + survivalmode<数字>），仅补充主线未包含的试炼场专属记录。
 std::vector<std::string> survivalDirs(const std::string& root);
 
+// 试炼场、本体、按编号排序的资料片、当前 Mod，后加载者优先。
+std::vector<std::string> resourceRoots(const std::string& root, const std::string& mod);
+
 // 约 30 个文件（ARZ / Text_*.arc / mods / options.txt / Game.dll）的「大小 + 修改时间」拼接。
 // 只查文件属性，不读内容；数据更新/汉化包/切语言/校验重下都会让它变化。
 std::string buildDataStamp();

@@ -391,19 +391,19 @@ public:
         return !failLayoutSave;
     }
 
-    const text::Color* textStyleColor(uint32_t cls) const override {
+    std::optional<text::Color> textStyleColor(uint32_t cls) const override {
         static const text::Color kCommon{0.92f, 0.92f, 0.92f, 1.0f};
         static const text::Color kMagic{0.95f, 0.85f, 0.25f, 1.0f};
         static const text::Color kRare{0.35f, 0.90f, 0.35f, 1.0f};
         static const text::Color kEpic{0.38f, 0.65f, 1.00f, 1.0f};
         static const text::Color kLegend{0.78f, 0.42f, 1.00f, 1.0f};
         switch (cls) {
-        case 3: return &kCommon;
-        case 4: return &kMagic;
-        case 5: return &kRare;
-        case 6: return &kEpic;
-        case 7: return &kLegend;
-        default: return nullptr;
+        case 3: return kCommon;
+        case 4: return kMagic;
+        case 5: return kRare;
+        case 6: return kEpic;
+        case 7: return kLegend;
+        default: return {};
         }
     }
 

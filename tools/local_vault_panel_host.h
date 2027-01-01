@@ -125,7 +125,7 @@ public:
         return platform::user_prefs::setPanelLayout(prefs);
     }
 
-    const text::Color* textStyleColor(uint32_t) const override { return nullptr; }
+    std::optional<text::Color> textStyleColor(uint32_t) const override { return {}; }
     uintptr_t itemIconTexture(const ItemRecord&, uint32_t*, uint32_t*) override { return 0; }
     uintptr_t overlayIconTexture(const ItemRecord&, uint32_t*, uint32_t*) override { return 0; }
 

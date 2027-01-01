@@ -8,7 +8,6 @@
 
 #include <cctype>
 #include <list>
-#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -44,11 +43,8 @@ std::unordered_map<std::string, std::string> g_baseKeyCache;
 std::unordered_map<std::string, std::string> g_materiaKeyCache;
 std::unordered_map<std::string, std::string> g_rawKeyCache;
 
-// 跨线程共享队列（游戏线程投递 Mod 切换通知，渲染线程消费 pump）
+// 仅渲染线程操作，下一帧释放被淘汰的纹理。
 std::vector<ID3D11ShaderResourceView*> g_release;
-std::mutex g_mtx;
-bool g_modReloadPending = false;
-std::string g_requestedMod;
 
 ID3D11Device* g_dev = nullptr;
 
@@ -62,13 +58,11 @@ std::string toLowerSlash(std::string s) {
 
 void queueReleaseSrv(ID3D11ShaderResourceView* srv) {
     if (!srv) return;
-    std::lock_guard<std::mutex> lk(g_mtx);
     g_release.push_back(srv);
 }
 
 void clearRenderCaches() {
     if (!g_lruList.empty()) {
-        std::lock_guard<std::mutex> lk(g_mtx);
         for (const auto& e : g_lruList) {
             if (e.tex.srv) g_release.push_back(e.tex.srv);
         }
@@ -201,14 +195,6 @@ ID3D11ShaderResourceView* getOrLoadTex(const std::string& key, uint32_t* w, uint
 
 }  // namespace
 
-void requestModReload(const std::string& modName) {
-    const std::string normMod = normalizeModName(modName);
-    std::lock_guard<std::mutex> lk(g_mtx);
-    if (g_modReloadPending && g_requestedMod == normMod) return;
-    g_requestedMod = normMod;
-    g_modReloadPending = true;
-}
-
 void prepare(ID3D11Device* dev) {
     resetGpuCacheOnDeviceChange(dev);
     logf("ICON 就绪：按需 ARC 懒加载 + LRU 纹理缓存（上限 %zu 张，零 RenderTexture 扫描）", kMaxCachedTextures);
@@ -216,30 +202,14 @@ void prepare(ID3D11Device* dev) {
 
 void pump(ID3D11Device* dev) {
     resetGpuCacheOnDeviceChange(dev);
+    for (auto* srv : g_release) srv->Release();
+    g_release.clear();
+}
 
-    std::vector<ID3D11ShaderResourceView*> rel;
-    bool reloadMod = false;
-    std::string targetMod;
-    {
-        std::lock_guard<std::mutex> lk(g_mtx);
-        rel.swap(g_release);
-        if (g_modReloadPending) {
-            reloadMod = true;
-            targetMod = g_requestedMod;
-            g_modReloadPending = false;
-        }
-    }
-    for (auto* srv : rel) {
-        if (srv) srv->Release();
-    }
-
-    if (reloadMod && !platform::gameRoot().empty() && (!arc::isOpen() || arc::activeMod() != targetMod)) {
-        if (arc::openAll(platform::gameRoot(), targetMod)) {
-            clearRenderCaches();
-            logf("ARC 已随活跃 Mod 切换重载（mod=\"%s\" 条目=%zu）",
-                 targetMod.empty() ? "(原版)" : targetMod.c_str(), arc::entryCount());
-        }
-    }
+void shutdown() {
+    clearRenderCaches();
+    g_dev = nullptr;
+    pump(nullptr);
 }
 
 ID3D11ShaderResourceView* srvOf(const ItemRecord& item, uint32_t* w, uint32_t* h) {

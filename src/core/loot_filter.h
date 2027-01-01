@@ -86,7 +86,7 @@ GroundItemMeta buildGroundItemMeta(const ItemRecord& probe, bool isEquipClass, b
 // L2：当前 (hardcore, mod) 的仓库计数索引（仅收录 Available 且底材为特绿/史诗/传奇的装备）
 class VaultCountIndex {
   public:
-    using ClassifyBaseFn = std::function<std::string_view(const std::string&)>;
+    using ClassifyBaseFn = std::function<std::string(const std::string&)>;
 
     void clear();
     bool matches(uint64_t libVersion, bool hardcore, std::string_view mod) const;

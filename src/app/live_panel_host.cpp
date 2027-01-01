@@ -148,7 +148,7 @@ public:
         return platform::user_prefs::setPanelLayout(prefs);
     }
 
-    const text::Color* textStyleColor(uint32_t cls) const override {
+    std::optional<text::Color> textStyleColor(uint32_t cls) const override {
         return world_resources::textStyleColor(cls);
     }
 

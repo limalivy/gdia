@@ -1970,11 +1970,26 @@ static void testCrucibleModCompatibility(const char* workDir) {
     writeSyntheticArz(fakeSurvDb + "\\survivalmode.arz", {{kSharedRec, "OldCrucibleClass", "Rare"}});
     writeSyntheticArz(fakeBaseDb + "\\database.arz", {{kSharedRec, "ArmorProtective_Head", "Legendary"}});
     check(arz::openAll(fakeGame, "survivalmode"), "带 survivalmode 参数打开合成 ARZ");
-    check(arz::activeMod().empty(), "arz::openAll 将 survivalmode 归一为空串 activeMod");
+    const auto roots = platform::resourceRoots(fakeGame, normalizeModName("survivalmode"));
+    check(std::count(roots.begin(), roots.end(), fakeGame + "\\mods\\survivalmode") == 1,
+          "试炼场只在底层出现一次");
     check(arz::classOf(kSharedRec) == "ArmorProtective_Head" &&
               arz::classificationOf(kSharedRec) == "Legendary",
           "mods\\survivalmode 垫底加载且不被二次叠顶覆盖本体/资料片记录");
+    const auto heldClass = arz::classOf(kSharedRec);
+    std::atomic<bool> matched{true};
+    auto readResource = [&] {
+        for (int i = 0; i < 150; ++i) {
+            if (arz::classOf(kSharedRec) != "ArmorProtective_Head" ||
+                arz::classificationOf(kSharedRec) != "Legendary") matched.store(false);
+            (void)arz::bitmapOf(kSharedRec);
+        }
+    };
+    std::thread reader(readResource);
+    for (int i = 0; i < 5; ++i) check(arz::openAll(fakeGame, ""), "读资源时替换数据库");
+    reader.join();
     arz::close();
+    check(matched.load() && heldClass == "ArmorProtective_Head", "并发读取与关闭后保留字段副本");
     freeMsvcString(s_modStr);
 
     // 还原全局测试状态
@@ -2927,12 +2942,12 @@ static void testUxPromptsAndStateRegressions(const char* workDir) {
                   "A06: descRebuild(keepUnrefreshed=true) 在缺 item_stats 行时仍复用健康 item_detail 并再生属性索引");
         }
 
-        // ---- 13：同 Mod 首次打开 ARC 失败不污染 activeMod，资源到位后可恢复打开
+        // ---- 13：同 Mod 首次打开 ARC 失败不保留旧资源，资源到位后可恢复打开
         {
             const std::string a13Root = dir + "\\audit13-arc-recover";
             CreateDirectoryA(a13Root.c_str(), nullptr);
-            check(!arc::openAll(a13Root, "mymod") && !arc::isOpen() && arc::activeMod().empty(),
-                  "A13: 同 Mod 首次打开 ARC 失败时不记录 activeMod");
+            check(!arc::openAll(a13Root, "mymod") && !arc::isOpen(),
+                  "A13: 同 Mod 首次打开 ARC 失败时不保留旧资源");
             const std::string modRes = a13Root + "\\mods\\mymod\\resources";
             CreateDirectoryA((a13Root + "\\mods").c_str(), nullptr);
             CreateDirectoryA((a13Root + "\\mods\\mymod").c_str(), nullptr);
@@ -2942,7 +2957,7 @@ static void testUxPromptsAndStateRegressions(const char* workDir) {
                 std::ofstream f(modRes + "\\Items.arc", std::ios::binary | std::ios::trunc);
                 f.write(reinterpret_cast<const char*>(emptyArc), sizeof(emptyArc));
             }
-            check(arc::openAll(a13Root, "mymod") && arc::isOpen() && arc::activeMod() == "mymod",
+            check(arc::openAll(a13Root, "mymod") && arc::isOpen(),
                   "A13: 同 Mod 资源恢复后再次打开 ARC 成功");
         }
 

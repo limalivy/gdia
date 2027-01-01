@@ -4,6 +4,7 @@
 #include "platform/steam_cloud.h"
 #include "platform/store_control.h"
 #include "platform/store_internal.h"
+#include "platform/win_fs.h"
 
 #include <windows.h>
 
@@ -13,9 +14,7 @@
 #include <future>
 #include <mutex>
 
-namespace gdia::store_detail {
-extern std::mutex g_queryExecMu;
-}  // namespace gdia::store_detail
+#include "platform/index/index_internal.h"
 
 using namespace gdia;
 using namespace gdia::store_detail;
@@ -54,7 +53,7 @@ void testStorage(const std::string& root) {
         current.level = 99;
         foreign.lines.clear();
         check(descRebuild(makeItems(), "", true), "部分刷新当前来源");
-        std::unique_lock<std::mutex> busy(g_queryExecMu);
+        std::unique_lock<std::mutex> busy(indexDb.queryExecMu);
         auto work = std::async(std::launch::async, [] {
             std::vector<DescQueryRow> page;
             std::vector<TextLine> lines;

@@ -17,6 +17,7 @@
 #include "ui/input_gate.h"
 #include "ui/internal.h"
 #include "ui/panel.h"
+#include "platform/icons.h"
 #include "ui/panel_style.h"
 #include "ui/present_watchdog.h"
 #include "ui/toast.h"
@@ -205,6 +206,7 @@ static void disableOverlay(const char* why, HRESULT hr) {
     if (g_ov.disabled) return;
     logf("OVERLAY 设备丢失 0x%08lX → 永久停手（%s）", (unsigned long)hr, why);
     g_ov.disabled = true;
+    icons::shutdown();
     runtime::setOverlayReady(false);
     g_ov.boundSwapChain.store(nullptr, std::memory_order_release);
     g_ov.watchdog.reset();

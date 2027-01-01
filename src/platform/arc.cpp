@@ -12,7 +12,8 @@
 
 #include "core/item.h"
 #include "platform/paths.h"
-#include "platform/win_utf8.h"
+#include "platform/win_fs.h"
+#include <mutex>
 
 namespace gdia {
 namespace arc {
@@ -45,7 +46,8 @@ struct Archive {
 };
 
 std::vector<std::unique_ptr<Archive>> g_archives;
-std::string g_activeMod;
+// 一个资源包内的定位和读取必须在同一次持锁期间完成。
+std::mutex g_archiveMutex;
 
 uint32_t rd32(const uint8_t* p) {
     uint32_t v;
@@ -148,24 +150,20 @@ std::string insertBitmaps(const std::string& s) {
     return s.substr(0, slash) + "/bitmaps" + s.substr(slash);
 }
 
-void closeArchives() {
-    g_archives.clear();
-    g_activeMod.clear();
-}
-
 }  // namespace
 
-bool isOpen() { return !g_archives.empty(); }
-const std::string& activeMod() { return g_activeMod; }
+bool isOpen() { std::lock_guard lock(g_archiveMutex); return !g_archives.empty(); }
 
 size_t entryCount() {
+    std::lock_guard lock(g_archiveMutex);
     size_t n = 0;
     for (const auto& a : g_archives) n += a->names.size();
     return n;
 }
 
 bool openAll(const std::string& gameDir, const std::string& modName) {
-    closeArchives();
+    std::lock_guard lock(g_archiveMutex);
+    g_archives.clear();
     // 生存模式/试炼场（survivalmode）已在下方垫底加载，归一为空串以免在最顶层重复叠加覆盖 gdx<数字>。
     const std::string normMod = normalizeModName(modName);
     const auto loadResources = [](const std::string& dir) {
@@ -175,42 +173,28 @@ bool openAll(const std::string& gameDir, const std::string& modName) {
         if (auto archive = readArchive(dir + "\\resources\\Level Art.arc", "level art/"))
             g_archives.push_back(std::move(archive));
     };
-    // 试炼场垫底，本体 -> gdx<数字> -> 活跃 Mod 依次覆盖，保证优先级与游戏一致
-    for (const auto& dir : platform::survivalDirs(gameDir))
-        loadResources(gameDir + "\\" + dir);
-    loadResources(gameDir);
-    for (const auto& dir : platform::expansionDirs(gameDir))
-        loadResources(gameDir + "\\" + dir);
+    for (const auto& dir : platform::resourceRoots(gameDir, normMod)) loadResources(dir);
     if (platform::win_utf8::isSafePathSegment(normMod)) {
         const std::string modResDir = gameDir + "\\mods\\" + normMod + "\\resources";
-        loadResources(gameDir + "\\mods\\" + normMod);
         // 兼容第三方 Mod 把自定义装备图标放在除 Items.arc / Level Art.arc 外的其他资源包
         const std::wstring wpat = platform::win_utf8::toWide(modResDir + "\\*.arc");
         if (!wpat.empty()) {
             std::vector<std::string> extras;
-            WIN32_FIND_DATAW fd{};
-            HANDLE h = FindFirstFileW(wpat.c_str(), &fd);
-            if (h != INVALID_HANDLE_VALUE) {
-                do {
-                    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-                    const std::string nm = platform::win_utf8::toUtf8(fd.cFileName);
-                    const std::string low = lowerAll(nm);
-                    if (low == "items.arc" || low == "level art.arc") continue;
-                    if (low.compare(0, 5, "text_") == 0 || low.compare(0, 5, "sound") == 0 ||
-                        low.compare(0, 5, "music") == 0 || low.compare(0, 5, "audio") == 0) {
-                        continue;
-                    }
-                    extras.push_back(nm);
-                } while (FindNextFileW(h, &fd));
-                FindClose(h);
-            }
+            platform::scanDirectory(wpat, [&](const WIN32_FIND_DATAW& fd) {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return;
+                const std::string nm = platform::win_utf8::toUtf8(fd.cFileName);
+                const std::string low = lowerAll(nm);
+                if (low == "items.arc" || low == "level art.arc") return;
+                for (const char* prefix : {"text_", "sound", "music", "audio"})
+                    if (low.rfind(prefix, 0) == 0) return;
+                extras.push_back(nm);
+            });
             std::sort(extras.begin(), extras.end());
             for (const auto& nm : extras) {
                 if (auto archive = readArchive(modResDir + "\\" + nm, ""))
                     g_archives.push_back(std::move(archive));
             }
         }
-        if (!g_archives.empty()) g_activeMod = normMod;
     }
     return !g_archives.empty();
 }
@@ -372,6 +356,7 @@ static bool decodeTex(const std::vector<uint8_t>& tex, TexImage& img) {
 }
 
 std::string resolve(const std::string& raw) {
+    std::lock_guard lock(g_archiveMutex);
     if (raw.empty()) return std::string();
     std::string norm = raw;
     for (auto& c : norm) if (c == '\\') c = '/';
@@ -420,7 +405,10 @@ std::string resolve(const std::string& raw) {
 
 bool loadTex(const std::string& name, TexImage& img) {
     std::vector<uint8_t> raw;
-    if (!extract(name, raw)) return false;
+    {
+        std::lock_guard lock(g_archiveMutex);
+        if (!extract(name, raw)) return false;
+    }
     return decodeTex(raw, img);
 }
 

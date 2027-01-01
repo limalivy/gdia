@@ -13,13 +13,13 @@ struct ID3D11ShaderResourceView;
 namespace gdia {
 namespace icons {
 
-// 游戏线程检测到活跃 Mod 变更时请求渲染线程同步重载 ARC 资源包并清理解析缓存。
-void requestModReload(const std::string& modName);
+// 设备丢失或资源版本改变时，由渲染线程释放纹理。
+void shutdown();
 
 // 渲染线程：绑定当前 D3D11 设备（零预加载、零阻塞）。
 void prepare(ID3D11Device* dev);
 
-// 渲染线程：每帧推进延迟释放队列（上帧 LRU 淘汰或设备切换的旧 SRV）与 Mod 资源包热重载。
+// 渲染线程：每帧推进延迟释放队列（上帧 LRU 淘汰或设备切换的旧 SRV）。
 void pump(ID3D11Device* dev);
 
 // 渲染线程：按需获取装备主图标（命中 LRU 直接返回；未命中则从 ARC 单张解码并缓存）。

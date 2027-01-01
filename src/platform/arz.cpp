@@ -20,7 +20,8 @@
 #include "core/text.h"
 #include "platform/arc.h"
 #include "platform/paths.h"
-#include "platform/win_utf8.h"
+#include "platform/win_fs.h"
+#include <mutex>
 
 namespace gdia {
 namespace arz {
@@ -61,7 +62,8 @@ std::vector<std::unique_ptr<Db>> g_dbs;
 std::unordered_map<std::string, Loc> g_records;
 std::unordered_map<std::string, std::string> g_itemClasses;
 std::unordered_map<std::string, std::string> g_itemClassifications;
-std::string g_activeMod;
+// 读记录时同时保护目录、缓存和文件偏移。新数据库在锁外读完，再整体替换。
+std::recursive_mutex g_dbMutex;
 
 // 1.3.1.2 的 GameEngine::GetGameTextStyleName 所用的 gameengine.dbr 字段顺序。
 constexpr std::string_view kTextStyleFields[] = {
@@ -95,11 +97,11 @@ uint32_t rd32(const uint8_t* p) {
 
 bool readAt(HANDLE f, uint64_t off, void* dst, size_t n) {
     if (f == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER li;
-    li.QuadPart = (LONGLONG)off;
-    if (!SetFilePointerEx(f, li, nullptr, FILE_BEGIN)) return false;
+    OVERLAPPED at{};
+    at.Offset = static_cast<DWORD>(off);
+    at.OffsetHigh = static_cast<DWORD>(off >> 32);
     DWORD got = 0;
-    return ReadFile(f, dst, (DWORD)n, &got, nullptr) && got == n;
+    return ReadFile(f, dst, static_cast<DWORD>(n), &got, &at) && got == n;
 }
 
 bool loadDb(const std::string& path, std::vector<std::unique_ptr<Db>>& dbs,
@@ -196,21 +198,12 @@ template <typename Load>
 bool loadDirectory(const std::string& dir, Load load, bool requireAny = false) {
     std::vector<std::string> files;
     const std::wstring wpat = platform::pathToWide(dir + "\\*.arz");
-    if (wpat.empty()) return false;
-    WIN32_FIND_DATAW fd{};
-    HANDLE h = FindFirstFileW(wpat.c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) {
-        const DWORD err = GetLastError();
-        return !requireAny && (err == ERROR_PATH_NOT_FOUND || err == ERROR_FILE_NOT_FOUND);
-    }
-    do {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+    const DWORD err = platform::scanDirectory(wpat, [&](const WIN32_FIND_DATAW& fd) {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return;
         std::string nm = platform::win_utf8::toUtf8(fd.cFileName);
         if (!nm.empty()) files.push_back(std::move(nm));
-    } while (FindNextFileW(h, &fd));
-    const DWORD err = GetLastError();
-    FindClose(h);
-    if (err != ERROR_NO_MORE_FILES) return false;
+    });
+    if (err != ERROR_SUCCESS) return !requireAny && store_detail::isMissingWinError(err);
     if (files.empty()) return !requireAny;
     std::sort(files.begin(), files.end());
     for (const auto& name : files) {
@@ -221,16 +214,15 @@ bool loadDirectory(const std::string& dir, Load load, bool requireAny = false) {
 
 }  // namespace
 
-bool isOpen() { return !g_dbs.empty(); }
-size_t recordCount() { return g_records.size(); }
-const std::string& activeMod() { return g_activeMod; }
+bool isOpen() { std::lock_guard lock(g_dbMutex); return !g_dbs.empty(); }
+size_t recordCount() { std::lock_guard lock(g_dbMutex); return g_records.size(); }
 
 void close() {
+    std::lock_guard lock(g_dbMutex);
     g_textStyles = {};
     g_textStylesLoaded = false;
     g_itemClasses.clear();
     g_itemClassifications.clear();
-    g_activeMod.clear();
     g_dbs.clear();
     g_records.clear();
 }
@@ -242,17 +234,19 @@ bool openAll(const std::string& gameDir, const std::string& modName) {
     decltype(g_dbs) dbs;
     decltype(g_records) records;
     const auto load = [&](const auto& path) { return loadDb(path, dbs, records); };
-    for (const auto& dir : platform::survivalDirs(gameDir))
-        if (!loadDirectory(gameDir + "\\" + dir + "\\database", load)) return false;
-    if (!load(gameDir + "\\database\\database.arz")) return false;
-    for (const auto& dir : platform::expansionDirs(gameDir))
-        if (!loadDirectory(gameDir + "\\" + dir + "\\database", load)) return false;
-    if (!normMod.empty() && (!platform::win_utf8::isSafePathSegment(normMod) ||
-        !loadDirectory(gameDir + "\\mods\\" + normMod + "\\database", load, true))) return false;
+    if (!normMod.empty() && !platform::win_utf8::isSafePathSegment(normMod)) return false;
+    const auto roots = platform::resourceRoots(gameDir, normMod);
+    for (const auto& dir : roots) {
+        if (dir == gameDir) {
+            if (!load(dir + "\\database\\database.arz")) return false;
+        } else if (!loadDirectory(dir + "\\database", load, !normMod.empty() && dir == roots.back())) {
+            return false;
+        }
+    }
+    std::lock_guard lock(g_dbMutex);
     close();
     g_dbs.swap(dbs);
     g_records.swap(records);
-    g_activeMod = normMod;
     return true;
 }
 
@@ -360,16 +354,18 @@ void loadTextStyles() {
 
 }  // namespace
 
-std::string_view classOf(const std::string& recordPath) {
-    if (!isOpen()) return {};
+std::string classOf(const std::string& recordPath) {
+    std::lock_guard lock(g_dbMutex);
+    if (g_dbs.empty()) return {};
     const std::string norm = normalizeRecordPath(recordPath);
     const auto cached = g_itemClasses.find(norm);
     if (cached != g_itemClasses.end()) return cached->second;
     return g_itemClasses.emplace(norm, stringFieldOf(norm, "Class")).first->second;
 }
 
-std::string_view classificationOf(const std::string& recordPath) {
-    if (!isOpen()) return {};
+std::string classificationOf(const std::string& recordPath) {
+    std::lock_guard lock(g_dbMutex);
+    if (g_dbs.empty()) return {};
     const std::string norm = normalizeRecordPath(recordPath);
     const auto cached = g_itemClassifications.find(norm);
     if (cached != g_itemClassifications.end()) return cached->second;
@@ -387,12 +383,14 @@ bool isEquipmentClass(std::string_view cls) {
 }
 
 bool isSoulboundInDbr(const std::string& recordPath) {
-    return isOpen() && !recordPath.empty() && boolFlagOf(recordPath, "soulbound");
+    std::lock_guard lock(g_dbMutex);
+    return !g_dbs.empty() && !recordPath.empty() && boolFlagOf(recordPath, "soulbound");
 }
 
 bool findSelfTestSamples(SelfTestSamples& out) {
+    std::lock_guard lock(g_dbMutex);
     out = {};
-    if (!isOpen()) return false;
+    if (g_dbs.empty()) return false;
 
     auto startsWith = [](const std::string& s, const char* pfx) {
         const size_t n = std::strlen(pfx);
@@ -463,20 +461,23 @@ bool findSelfTestSamples(SelfTestSamples& out) {
     return true;
 }
 
-const text::Color* textStyleColor(uint32_t cls) {
-    if (!isOpen()) return nullptr;
+std::optional<text::Color> textStyleColor(uint32_t cls) {
+    std::lock_guard lock(g_dbMutex);
+    if (g_dbs.empty()) return {};
     if (!g_textStylesLoaded) loadTextStyles();
-    if (cls < g_textStyles.size() && g_textStyles[cls]) return &*g_textStyles[cls];
-    return g_textStyles[0] ? &*g_textStyles[0] : nullptr;
+    if (cls < g_textStyles.size() && g_textStyles[cls]) return g_textStyles[cls];
+    return g_textStyles[0];
 }
 
 std::string bitmapOf(const std::string& recordPath) {
+    std::lock_guard lock(g_dbMutex);
     std::string s = stringFieldOf(recordPath, "bitmap");
     if (!s.empty()) return s;
     return stringFieldOf(recordPath, "artifactBitmap");
 }
 
 std::string relicBitmapOf(const std::string& recordPath) {
+    std::lock_guard lock(g_dbMutex);
     std::string s = stringFieldOf(recordPath, "relicBitmap");
     if (!s.empty()) return s;
     return stringFieldOf(recordPath, "shardBitmap");

@@ -77,7 +77,7 @@ ImVec4 spanColor(const text::Color* color, const ImVec4& base) {
 }
 
 ImVec4 colorForClass(const IPanelHost& host, uint32_t cls) {
-    const auto* color = host.textStyleColor(cls);
+    const auto color = host.textStyleColor(cls);
     return color ? ImVec4(color->r, color->g, color->b, color->a) : ImGui::GetStyleColorVec4(ImGuiCol_Text);
 }
 

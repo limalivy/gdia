@@ -952,7 +952,7 @@ static void testLootFilter() {
     const std::string kLegBase = "records/items/gearhead/d001_leg_helm.dbr";
     const std::string kCommonBase = "records/items/gearweapons/swords1h/a001_white.dbr";
 
-    auto classify = [&](const std::string& p) -> std::string_view {
+    auto classify = [&](const std::string& p) -> std::string {
         const std::string n = normalizeRecord(p);
         if (n == kMiBase) return "Rare";
         if (n == kEpicBase) return "Epic";
@@ -1105,7 +1105,7 @@ static void testModNormalization() {
 
     // 3) 地面过滤库存索引：原版 "" 与历史 "survivalmode" 合并计数，不受第三方 Mod 干扰
     using namespace gdia::loot_filter;
-    auto classify = [](const std::string&) -> std::string_view { return "Legendary"; };
+    auto classify = [](const std::string&) -> std::string { return "Legendary"; };
     VaultCountIndex idx;
     idx.rebuild(groupedItems, 7, false, "survivalmode", classify);
     CHECK(idx.matches(7, false, "") && idx.matches(7, false, "survivalmode") &&

@@ -1,7 +1,7 @@
 // 通用双槽存储引擎（2 GSV + 4 WAL）：100% 后端无关，本地磁盘与 Steam 云走完全一致的状态机与恢复路径。
 // 规范见 docs/store-v3-design.md。
 #include "platform/store_internal.h"
-#include "core/query_port.h"
+#include "platform/index/index_db.h"
 #include "platform/store_control.h"
 
 #include <windows.h>
@@ -29,6 +29,8 @@ constexpr const char* kResetEmptyConfirmText =
     "将立即清空并新建一个干净的空装备库以恢复使用（原损坏的主存档将被覆盖，操作不可撤销）。确认继续？";
 constexpr const char* kSkipLegacyConfirmText =
     "将原样保留损坏的旧版 items.gsv 文件不做修改，并新建一个全新的空装备库继续使用。确认继续？";
+
+}  // namespace
 
 std::string combineNotices(const char* primary, const char* secondary) {
     const bool a = primary && primary[0];
@@ -120,8 +122,6 @@ void buildLiveItemsFromBaseAndWal(std::vector<ItemRecord> baseItems,
     }
     std::sort(out.begin(), out.end(), [](const ItemRecord& a, const ItemRecord& b) { return a.id < b.id; });
 }
-
-}  // namespace
 
 // ---------------------------------------------------------------- VaultEngine 状态辅助
 
@@ -305,7 +305,6 @@ bool VaultEngine::destructiveGuardMatchesBackend(bool& ioErrorOut) const {
 StoreRecoveryResult VaultEngine::reloadAfterDestructiveStateChange(std::vector<ItemRecord>& out,
                                                                    std::string* errOut) {
     logf("STORE 破坏性恢复前复核发现底层存档文件已变化，已取消覆盖并重新加载");
-    if (!customTestBackend_) descOnVaultOpened(false);
     loadAll(out, !customTestBackend_);
     if (writable_) return StoreRecoveryResult::CancelledReloadedWritable;
     if (hasDisplaySnapshot_) {
@@ -468,189 +467,29 @@ void VaultEngine::initFreshEmptyVault() {
     loadedCleanly_ = true;
     hasDisplaySnapshot_ = true;
     notice_ = combineNotices(nullptr, backend_ ? backend_->meta().syncNotice : nullptr);
-    descMarkNeedsPrune();
     updateActiveDisplayPath();
     logf("STORE 初始化全新空装备库（%s，延迟首提交，vaultId=%llu）",
          modeLabel_.c_str(), static_cast<unsigned long long>(vaultId_));
 }
 
-VaultEngine::LegacyUpgradeOutcome VaultEngine::tryUpgradeLegacySingleGsv(std::vector<ItemRecord>& out) {
-    std::vector<uint8_t> oldMain;
-    const ReadStatus stMain = backend_->readKey(kLegacyGsvKey, oldMain);
-    if (stMain == ReadStatus::Missing) {
-        std::vector<uint8_t> oldWal;
-        const ReadStatus stWal = backend_->readKey(kLegacyWalKey, oldWal);
-        if (stWal == ReadStatus::Missing) return LegacyUpgradeOutcome::NoLegacy;
-        if (stWal == ReadStatus::IoError) {
-            logf("UPGRADE 旧主档缺失且读取旧版 items.wal 发生底层 I/O 错误");
-            setReadErrorBlocked();
-            return LegacyUpgradeOutcome::Blocked;
-        }
-        if (!oldWal.empty()) {
-            if (const uint32_t unsupWal = detectUnsupportedWalVersion(oldWal)) {
-                logf("UPGRADE 仅见高版本旧版 items.wal（v%u）[E204]", unsupWal);
-                setUnsupportedVersionBlocked(unsupWal);
-                return LegacyUpgradeOutcome::Blocked;
-            }
-            const WalPrefixResult pw = parseWalV2Prefix(oldWal, /*allowLegacyCheckpoint=*/true);
-            if (pw.kind == WalKind::Valid && pw.header.baseGeneration >= 1 && pw.header.baseVaultId != 0) {
-                logf("UPGRADE 检测到有效旧版 items.wal（baseGen=%llu），但旧主档 items.gsv 尚未到达，暂停新建等待重试 [E301]",
-                     static_cast<unsigned long long>(pw.header.baseGeneration));
-                setLegacyMainMissingBlocked();
-                return LegacyUpgradeOutcome::Blocked;
-            }
-        }
-        return LegacyUpgradeOutcome::NoLegacy;
-    }
-    if (stMain == ReadStatus::IoError) {
-        logf("UPGRADE 读取旧版 items.gsv 发生底层 I/O 错误");
-        setReadErrorBlocked();
-        return LegacyUpgradeOutcome::Blocked;
-    }
-
-    // 先识别约定的 128 B v3 升级占位头 → 另一台电脑已完成升级，本机只等同步
-    if (isUpgradeStubGsv2(oldMain)) {
-        logf("UPGRADE 检测到旧键升级标记（v3/0x5550），新版 6 槽尚未同步到位 [E301]");
-        setStubSyncBlocked();
-        return LegacyUpgradeOutcome::Blocked;
-    }
-    // 其余任意高于 v2 的版本（含未来真实 v3+ 主档）→ [E204]
-    if (const uint32_t unsup = detectUnsupportedMainVersion(oldMain)) {
-        logf("UPGRADE 旧键检测到高版本存档（v%u）[E204]", unsup);
-        setUnsupportedVersionBlocked(unsup);
-        return LegacyUpgradeOutcome::Blocked;
-    }
-
-    Gsv2StrictResult parsedMain = parseGsv2Strict(oldMain);
-    if (parsedMain.kind != Gsv2Kind::Valid) {
-        logf("UPGRADE 旧版 items.gsv 损坏或为远古 v1 格式，已保留原文件不动并拦停 [E701]");
-        setLegacyUpgradeFailedBlocked();
-        const ReadStatus missingGsv[2] = {ReadStatus::Missing, ReadStatus::Missing};
-        const ReadStatus missingWal[2][2] = {{ReadStatus::Missing, ReadStatus::Missing},
-                                             {ReadStatus::Missing, ReadStatus::Missing}};
-        const std::vector<uint8_t> emptyGsv[2];
-        const std::vector<uint8_t> emptyWal[2][2];
-        captureDestructiveGuard(missingGsv, emptyGsv, missingWal, emptyWal, true, ReadStatus::Ok, &oldMain);
-        return LegacyUpgradeOutcome::Blocked;
-    }
-
-    // 尝试读取同模式旧日志 items.wal（快乐路径 0 丢件；遇 I/O 错则重试，损坏/不匹配则降级仅迁主档）
-    std::vector<uint8_t> oldWal;
-    const ReadStatus stWal = backend_->readKey(kLegacyWalKey, oldWal);
-    if (stWal == ReadStatus::IoError) {
-        logf("UPGRADE 读取旧版 items.wal 发生底层 I/O 错误，等待重试避免误丢旧日志");
-        setReadErrorBlocked();
-        return LegacyUpgradeOutcome::Blocked;
-    }
-
-    CompactPayloadTable mergedPayloads = std::move(parsedMain.payloads);
-    uint32_t mergedNextId = (std::max)(parsedMain.anchor.nextId, parsedMain.maxItemId + 1);
-    size_t replayedLegacyWal = 0;
-
-    if (stWal == ReadStatus::Ok && !oldWal.empty()) {
-        if (const uint32_t unsupWal = detectUnsupportedWalVersion(oldWal)) {
-            logf("UPGRADE 旧版 items.wal 为高版本（v%u）[E204]", unsupWal);
-            setUnsupportedVersionBlocked(unsupWal);
-            return LegacyUpgradeOutcome::Blocked;
-        }
-        const WalPrefixResult pw = parseWalV2Prefix(oldWal, /*allowLegacyCheckpoint=*/true);
-        if (pw.complete && walMatchesAnchor(pw, parsedMain.anchor)) {
-            std::unordered_map<uint32_t, std::vector<uint8_t>> walAdded;
-            std::unordered_set<uint32_t> walRemoved;
-            applyWalRecordsToMemory(pw.records, mergedPayloads, walAdded, walRemoved, mergedNextId);
-            mergedPayloads = mergeTableWithWal(mergedPayloads, walRemoved, walAdded);
-            replayedLegacyWal = pw.businessRecords;
-        } else {
-            logf("WARN UPGRADE 旧版 items.wal 损坏、截断或与主档不匹配，已忽略旧日志仅升级主档");
-        }
-    }
-
-    const uint64_t vaultId = parsedMain.anchor.vaultId;
-    const uint64_t snap2 = generateRandom64();
-    const uint64_t snap1 = generateRandom64();
-    uint64_t mergedHash = 0;
-    const std::vector<uint8_t> gsv1Bytes =
-        buildGsv2SnapshotFromTable(mergedPayloads, mergedNextId, vaultId, 2, snap2, &mergedHash);
-    if (gsv1Bytes.size() > kMaxVaultFileBytes) {
-        logf("UPGRADE 升级后主档超 100 MiB（%zu 字节）", gsv1Bytes.size());
-        setReadErrorBlocked();
-        return LegacyUpgradeOutcome::Blocked;
-    }
-
-    {
-        BackendBatchGuard batch(*backend_);
-        // 第一步（唯一提交点）：先写 vault_1.gsv (gen=2)
-        if (!backend_->writeKey(kGsvKeys[0], gsv1Bytes)) {
-            logf("UPGRADE 写入主提交槽 vault_1.gsv 失败，已保持旧档原样");
-            setReadErrorBlocked();
-            return LegacyUpgradeOutcome::Blocked;
-        }
-
-        // 第二步（尽力补齐双主档冗余与 4 个空占位）
-        const std::vector<uint8_t> gsv2Bytes =
-            buildGsv2SnapshotFromTable(mergedPayloads, mergedNextId, vaultId, 1, snap1);
-        const std::vector<uint8_t> phWal = makePlaceholderWalV2Bytes();
-        bool all6Ok = true;
-        if (!backend_->writeKey(kGsvKeys[1], gsv2Bytes)) {
-            all6Ok = false;
-            logf("WARN UPGRADE 写入冗余槽 vault_2.gsv 失败（vault_1.gsv 已提交，不影响正常使用）");
-        }
-        for (int s = 0; s < 2; ++s) {
-            for (int k = 0; k < 2; ++k) {
-                if (!backend_->writeKey(kWalKeys[s][k], phWal)) {
-                    all6Ok = false;
-                    logf("WARN UPGRADE 写入占位槽 %s 失败（不影响正常使用）", kWalKeys[s][k]);
-                }
-            }
-        }
-
-        // 第三步（仅当 6 槽全部写完后，尽力向旧 items.gsv 写 v3 升级占位头拦停旧版 GDIB）
-        if (all6Ok) {
-            const std::vector<uint8_t> stub = makeUpgradeStubGsv2Bytes();
-            if (!backend_->writeKey(kLegacyGsvKey, stub)) {
-                logf("WARN UPGRADE 写入旧键升级标记失败（新库已完好可用）");
-            }
-        }
-    }
-
-    // 切换内存态至新 6 槽（gen=2, activeSet=0）
-    vaultCommitted_ = true;
-    activeSet_ = 0;
-    activeWalSlot_ = 1;
-    vaultId_ = vaultId;
-    generation_ = 2;
-    snapshotId_ = snap2;
-    contentHash_ = mergedHash;
-    mainItemCount_ = static_cast<uint32_t>(mergedPayloads.size());
-    nextId_ = mergedNextId;
-    mainBaseNextId_ = mergedNextId;
-    mainPayloads_ = std::move(mergedPayloads);
-    walItems_.clear();
-    walRemoved_.clear();
-    walSeq_ = 0;
-    walRecordCount_ = 0;
-    walNeedsCheckpoint_ = false;
-    walBytes_ = makeEmptyWalV2Bytes(vaultId_, generation_, snapshotId_, contentHash_, mainItemCount_, mainBaseNextId_);
-    writable_ = true;
-    loadedCleanly_ = true;
-    hasDisplaySnapshot_ = true;
-    notice_ = combineNotices(nullptr, backend_->meta().syncNotice);
-    updateActiveDisplayPath();
-
-    decodeAllFromTable(mainPayloads_, out);
-    descMarkNeedsPrune();
-    logf("UPGRADE 已无感完成旧版单槽存档升级（%s，共 %zu 件，含旧日志 %zu 条，vaultId=%llu）",
-         modeLabel_.c_str(), out.size(), replayedLegacyWal, static_cast<unsigned long long>(vaultId_));
-    return LegacyUpgradeOutcome::Upgraded;
-}
-
 // ---------------------------------------------------------------- 核心启动加载流程（Step 0 ~ Step 5）
 
-int VaultEngine::loadAll(std::vector<ItemRecord>& out, bool checkImport) {
+void VaultEngine::publishIndexScope(bool reset) const {
+    if (customTestBackend_ || !backend_) return;
+    const auto& dir = backend_->meta().cacheDir;
+    descOpen({dir.empty() ? std::string{} : dir + "\\items.desc.db", vaultId_, loadedCleanly_}, reset);
+}
+
+void VaultEngine::loadAll(std::vector<ItemRecord>& out, bool checkImport) {
+    readSlots(out);
+    if (checkImport) checkIagdImport(out);
+    publishIndexScope();
+}
+
+void VaultEngine::readSlots(std::vector<ItemRecord>& out) {
     out.clear();
     if (!backend_) {
-        if (checkImport) checkIagdImport(out);
-        return 0;
+        return;
     }
 
     clearVaultMemory();
@@ -669,16 +508,14 @@ int VaultEngine::loadAll(std::vector<ItemRecord>& out, bool checkImport) {
         if (gsvStatus[s] == ReadStatus::IoError) {
             logf("STORE Step0 读取主档 %s 失败（IoError）", kGsvKeys[s]);
             setReadErrorBlocked();
-            if (checkImport) checkIagdImport(out);
-            return 0;
+            return;
         }
         for (int k = 0; k < 2; ++k) {
             walStatus[s][k] = backend_->readKey(kWalKeys[s][k], walRaw[s][k]);
             if (walStatus[s][k] == ReadStatus::IoError) {
                 logf("STORE Step0 读取日志 %s 失败（IoError）", kWalKeys[s][k]);
                 setReadErrorBlocked();
-                if (checkImport) checkIagdImport(out);
-                return 0;
+                return;
             }
         }
     }
@@ -698,8 +535,7 @@ int VaultEngine::loadAll(std::vector<ItemRecord>& out, bool checkImport) {
     if (maxUnsupported > 0) {
         logf("STORE Step1 检测到高版本存档（v%u）[E204]", maxUnsupported);
         setUnsupportedVersionBlocked(maxUnsupported);
-        if (checkImport) checkIagdImport(out);
-        return 0;
+        return;
     }
 
     // ---- Step 2：6 键全部 Missing → 探测一次性旧档升级，无旧档则延迟建全新空库
@@ -715,8 +551,7 @@ int VaultEngine::loadAll(std::vector<ItemRecord>& out, bool checkImport) {
         if (upg == LegacyUpgradeOutcome::NoLegacy) {
             initFreshEmptyVault();
         }
-        if (checkImport) checkIagdImport(out);
-        return static_cast<int>(out.size());
+        return;
     }
 
     // ---- Step 3：严格解析 2 GSV + 连续前缀解析 4 WAL
@@ -773,8 +608,7 @@ int VaultEngine::loadAll(std::vector<ItemRecord>& out, bool checkImport) {
             if (!backend_->writeKey(kGsvKeys[emptySet], rebuilt)) {
                 logf("STORE Step3.5 空基线主档 %s 写回失败", kGsvKeys[emptySet]);
                 setReadErrorBlocked();
-                if (checkImport) checkIagdImport(out);
-                return 0;
+                return;
             }
             gsvRaw[emptySet] = rebuilt;
             gsvStatus[emptySet] = ReadStatus::Ok;
@@ -782,8 +616,7 @@ int VaultEngine::loadAll(std::vector<ItemRecord>& out, bool checkImport) {
             if (gsvParsed[emptySet].kind != Gsv2Kind::Valid) {
                 setDualGsvBlocked();
                 captureDestructiveGuard(gsvStatus, gsvRaw, walStatus, walRaw);
-                if (checkImport) checkIagdImport(out);
-                return 0;
+                return;
             }
             activeSet = emptySet;
             logf("STORE Step3.5 凭空基线 WAL 无损重建 128B 空主档 %s（gen=%llu）",
@@ -806,8 +639,7 @@ int VaultEngine::loadAll(std::vector<ItemRecord>& out, bool checkImport) {
                 logf("STORE Step3.5 双主档无效且存在正式正代 WAL，禁止重跑旧升级，锁入 [E308]");
                 setDualGsvBlocked();
                 captureDestructiveGuard(gsvStatus, gsvRaw, walStatus, walRaw);
-                if (checkImport) checkIagdImport(out);
-                return 0;
+                return;
             }
 
             // 仅剩缺失/空占位（典型半同步：先到了 v3 标记与占位槽，主档尚未同步）
@@ -816,26 +648,22 @@ int VaultEngine::loadAll(std::vector<ItemRecord>& out, bool checkImport) {
                 const ReadStatus stOld = backend_->readKey(kLegacyGsvKey, oldMain);
                 if (stOld == ReadStatus::IoError) {
                     setReadErrorBlocked();
-                    if (checkImport) checkIagdImport(out);
-                    return 0;
+                    return;
                 }
                 if (stOld == ReadStatus::Ok) {
                     if (isUpgradeStubGsv2(oldMain)) {
                         logf("STORE Step3.5 仅见占位槽且旧键已为升级标记，判为半同步 [E301]");
                         setStubSyncBlocked();
-                        if (checkImport) checkIagdImport(out);
-                        return 0;
+                        return;
                     }
                     if (const uint32_t unsup = detectUnsupportedMainVersion(oldMain)) {
                         setUnsupportedVersionBlocked(unsup);
-                        if (checkImport) checkIagdImport(out);
-                        return 0;
+                        return;
                     }
                 }
                 setDualGsvBlocked();
                 captureDestructiveGuard(gsvStatus, gsvRaw, walStatus, walRaw);
-                if (checkImport) checkIagdImport(out);
-                return 0;
+                return;
             }
 
             // 严格匹配“首次升级写 vault_1.gsv 中断”：仅 vault_1.gsv 存在且损坏，其余 5 键全部 Missing
@@ -849,25 +677,21 @@ int VaultEngine::loadAll(std::vector<ItemRecord>& out, bool checkImport) {
                 const ReadStatus stOld = backend_->readKey(kLegacyGsvKey, oldMain);
                 if (stOld == ReadStatus::IoError) {
                     setReadErrorBlocked();
-                    if (checkImport) checkIagdImport(out);
-                    return 0;
+                    return;
                 }
                 if (stOld == ReadStatus::Ok) {
                     if (isUpgradeStubGsv2(oldMain)) {
                         setStubSyncBlocked();
-                        if (checkImport) checkIagdImport(out);
-                        return 0;
+                        return;
                     }
                     if (const uint32_t unsup = detectUnsupportedMainVersion(oldMain)) {
                         setUnsupportedVersionBlocked(unsup);
-                        if (checkImport) checkIagdImport(out);
-                        return 0;
+                        return;
                     }
                     if (parseGsv2Strict(oldMain).kind == Gsv2Kind::Valid) {
                         logf("STORE Step3.5 检测到首次升级写 vault_1.gsv 中断且旧档完好，自动续跑升级");
                         tryUpgradeLegacySingleGsv(out);
-                        if (checkImport) checkIagdImport(out);
-                        return static_cast<int>(out.size());
+                        return;
                     }
                 }
             }
@@ -875,8 +699,7 @@ int VaultEngine::loadAll(std::vector<ItemRecord>& out, bool checkImport) {
             logf("STORE Step3.5 双主档同时无效且无法自愈，锁入 [E308]");
             setDualGsvBlocked();
             captureDestructiveGuard(gsvStatus, gsvRaw, walStatus, walRaw);
-            if (checkImport) checkIagdImport(out);
-            return 0;
+            return;
         }
     }
 
@@ -947,8 +770,7 @@ int VaultEngine::loadAll(std::vector<ItemRecord>& out, bool checkImport) {
                             decodeAllFromTable(mergedPrev, out);
                             hasDisplaySnapshot_ = true;
                             setReadErrorBlocked();
-                            if (checkImport) checkIagdImport(out);
-                            return static_cast<int>(out.size());
+                            return;
                         }
                         gsvRaw[targetSet] = healedBytes;
                         gsvStatus[targetSet] = ReadStatus::Ok;
@@ -995,8 +817,7 @@ int VaultEngine::loadAll(std::vector<ItemRecord>& out, bool checkImport) {
                            StoreRecoveryAction::ForceContinueOldBase, "放弃未同步改动，以当前旧存档继续",
                            kForceContinueConfirmText);
                 captureDestructiveGuard(gsvStatus, gsvRaw, walStatus, walRaw);
-                if (checkImport) checkIagdImport(out);
-                return static_cast<int>(out.size());
+                return;
             }
         }
     }
@@ -1058,7 +879,6 @@ int VaultEngine::loadAll(std::vector<ItemRecord>& out, bool checkImport) {
     loadedCleanly_ = true;
     hasDisplaySnapshot_ = true;
     notice_ = combineNotices(walWarnNotice, backend_->meta().syncNotice);
-    descMarkNeedsPrune();
 
     // 重放后检查软/硬阈值（切代失败绝不影响已可写的启动状态）
     if (walRecordCount_ >= kWalSoftThreshold) walNeedsCheckpoint_ = true;
@@ -1068,8 +888,7 @@ int VaultEngine::loadAll(std::vector<ItemRecord>& out, bool checkImport) {
          modeLabel_.c_str(), activeSet_, static_cast<unsigned long long>(generation_),
          mainItemCount_, walRecordCount_, out.size(), nextId_);
 
-    if (checkImport) checkIagdImport(out);
-    return static_cast<int>(out.size());
+    return;
 }
 
 // ---------------------------------------------------------------- 正常写入（延迟首提交 + 稳态 Ping-Pong）
@@ -1335,8 +1154,7 @@ StoreRecoveryResult VaultEngine::doForceContinueOldBase(std::vector<ItemRecord>&
     updateActiveDisplayPath();
 
     decodeAllFromTable(mainPayloads_, out);
-    descOnVaultOpened(false);
-    descMarkNeedsPrune();
+    publishIndexScope();
     logf("STORE 用户确认以旧存档继续：已写回 %s（gen=%llu，%zu 件）",
          kGsvKeys[activeSet_], static_cast<unsigned long long>(generation_), out.size());
     return StoreRecoveryResult::RecoveredWritable;
@@ -1406,7 +1224,7 @@ StoreRecoveryResult VaultEngine::doResetEmptyVault(std::vector<ItemRecord>& out,
     updateActiveDisplayPath();
 
     out.clear();
-    descOnVaultOpened(true);
+    publishIndexScope(true);
     logf("STORE 已重置并落盘干净空仓库（%s，gen=1，vaultId=%llu）",
          modeLabel_.c_str(), static_cast<unsigned long long>(vaultId_));
     return StoreRecoveryResult::RecoveredWritable;
@@ -1427,6 +1245,7 @@ StoreRecoveryResult VaultEngine::runRecovery(StoreRecoveryAction action, std::ve
         } else {
             const std::string root = lastRoot_;
             const GameCloudState cloudState = lastCloudState_;
+            descShutdown();
             backend_.reset();
             auto opened = createVaultBackend(root, cloudState);
             if (!opened.backend) {
@@ -1436,8 +1255,6 @@ StoreRecoveryResult VaultEngine::runRecovery(StoreRecoveryAction action, std::ve
                 outItems.clear();
                 return StoreRecoveryResult::Failed;
             }
-            if (!opened.cacheDir.empty()) descSetDbPath(opened.cacheDir + "\\items.desc.db");
-            descOnVaultOpened(false);
             attachBackend(std::move(opened.backend), root, cloudState, false);
             loadAll(outItems, true);
         }
@@ -1458,233 +1275,6 @@ StoreRecoveryResult VaultEngine::runRecovery(StoreRecoveryAction action, std::ve
     return StoreRecoveryResult::Failed;
 }
 
-// ---------------------------------------------------------------- IAGD 批量导入（100% 后端无关，直写对槽主档）
-
-const char* VaultEngine::importIagdBytes(const std::vector<uint8_t>& bytes,
-                                         std::vector<ItemRecord>& out, size_t& skipped) {
-    constexpr auto invalidHeader =
-        "导入失败：导入文件损坏或版本不兼容（文件头校验未通过），请退出游戏移走该文件后重新生成 [E607]";
-    constexpr auto invalidRecord =
-        "导入失败：导入文件损坏或版本不兼容（装备记录校验未通过），请退出游戏移走该文件后重新生成 [E613]";
-    constexpr auto invalidTail =
-        "导入失败：导入文件损坏或版本不兼容（尾部长度异常），请退出游戏移走该文件后重新生成 [E614]";
-
-    if (bytes.size() < kWalHeaderSize) return invalidHeader;
-    WalHeaderV2 h{};
-    memcpy(&h, bytes.data(), sizeof(h));
-    const auto saved = h.headerCrc;
-    h.headerCrc = 0;
-    if (memcmp(h.magic, kWalV2HeaderMagic, 8) || h.version != kWalV2Version ||
-        memcmp(h.reserved, "IAGDIMP1", 8) || h.baseVaultId || h.baseGeneration || h.baseSnapshotId ||
-        h.baseContentHash || h.baseNextId || !h.baseItemCount || h.baseItemCount > kMaxItems ||
-        crc32(reinterpret_cast<const uint8_t*>(&h), sizeof(h)) != saved) {
-        return invalidHeader;
-    }
-
-    std::unordered_map<std::string, size_t> existing;
-    for (const auto& item : out) {
-        auto key = extractIagdIdentity(item);
-        if (!key.empty()) ++existing[std::move(key)];
-    }
-
-    size_t mainSize = 2 * kGsv2AnchorSize;
-    for (const auto& slot : mainPayloads_.slots) {
-        if (!walRemoved_.count(slot.id) && !walItems_.count(slot.id)) mainSize += kFrameOverhead + slot.length;
-    }
-    for (const auto& entry : walItems_) mainSize += kFrameOverhead + entry.second.size();
-
-    std::vector<ParsedWalRecord> adds;
-    size_t pos = kWalHeaderSize;
-    for (uint32_t i = 1; i <= h.baseItemCount; ++i) {
-        WalRecordHeader hdr{};
-        if (!validWalRecordHeaderAtV2(bytes, pos, hdr, false) || hdr.seq != i || hdr.itemId != i ||
-            hdr.op != kWalOpAdd) {
-            return invalidRecord;
-        }
-        pos += kWalRecordHeaderSize;
-        const auto* p = bytes.data() + pos;
-        pos += hdr.payloadLen;
-        ParsedWalRecord rec;
-        if (pos > bytes.size() || crc32(p, hdr.payloadLen) != hdr.payloadCrc ||
-            !decodeCompactPayload(p, hdr.payloadLen, i, rec.item) || rec.item.stackSize != 1) {
-            return invalidRecord;
-        }
-        const auto key = extractIagdIdentity(rec.item);
-        if (key.empty()) return invalidRecord;
-        auto it = existing.find(key);
-        if (it != existing.end() && it->second) {
-            --it->second;
-            ++skipped;
-            continue;
-        }
-        if (out.size() + adds.size() >= kMaxItems)
-            return "导入暂缓：导入后将超过 50 万件上限，请腾出空间后重启游戏 [E608]";
-        const auto limit = (std::numeric_limits<uint32_t>::max)();
-        if (nextId_ + adds.size() >= limit)
-            return "导入失败：装备库编号已达上限，无法继续添加，原导入文件已保留 [E609]";
-
-        const auto offset = static_cast<uint32_t>(adds.size());
-        rec.item.id = nextId_ + offset;
-        rec.payload.assign(p, p + hdr.payloadLen);
-        mainSize += kFrameOverhead + rec.payload.size();
-        adds.push_back(std::move(rec));
-    }
-    if (pos != bytes.size()) return invalidTail;
-    if (adds.empty()) return nullptr;
-    if (mainSize > kMaxVaultFileBytes)
-        return "导入失败：导入后存档体积过大，请减少本次导入的装备数量 [E610]";
-
-    // 合并全部存量 + 本批新增，直接生成目标主档快照
-    std::unordered_map<uint32_t, std::vector<uint8_t>> mergedAdded = walItems_;
-    mergedAdded.reserve(walItems_.size() + adds.size() + 1);
-    for (const auto& rec : adds) {
-        mergedAdded.emplace(rec.item.id, rec.payload);
-    }
-    CompactPayloadTable nextPayloads = mergeTableWithWal(mainPayloads_, walRemoved_, mergedAdded);
-    const uint32_t count = static_cast<uint32_t>(adds.size());
-    const uint32_t nextNextId = nextId_ + count;
-
-    if (!vaultCommitted_) {
-        // 全新空库首次导入：先写含全量装备的 vault_1.gsv (gen=2) 作为提交点，再尽力补冗余与 4 占位，绝不写旧键 v3 标记
-        const uint64_t snap2 = generateRandom64();
-        const uint64_t snap1 = generateRandom64();
-        uint64_t nextHash = 0;
-        const std::vector<uint8_t> gsv1Bytes =
-            buildGsv2SnapshotFromTable(nextPayloads, nextNextId, vaultId_, 2, snap2, &nextHash);
-        if (gsv1Bytes.size() > kMaxVaultFileBytes)
-            return "导入失败：导入后存档体积过大，请减少本次导入的装备数量 [E610]";
-
-        {
-            BackendBatchGuard batch(*backend_);
-            if (!backend_->writeKey(kGsvKeys[0], gsv1Bytes))
-                return "导入失败：写入装备库失败，原导入文件已保留，确认装备库可写后重启游戏即可自动重试 [E611]";
-
-            const std::vector<uint8_t> gsv2Bytes =
-                buildGsv2SnapshotFromTable(nextPayloads, nextNextId, vaultId_, 1, snap1);
-            const std::vector<uint8_t> phWal = makePlaceholderWalV2Bytes();
-            if (!backend_->writeKey(kGsvKeys[1], gsv2Bytes)) {
-                logf("WARN IMPORT 首次导入写入冗余 vault_2.gsv 失败（vault_1.gsv 已提交）");
-            }
-            for (int s = 0; s < 2; ++s) {
-                for (int k = 0; k < 2; ++k) {
-                    if (!backend_->writeKey(kWalKeys[s][k], phWal)) {
-                        logf("WARN IMPORT 首次导入写入占位 %s 失败（vault_1.gsv 已提交）", kWalKeys[s][k]);
-                    }
-                }
-            }
-        }
-
-        vaultCommitted_ = true;
-        activeSet_ = 0;
-        generation_ = 2;
-        snapshotId_ = snap2;
-        contentHash_ = nextHash;
-    } else {
-        // 已有库：单文件原子切代写对槽 GSV
-        const int targetSet = 1 - activeSet_;
-        const uint64_t targetGen = generation_ + 1;
-        const uint64_t targetSnap = generateRandom64();
-        uint64_t nextHash = 0;
-        const std::vector<uint8_t> nextMainBytes =
-            buildGsv2SnapshotFromTable(nextPayloads, nextNextId, vaultId_, targetGen, targetSnap, &nextHash);
-        if (nextMainBytes.size() > kMaxVaultFileBytes)
-            return "导入失败：导入后存档体积过大，请减少本次导入的装备数量 [E610]";
-        if (!backend_->writeKey(kGsvKeys[targetSet], nextMainBytes))
-            return "导入失败：写入装备库失败，原导入文件已保留，确认装备库可写后重启游戏即可自动重试 [E611]";
-
-        activeSet_ = targetSet;
-        generation_ = targetGen;
-        snapshotId_ = targetSnap;
-        contentHash_ = nextHash;
-    }
-
-    mainPayloads_ = std::move(nextPayloads);
-    mainItemCount_ = static_cast<uint32_t>(mainPayloads_.size());
-    nextId_ = nextNextId;
-    mainBaseNextId_ = nextNextId;
-    walItems_.clear();
-    walRemoved_.clear();
-    walSeq_ = 0;
-    walRecordCount_ = 0;
-    walNeedsCheckpoint_ = false;
-    activeWalSlot_ = 1;
-    walBytes_ = makeEmptyWalV2Bytes(vaultId_, generation_, snapshotId_, contentHash_, mainItemCount_, mainBaseNextId_);
-    updateActiveDisplayPath();
-
-    out.reserve(out.size() + count);
-    for (auto& rec : adds) out.push_back(std::move(rec.item));
-    return nullptr;
-}
-
-void VaultEngine::checkIagdImport(std::vector<ItemRecord>& out) {
-    if (lastRoot_.empty()) return;
-    const std::string dir = lastRoot_ + "\\import";
-    const std::wstring wdir = toWidePath(dir);
-    const DWORD attrs = wdir.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(wdir.c_str());
-    if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY) ||
-        (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return;
-
-    const std::string source = dir + "\\iagd.wal";
-    const std::wstring wsource = toWidePath(source);
-    if (!backend_ || backend_->meta().importTag.empty()) {
-        if (!wsource.empty() && GetFileAttributesW(wsource.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            importMessage_ = "导入暂缓：无法确定目标装备库，请确认当前账号和云存档设置后重启游戏 [E601]";
-        }
-        return;
-    }
-
-    const std::string pending = dir + "\\iagd." + backend_->meta().importTag + ".wal";
-    const std::wstring wpending = toWidePath(pending);
-    if (wpending.empty()) return;
-    if (GetFileAttributesW(wpending.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        if (wsource.empty() || !MoveFileExW(wsource.c_str(), wpending.c_str(), MOVEFILE_WRITE_THROUGH)) {
-            if (!isMissingWinError(GetLastError())) {
-                importMessage_ = "导入失败：无法接收导入文件，请检查文件是否被占用或受权限限制后重启游戏 [E602]";
-            }
-            return;
-        }
-    }
-    if (!writable_) {
-        importMessage_ = "导入暂缓：当前装备库暂不可写，请先处理顶部提示后再重启游戏 [E603]";
-        return;
-    }
-
-    HANDLE file = CreateFileW(wpending.c_str(), GENERIC_READ | DELETE, 0, nullptr, OPEN_EXISTING,
-                              FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        importMessage_ = "导入失败：无法打开导入文件，请关闭占用程序并检查权限后重启游戏 [E605]";
-        return;
-    }
-    BY_HANDLE_FILE_INFORMATION info{};
-    DWORD got = 0;
-    std::vector<uint8_t> bytes;
-    if (GetFileInformationByHandle(file, &info) && info.nNumberOfLinks == 1 &&
-        !(info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_READONLY)) &&
-        !info.nFileSizeHigh && info.nFileSizeLow <= kMaxVaultFileBytes) {
-        bytes.resize(info.nFileSizeLow);
-    }
-    const size_t before = out.size();
-    size_t skipped = 0;
-    if (bytes.empty() || !ReadFile(file, bytes.data(), info.nFileSizeLow, &got, nullptr) || got != bytes.size()) {
-        importMessage_ = "导入失败：无法读取导入文件，原文件已保留，请检查文件是否完整可读 [E606]";
-    } else if (const char* error = importIagdBytes(bytes, out, skipped)) {
-        importMessage_ = error;
-    } else {
-        FILE_DISPOSITION_INFO done{TRUE};
-        const size_t added = out.size() - before;
-        importMessage_ = std::string(backend_->meta().displayName) + "导入完成。";
-        if (added == 0) {
-            importMessage_ += "这批装备共 " + std::to_string(skipped) + " 件，库中都已存在，未重复添加。";
-        } else {
-            importMessage_ += "新增 " + std::to_string(added) + " 件，跳过已有装备 " + std::to_string(skipped) + " 件。";
-        }
-        if (!SetFileInformationByHandle(file, FileDispositionInfo, &done, sizeof(done))) {
-            importMessage_ += " 导入文件未能自动清理，请退出游戏后手动移走 [E612]";
-        }
-    }
-    CloseHandle(file);
-}
-
 // ---------------------------------------------------------------- 全局实例与内部协作
 
 namespace {
@@ -1696,8 +1286,7 @@ VaultEngine g_vault;
 VaultEngine& globalVaultEngine() { return g_vault; }
 
 bool openLocalNoLockForTest(const std::string& dir) {
-    descSetDbPath(dir.empty() ? std::string{} : (dir + "\\items.desc.db"));
-    descOnVaultOpened(false);
+    descOpen({dir.empty() ? std::string{} : dir + "\\items.desc.db", 0, false});
     if (dir.empty()) {
         g_vault.reset();
         return false;
@@ -1710,10 +1299,6 @@ bool openLocalNoLockForTest(const std::string& dir) {
 size_t storeWalRecordCountForTest() { return g_vault.walRecordCount(); }
 bool storeCheckpointNowForTest() { return g_vault.checkpoint(true); }
 
-bool vaultLiveContainsForDesc(uint32_t id) { return g_vault.liveContains(id); }
-bool vaultCanPruneForDesc() { return g_vault.loadedCleanly(); }
-uint64_t vaultIdForDesc() { return g_vault.vaultId(); }
-
 }  // namespace store_detail
 
 // ---------------------------------------------------------------- 公开存储门面（store_control.h & core/store_port.h）
@@ -1721,18 +1306,14 @@ uint64_t vaultIdForDesc() { return g_vault.vaultId(); }
 std::string storeOpenAndLoad(const std::string& root, GameCloudState gameCloudState,
                              std::vector<ItemRecord>& outItems) {
     outItems.clear();
+    store_detail::descShutdown();
     auto opened = store_detail::createVaultBackend(root, gameCloudState);
     if (!opened.backend) {
         store_detail::g_vault.attachFailedOpen(root, gameCloudState, std::move(opened.modeLabel),
                                                std::move(opened.blockReason), opened.primaryAction,
                                                opened.primaryLabel);
-        // 后端装配失败（如库锁被另一实例占用 E206/E207）时清空描述库路径，避免无锁读写他人缓存目录
-        store_detail::descSetDbPath(std::string{});
-        store_detail::descOnVaultOpened(false);
         return opened.cacheDir;
     }
-    store_detail::descSetDbPath(opened.cacheDir + "\\items.desc.db");
-    store_detail::descOnVaultOpened(false);
     store_detail::g_vault.attachBackend(std::move(opened.backend), root, gameCloudState, false);
     store_detail::g_vault.loadAll(outItems, true);
     if (!store_detail::g_vault.importMessage().empty()) {
@@ -1767,7 +1348,7 @@ bool storeCheckpointIfNeeded() {
 }
 
 void storeShutdown() {
-    descCloseQueryConn();
+    store_detail::descShutdown();
     store_detail::g_vault.reset();
 }
 

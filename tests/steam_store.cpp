@@ -9,6 +9,8 @@
 #include "platform/steam_cloud.h"
 #include "platform/store_control.h"
 #include "platform/store_internal.h"
+#include "platform/win_fs.h"
+#include "platform/index/index_db.h"
 
 #include <windows.h>
 
@@ -1178,6 +1180,10 @@ void testSteamIsolationAndModes(const std::string& workDir) {
                     descPath().empty() && !fileExists(targetDescDb),
                 "本地锁占用报 [E207] + 清空描述库路径，绝不无锁创建目标目录 items.desc.db");
 
+        descOpen({lockDir + "\\previous.desc.db", 17, true});
+        require(storeRunRecovery(StoreRecoveryAction::RetryReload, lockedItems) == StoreRecoveryResult::Failed &&
+                    descPath().empty(), "重试仍拿不到库锁时清空旧库路径");
+
         // 5.6b 目标目录已有旧格式/占坑 items.desc.db：锁占用打开 + descFill 绝不改写其字节
         const std::vector<uint8_t> legacyDescBytes = {'O', 'L', 'D', '_', 'D', 'E', 'S', 'C', '_', 'V', '1'};
         require(writeRawFile(targetDescDb, legacyDescBytes), "放置旧格式测试描述库");
@@ -1237,7 +1243,7 @@ void testSteamIsolationAndModes(const std::string& workDir) {
         storeShutdown();
     }
 
-    // 5.8 并发切换描述库路径（descSetDbPath / descOnVaultOpened）与查询/点查线程并发压测
+    // 5.8 并发切换描述库路径（descOpen）与查询/点查线程并发压测
     {
         const std::string cRootA = workDir + "\\conc_a";
         const std::string cRootB = workDir + "\\conc_b";
@@ -1249,7 +1255,7 @@ void testSteamIsolationAndModes(const std::string& workDir) {
             storeOpenAndLoad(dir, GameCloudState::Disabled, tmp);
             require(storeWritable(), "并发压测建库");
             ItemRecord r = makeSampleItem(seed);
-            r.lines = {{7, "并发测试装备"}};
+            r.lines = {{7, "并发测试装备" + std::to_string(seed)}};
             require(storeAppend(r) == 1 && descUpsert(r, "st"), "并发压测写缓存");
             storeShutdown();
         };
@@ -1257,7 +1263,7 @@ void testSteamIsolationAndModes(const std::string& workDir) {
         seedDb(cRootB, 22);
         const std::string dbA = cRootA + "\\items.desc.db";
         const std::string dbB = cRootB + "\\items.desc.db";
-        descSetDbPath(dbA);
+        descOpen({dbA, 0, true});
 
         std::atomic<bool> stop{false};
         std::thread queryThread([&]() {
@@ -1276,14 +1282,16 @@ void testSteamIsolationAndModes(const std::string& workDir) {
             }
         });
         for (int i = 0; i < 80; ++i) {
-            descSetDbPath((i % 2 == 0) ? dbA : dbB);
-            if ((i % 10) == 0) descOnVaultOpened(false);
+            descOpen({(i % 2 == 0) ? dbA : dbB, 0, true});
         }
         stop.store(true, std::memory_order_relaxed);
         queryThread.join();
         pointThread.join();
         descCloseQueryConn();
-        require(true, "并发切换 descSetDbPath / descOnVaultOpened 与查询/点查线程无竞争崩溃");
+        std::vector<TextLine> finalLines;
+        require(descPath() == dbB && descLoadLines(1, finalLines) && finalLines.size() == 1 &&
+                    finalLines.front().text == "并发测试装备22", "并发切库后只返回最后一个库的详情");
+        storeShutdown();
     }
     printf("  PASS\n");
 }

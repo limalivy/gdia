@@ -10,6 +10,7 @@
 
 #include "platform/log.h"
 #include "platform/win_utf8.h"
+#include "platform/win_fs.h"
 
 namespace gdia {
 namespace platform {
@@ -49,73 +50,51 @@ void addStampFile(std::vector<StampFile>& out, const std::string& rel) {
 // 通配一批文件：Text_*.arc 这样不写死语言，语言包增减也能覆盖到
 void addStampGlob(std::vector<StampFile>& out, const std::string& dirRel, const char* pattern) {
     const std::wstring wpat = pathToWide(gameRoot() + "\\" + dirRel + "\\" + pattern);
-    if (wpat.empty()) return;
-    WIN32_FIND_DATAW fd{};
-    HANDLE h = FindFirstFileW(wpat.c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) return;
-    do {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+    scanDirectory(wpat, [&](const WIN32_FIND_DATAW& fd) {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return;
         addStampFile(out, dirRel + "\\" + wideToUtf8(fd.cFileName));
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
+    });
 }
 
 // 解压式社区汉化目录：localization\<语言目录>\*.txt + *.def
 void addStampLocalizationDirs(std::vector<StampFile>& out) {
     const std::wstring wpat = pathToWide(gameRoot() + "\\localization\\*");
-    if (wpat.empty()) return;
-    WIN32_FIND_DATAW fd{};
-    HANDLE h = FindFirstFileW(wpat.c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) return;
-    do {
-        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
-        if (fd.cFileName[0] == L'.') continue;
+    scanDirectory(wpat, [&](const WIN32_FIND_DATAW& fd) {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return;
+        if (fd.cFileName[0] == L'.') return;
         const std::string sub = "localization\\" + wideToUtf8(fd.cFileName);
         addStampGlob(out, sub, "*.def");
         addStampGlob(out, sub, "*.txt");
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
+    });
 }
 
 // mods\<名字>\database\*.arz + resources\Text_*.arc（玩 mod 时属性来自这里）
 void addStampMods(std::vector<StampFile>& out) {
     const std::wstring wpat = pathToWide(gameRoot() + "\\mods\\*");
-    if (wpat.empty()) return;
-    WIN32_FIND_DATAW fd{};
-    HANDLE h = FindFirstFileW(wpat.c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) return;
-    do {
-        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
-        if (fd.cFileName[0] == L'.') continue;
+    scanDirectory(wpat, [&](const WIN32_FIND_DATAW& fd) {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return;
+        if (fd.cFileName[0] == L'.') return;
         const std::string sub = std::string("mods\\") + wideToUtf8(fd.cFileName);
         addStampGlob(out, sub + "\\database", "*.arz");
         addStampGlob(out, sub + "\\resources", "Text_*.arc");
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
+    });
 }
 
 std::vector<std::string> numberedDirs(const std::string& root, const char* prefix) {
     std::vector<std::pair<int, std::string>> found;
     const size_t pfxLen = strlen(prefix);
     const std::wstring wpat = pathToWide(root + "\\" + prefix + "*");
-    if (!wpat.empty()) {
-        WIN32_FIND_DATAW fd{};
-        HANDLE h = FindFirstFileW(wpat.c_str(), &fd);
-        if (h != INVALID_HANDLE_VALUE) {
-            do {
-                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
-                const std::string name = wideToUtf8(fd.cFileName);
-                size_t i = pfxLen;
-                if (i >= name.size() || name[i] < '0' || name[i] > '9') continue;
-                int num = 0;
-                while (i < name.size() && name[i] >= '0' && name[i] <= '9')
-                    num = num * 10 + (name[i++] - '0');
-                if (i != name.size()) continue;
-                found.emplace_back(num, name);
-            } while (FindNextFileW(h, &fd));
-            FindClose(h);
-        }
-    }
+    scanDirectory(wpat, [&](const WIN32_FIND_DATAW& fd) {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return;
+        const std::string name = wideToUtf8(fd.cFileName);
+        size_t i = pfxLen;
+        if (i >= name.size() || name[i] < '0' || name[i] > '9') return;
+        int num = 0;
+        while (i < name.size() && name[i] >= '0' && name[i] <= '9')
+            num = num * 10 + (name[i++] - '0');
+        if (i != name.size()) return;
+        found.emplace_back(num, name);
+    });
     std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) {
         return a.first != b.first ? a.first < b.first : a.second < b.second;
     });
@@ -158,6 +137,15 @@ std::vector<std::string> survivalDirs(const std::string& root) {
     }
     for (auto& s : numberedDirs(root, "survivalmode")) out.push_back(std::move(s));
     return out;
+}
+
+std::vector<std::string> resourceRoots(const std::string& root, const std::string& mod) {
+    std::vector<std::string> dirs;
+    for (const auto& dir : survivalDirs(root)) dirs.push_back(root + "\\" + dir);
+    dirs.push_back(root);
+    for (const auto& dir : expansionDirs(root)) dirs.push_back(root + "\\" + dir);
+    if (win_utf8::isSafePathSegment(mod)) dirs.push_back(root + "\\mods\\" + mod);
+    return dirs;
 }
 
 static const std::vector<std::string>& cachedDlcDirs() {

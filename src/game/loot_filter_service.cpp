@@ -102,7 +102,7 @@ bool shouldForceShowGroundItem(const void* item) {
     epoch.libVersion = lib::version();
     epoch.configVersion = g_lf.configVersion.load(std::memory_order_acquire);
     epoch.hardcore = runtime::hardcore();
-    epoch.mod = world_resources::arzActiveMod();
+    epoch.mod = world_resources::activeMod();
 
     bool cachedShow = false;
     if (g_lf.cache.tryGetDecision(oid, epoch, cachedShow)) return cachedShow;
@@ -121,8 +121,8 @@ bool shouldForceShowGroundItem(const void* item) {
             } else {
                 const bool isEq = world_resources::isEquipmentRecord(probe.baseRecord);
                 const bool dbrSb = isEq && world_resources::isSoulboundRecord(probe.baseRecord);
-                const std::string_view baseCls =
-                    isEq ? world_resources::itemClassification(probe.baseRecord) : std::string_view{};
+                const std::string baseCls =
+                    isEq ? world_resources::itemClassification(probe.baseRecord) : std::string{};
                 localMeta = loot_filter::buildGroundItemMeta(probe, isEq, soulbound || dbrSb, baseCls);
             }
         }

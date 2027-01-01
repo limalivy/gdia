@@ -51,7 +51,11 @@ $searchSources = @(Get-SourcePaths 'core\text','core\query','core\pinyin','core\
 $coreSources = $searchSources + @(Get-SourcePaths 'core\panel_model','core\compare','core\library','core\loot_filter','core\session')
 $portSources = @(Get-SourcePaths 'game\ports\object_lifecycle','game\ports\world_port','game\ports\stash_port')
 $resourceSources = @(Get-SourcePaths 'platform\arz','platform\arc','platform\paths')
-$storeSources = @(Get-SourcePaths 'platform\store_codec','platform\store_backend','platform\store_vault','platform\store_desc')
+$vaultSources = @(Get-SourcePaths 'platform\item_codec','platform\store_codec','platform\store_vault',
+    'platform\store_legacy','platform\store_import')
+$indexSources = @(Get-SourcePaths 'platform\index\index_db','platform\index\index_query',
+    'platform\index\index_write','platform\index\index_rebuild')
+$storeSources = $vaultSources + $indexSources + (Get-SourcePaths 'platform\store_backend')
 $panelSources = @(Get-SourcePaths 'app\panel_reader','ui\panel','ui\panel_query','ui\panel_banners','ui\panel_filters','ui\panel_widgets','ui\panel_popups','ui\toast')
 $bizFiles = @(Get-SourcePaths 'game\world_resources','game\vault_session','game\item_transfer','game\desc_refresh','game\loot_filter_service','app\frame')
 $gameSources = $portSources + $bizFiles + @(Get-SourcePaths 'app\live_panel_host','app\state','game\hooks','game\symbols',
@@ -99,7 +103,7 @@ if ($abiLeak) {
 $storeDecoupleFiles = @($coreFiles) +
     @(Get-ChildItem (Join-Path $root 'src\ui') -File -Include *.cpp, *.h -Recurse) +
     $bizFiles +
-    @((Join-Path $root 'src\platform\store_vault.cpp'))
+    $vaultSources + $indexSources
 $storeLeak = $storeDecoupleFiles | Select-String -Pattern 'storeUsesSteam|steam_cloud::|ISteamRemoteStorage|g_steamMode|\bisSteam\s*\('
 if ($storeLeak) {
     $storeLeak | ForEach-Object { Write-Host "存储分层越界（禁止感知本地/Steam 分支）：$($_.Path):$($_.LineNumber) $($_.Line.Trim())" }
@@ -132,38 +136,24 @@ function Assert-SrcAllowList {
     }
 }
 
-Assert-SrcAllowList -Pattern '#\s*include\s*"platform/store_control\.h"' `
-    -AllowedRelativePaths @('src\platform\store_vault.cpp', 'src\game\vault_session.cpp') `
-    -ErrorTitle '仅 store_vault.cpp 与 vault_session.cpp 允许包含 platform/store_control.h'
+Assert-SrcAllowList -Pattern '#\s*include\s*"platform/store_control\.h"' -ErrorTitle '仅 store_vault.cpp 与 vault_session.cpp 允许包含 platform/store_control.h' -AllowedRelativePaths @('src\platform\store_vault.cpp', 'src\game\vault_session.cpp')
 
-Assert-SrcAllowList -Pattern '#\s*include\s*"platform/store_internal\.h"' `
-    -AllowedRelativePaths @('src\platform\store_codec.cpp', 'src\platform\store_backend.cpp',
-                            'src\platform\store_vault.cpp', 'src\platform\store_desc.cpp') `
-    -ErrorTitle '业务与界面层禁止包含 platform/store_internal.h'
+Assert-SrcAllowList -Pattern '#\s*include\s*"platform/store_internal\.h"' -ErrorTitle '业务与界面层禁止包含 platform/store_internal.h' -AllowedRelativePaths @('src\platform\store_codec.cpp', 'src\platform\store_backend.cpp',
+                            'src\platform\store_vault.cpp', 'src\platform\store_legacy.cpp', 'src\platform\store_import.cpp')
 
-Assert-SrcAllowList -Pattern '\b(storeOpenAndLoad|storeOpen|storeInit|storeLoadAll|storeStatus|storeDismissNotice|storeRunRecovery|storeWritable|storeVaultId|storePath|storeImportMessage|storeCanRemove|storeNeedsCheckpoint|storeCheckpointIfNeeded|storeShutdown)\s*\(' `
-    -AllowedRelativePaths @('src\platform\store_control.h', 'src\platform\store_vault.cpp', 'src\game\vault_session.cpp') `
-    -ErrorTitle '仅 vault_session.cpp 允许调用底层存储控制函数'
+Assert-SrcAllowList -Pattern '\b(storeOpenAndLoad|storeOpen|storeInit|storeLoadAll|storeStatus|storeDismissNotice|storeRunRecovery|storeWritable|storeVaultId|storePath|storeImportMessage|storeCanRemove|storeNeedsCheckpoint|storeCheckpointIfNeeded|storeShutdown)\s*\(' -ErrorTitle '仅 vault_session.cpp 允许调用底层存储控制函数' -AllowedRelativePaths @('src\platform\store_control.h', 'src\platform\store_vault.cpp', 'src\game\vault_session.cpp')
 
-Assert-SrcAllowList -Pattern '\b(storeAppend|storeRemove|descFill|descUpsert|descDelete)\s*\(' `
-    -AllowedRelativePaths @('src\core\store_port.h', 'src\core\library.cpp',
-                            'src\platform\store_vault.cpp', 'src\platform\store_desc.cpp') `
-    -ErrorTitle '仅 core/library.cpp 与平台存储实现允许调用单条增删与描述增量接口'
+Assert-SrcAllowList -Pattern '\b(storeAppend|storeRemove|descFill|descUpsert|descDelete)\s*\(' -ErrorTitle '仅 core/library.cpp 与平台存储实现允许调用单条增删与描述增量接口' -AllowedRelativePaths @('src\core\store_port.h', 'src\core\library.cpp',
+                            'src\platform\store_vault.cpp', 'src\platform\index\index_write.cpp')
 
-Assert-SrcAllowList -Pattern '\blib::(init|add|remove|markReturned|replaceAll)\s*\(' `
-    -AllowedRelativePaths @('src\game\vault_session.cpp') `
-    -ErrorTitle '仅 vault_session.cpp 允许直接修改库存（lib::add/remove/markReturned/replaceAll）'
+Assert-SrcAllowList -Pattern '\blib::(init|add|remove|markReturned|replaceAll)\s*\(' -ErrorTitle '仅 vault_session.cpp 允许直接修改库存（lib::add/remove/markReturned/replaceAll）' -AllowedRelativePaths @('src\game\vault_session.cpp')
 
-Assert-SrcAllowList -Pattern '\b(descSetTypeResolver|descRebuild|descRebuildStartAsync|descRebuildPoll)\s*\(' `
-    -AllowedRelativePaths @('src\core\store_port.h', 'src\platform\store_desc.cpp',
-                            'src\game\world_resources.cpp', 'src\game\desc_refresh.cpp') `
-    -ErrorTitle '仅 world_resources / desc_refresh 与 store_desc 允许调用描述解析器注册与全量重建接口'
+Assert-SrcAllowList -Pattern '\b(descSetTypeResolver|descRebuild|descRebuildStartAsync|descRebuildPoll)\s*\(' -ErrorTitle '仅 world_resources / desc_refresh 与检索库允许调用描述解析器注册与全量重建接口' -AllowedRelativePaths @('src\core\store_port.h', 'src\platform\index\index_db.cpp', 'src\platform\index\index_rebuild.cpp',
+                            'src\game\world_resources.cpp', 'src\game\desc_refresh.cpp')
 
-Assert-SrcAllowList -Pattern '#\s*include\s*"platform/(arz|arc)\.h"' `
-    -AllowedRelativePaths @('src\platform\arz.cpp', 'src\platform\arc.cpp', 'src\platform\icons.cpp',
+Assert-SrcAllowList -Pattern '#\s*include\s*"platform/(arz|arc)\.h"' -ErrorTitle 'UI 层与无关业务层禁止直接包含 platform/arz.h 或 platform/arc.h' -AllowedRelativePaths @('src\platform\arz.cpp', 'src\platform\arc.cpp', 'src\platform\icons.cpp',
                             'src\game\world_resources.cpp',
-                            'src\game\ports\stash_port.h', 'src\game\ports\stash_port.cpp') `
-    -ErrorTitle 'UI 层与无关业务层禁止直接包含 platform/arz.h 或 platform/arc.h'
+                            'src\game\ports\stash_port.h', 'src\game\ports\stash_port.cpp')
 
 $vsSelfLeak = Select-String -LiteralPath (Join-Path $root 'src\game\vault_session.cpp') `
     -Pattern '#\s*include\s*"game/(item_transfer|desc_refresh|loot_filter_service|bridge)\.h"'
@@ -172,9 +162,7 @@ if ($vsSelfLeak) {
     throw 'vault_session.cpp 禁止反向依赖 item_transfer / desc_refresh / loot_filter_service'
 }
 
-Assert-SrcAllowList -Pattern '\b(GetPrivateProfile|WritePrivateProfile)[A-Za-z]*\s*\(' `
-    -AllowedRelativePaths @('src\platform\user_prefs.cpp') `
-    -ErrorTitle '仅 platform/user_prefs.cpp 允许直接读写 panel.ini（Win32 INI API）'
+Assert-SrcAllowList -Pattern '\b(GetPrivateProfile|WritePrivateProfile)[A-Za-z]*\s*\(' -ErrorTitle '仅 platform/user_prefs.cpp 允许直接读写 panel.ini（Win32 INI API）' -AllowedRelativePaths @('src\platform\user_prefs.cpp')
 
 $platformFiles = @(Get-ChildItem (Join-Path $root 'src\platform') -File -Include *.cpp, *.h -Recurse)
 $platLeak = $platformFiles | Select-String -Pattern '#\s*include\s*"gdia\.h"'
@@ -190,9 +178,7 @@ if ($portLeak) {
     throw 'src/game/ports/ 禁止反向引入顶层 gdia.h'
 }
 
-Assert-SrcAllowList -Pattern '\bvolatile\s+long\b' `
-    -AllowedRelativePaths @() `
-    -ErrorTitle '禁止使用 volatile long 作为跨线程标志（统一改用 std::atomic）'
+Assert-SrcAllowList -Pattern '\bvolatile\s+long\b' -ErrorTitle '禁止使用 volatile long 作为跨线程标志（统一改用 std::atomic）' -AllowedRelativePaths @()
 
 $gdiaExternLeak = Select-String -LiteralPath (Join-Path $root 'src\gdia.h') -Pattern '^\s*extern\s+'
 if ($gdiaExternLeak) {

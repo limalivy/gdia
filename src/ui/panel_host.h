@@ -1,4 +1,5 @@
 #pragma once
+#include <optional>
 // 面板宿主边界契约：纯数据快照 + 窄操作/查询接口（零 Win32、零 D3D11、零 ImGui、零 game/platform 头）。
 // 实机由 app/LivePanelHost 对接真实游戏与存档；离线自动化测试与独立 UI 沙盒由 FakePanelHost 注入。
 
@@ -143,7 +144,7 @@ public:
     virtual bool savePanelLayout(const PanelLayoutPrefs& prefs) = 0;
 
     // ---- 外观与图标（不透明纹理句柄，避免 UI 层依赖 D3D11 头）
-    virtual const text::Color* textStyleColor(uint32_t cls) const = 0;
+    virtual std::optional<text::Color> textStyleColor(uint32_t cls) const = 0;
     virtual uintptr_t itemIconTexture(const ItemRecord& item, uint32_t* w, uint32_t* h) = 0;
     virtual uintptr_t overlayIconTexture(const ItemRecord& item, uint32_t* w, uint32_t* h) = 0;
 

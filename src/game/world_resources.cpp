@@ -28,7 +28,9 @@ struct WorldResourcesState {
     std::string activeMod;
     std::atomic<uint64_t> epoch{1};
 
-    bool iconsInitialized = false;
+    bool reloadDatabase = true;  // 游戏线程
+    uint64_t iconsEpoch = 0;     // 渲染线程
+    std::atomic<bool> retryArc{false};
     bool selfTestPassedOnce = false;
     std::string selfTestPassedMod;
 
@@ -39,7 +41,9 @@ struct WorldResourcesState {
             activeMod.clear();
         }
         epoch.fetch_add(1, std::memory_order_release);
-        iconsInitialized = false;
+        reloadDatabase = true;
+        iconsEpoch = 0;
+        retryArc.store(false);
         selfTestPassedOnce = false;
         selfTestPassedMod.clear();
     }
@@ -59,7 +63,10 @@ bool refreshActiveMod(std::string* outMod) {
     {
         std::lock_guard<std::mutex> lk(g_res.modMu);
         g_res.modKnown = ok;
-        if (ok) g_res.activeMod = mod;
+        if (ok && g_res.activeMod != mod) {
+            g_res.activeMod = mod;
+            g_res.reloadDatabase = true;
+        }
     }
     if (outMod && ok) *outMod = std::move(mod);
     return ok;
@@ -81,7 +88,6 @@ uint64_t resourceEpoch() {
 
 bool gameDataLoaded() { return arz::isOpen(); }
 
-std::string arzActiveMod() { return arz::activeMod(); }
 
 bool isEquipmentRecord(const std::string& baseRecord) {
     return arz::isEquipmentClass(arz::classOf(baseRecord));
@@ -91,7 +97,7 @@ bool isSoulboundRecord(const std::string& baseRecord) {
     return arz::isSoulboundInDbr(baseRecord);
 }
 
-std::string_view itemClassification(const std::string& baseRecord) {
+std::string itemClassification(const std::string& baseRecord) {
     return arz::classificationOf(baseRecord);
 }
 
@@ -108,90 +114,54 @@ std::string offlineBitmapName(const ItemRecord& item) {
     return arz::bitmapOf(item.baseRecord);
 }
 
-const text::Color* textStyleColor(uint32_t cls) {
+std::optional<text::Color> textStyleColor(uint32_t cls) {
     return arz::textStyleColor(cls);
+}
+
+static void loadDatabase(const std::string& mod) {
+    if (!g_res.reloadDatabase && arz::isOpen()) return;
+    const auto& root = platform::gameRoot();
+    if (root.empty()) return;
+    const auto started = PerfClock::now();
+    if (arz::openAll(root, mod)) {
+        g_res.reloadDatabase = false;
+        logf("ARZ 已打开（%zu 条记录，mod=%s）", arz::recordCount(), mod.c_str());
+    } else {
+        arz::close();
+        logf("ARZ 新来源加载失败，已停用旧来源并等待重试");
+    }
+    bumpEpoch();
+    logPerfMem("initStore.arzOpenAll", perfMs(PerfClock::now() - started));
 }
 
 std::string initForStartup() {
     std::string mod;
     if (!refreshActiveMod(&mod)) mod = game::ports::activeModName();
-    if (!arz::isOpen() || arz::activeMod() != mod) {
-        const std::string& root = platform::gameRoot();
-        if (!root.empty()) {
-            const auto tArz = PerfClock::now();
-            if (arz::openAll(root, mod)) {
-                bumpEpoch();
-                logf("ARZ 已打开（%zu 条记录，含资料片库 mod=\"%s\"）",
-                     arz::recordCount(), mod.empty() ? "(原版)" : mod.c_str());
-            }
-            logPerfMem("initStore.arzOpenAll", perfMs(PerfClock::now() - tArz));
-        }
-    }
-    if (!mod.empty()) icons::requestModReload(mod);
+    loadDatabase(mod);
     descSetTypeResolver(itemTypeLabel);
     return mod;
 }
 
 void syncActiveMod() {
-    const std::string& root = platform::gameRoot();
-    if (root.empty()) return;
     std::string mod;
     if (!refreshActiveMod(&mod)) return;
-    if (!arz::isOpen() || arz::activeMod() != mod) {
-        if (arz::openAll(root, mod)) {
-            logf("ARZ 已随活跃 Mod 切换重载（mod=\"%s\" 记录=%zu）",
-                 mod.empty() ? "(原版)" : mod.c_str(), arz::recordCount());
-        } else if (arz::isOpen()) {
-            // 切换失败时旧包仍完整，但不能拿上个世界的同路径记录解释当前装备。
-            arz::close();
-            logf("ARZ 新来源加载失败，已停用旧来源并等待重试");
-        }
-        bumpEpoch();
-    }
-    if (!arc::isOpen() || arc::activeMod() != mod) {
-        icons::requestModReload(mod);
-    }
+    loadDatabase(mod);
+    if (!arc::isOpen()) g_res.retryArc.store(true);
 }
 
 void pumpIconsForDevice(ID3D11Device* device) {
     if (!device) return;
-    if (!g_res.iconsInitialized) {
-        g_res.iconsInitialized = true;
-        const auto totalStarted = PerfClock::now();
-        logPerfMem("overlay.loadIconsOnce.begin", 0.0);
-        const std::string& gameDir = platform::gameRoot();
-        const std::string curMod = arz::isOpen() ? arz::activeMod() : activeMod();
-
-        const auto tArc = PerfClock::now();
-        if (arc::openAll(gameDir, curMod))
-            logf("ARC 已打开（%zu 个条目，含资料片包）", arc::entryCount());
-        else
-            logf("ARC 打开失败: %s", gameDir.c_str());
-        {
-            char extra[96] = {};
-            std::snprintf(extra, sizeof(extra), "entries=%zu", arc::entryCount());
-            logPerfMem("overlay.arcOpenAll", perfMs(PerfClock::now() - tArc), extra);
-        }
-
-        const auto tArz = PerfClock::now();
-        if (!arz::isOpen()) {
-            if (arz::openAll(gameDir, curMod)) {
-                bumpEpoch();
-                logf("ARZ 已打开（%zu 条记录，含资料片库）", arz::recordCount());
-            } else {
-                logf("ARZ 打开失败: %s", gameDir.c_str());
-            }
-        }
-        {
-            char extra[96] = {};
-            std::snprintf(extra, sizeof(extra), "records=%zu", arz::recordCount());
-            logPerfMem("overlay.arzOpenAll", perfMs(PerfClock::now() - tArz), extra);
-        }
-
-        const auto tPrepare = PerfClock::now();
+    const auto epoch = resourceEpoch();
+    const bool retry = g_res.retryArc.exchange(false);
+    if (g_res.iconsEpoch != epoch || retry) {
+        const auto started = PerfClock::now();
+        const auto mod = activeMod();
+        const bool ready = arc::openAll(platform::gameRoot(), mod);
+        icons::shutdown();
         icons::prepare(device);
-        logPerfMem("overlay.iconsPrepare", perfMs(PerfClock::now() - tPrepare));
-        logPerfMem("overlay.loadIconsOnce.done", perfMs(PerfClock::now() - totalStarted));
+        g_res.iconsEpoch = epoch;
+        logf("ARC %s（%zu 个条目，mod=%s）", ready ? "已打开" : "打开失败", arc::entryCount(), mod.c_str());
+        logPerfMem("overlay.arcOpenAll", perfMs(PerfClock::now() - started));
     }
     icons::pump(device);
 }
@@ -201,7 +171,7 @@ void runStartupSelfTestIfNeeded() {
     if (!engine || !runtime::worldAlive()) return;
     if (game::ports::abiReadOnlyLock()) return;
     if (!arz::isOpen()) return;
-    const std::string& curMod = arz::activeMod();
+    const std::string curMod = activeMod();
     if (g_res.selfTestPassedOnce && g_res.selfTestPassedMod == curMod) return;
 
     const auto res = game::ports::runStartupSelfTest(engine);

@@ -23,7 +23,6 @@ bool lz4Decompress(const uint8_t* src, size_t srcLen, std::vector<uint8_t>& out,
 bool openAll(const std::string& gameDir, const std::string& modName = {});
 bool isOpen();
 size_t entryCount();
-const std::string& activeMod();
 
 // 把游戏给的贴图名解析成包里真实存在的名字（补 .tex / 去 records/、items/ / 大小写）
 std::string resolve(const std::string& raw);

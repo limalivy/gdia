@@ -24,7 +24,7 @@ public:
     bool setExclusiveFsImeSuppress(bool v) override { return inner_.setExclusiveFsImeSuppress(v); }
     bool setLootFilterConfig(const loot_filter::Config& c) override { return inner_.setLootFilterConfig(c); }
     bool savePanelLayout(const PanelLayoutPrefs& p) override { return inner_.savePanelLayout(p); }
-    const text::Color* textStyleColor(uint32_t c) const override { return inner_.textStyleColor(c); }
+    std::optional<text::Color> textStyleColor(uint32_t c) const override { return inner_.textStyleColor(c); }
     uintptr_t itemIconTexture(const ItemRecord& i, uint32_t* w, uint32_t* h) override { return inner_.itemIconTexture(i, w, h); }
     uintptr_t overlayIconTexture(const ItemRecord& i, uint32_t* w, uint32_t* h) override { return inner_.overlayIconTexture(i, w, h); }
     bool readItem(uint32_t id, ItemRecord& out, bool lines) const override {

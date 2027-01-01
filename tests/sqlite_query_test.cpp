@@ -548,7 +548,18 @@ void testLegacyMigrationAndAsyncConcurrency(const std::string& workDir) {
     items[0].lines = newItems.front()->lines;
     require(gdia::descUpsert(items[0], "stamp-async") && gdia::descLoadLines(1, loadedLines) &&
             loadedLines.size() == 2, "D01 重建后的库仍支持增量更新详情");
-    gdia::descCloseQueryConn();
+    // 正在重建时关闭，线程收尾后不能再向下一次打开的库发布结果。
+    require(gdia::descRebuildStartAsync(std::make_shared<const gdia::ItemList>(newItems), "closing"),
+            "关闭前启动后台重建");
+    gdia::storeShutdown();
+    require(gdia::descPath().empty() && !gdia::descRebuildPoll(running, ok) && !running &&
+            !gdia::descQueryIds(qp, qr) && qr.error == gdia::DescQueryError::Missing, "关闭后不保留任务或查询连接");
+    const std::string nextDir = workDir + "\\after-close";
+    makeDir(nextDir);
+    require(gdia::store_detail::openLocalNoLockForTest(nextDir) &&
+            gdia::descUpsert(items.front(), "next") && gdia::descQueryIds(qp, qr) &&
+            qr.ids == std::vector<uint32_t>{1}, "关闭期间的旧快照不能覆盖新库");
+    gdia::storeShutdown();
     printf("  PASS: schema=1 自动升级、缺缓存骨架恢复、并发异步替换（%.1f ms，并发读 %d 次）全部通过\n",
            elapsedMs, readerRuns.load());
 }

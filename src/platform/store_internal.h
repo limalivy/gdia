@@ -1,5 +1,5 @@
 #pragma once
-// 平台存储子系统内部契约：仅由 store_codec.cpp / store_backend.cpp / store_vault.cpp / store_desc.cpp 及离线测试使用。
+// 双槽存储内部接口，仅供平台存储实现与离线测试使用。
 // 业务层与 UI 层严禁 include 本文件。
 
 #include <cstddef>
@@ -13,7 +13,7 @@
 #include <vector>
 
 #include "core/item.h"
-#include "core/store_port.h"
+#include "platform/item_codec.h"
 #include "core/store_types.h"
 
 namespace gdia::store_detail {
@@ -34,9 +34,6 @@ inline constexpr uint8_t kFrameVersion = 1;
 inline constexpr size_t kFrameHeaderSize = 16;
 inline constexpr size_t kFrameTailSize = 4;
 inline constexpr size_t kFrameOverhead = kFrameHeaderSize + kFrameTailSize;
-inline constexpr size_t kMinPayloadLen = 8;
-inline constexpr size_t kMaxPayloadLen = 4096;
-inline constexpr size_t kMaxStrV2 = 255;
 
 inline constexpr char kWalV2HeaderMagic[8] = {'G', 'D', 'I', 'A', 'W', 'H', '0', '2'};
 inline constexpr char kWalV2RecordMagic[8] = {'G', 'D', 'I', 'A', 'W', 'R', '0', '2'};
@@ -122,13 +119,6 @@ static_assert(sizeof(WalRecordHeader) == 28, "WAL 帧头必须是 28 字节");
 
 // ---------------------------------------------------------------- 紧凑载荷池与摘要
 
-struct Hash128 {
-    uint64_t h1 = 0;
-    uint64_t h2 = 0;
-    bool operator==(const Hash128& o) const { return h1 == o.h1 && h2 == o.h2; }
-    bool operator!=(const Hash128& o) const { return !(*this == o); }
-};
-
 // GSV2 主档紧凑载荷池：把全部装备的 Compact Payload 连续存放在单一 arena 中，
 // 按 itemId 升序维护 12B 索引槽。
 struct CompactPayloadTable {
@@ -163,19 +153,10 @@ struct CompactPayloadTable {
 
 // ---------------------------------------------------------------- 编解码接口（store_codec.cpp）
 
-uint32_t crc32Update(uint32_t state, const uint8_t* p, size_t n);
-uint32_t crc32(const uint8_t* p, size_t n);
-uint64_t splitMix64(uint64_t x);
 uint64_t generateRandom64();
-Hash128 computeStrongHash128(const std::vector<uint8_t>& bytes);
 
 uint64_t emptyContentHash();
 uint64_t computeContentHashTable(const CompactPayloadTable& table);
-
-bool validUnknownExtBytes(const std::vector<uint8_t>& ext);
-bool encodeCompactPayload(const ItemRecord& r, std::vector<uint8_t>& out);
-bool decodeCompactPayload(const uint8_t* p, size_t len, uint32_t itemId, ItemRecord& out);
-std::string extractIagdIdentity(const ItemRecord& r);
 
 
 CompactPayloadTable tableFromMap(const std::unordered_map<uint32_t, std::vector<uint8_t>>& map);
@@ -296,13 +277,6 @@ struct BackendOpenResult {
 BackendOpenResult createVaultBackend(const std::string& root, GameCloudState cloudState);
 std::unique_ptr<IVaultBackend> createLocalBackendNoLockForDir(const std::string& dir);
 
-// 平台文件小工具（供 store_backend.cpp 与 store_desc.cpp 共享）
-std::wstring toWidePath(const std::string& s);
-std::string toUtf8Path(const std::string& s);
-bool isMissingWinError(unsigned long error);
-bool clearReadOnlyAttr(const std::wstring& wpath);
-bool removeDiskFile(const std::string& path);
-
 // ---------------------------------------------------------------- 核心双槽引擎（store_vault.cpp）
 
 class VaultEngine {
@@ -314,7 +288,7 @@ public:
     void attachBackend(std::unique_ptr<IVaultBackend> backend, const std::string& root,
                        GameCloudState cloudState, bool customTestBackend = false);
 
-    int loadAll(std::vector<ItemRecord>& out, bool checkIagdImport);
+    void loadAll(std::vector<ItemRecord>& out, bool checkIagdImport);
     uint32_t append(ItemRecord& r);
     bool remove(uint32_t id);
     bool checkpoint(bool force);
@@ -352,6 +326,8 @@ public:
     void setNextIdForTest(uint32_t nextId) { nextId_ = nextId; }
 
 private:
+    void readSlots(std::vector<ItemRecord>& out);
+    void publishIndexScope(bool reset = false) const;
     enum class LegacyUpgradeOutcome { NoLegacy, Upgraded, Blocked };
 
     void clearVaultMemory();
@@ -468,14 +444,13 @@ bool openLocalNoLockForTest(const std::string& dir);
 size_t storeWalRecordCountForTest();
 bool storeCheckpointNowForTest();
 
-// ---------------------------------------------------------------- 描述缓存内部协作（store_desc.cpp）
-
-void descSetDbPath(const std::string& path);
-void descOnVaultOpened(bool dropExistingDb = false);
-void descMarkNeedsPrune();
-
-bool vaultLiveContainsForDesc(uint32_t id);
-bool vaultCanPruneForDesc();
-uint64_t vaultIdForDesc();
+std::string combineNotices(const char* primary, const char* secondary);
+bool walMatchesAnchor(const WalPrefixResult& w, const Gsv2Anchor& a);
+bool decodeAllFromTable(const CompactPayloadTable& table, std::vector<ItemRecord>& out);
+void applyWalRecordsToMemory(const std::vector<ParsedWalRecord>& records,
+                             const CompactPayloadTable& baseTable,
+                             std::unordered_map<uint32_t, std::vector<uint8_t>>& walItems,
+                             std::unordered_set<uint32_t>& walRemoved,
+                             uint32_t& nextIdInOut);
 
 }  // namespace gdia::store_detail

@@ -1,4 +1,5 @@
 #pragma once
+#include <optional>
 // 游戏静态资源与活跃 Mod 协调器（ARZ / ARC / 图标 / 数据指纹 / 进世界活体自检的唯一负责人）。
 // 维护全仓唯一的活跃 Mod 身份与单调递增 resourceEpoch，下游缓存（过滤/图标）按 epoch 自动失效。
 #include <cstdint>
@@ -21,13 +22,12 @@ std::string activeMod();
 uint64_t resourceEpoch();
 
 bool gameDataLoaded();
-std::string arzActiveMod();
 bool isEquipmentRecord(const std::string& baseRecord);
 bool isSoulboundRecord(const std::string& baseRecord);
-std::string_view itemClassification(const std::string& baseRecord);
+std::string itemClassification(const std::string& baseRecord);
 std::string_view itemTypeLabel(const ItemRecord& item);
 std::string offlineBitmapName(const ItemRecord& item);
-const text::Color* textStyleColor(uint32_t cls);
+std::optional<text::Color> textStyleColor(uint32_t cls);
 
 // 启动时打开 ARZ（叠加活跃 Mod）、注册描述类型解析器并通知图标模块同步 Mod
 std::string initForStartup();
