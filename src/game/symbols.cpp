@@ -7,7 +7,6 @@
 #include <windows.h>
 
 #include <atomic>
-#include <cstring>
 
 #include "game/abi/version_spec.h"
 #include "game/api.h"
@@ -265,6 +264,8 @@ bool preflight() {
     }
 
     // 2) 符号：按统一符号表检查存在性与节区属性
+    void** vt = nullptr;
+    void* dtFn = nullptr;
     for (const SymDef& s : kSymbols) {
         HMODULE mod = GetModuleHandleA(s.module);
         void* p = mod ? (void*)GetProcAddress(mod, s.name) : nullptr;
@@ -284,17 +285,15 @@ bool preflight() {
                 logf("WARN 可选符号地址校验未通过，将自动降级：%s!%s", s.module, s.name);
                 ++optionalMissing;
             }
+        } else if (s.slot == reinterpret_cast<void**>(&api().vtableItemEquipment)) {
+            vt = static_cast<void**>(p);
+        } else if (s.slot == reinterpret_cast<void**>(&api().itemEquipDisplayText)) {
+            dtFn = p;
         }
     }
 
     // 3) ItemEquipment 主虚表槽位诊断（可选降级，不阻断核心仓库启动）
     HMODULE game = GetModuleHandleA("Game.dll");
-    void** vt = game ? reinterpret_cast<void**>(GetProcAddress(game, "??_7ItemEquipment@GAME@@6BObject@1@@"))
-                     : nullptr;
-    void* dtFn = game ? reinterpret_cast<void*>(GetProcAddress(
-                            game,
-                            "?GetUIDisplayText@ItemEquipment@GAME@@UEBAXPEBVCharacter@2@AEAV?$vector@UGameTextLine@GAME@@@mem@@_N@Z"))
-                      : nullptr;
     if (!vt || !dtFn || !vtableRangeReadable(game, vt, abi::GameLayout::kItemVtableProbeMax) ||
         findUniqueSlotInVtable(vt, abi::GameLayout::kItemVtableProbeMax, dtFn) < 0) {
         logf("WARN ItemEquipment 主虚表未唯一定位 GetUIDisplayText，将以无描述刷新降级模式启动");

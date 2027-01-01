@@ -72,8 +72,6 @@ std::string_view typeLabelOf(const ItemRecord& it, std::string_view recordClass)
     return "其他";
 }
 
-namespace {
-
 bool isAsciiDigit(char c) { return c >= '0' && c <= '9'; }
 
 size_t skipAsciiSpaces(const std::string& s, size_t pos) {
@@ -85,8 +83,6 @@ size_t skipPercentAndSpaces(const std::string& s, size_t pos) {
     pos = skipAsciiSpaces(s, pos);
     return pos < s.size() && s[pos] == '%' ? skipAsciiSpaces(s, pos + 1) : pos;
 }
-
-}  // namespace
 
 size_t readNumber(const std::string& s, size_t pos) {
     size_t i = pos;

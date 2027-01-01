@@ -278,11 +278,10 @@ int main(int argc, char** argv) {
             IPanelHost& activeHost =
                 copyHost ? static_cast<IPanelHost&>(*copyHost) : static_cast<IPanelHost&>(*fakeHost);
             if (panelOpen) {
-                bool keepOpen = true;
-                drawPanel(activeHost, state, &keepOpen);
+                drawPanel(activeHost, state);
                 const bool hostClosed = copyHost ? copyHost->closeRequested
                                                  : fakeHost->hasCommand(HostCommandKind::RequestClosePanel);
-                if (!keepOpen || hostClosed) {
+                if (hostClosed) {
                     panelOpen = false;
                     onPanelHidden(state);
                 }

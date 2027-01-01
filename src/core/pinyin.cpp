@@ -1,4 +1,5 @@
 #include "core/pinyin.h"
+#include "core/text.h"
 
 #include <algorithm>
 #include <array>
@@ -276,31 +277,24 @@ struct CharUnit {
 // 零堆分配提取音节单元（栈上固定容量 96 字足够覆盖所有装备名称，超长时按 96 截断）
 size_t extractUnits(std::string_view displayName, CharUnit* out, size_t cap) {
     size_t n = 0;
-    for (size_t i = 0; i < displayName.size() && n < cap;) {
-        const char ch = displayName[i];
-        // 原地跳过 Grim Dawn 颜色码 ^X 与 {^X}
-        if (ch == '^' && i + 1 < displayName.size()) {
-            i += 2;
-            continue;
-        }
-        if (ch == '{' && i + 3 < displayName.size() && displayName[i + 1] == '^' && displayName[i + 3] == '}') {
-            i += 4;
-            continue;
-        }
-        const unsigned cp = decode(displayName, i);
-        if (cp < 0x80) {
-            if ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z')) {
-                out[n].isAscii = true;
-                out[n].ascii = static_cast<char>(cp | 0x20);
+    text::GameText name(displayName);
+    while (auto span = name.next()) {
+        for (size_t i = 0; i < span.text.size() && n < cap;) {
+            const unsigned cp = decode(span.text, i);
+            if (cp < 0x80) {
+                if ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z')) {
+                    out[n].isAscii = true;
+                    out[n].ascii = static_cast<char>(cp | 0x20);
+                    ++n;
+                }
+                continue;
+            }
+            const Readings rd = readingsOf(cp);
+            if (rd.count > 0) {
+                out[n].isAscii = false;
+                out[n].readings = rd;
                 ++n;
             }
-            continue;
-        }
-        const Readings rd = readingsOf(cp);
-        if (rd.count > 0) {
-            out[n].isAscii = false;
-            out[n].readings = rd;
-            ++n;
         }
     }
     return n;

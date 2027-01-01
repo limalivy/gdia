@@ -184,11 +184,6 @@ bool initialized() {
     return g_state.loaded;
 }
 
-UserPrefs snapshot() {
-    std::lock_guard<std::mutex> lk(g_state.mu);
-    return g_state.prefs;
-}
-
 PanelLayoutPrefs panelLayout() {
     std::lock_guard<std::mutex> lk(g_state.mu);
     return g_state.prefs.layout;

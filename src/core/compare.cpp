@@ -36,16 +36,6 @@ using query::readNumber;
 using query::readValue;
 using query::removeRollHint;
 
-bool isDigit(char c) { return c >= '0' && c <= '9'; }
-size_t skipSpaces(const std::string& s, size_t pos) {
-    while (pos < s.size() && s[pos] == ' ') ++pos;
-    return pos;
-}
-size_t skipPercent(const std::string& s, size_t pos) {
-    pos = skipSpaces(s, pos);
-    return pos < s.size() && s[pos] == '%' ? skipSpaces(s, pos + 1) : pos;
-}
-
 bool isDurationTail(const std::string& t, size_t from) {
     const std::string_view tail(t.data() + from, t.size() - from);
     return text::containsCI(tail, "持续") || text::containsCI(tail, "秒") ||
@@ -263,7 +253,7 @@ std::string labelOf(const std::string& first) {
     bool lastSpace = true;
     for (size_t i = 0; i < clean.size(); ++i) {
         const char c = clean[i];
-        if (isDigit(c) || c == '.' || c == ',' || c == '-') {
+        if (query::isAsciiDigit(c) || c == '.' || c == ',' || c == '-') {
             if (!out.empty() && !lastSpace) { out.push_back(' '); lastSpace = true; }
             continue;
         }
@@ -297,8 +287,8 @@ std::string alignKey(const std::string& textIn) {
             out += '#';
             if (second != std::string::npos) {
                 const size_t secondEnd = second + readNumber(text, second);
-                if (skipPercent(text, end) != skipSpaces(text, end) &&
-                    skipPercent(text, secondEnd) == skipSpaces(text, secondEnd)) out += '@';
+                if (query::skipPercentAndSpaces(text, end) != query::skipAsciiSpaces(text, end) &&
+                    query::skipPercentAndSpaces(text, secondEnd) == query::skipAsciiSpaces(text, secondEnd)) out += '@';
                 end = secondEnd;
             }
             i = end - 1;

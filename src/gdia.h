@@ -28,7 +28,6 @@ inline constexpr const char* kBuildGitCommit = "unknown";
 // ---- 初始化与运行期跨层入口
 bool installHooks();
 bool storeInitialized();
-std::string storeDir();   // %LOCALAPPDATA%\GDIB
 bool refreshBusy();       // 正在重建缓存（Present 帧状态机期间禁止收起面板）
 void pumpGameIcons(ID3D11Device* device);
 

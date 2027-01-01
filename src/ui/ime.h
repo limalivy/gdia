@@ -35,12 +35,6 @@ bool handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, WNDPROC orig, LRES
 // 面板关闭但处于独占全屏防切出保护时，额外清除系统 IME UI 标志并吞掉残留 IME 消息
 bool handleSuppressedMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, WNDPROC orig, LRESULT& out);
 
-// 底部输入法状态/候选栏高度（随当前字体与样式自适应）
-float barHeight();
-
-// 在面板底部绘制输入法组合串与候选词（非组合态显示输入法状态）
-void drawBar(float height);
-
 void resetForTest();
 
 }  // namespace ime

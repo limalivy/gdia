@@ -15,6 +15,9 @@ inline std::string_view typeLabelOf(const ItemRecord& it) { return typeLabelOf(i
 
 // 共享数字与区间解析辅助（筛选与属性对比复用同一套规则，C04）：
 // 支持千分位逗号（1,050）、负值/正号、小数、以及 %/空格/-/~ 分隔的区间（10% - 20%、69-113）。
+bool isAsciiDigit(char c);
+size_t skipAsciiSpaces(const std::string& s, size_t pos);
+size_t skipPercentAndSpaces(const std::string& s, size_t pos);
 size_t readNumber(const std::string& s, size_t pos);
 size_t rangeSecondStart(const std::string& s, size_t firstEnd);
 void removeRollHint(std::string& s);

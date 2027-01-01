@@ -150,7 +150,6 @@ public:
 
     bool queryFailed() const { return queryFailed_; }
     DescQueryError queryError() const { return queryError_; }
-    int querySqliteRc() const { return querySqliteRc_; }
     bool isQuerying(size_t totalCount, bool busy, bool repairingIndex) const {
         return totalCount > 0 && !busy && !repairingIndex &&
                (debouncePending_ || submittedSeq_ != appliedSeq_);
@@ -187,11 +186,9 @@ private:
         bool hasDone = false;
         bool doneOk = true;
         DescQueryError doneError = DescQueryError::None;
-        int doneSqliteRc = 0;
         bool doneHasTypes = false;
         bool doneGrouped = false;
         int doneMode = -1;
-        size_t doneModeCount = 0;
         double doneMs = 0.0;
         std::vector<std::string> doneTypes;
         size_t doneMatchedCount = 0;
@@ -223,7 +220,6 @@ private:
     bool hasLastFilter_ = false;
     bool queryFailed_ = false;
     DescQueryError queryError_ = DescQueryError::None;
-    int querySqliteRc_ = 0;
     bool debouncePending_ = false;
     uint64_t debounceDueMs_ = 0;
     uint64_t submittedSeq_ = 0;

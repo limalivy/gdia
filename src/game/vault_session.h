@@ -23,7 +23,7 @@ void openVault(const std::string& root, GameCloudState cloudState, const std::st
 bool hasBlockingIssue();
 bool canDeposit(void* engine, bool refreshBusy);
 bool depositItem(void* engine, bool refreshBusy, ItemRecord& r,
-                 const char* source, const std::string& activeMod);
+                 const char* source);
 
 // ---- 取回三态预检、提交与补删（仅游戏线程）
 enum class WithdrawCheck : uint8_t {

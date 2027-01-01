@@ -379,25 +379,6 @@ bool CompactPayloadTable::finalizeSortedRejectDuplicates() {
     return true;
 }
 
-void CompactPayloadTable::finalizeSorted() {
-    bool strictlySorted = true;
-    for (size_t i = 1; i < slots.size(); ++i) {
-        if (slots[i].id <= slots[i - 1].id) {
-            strictlySorted = false;
-            break;
-        }
-    }
-    if (strictlySorted) return;
-    std::stable_sort(slots.begin(), slots.end(),
-                     [](const Slot& a, const Slot& b) { return a.id < b.id; });
-    size_t w = 0;
-    for (size_t i = 0; i < slots.size(); ++i) {
-        if (w > 0 && slots[w - 1].id == slots[i].id) slots[w - 1] = slots[i];
-        else slots[w++] = slots[i];
-    }
-    slots.resize(w);
-}
-
 // ---------------------------------------------------------------- 校验、摘要与随机 ID
 
 uint32_t crc32Update(uint32_t state, const uint8_t* p, size_t n) {
@@ -486,36 +467,6 @@ Hash128 computeStrongHash128(const std::vector<uint8_t>& bytes) {
     }
     const uint32_t c = crc32(bytes.data(), bytes.size());
     return {splitMix64(a ^ c), splitMix64(b ^ (static_cast<uint64_t>(c) << 32) ^ bytes.size())};
-}
-
-uint64_t computeContentHash(const std::vector<std::pair<uint32_t, const std::vector<uint8_t>*>>& ordered) {
-    uint64_t h = 0xCBF29CE484222325ULL;
-    auto mixBytes = [&h](const uint8_t* p, size_t n) {
-        for (size_t i = 0; i < n; ++i) {
-            h ^= p[i];
-            h *= 0x100000001B3ULL;
-        }
-    };
-    const uint64_t count = ordered.size();
-    mixBytes(reinterpret_cast<const uint8_t*>(&count), sizeof(count));
-    for (const auto& entry : ordered) {
-        const uint32_t id = entry.first;
-        const uint32_t len = static_cast<uint32_t>(entry.second->size());
-        mixBytes(reinterpret_cast<const uint8_t*>(&id), sizeof(id));
-        mixBytes(reinterpret_cast<const uint8_t*>(&len), sizeof(len));
-        if (len > 0) mixBytes(entry.second->data(), len);
-        h = splitMix64(h);
-    }
-    return splitMix64(h ^ 0x4753563248415348ULL);
-}
-
-uint64_t computeContentHashFromMap(const std::unordered_map<uint32_t, std::vector<uint8_t>>& items) {
-    std::vector<std::pair<uint32_t, const std::vector<uint8_t>*>> ordered;
-    ordered.reserve(items.size());
-    for (const auto& kv : items) ordered.emplace_back(kv.first, &kv.second);
-    std::sort(ordered.begin(), ordered.end(),
-              [](const auto& a, const auto& b) { return a.first < b.first; });
-    return computeContentHash(ordered);
 }
 
 uint64_t computeContentHashTable(const CompactPayloadTable& table) {
@@ -706,17 +657,6 @@ std::string extractIagdIdentity(const ItemRecord& r) {
 
 // ---------------------------------------------------------------- GSV2 帧与主档编解码
 
-uint32_t computeFramePayCrc(uint32_t itemId, const uint8_t* data, size_t len) {
-    const Gsv2FrameHeader hdr = makeFrameHeader(itemId, static_cast<uint16_t>(len));
-    uint32_t st = crc32Update(0xFFFFFFFFu, reinterpret_cast<const uint8_t*>(&hdr), sizeof(hdr));
-    if (len > 0 && data) st = crc32Update(st, data, len);
-    return st ^ 0xFFFFFFFFu;
-}
-
-uint32_t computeFramePayCrc(uint32_t itemId, const std::vector<uint8_t>& payload) {
-    return computeFramePayCrc(itemId, payload.data(), payload.size());
-}
-
 CompactPayloadTable tableFromMap(const std::unordered_map<uint32_t, std::vector<uint8_t>>& map) {
     CompactPayloadTable t;
     std::vector<std::pair<uint32_t, const std::vector<uint8_t>*>> ordered;
@@ -731,8 +671,7 @@ CompactPayloadTable tableFromMap(const std::unordered_map<uint32_t, std::vector<
     t.slots.reserve(ordered.size());
     t.arena.reserve(totalBytes);
     for (const auto& e : ordered) {
-        const uint32_t payCrc = computeFramePayCrc(e.first, *e.second);
-        t.appendRaw(e.first, e.second->data(), static_cast<uint16_t>(e.second->size()), payCrc);
+        t.appendRaw(e.first, e.second->data(), static_cast<uint16_t>(e.second->size()));
     }
     return t;
 }
@@ -759,16 +698,14 @@ CompactPayloadTable mergeTableWithWal(const CompactPayloadTable& base,
         if (wi == walSorted.size() || (bi < base.slots.size() && base.slots[bi].id < walSorted[wi].first)) {
             const auto& s = base.slots[bi++];
             if (removed.count(s.id)) continue;
-            out.appendRaw(s.id, base.dataOf(s), s.length, s.payCrc);
+            out.appendRaw(s.id, base.dataOf(s), s.length);
         } else if (bi < base.slots.size() && base.slots[bi].id == walSorted[wi].first) {
             ++bi;
             const auto& w = walSorted[wi++];
-            const uint32_t payCrc = computeFramePayCrc(w.first, *w.second);
-            out.appendRaw(w.first, w.second->data(), static_cast<uint16_t>(w.second->size()), payCrc);
+            out.appendRaw(w.first, w.second->data(), static_cast<uint16_t>(w.second->size()));
         } else {
             const auto& w = walSorted[wi++];
-            const uint32_t payCrc = computeFramePayCrc(w.first, *w.second);
-            out.appendRaw(w.first, w.second->data(), static_cast<uint16_t>(w.second->size()), payCrc);
+            out.appendRaw(w.first, w.second->data(), static_cast<uint16_t>(w.second->size()));
         }
     }
     return out;
@@ -938,7 +875,7 @@ Gsv2StrictResult parseGsv2Strict(const std::vector<uint8_t>& bytes) {
         if (!decodeCompactPayload(payPtr, fh.payLen, fh.itemId, item)) return Gsv2StrictResult{};
 
         res.items.push_back(std::move(item));
-        res.payloads.appendRaw(fh.itemId, payPtr, fh.payLen, storedCrc);
+        res.payloads.appendRaw(fh.itemId, payPtr, fh.payLen);
         if (fh.itemId > res.maxItemId) res.maxItemId = fh.itemId;
         pos += frameSize;
     }

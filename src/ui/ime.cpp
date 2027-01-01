@@ -8,13 +8,12 @@
 #include <string>
 #include <vector>
 
-#include "gdia.h"
+#include "platform/log.h"
 #include "platform/user_prefs.h"
 #include "platform/win_utf8.h"
 #include "ui/input.h"
 #include "ui/input_gate.h"
 #include "ui/internal.h"
-#include "ui/panel_widgets.h"
 
 namespace gdia {
 namespace overlay {
@@ -241,14 +240,6 @@ bool handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, WNDPROC orig, LRES
         return true;
     }
     return false;
-}
-
-float barHeight() {
-    return imeBarHeight();
-}
-
-void drawBar(float height) {
-    drawImeBar(height, currentBarView(), gdia::kBuildGitCommit);
 }
 
 void resetForTest() {

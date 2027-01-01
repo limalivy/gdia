@@ -126,8 +126,7 @@ bool readCaptureRecord(void* item, ItemRecord& r) {
 }
 
 bool saveCapturedRecord(ItemRecord& r, const char* source) {
-    return vault::depositItem(runtime::gameEngine(), desc_refresh::busy(), r, source,
-                              world_resources::activeMod());
+    return vault::depositItem(runtime::gameEngine(), desc_refresh::busy(), r, source);
 }
 
 bool captureItem(void* item) {

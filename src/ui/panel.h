@@ -114,8 +114,8 @@ struct PanelViewState {
 PanelViewState& defaultPanelState();
 
 // 宿主解耦绘制入口：由实机 Present 或离线测试/沙盒驱动
-void drawPanel(IPanelHost& host, PanelViewState& state, bool* visible);
-void drawPanel(IPanelHost& host, bool* visible);
+void drawPanel(IPanelHost& host, PanelViewState& state);
+void drawPanel(IPanelHost& host);
 
 void onPanelHidden(PanelViewState& state);
 void onPanelHidden();

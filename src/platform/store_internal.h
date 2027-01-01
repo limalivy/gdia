@@ -130,14 +130,13 @@ struct Hash128 {
 };
 
 // GSV2 主档紧凑载荷池：把全部装备的 Compact Payload 连续存放在单一 arena 中，
-// 按 itemId 升序维护 16B 索引槽（50 万件约占 ~38 MiB）。
+// 按 itemId 升序维护 12B 索引槽。
 struct CompactPayloadTable {
     struct Slot {
         uint32_t id = 0;
         uint32_t offset = 0;
         uint16_t length = 0;
         uint16_t reserved = 0;
-        uint32_t payCrc = 0;
     };
     std::vector<uint8_t> arena;
     std::vector<Slot> slots;
@@ -153,14 +152,13 @@ struct CompactPayloadTable {
     bool contains(uint32_t id) const { return find(id) != nullptr; }
     const uint8_t* dataOf(const Slot& s) const { return arena.data() + s.offset; }
 
-    void appendRaw(uint32_t id, const uint8_t* data, uint16_t len, uint32_t payCrc) {
+    void appendRaw(uint32_t id, const uint8_t* data, uint16_t len) {
         const uint32_t off = static_cast<uint32_t>(arena.size());
         if (len > 0) arena.insert(arena.end(), data, data + len);
-        slots.push_back(Slot{id, off, len, 0, payCrc});
+        slots.push_back(Slot{id, off, len, 0});
     }
 
     bool finalizeSortedRejectDuplicates();
-    void finalizeSorted();
 };
 
 // ---------------------------------------------------------------- 编解码接口（store_codec.cpp）
@@ -172,8 +170,6 @@ uint64_t generateRandom64();
 Hash128 computeStrongHash128(const std::vector<uint8_t>& bytes);
 
 uint64_t emptyContentHash();
-uint64_t computeContentHash(const std::vector<std::pair<uint32_t, const std::vector<uint8_t>*>>& ordered);
-uint64_t computeContentHashFromMap(const std::unordered_map<uint32_t, std::vector<uint8_t>>& items);
 uint64_t computeContentHashTable(const CompactPayloadTable& table);
 
 bool validUnknownExtBytes(const std::vector<uint8_t>& ext);
@@ -181,8 +177,6 @@ bool encodeCompactPayload(const ItemRecord& r, std::vector<uint8_t>& out);
 bool decodeCompactPayload(const uint8_t* p, size_t len, uint32_t itemId, ItemRecord& out);
 std::string extractIagdIdentity(const ItemRecord& r);
 
-uint32_t computeFramePayCrc(uint32_t itemId, const uint8_t* data, size_t len);
-uint32_t computeFramePayCrc(uint32_t itemId, const std::vector<uint8_t>& payload);
 
 CompactPayloadTable tableFromMap(const std::unordered_map<uint32_t, std::vector<uint8_t>>& map);
 CompactPayloadTable mergeTableWithWal(const CompactPayloadTable& base,

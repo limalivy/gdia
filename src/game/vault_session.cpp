@@ -323,9 +323,8 @@ bool canDeposit(void* engine, bool isRefreshBusy) {
 }
 
 bool depositItem(void* engine, bool isRefreshBusy, ItemRecord& r,
-                 const char* source, const std::string& activeMod) {
+                 const char* source) {
     using namespace vault_detail;
-    (void)activeMod;
     if (!canDeposit(engine, isRefreshBusy) || lib::isFull()) return false;
 
     const auto started = PerfClock::now();
@@ -726,7 +725,6 @@ void resetForTest() {
 
 }  // namespace vault
 
-std::string storeDir() { return vault_detail::g_vs.storeDir; }
 
 bool storeInitialized() { return vault_detail::g_vs.storeInitialized.load(std::memory_order_acquire); }
 

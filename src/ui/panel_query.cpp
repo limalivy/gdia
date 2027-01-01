@@ -111,7 +111,6 @@ void PanelQueryStore::resetForIdentityChange() {
     typesLoaded_ = false;
     queryFailed_ = false;
     queryError_ = DescQueryError::None;
-    querySqliteRc_ = 0;
     hasLastFilter_ = false;
     debouncePending_ = false;
     pageCache_.invalidate();
@@ -139,7 +138,6 @@ void PanelQueryStore::resetAll() {
     hasLastFilter_ = false;
     queryFailed_ = false;
     queryError_ = DescQueryError::None;
-    querySqliteRc_ = 0;
     debouncePending_ = false;
     debounceDueMs_ = 0;
     submittedSeq_ = 0;
@@ -184,14 +182,12 @@ void PanelQueryStore::pollCompleted(const IPanelHost& host, int modeKey, uint64_
         // C05：查询失败时不以空分组覆盖上一次同模式有效列表，明确标示查询异常供重试
         queryFailed_ = true;
         queryError_ = worker_->doneError;
-        querySqliteRc_ = worker_->doneSqliteRc;
         worker_->hasDone = false;
         return;
     }
 
     queryFailed_ = false;
     queryError_ = DescQueryError::None;
-    querySqliteRc_ = 0;
     appliedGrouped_ = worker_->doneGrouped;
     if (worker_->doneHasTypes) {
         types_ = std::move(worker_->doneTypes);
@@ -237,7 +233,6 @@ void PanelQueryStore::resetForEmptyVault(int modeKey, uint64_t curVer, uint32_t&
     // 空库（含全新用户首次安装启动）直接显示干净空列表，绝不向用户弹出「缓存损坏」告警。
     queryFailed_ = false;
     queryError_ = DescQueryError::None;
-    querySqliteRc_ = 0;
     groups_ = {};
     matchedCount_ = 0;
     modeCount_ = 0;
@@ -298,9 +293,8 @@ void PanelQueryStore::ensureWorkerStarted(const IPanelHost& host) {
             lastRunSeq = seq;
             const auto started = SteadyClock::now();
             std::vector<std::string> types;
-            size_t typesModeCount = 0;
             bool gotTypes = false;
-            if (needTypes) gotTypes = runHost->listTypes(params.hardcore, types, &typesModeCount);
+            if (needTypes) gotTypes = runHost->listTypes(params.hardcore, types, nullptr);
 
             DescQueryIdsResult res;
             const bool ok = runHost->queryIds(params, res);
@@ -324,11 +318,9 @@ void PanelQueryStore::ensureWorkerStarted(const IPanelHost& host) {
             st->hasDone = true;
             st->doneOk = ok;
             st->doneError = ok ? DescQueryError::None : res.error;
-            st->doneSqliteRc = ok ? 0 : res.sqliteRc;
             st->doneHasTypes = gotTypes;
             st->doneGrouped = grouped;
             st->doneMode = params.hardcore ? 1 : 0;
-            st->doneModeCount = ok ? res.modeCount : typesModeCount;
             st->doneMs = ms;
             if (gotTypes) st->doneTypes = std::move(types);
             if (ok) {
@@ -348,9 +340,8 @@ void PanelQueryStore::runQueryInline(const IPanelHost& host, uint64_t seq, uint6
                                      bool grouped, bool restrictToSnapshot, const DescQueryParams& params) {
     const auto started = SteadyClock::now();
     std::vector<std::string> types;
-    size_t typesModeCount = 0;
     bool gotTypes = false;
-    if (needTypes) gotTypes = host.listTypes(params.hardcore, types, &typesModeCount);
+    if (needTypes) gotTypes = host.listTypes(params.hardcore, types, nullptr);
 
     DescQueryIdsResult res;
     const bool ok = host.queryIds(params, res);
@@ -367,11 +358,9 @@ void PanelQueryStore::runQueryInline(const IPanelHost& host, uint64_t seq, uint6
     worker_->hasDone = true;
     worker_->doneOk = ok;
     worker_->doneError = ok ? DescQueryError::None : res.error;
-    worker_->doneSqliteRc = ok ? 0 : res.sqliteRc;
     worker_->doneHasTypes = gotTypes;
     worker_->doneGrouped = grouped;
     worker_->doneMode = params.hardcore ? 1 : 0;
-    worker_->doneModeCount = ok ? res.modeCount : typesModeCount;
     worker_->doneMs = ms;
     if (gotTypes) worker_->doneTypes = std::move(types);
     if (ok) {
@@ -463,7 +452,6 @@ void PanelQueryStore::requestReconnect(const IPanelHost& host) {
 void PanelQueryStore::clearQueryFailureAndFilterCache() {
     queryFailed_ = false;
     queryError_ = DescQueryError::None;
-    querySqliteRc_ = 0;
     hasLastFilter_ = false;
 }
 

@@ -33,7 +33,6 @@ struct DescQueryRow {
     uint32_t id = 0;
     uint32_t level = 0;
     uint32_t rarityClass = 3;
-    uint32_t labelLines = 1;
     std::string name;
 };
 
@@ -50,7 +49,6 @@ struct DescQueryIdsResult {
     bool ok = false;
     bool interrupted = false;
     DescQueryError error = DescQueryError::None;
-    int sqliteRc = 0;
     size_t modeCount = 0;
     std::vector<uint32_t> ids;
 };

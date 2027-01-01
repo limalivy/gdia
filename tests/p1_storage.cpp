@@ -91,7 +91,7 @@ void testStorage(const std::string& root) {
         sample.slots.reserve(lib::kMaxItems);
         sample.arena.reserve(lib::kMaxItems * raw.size());
         for (uint32_t id = 1; id <= lib::kMaxItems; ++id)
-            sample.appendRaw(id, raw.data(), static_cast<uint16_t>(raw.size()), computeFramePayCrc(id, raw));
+            sample.appendRaw(id, raw.data(), static_cast<uint16_t>(raw.size()));
         const auto bytes = buildGsv2SnapshotFromTable(sample, lib::kMaxItems + 1, storeVaultId(), 1, 1);
         const auto parsed = parseGsv2Strict(bytes);
         check(bytes.size() <= steam_cloud::kMaxBytes && parsed.kind == Gsv2Kind::Valid &&

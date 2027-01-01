@@ -22,25 +22,4 @@ bool getQuota(uint64_t& totalBytes, uint64_t& availableBytes);
 bool beginBatch();
 bool endBatch();
 
-// RAII 批写守卫：确保仅在 beginBatch() 实际开启时成对调用一次 endBatch()。
-class WriteBatchGuard {
-public:
-    explicit WriteBatchGuard(bool enable = true) : active_(enable && beginBatch()) {}
-    ~WriteBatchGuard() { finish(); }
-
-    WriteBatchGuard(const WriteBatchGuard&) = delete;
-    WriteBatchGuard& operator=(const WriteBatchGuard&) = delete;
-
-    bool active() const { return active_; }
-
-    bool finish() {
-        if (!active_) return true;
-        active_ = false;
-        return endBatch();
-    }
-
-private:
-    bool active_ = false;
-};
-
 }  // namespace gdia::steam_cloud

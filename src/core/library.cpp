@@ -55,41 +55,8 @@ void dropFrontLocked() {
 }
 
 ItemRecord copyWithoutLines(const ItemRecord& src) {
-    ItemRecord dst;
-    dst.id = src.id;
-    dst.itemId = src.itemId;
-    dst.timeMs = src.timeMs;
-    dst.level = src.level;
-    dst.name = src.name;
-    dst.bitmapName = src.bitmapName;
-    dst.returnState = src.returnState;
-    dst.baseRecord = src.baseRecord;
-    dst.prefixRecord = src.prefixRecord;
-    dst.suffixRecord = src.suffixRecord;
-    dst.modifierRecord = src.modifierRecord;
-    dst.materiaRecord = src.materiaRecord;
-    dst.relicBonus = src.relicBonus;
-    dst.enchantmentRecord = src.enchantmentRecord;
-    dst.transmuteRecord = src.transmuteRecord;
-    dst.ascendant1 = src.ascendant1;
-    dst.ascendant2 = src.ascendant2;
-    dst.mod = src.mod;
-    dst.cloudId = src.cloudId;
-    dst.materiaCombines = src.materiaCombines;
-    dst.prefixRarity = src.prefixRarity;
-    dst.rawFlags = src.rawFlags;
-    dst.reserved0 = src.reserved0;
-    dst.reserved1 = src.reserved1;
-    dst.unknownExt = src.unknownExt;
-    dst.hardcore = src.hardcore;
-    dst.seed = src.seed;
-    dst.relicSeed = src.relicSeed;
-    dst.enchantmentLevel = src.enchantmentLevel;
-    dst.enchantmentSeed = src.enchantmentSeed;
-    dst.var1 = src.var1;
-    dst.stackSize = src.stackSize;
-    dst.seedRerolls = src.seedRerolls;
-    dst.affixRerolls = src.affixRerolls;
+    ItemRecord dst = src;
+    dst.lines.clear();
     return dst;
 }
 

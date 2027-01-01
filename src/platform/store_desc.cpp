@@ -401,9 +401,8 @@ bool createSchemaV2Indexes(sqlite3* db) {
            execSql(db, "CREATE INDEX IF NOT EXISTS idx_desc_hc_name ON item_desc(hardcore, name, id)");
 }
 
-sqlite3* ensureQueryConnLocked(DescQueryError* errOut = nullptr, int* rcOut = nullptr) {
+sqlite3* ensureQueryConnLocked(DescQueryError* errOut = nullptr) {
     if (errOut) *errOut = DescQueryError::None;
-    if (rcOut) *rcOut = SQLITE_OK;
     if (g_descIdentityBlocked.load()) {
         if (errOut) *errOut = DescQueryError::IdentityBlocked;
         return nullptr;
@@ -417,14 +416,12 @@ sqlite3* ensureQueryConnLocked(DescQueryError* errOut = nullptr, int* rcOut = nu
     int openRc = SQLITE_OK;
     sqlite3* db = openDescDb(g_descFile, SQLITE_OPEN_READONLY, &openRc);
     if (!db) {
-        if (rcOut) *rcOut = openRc;
         if (errOut) *errOut = classifyDescSqliteError(openRc, g_descFile);
         return nullptr;
     }
     int schemaRc = SQLITE_OK;
     if (readDescSchemaVersion(db, &schemaRc) != 2) {
         sqlite3_close(db);
-        if (rcOut) *rcOut = schemaRc;
         if (errOut) {
             const int primary = schemaRc & 0xFF;
             *errOut = (primary == SQLITE_BUSY || primary == SQLITE_LOCKED)
@@ -1743,12 +1740,11 @@ bool descQueryIds(const DescQueryParams& params, DescQueryIdsResult& out) {
         out.interrupted = true;
         return false;
     }
-    sqlite3* db = ensureQueryConnLocked(&out.error, &out.sqliteRc);
+    sqlite3* db = ensureQueryConnLocked(&out.error);
     if (!db) return false;
 
     auto failQuery = [&](int rc, const char* stage) {
         out.ids.clear();
-        out.sqliteRc = rc;
         out.error = classifyDescSqliteError(rc, g_descFile);
         logf("DESC 查询%s失败 rc=%d err=%d：%s", stage, rc, static_cast<int>(out.error), sqlite3_errmsg(db));
         dropQueryConnLocked();
@@ -1904,7 +1900,7 @@ bool descFetchRows(const std::vector<uint32_t>& ids, std::vector<DescQueryRow>& 
     if (!db) return false;
 
     sqlite3_stmt* st = nullptr;
-    if (sqlite3_prepare_v2(db, "SELECT level_req,rarity_cls,name_lines,name FROM item_desc WHERE id=?", -1, &st,
+    if (sqlite3_prepare_v2(db, "SELECT level_req,rarity_cls,name FROM item_desc WHERE id=?", -1, &st,
                            nullptr) != SQLITE_OK) {
         dropPointConnLocked();
         return false;
@@ -1918,8 +1914,7 @@ bool descFetchRows(const std::vector<uint32_t>& ids, std::vector<DescQueryRow>& 
             row.id = id;
             row.level = static_cast<uint32_t>(sqlite3_column_int64(st, 0));
             row.rarityClass = static_cast<uint32_t>(sqlite3_column_int64(st, 1));
-            row.labelLines = static_cast<uint32_t>(sqlite3_column_int64(st, 2));
-            if (const unsigned char* nm = sqlite3_column_text(st, 3))
+            if (const unsigned char* nm = sqlite3_column_text(st, 2))
                 row.name = reinterpret_cast<const char*>(nm);
             outRows.push_back(std::move(row));
         } else if (rc != SQLITE_DONE) {

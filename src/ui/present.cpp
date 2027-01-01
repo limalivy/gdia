@@ -518,9 +518,7 @@ static void drawFrame(IDXGISwapChain* sc) {
     }
     if (visibleNow) {
         const bool wasIme = ime::active() || imeComposing();
-        bool panelKeepOpen = true;
-        if (g_ov.panelHost) drawPanel(*g_ov.panelHost, &panelKeepOpen);
-        if (!panelKeepOpen) inputGate().requestClosePanel();
+        if (g_ov.panelHost) drawPanel(*g_ov.panelHost);
         const bool hadPopupAfter = popupOpen();
         finishEscape(wasIme, escapeOwned, hadPopupAfter);
         // 键盘与弹窗鼠标拦截与主面板矩形解耦：输入框/弹窗/下拉框活跃期间按键与弹窗点击均不穿透给游戏

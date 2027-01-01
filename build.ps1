@@ -42,59 +42,30 @@ if (-not (Test-Path $sqliteObj) -or (Get-Item (Join-Path $sqliteDir 'sqlite3.c')
     if ($LASTEXITCODE -ne 0) { throw "SQLite 编译失败" }
 }
 
-$pinyinSources = @((Join-Path $root 'src\core\pinyin.cpp'), (Join-Path $root 'src\core\pinyin_data.cpp'))
-$compareSource = Join-Path $root 'src\core\compare.cpp'
-$portSources = @(
-    (Join-Path $root 'src\game\ports\object_lifecycle.cpp'),
-    (Join-Path $root 'src\game\ports\world_port.cpp'),
-    (Join-Path $root 'src\game\ports\stash_port.cpp')
-)
-$storeSources = @(
-    (Join-Path $root 'src\platform\store_codec.cpp'),
-    (Join-Path $root 'src\platform\store_backend.cpp'),
-    (Join-Path $root 'src\platform\store_vault.cpp'),
-    (Join-Path $root 'src\platform\store_desc.cpp')
-)
-$sources = @(
-    (Join-Path $root 'src\app\main.cpp'),
-    (Join-Path $root 'src\app\live_panel_host.cpp'),
-    (Join-Path $root 'src\game\world_resources.cpp'),
-    (Join-Path $root 'src\game\vault_session.cpp'),
-    (Join-Path $root 'src\game\item_transfer.cpp'),
-    (Join-Path $root 'src\game\desc_refresh.cpp'),
-    (Join-Path $root 'src\game\loot_filter_service.cpp'),
-    (Join-Path $root 'src\game\hooks.cpp'),
-    (Join-Path $root 'src\app\state.cpp'),
-    (Join-Path $root 'src\app\frame.cpp'),
-    (Join-Path $root 'src\ui\present.cpp'),
-    (Join-Path $root 'src\ui\panel.cpp'),
-    (Join-Path $root 'src\ui\panel_query.cpp'),
-    (Join-Path $root 'src\ui\panel_popups.cpp'),
-    (Join-Path $root 'src\ui\ime.cpp'),
-    (Join-Path $root 'src\ui\input.cpp'),
-    (Join-Path $root 'src\ui\dinput_hook.cpp'),
-    (Join-Path $root 'src\ui\toast.cpp'),
-    (Join-Path $root 'src\platform\log.cpp'),
-    (Join-Path $root 'src\platform\paths.cpp'),
-    (Join-Path $root 'src\platform\user_prefs.cpp'),
-    (Join-Path $root 'src\platform\steam_cloud.cpp'),
-    (Join-Path $root 'src\platform\icons.cpp'),
-    (Join-Path $root 'src\core\text.cpp'),
-    (Join-Path $root 'src\core\query.cpp'),
-    (Join-Path $root 'src\core\panel_model.cpp'),
-    (Join-Path $root 'src\core\library.cpp'),
-    (Join-Path $root 'src\core\loot_filter.cpp'),
-    (Join-Path $root 'src\core\session.cpp'),
-    (Join-Path $root 'src\game\symbols.cpp'),
-    (Join-Path $root 'src\platform\arc.cpp'),
-    (Join-Path $root 'src\platform\arz.cpp'),
+function Get-SourcePaths([string[]]$Names) {
+    foreach ($name in $Names) { Join-Path $root "src\$name.cpp" }
+}
+
+$searchSources = @(Get-SourcePaths 'core\text','core\query','core\pinyin','core\pinyin_data')
+$coreSources = $searchSources + @(Get-SourcePaths 'core\panel_model','core\compare','core\library','core\loot_filter','core\session')
+$portSources = @(Get-SourcePaths 'game\ports\object_lifecycle','game\ports\world_port','game\ports\stash_port')
+$resourceSources = @(Get-SourcePaths 'platform\arz','platform\arc','platform\paths')
+$storeSources = @(Get-SourcePaths 'platform\store_codec','platform\store_backend','platform\store_vault','platform\store_desc')
+$panelSources = @(Get-SourcePaths 'ui\panel','ui\panel_query','ui\panel_popups','ui\toast')
+$bizFiles = @(Get-SourcePaths 'game\world_resources','game\vault_session','game\item_transfer','game\desc_refresh','game\loot_filter_service','app\frame')
+$gameSources = $portSources + $bizFiles + @(Get-SourcePaths 'app\live_panel_host','app\state','game\hooks','game\symbols',
+    'ui\present','ui\ime','ui\input','ui\dinput_hook','platform\icons','platform\arz','platform\arc')
+$imguiSources = @(
     (Join-Path $imgui 'imgui.cpp'),
     (Join-Path $imgui 'imgui_draw.cpp'),
     (Join-Path $imgui 'imgui_tables.cpp'),
     (Join-Path $imgui 'imgui_widgets.cpp'),
-    (Join-Path $imguiBackends 'imgui_impl_dx11.cpp'),
-    (Join-Path $imguiBackends 'imgui_impl_win32.cpp')
-) + $storeSources + $pinyinSources + @($compareSource) + $portSources
+    (Join-Path $imguiBackends 'imgui_impl_dx11.cpp')
+)
+$uiCommonSources = $panelSources + $coreSources + $storeSources + $imguiSources +
+    @(Get-SourcePaths 'platform\log','platform\paths','platform\user_prefs','platform\steam_cloud')
+$win32Backend = Join-Path $imguiBackends 'imgui_impl_win32.cpp'
+$sources = $uiCommonSources + $gameSources + @((Join-Path $root 'src\app\main.cpp'), $win32Backend)
 
 $gitCommit = 'unknown'
 try {
@@ -119,14 +90,6 @@ if ($leak) {
     $leak | ForEach-Object { Write-Host "core 越层：$($_.Path):$($_.LineNumber) $($_.Line.Trim())" }
     throw 'core 层禁止依赖平台/UI/游戏头'
 }
-$bizFiles = @(
-    (Join-Path $root 'src\game\world_resources.cpp'),
-    (Join-Path $root 'src\game\vault_session.cpp'),
-    (Join-Path $root 'src\game\item_transfer.cpp'),
-    (Join-Path $root 'src\game\desc_refresh.cpp'),
-    (Join-Path $root 'src\game\loot_filter_service.cpp'),
-    (Join-Path $root 'src\app\frame.cpp')
-)
 $abiLeak = $bizFiles | Select-String -Pattern 'game::api\(\)|kOff[A-Z]|MsvcSackMap|findSRV'
 if ($abiLeak) {
     $abiLeak | ForEach-Object { Write-Host "业务层越界访问底层 ABI：$($_.Path):$($_.LineNumber) $($_.Line.Trim())" }
@@ -254,13 +217,7 @@ if ($pqImguiLeak) {
     throw 'panel_host.h 与 panel_query.{h,cpp} 禁止依赖 ImGui'
 }
 
-$panelDecoupledFiles = $panelQueryFiles + @(
-    (Join-Path $root 'src\ui\panel_widgets.h'),
-    (Join-Path $root 'src\ui\panel_popups.h'),
-    (Join-Path $root 'src\ui\panel_popups.cpp'),
-    (Join-Path $root 'src\ui\panel.h'),
-    (Join-Path $root 'src\ui\panel.cpp')
-)
+$panelDecoupledFiles = Get-ChildItem -LiteralPath (Join-Path $root 'src\ui') -File -Filter 'panel*'
 $panelHostLeak = $panelDecoupledFiles | Select-String -Pattern '#\s*include\s*[<"](windows|d3d11|dxgi|gdia\.h|game/|platform/|app/|ui/ime\.h|ui/input_gate\.h)'
 if ($panelHostLeak) {
     $panelHostLeak | ForEach-Object { Write-Host "面板层反向依赖宿主/平台/游戏头：$($_.Path):$($_.LineNumber) $($_.Line.Trim())" }
@@ -298,35 +255,13 @@ $proxy = Get-Item (Join-Path $build 'd3dcompiler_43.dll')
 Write-Host ("d3dcompiler_43.dll {0:N0} bytes  {1}" -f $proxy.Length, $proxy.LastWriteTime)
 
 # ---------- 4) core 层离线单测（不需要游戏）
-$uiCommonSources = @(
-    (Join-Path $root 'src\ui\panel.cpp'),
-    (Join-Path $root 'src\ui\panel_query.cpp'),
-    (Join-Path $root 'src\ui\panel_popups.cpp'),
-    (Join-Path $root 'src\ui\toast.cpp'),
-    (Join-Path $root 'src\core\text.cpp'),
-    (Join-Path $root 'src\core\query.cpp'),
-    (Join-Path $root 'src\core\panel_model.cpp'),
-    (Join-Path $root 'src\core\library.cpp'),
-    (Join-Path $root 'src\core\loot_filter.cpp'),
-    (Join-Path $root 'src\platform\log.cpp'),
-    (Join-Path $root 'src\platform\paths.cpp'),
-    (Join-Path $root 'src\platform\user_prefs.cpp'),
-    (Join-Path $root 'src\platform\steam_cloud.cpp'),
-    (Join-Path $imgui 'imgui.cpp'),
-    (Join-Path $imgui 'imgui_draw.cpp'),
-    (Join-Path $imgui 'imgui_tables.cpp'),
-    (Join-Path $imgui 'imgui_widgets.cpp'),
-    (Join-Path $imguiBackends 'imgui_impl_dx11.cpp')
-) + $storeSources + $pinyinSources + @($compareSource)
 
 if ($Test) {
     Write-Host "== 运行 core 单测 =="
     $testExe = Join-Path $build 'gdib_tests.exe'
     & $Compiler @flags -static -static-libgcc -static-libstdc++ `
         -o $testExe (Join-Path $root 'tests\main.cpp') `
-        (Join-Path $root 'src\core\text.cpp') (Join-Path $root 'src\core\query.cpp') `
-        (Join-Path $root 'src\core\panel_model.cpp') (Join-Path $root 'src\core\session.cpp') `
-        (Join-Path $root 'src\core\library.cpp') (Join-Path $root 'src\core\loot_filter.cpp') @pinyinSources $compareSource
+        @coreSources
     if ($LASTEXITCODE -ne 0) { throw "单测编译失败" }
     & $testExe
     if ($LASTEXITCODE -ne 0) { throw "单测未通过" }
@@ -335,14 +270,7 @@ if ($Test) {
     $abiTestExe = Join-Path $build 'gdib_game_abi_tests.exe'
     & $Compiler @flags -static -static-libgcc -static-libstdc++ `
         -o $abiTestExe (Join-Path $root 'tests\game_abi_test.cpp') `
-        (Join-Path $root 'src\game\symbols.cpp') `
-        (Join-Path $root 'src\game\ports\object_lifecycle.cpp') `
-        (Join-Path $root 'src\game\ports\stash_port.cpp') `
-        (Join-Path $root 'src\game\ports\world_port.cpp') `
-        (Join-Path $root 'src\app\state.cpp') `
-        (Join-Path $root 'src\platform\arz.cpp') `
-        (Join-Path $root 'src\platform\arc.cpp') `
-        (Join-Path $root 'src\platform\paths.cpp') `
+        @portSources @resourceSources (Join-Path $root 'src\game\symbols.cpp') (Join-Path $root 'src\app\state.cpp') `
         (Join-Path $root 'src\core\text.cpp') -lshell32
     if ($LASTEXITCODE -ne 0) { throw "游戏 ABI 离线测试编译失败" }
     & $abiTestExe
@@ -362,11 +290,7 @@ if ($Test) {
 
     Write-Host "== 运行双槽存储引擎离线测试（2 GSV + 4 WAL / 内存+本地+Steam 等价 / 故障注入与升级） =="
     $steamTestExe = Join-Path $build 'gdib_steam_store_tests.exe'
-    $steamTestSources = @(
-        (Join-Path $root 'tests\steam_store.cpp'),
-        (Join-Path $root 'src\core\text.cpp'),
-        (Join-Path $root 'src\core\query.cpp')
-    ) + $storeSources + $pinyinSources
+    $steamTestSources = @((Join-Path $root 'tests\steam_store.cpp')) + $storeSources + $searchSources
     & $Compiler @flags -static -static-libgcc -static-libstdc++ -o $steamTestExe @steamTestSources $sqliteObj
     if ($LASTEXITCODE -ne 0) { throw "双槽存储测试编译失败" }
     $testWork = Join-Path $env:TEMP ("gdib-build-test-" + $PID)
@@ -380,12 +304,7 @@ if ($Test) {
 
     Write-Host "== 运行 SQLite 查询等价性与异步落盘离线测试 =="
     $sqlTestExe = Join-Path $build 'gdib_sqlite_query_tests.exe'
-    $sqlTestSources = @(
-        (Join-Path $root 'tests\sqlite_query_test.cpp'),
-        (Join-Path $root 'src\core\text.cpp'),
-        (Join-Path $root 'src\core\query.cpp'),
-        (Join-Path $root 'src\core\panel_model.cpp')
-    ) + $storeSources + $pinyinSources
+    $sqlTestSources = @((Join-Path $root 'tests\sqlite_query_test.cpp'), (Join-Path $root 'src\core\panel_model.cpp')) + $storeSources + $searchSources
     & $Compiler @flags -static -static-libgcc -static-libstdc++ -o $sqlTestExe @sqlTestSources $sqliteObj -lpsapi
     if ($LASTEXITCODE -ne 0) { throw "SQLite 查询测试编译失败" }
     $sqlWork = Join-Path $env:TEMP ("gdib-sql-test-" + $PID)
@@ -441,8 +360,7 @@ if ($Test) {
 
 if ($Sandbox) {
     Write-Host "== 编译独立 UI 沙盒（build/gdib_ui_sandbox.exe） =="
-    $sandboxSources = @((Join-Path $root 'tools\ui_sandbox.cpp'),
-                        (Join-Path $imguiBackends 'imgui_impl_win32.cpp')) + $uiCommonSources
+    $sandboxSources = @((Join-Path $root 'tools\ui_sandbox.cpp'), $win32Backend) + $uiCommonSources
     $sandboxExe = Join-Path $build 'gdib_ui_sandbox.exe'
     & $Compiler @flags -O2 -static -static-libgcc -static-libstdc++ `
         -o $sandboxExe @sandboxSources $sqliteObj `

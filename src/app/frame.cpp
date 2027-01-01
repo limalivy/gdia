@@ -28,13 +28,6 @@ struct FrameLoopState {
     int aliveFrames = 0;
     int deadFrames = 0;
     int frame = 0;
-
-    void reset() {
-        updateLogged = false;
-        aliveFrames = 0;
-        deadFrames = 0;
-        frame = 0;
-    }
 };
 
 FrameLoopState g_frameLoop;
@@ -61,10 +54,6 @@ void initStartupServices(GameCloudState gameCloudState) {
 }
 
 }  // namespace
-
-void resetFrameLoopForTest() {
-    g_frameLoop.reset();
-}
 
 void onGameFrame(void* engine) {
     if (!runtime::gameEngine()) {

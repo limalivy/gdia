@@ -47,7 +47,6 @@ struct RefreshState {
     std::atomic<long> failed{0};
     std::atomic<long> failedLast{0};
     std::atomic<long> totalLast{0};
-    std::atomic<bool> writeFailed{false};
     std::atomic<const char*> failMsg{nullptr};
 
     unsigned long long startMs = 0;
@@ -70,7 +69,6 @@ struct RefreshState {
         failed.store(0, std::memory_order_release);
         failedLast.store(0, std::memory_order_release);
         totalLast.store(0, std::memory_order_release);
-        writeFailed.store(false, std::memory_order_release);
         failMsg.store(nullptr, std::memory_order_release);
         startMs = 0;
         ids.clear();
@@ -286,7 +284,6 @@ void clearFailed() {
     using namespace desc_refresh_detail;
     g_ref.failedLast.store(0, std::memory_order_release);
     g_ref.totalLast.store(0, std::memory_order_release);
-    g_ref.writeFailed.store(false, std::memory_order_release);
     g_ref.failMsg.store(nullptr, std::memory_order_release);
 }
 
@@ -354,7 +351,6 @@ void startRefresh() {
     g_ref.failed.store(0, std::memory_order_release);
     g_ref.failedLast.store(0, std::memory_order_release);
     g_ref.totalLast.store(0, std::memory_order_release);
-    g_ref.writeFailed.store(false, std::memory_order_release);
     g_ref.failMsg.store(nullptr, std::memory_order_release);
     g_ref.total.store(static_cast<long>(g_ref.ids.size()), std::memory_order_release);
     g_ref.startMs = GetTickCount64();
@@ -381,13 +377,11 @@ void stepRefresh() {
             if (ok) {
                 vault::setDataStampsAfterDescRebuild(g_ref.sourceStamp, g_ref.pendingStamp,
                                                      /*hasCurrentModItems=*/true, /*markChangedWhenSavedEmpty=*/true);
-                g_ref.writeFailed.store(false, std::memory_order_release);
                 g_ref.failMsg.store(nullptr, std::memory_order_release);
                 stampUpdated = true;
                 logf("REFRESH 后台描述库重建完成（%zu 件，%.3f ms）", g_ref.pendingCount, writeMs);
             } else {
                 const char* msg = refreshWriteFailMsgFor(info.failReason);
-                g_ref.writeFailed.store(true, std::memory_order_release);
                 g_ref.failMsg.store(msg, std::memory_order_release);
                 logf("REFRESH 后台描述库重建失败（reason=%d），保持旧缓存：%s",
                      static_cast<int>(info.failReason), msg);
@@ -478,12 +472,10 @@ void stepRefresh() {
         if (stampUpdated) {
             vault::setDataStampsAfterDescRebuild(sourceNow, cur, /*hasCurrentModItems=*/true,
                                                  /*markChangedWhenSavedEmpty=*/true);
-            g_ref.writeFailed.store(false, std::memory_order_release);
             g_ref.failMsg.store(nullptr, std::memory_order_release);
             logf("REFRESH 描述库同步重建完成（%zu 件，%.3f ms）", all->size(), perfMs(PerfClock::now() - rebuilding));
         } else {
             const char* msg = refreshWriteFailMsgFor(syncInfo.failReason);
-            g_ref.writeFailed.store(true, std::memory_order_release);
             g_ref.failMsg.store(msg, std::memory_order_release);
             logf("REFRESH 描述库同步重建失败（reason=%d），保持旧缓存：%s",
                  static_cast<int>(syncInfo.failReason), msg);

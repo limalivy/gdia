@@ -435,7 +435,7 @@ void testEquivalenceSuite(const std::string& workDir) {
                         "descLoadLines 内容逐字节一致");
             }
         }
-        require(rows[2].labelLines == 2, "多行名称行数=2");
+        require(rows[2].name.find("{^n}") != std::string::npos, "多行名称保留换行");
     }
 
     gdia::descCloseQueryConn();

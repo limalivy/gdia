@@ -80,7 +80,6 @@ public:
 
     // 注入查询异常 / 偏好保存失败
     DescQueryError injectedQueryError = DescQueryError::None;
-    int injectedSqliteRc = 0;
     bool failPickupSave = false;
     bool failImeSave = false;
     bool failLootFilterSave = false;
@@ -453,7 +452,6 @@ public:
         if (injectedQueryError != DescQueryError::None) {
             out.ok = false;
             out.error = injectedQueryError;
-            out.sqliteRc = injectedSqliteRc;
             return false;
         }
         std::vector<std::string> types;
@@ -520,7 +518,6 @@ public:
                     row.level = it->level;
                     row.rarityClass = text::rarityOf(*it);
                     row.name = text::displayName(*it);
-                    row.labelLines = 1;
                     outRows.push_back(std::move(row));
                     break;
                 }

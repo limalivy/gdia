@@ -143,25 +143,20 @@ public:
         io().DisplaySize = ImVec2(w, h);
     }
 
-    void step(IPanelHost& host, PanelViewState& state, int frames = 1, bool* visible = nullptr) {
-        bool keepOpen = true;
-        bool* visPtr = visible ? visible : &keepOpen;
+    void step(IPanelHost& host, PanelViewState& state, int frames = 1) {
         for (int i = 0; i < frames; ++i) {
             g_widgets.clear();
             ImGui::NewFrame();
-            drawPanel(host, state, visPtr);
+            drawPanel(host, state);
             ImGui::Render();
         }
     }
 
-    void stepFake(FakePanelHost& host, PanelViewState& state, int frames = 1, uint64_t dtPerFrameMs = 16,
-                  bool* visible = nullptr) {
-        bool keepOpen = true;
-        bool* visPtr = visible ? visible : &keepOpen;
+    void stepFake(FakePanelHost& host, PanelViewState& state, int frames = 1, uint64_t dtPerFrameMs = 16) {
         for (int i = 0; i < frames; ++i) {
             g_widgets.clear();
             ImGui::NewFrame();
-            drawPanel(host, state, visPtr);
+            drawPanel(host, state);
             ImGui::Render();
             host.advanceMs(dtPerFrameMs);
         }
@@ -1468,8 +1463,7 @@ void testWarpPanelVisualSmoke() {
         ctx->ClearRenderTargetView(rtv, clearColor);
         ImGui_ImplDX11_NewFrame();
         ImGui::NewFrame();
-        bool vis = true;
-        drawPanel(host, state, &vis);
+        drawPanel(host, state);
         ImGui::Render();
         ImDrawData* dd = ImGui::GetDrawData();
         check(dd != nullptr && dd->TotalVtxCount > 100 && dd->TotalIdxCount > 100, label);

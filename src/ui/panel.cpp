@@ -89,12 +89,12 @@ void savePanelPrefs(IPanelHost& host, const PanelHostSnapshot& snap, PanelViewSt
     }
 }
 
-void beginPanelWindow(PanelViewState& state, bool* visible, ImVec2 screen) {
+void beginPanelWindow(PanelViewState& state, ImVec2 screen) {
     const ImGuiWindowFlags sharedFlags = ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings;
     if (state.fullscreen) {
         ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);
         ImGui::SetNextWindowSize(screen, ImGuiCond_Always);
-        ImGui::Begin("恐怖黎明装备盒子###fullscreenBox", visible,
+        ImGui::Begin("恐怖黎明装备盒子###fullscreenBox", nullptr,
                      sharedFlags | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize);
         return;
     }
@@ -454,11 +454,11 @@ void onPanelHidden() {
     onPanelHidden(defaultPanelState());
 }
 
-void drawPanel(IPanelHost& host, bool* visible) {
-    drawPanel(host, defaultPanelState(), visible);
+void drawPanel(IPanelHost& host) {
+    drawPanel(host, defaultPanelState());
 }
 
-void drawPanel(IPanelHost& host, PanelViewState& state, bool* visible) {
+void drawPanel(IPanelHost& host, PanelViewState& state) {
     const PanelHostSnapshot snap = host.snapshot();
     loadPanelPrefs(snap, state);
     state.popups.modalOpen = false;
@@ -470,7 +470,7 @@ void drawPanel(IPanelHost& host, PanelViewState& state, bool* visible) {
 
     const ImVec2 screen = ImGui::GetIO().DisplaySize;
     if (screen.x <= 0 || screen.y <= 0) return;
-    beginPanelWindow(state, visible, screen);
+    beginPanelWindow(state, screen);
     const ImVec2 wp = ImGui::GetWindowPos();
     const ImVec2 ws = ImGui::GetWindowSize();
     host.setPanelRect(static_cast<int32_t>(wp.x), static_cast<int32_t>(wp.y),

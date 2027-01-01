@@ -26,7 +26,6 @@ bool saveLootFilter(const std::string& dir, const loot_filter::Config& cfg);
 // 会话级本机偏好单点管理（在 initStore 拿到目录后一次性加载，全仓共享）
 void init(const std::string& dir);
 bool initialized();
-UserPrefs snapshot();
 
 PanelLayoutPrefs panelLayout();
 bool layoutNeedsUpgrade();
