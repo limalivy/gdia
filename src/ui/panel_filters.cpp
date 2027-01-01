@@ -281,7 +281,7 @@ void drawToolbar(IPanelHost& host, const PanelHostSnapshot& snap, PanelViewState
     ImGui::EndDisabled();
     ImGui::SameLine();
     const ImU32 settingsDot =
-        (snap.settings.groundPickupEnabled || snap.settings.lootFilterConfig.enabled)
+        (snap.settings.interaction.groundPickup || snap.settings.lootFilterConfig.enabled)
             ? IM_COL32(104, 201, 138, 255)
             : (snap.refresh.dataChanged && snap.refresh.canRefreshCache) ? panelStyle::goldHot : 0;
     if (toolbarIcon(ToolbarIcon::Settings, "##settings", "设置", false, settingsDot))

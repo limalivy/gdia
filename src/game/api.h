@@ -1,6 +1,6 @@
 #pragma once
 // 游戏函数指针表（Vault-Only 极简版）：kSymbols 解析后填这里，全项目只此一份。
-// 仅限 game/abi/ 与 game/ports/ 访问；业务编排层（bridge.cpp / app/）与 core/ / ui/ 不应直接解引用。
+// 供符号解析、游戏钩子和 game/ports/ 使用。业务代码经 ports/ 访问游戏。
 #include <cstdint>
 
 #define WIN32_LEAN_AND_MEAN

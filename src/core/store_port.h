@@ -6,6 +6,7 @@
 #include <string_view>
 #include <vector>
 
+#include "core/error_codes.h"
 #include "core/item.h"
 
 namespace gdia {
@@ -17,16 +18,7 @@ using DescTypeResolver = std::string_view (*)(const ItemRecord&);
 uint32_t storeAppend(ItemRecord& r);               // 分配 id + 写一条；返回 id（0 = 失败）
 bool storeRemove(uint32_t id);                     // 释放槽位（取回或删除时调用）
 
-enum class DescRebuildFailReason : uint8_t {
-    None = 0,
-    StaleRejected,
-    OpenTempFailed,
-    WriteFailed,
-    ReplaceFailed,
-};
-
 struct DescRebuildInfo {
-    bool staleRejected = false;      // 异步重建期间因并发入库/删除/切库而主动放弃覆盖
     bool allDetailsPresent = false;  // 重建后的全部装备均具备非空属性文本
     std::string effectiveStamp;      // 实际写入 meta.data_stamp 的指纹（保留旧健康指纹时非空）
     DescRebuildFailReason failReason = DescRebuildFailReason::None;

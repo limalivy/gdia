@@ -4,7 +4,6 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
-#include <atomic>
 #include <cstdio>
 #include <string>
 
@@ -29,7 +28,6 @@ namespace item_transfer_detail {
 
 struct TransferState {
     bool inserting = false;                // 取回时抑制 AddItem 捕获
-    std::atomic<bool> groundPickupEnabled{false};
     uint64_t insertRetryAtMs = 0;          // 满仓 200ms 有界重试，其他失败 1000ms 退避
     uint64_t lastInsertSoundMs = 0;        // 连续回填音效去重（300ms 内只响一声）
     bool fullToastShown = false;           // 满页提示按开仓会话/队首/剩余件数去重
@@ -41,7 +39,6 @@ struct TransferState {
 
     void reset() {
         inserting = false;
-        groundPickupEnabled.store(false, std::memory_order_release);
         insertRetryAtMs = 0;
         lastInsertSoundMs = 0;
         fullToastShown = false;
@@ -115,7 +112,7 @@ bool completeCaptureRecord(void* item, ItemRecord& r) {
 }
 
 bool saveCapturedRecord(ItemRecord& r, const char* source) {
-    return vault::depositItem(runtime::gameEngine(), desc_refresh::busy(), r, source);
+    return vault::depositItem(runtime::gameEngine(), desc_refresh::maintenanceBusy(), r, source);
 }
 
 bool prepareCapture(void* item, ItemRecord& record, const char* source) {
@@ -170,29 +167,13 @@ std::string shortenUtf8ModLabel(std::string_view mod, size_t maxChars = 32) {
 
 namespace item_transfer {
 
-void initFromPrefs() {
-    item_transfer_detail::g_xfer.groundPickupEnabled.store(platform::user_prefs::groundPickup(),
-                                                           std::memory_order_release);
-    logf("地面拾取自动入库设置：%s", groundPickupEnabled() ? "开" : "关");
-}
-
-bool groundPickupEnabled() {
-    return item_transfer_detail::g_xfer.groundPickupEnabled.load(std::memory_order_acquire);
-}
-
-bool setGroundPickupEnabled(bool enabled) {
-    item_transfer_detail::g_xfer.groundPickupEnabled.store(enabled, std::memory_order_release);
-    if (platform::user_prefs::setGroundPickup(enabled)) return true;
-    logf("地面拾取自动入库设置保存失败，本次游戏仍为%s", enabled ? "开" : "关");
-    return false;
-}
-
 bool canObserveGroundPickup() {
     if (runtime::mainThreadId() != GetCurrentThreadId()) return false;
     void* const engine = runtime::gameEngine();
-    return runtime::captureReady() && runtime::groundPickupAvailable() && groundPickupEnabled() &&
+    return runtime::captureReady() && runtime::groundPickupAvailable() &&
+           platform::user_prefs::interaction().groundPickup &&
            engine && runtime::worldAlive() && game::ports::isSinglePlayer() &&
-           vault::canDeposit(engine, desc_refresh::busy());
+           vault::canDeposit(engine, desc_refresh::maintenanceBusy());
 }
 
 bool tryCaptureGroundPickup(void* player, void* item) {
@@ -222,7 +203,7 @@ bool tryCapture(void* sack, void* item) {
     if (mainTid != 0 && mainTid != GetCurrentThreadId()) return false;
     void* const engine = runtime::gameEngine();
     if (!runtime::worldAlive() || !game::ports::isTransferOpen(engine)) return false;
-    if (!vault::canDeposit(engine, desc_refresh::busy())) return false;
+    if (!vault::canDeposit(engine, desc_refresh::maintenanceBusy())) return false;
     if (sack != intakeSack()) return false;
     return captureItem(item);
 }
@@ -233,7 +214,7 @@ void processInserts(bool isRefreshBusy, uint64_t now) {
     using namespace item_transfer_detail;
     void* const engine = runtime::gameEngine();
     if (!engine) return;
-    if (vault::retryPendingRemoval(engine, isRefreshBusy)) return;
+    if (vault::retryPendingRemoval(engine, isRefreshBusy, now)) return;
     if (!vault::canProcessInserts(engine, isRefreshBusy)) return;
     if (!runtime::stashOpen()) {
         g_xfer.insertRetryAtMs = 0;
@@ -483,7 +464,7 @@ void requestInsert(uint32_t id) {
 }
 
 void cancelPendingInserts() {
-    if (item_transfer_detail::g_xfer.inserting || desc_refresh::busy()) return;
+    if (item_transfer_detail::g_xfer.inserting || desc_refresh::maintenanceBusy()) return;
     lib::cancelAllQueued();
     logf("已清空待入仓取回队列");
 }

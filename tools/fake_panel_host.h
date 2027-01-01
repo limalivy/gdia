@@ -30,8 +30,7 @@ enum class HostCommandKind : uint8_t {
     RequestRefresh,
     ClearRefreshFailed,
     RequestRepairDescIndex,
-    SetGroundPickup,
-    SetExclusiveFsIme,
+    SetInteraction,
     SetLootFilter,
     SavePanelLayout,
     RequestClosePanel,
@@ -41,7 +40,7 @@ enum class HostCommandKind : uint8_t {
 struct HostCommand {
     HostCommandKind kind = HostCommandKind::RequestClosePanel;
     uint32_t itemId = 0;
-    bool boolVal = false;
+    InteractionPrefs interaction{};
     StoreRecoveryAction recoveryAction = StoreRecoveryAction::None;
     loot_filter::Config lootFilter{};
     PanelLayoutPrefs layout{};
@@ -70,7 +69,6 @@ public:
         snap_.settings.groundPickupAvailable = true;
         snap_.settings.lootFilterAvailable = true;
         snap_.settings.prefsInitialized = true;
-        snap_.settings.exclusiveFsImeSuppress = true;
         items_ = std::make_shared<ItemList>();
         rebuildCache();
     }
@@ -83,8 +81,7 @@ public:
 
     // 注入查询异常 / 偏好保存失败
     DescQueryError injectedQueryError = DescQueryError::None;
-    bool failPickupSave = false;
-    bool failImeSave = false;
+    bool failInteractionSave = false;
     bool failLootFilterSave = false;
     bool failLayoutSave = false;
     bool applyMutationsInline = false;  // 沙盒交互模式开启后，点取回/删除/改设置直接反映到内存状态
@@ -356,20 +353,12 @@ public:
         }
     }
 
-    bool setGroundPickupEnabled(bool enabled) override {
-        HostCommand c{HostCommandKind::SetGroundPickup};
-        c.boolVal = enabled;
+    bool setInteraction(const InteractionPrefs& options) override {
+        HostCommand c{HostCommandKind::SetInteraction};
+        c.interaction = options;
         commands.push_back(c);
-        snap_.settings.groundPickupEnabled = enabled;
-        return !failPickupSave;
-    }
-
-    bool setExclusiveFsImeSuppress(bool enabled) override {
-        HostCommand c{HostCommandKind::SetExclusiveFsIme};
-        c.boolVal = enabled;
-        commands.push_back(c);
-        snap_.settings.exclusiveFsImeSuppress = enabled;
-        return !failImeSave;
+        snap_.settings.interaction = options;
+        return !failInteractionSave;
     }
 
     bool setLootFilterConfig(const loot_filter::Config& cfg) override {

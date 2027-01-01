@@ -4,6 +4,7 @@
 #include <windows.h>
 
 #include "app/runtime_state.h"
+#include "app/store_messages.h"
 #include "core/library.h"
 #include "app/panel_reader.h"
 #include "game/desc_refresh.h"
@@ -58,11 +59,10 @@ public:
         s.refresh.writing = desc_refresh::writing();
         s.refresh.done = desc_refresh::done();
         s.refresh.total = desc_refresh::total();
-        s.refresh.failMessage = desc_refresh::failMessage();
+        s.refresh.failMessage = messages::refreshText(desc_refresh::refreshFailure());
         s.refresh.repairStatus = desc_refresh::repairStatus();
-        if (const char* repairFail = desc_refresh::repairFailMessage()) {
-            s.refresh.repairFailMessage = repairFail;
-        }
+        if (s.refresh.repairStatus == DescRepairStatus::Failed)
+            s.refresh.repairFailMessage = messages::repairText(desc_refresh::repairFailure());
 
         s.deletion.status = vault::deleteStatus();
         if (const char* delFail = vault::deleteFailMessage()) {
@@ -70,8 +70,7 @@ public:
         }
 
         s.settings.groundPickupAvailable = runtime::groundPickupAvailable();
-        s.settings.groundPickupEnabled = item_transfer::groundPickupEnabled();
-        s.settings.exclusiveFsImeSuppress = overlay::ime::exclusiveFsSuppressEnabled();
+        s.settings.interaction = platform::user_prefs::interaction();
         s.settings.lootFilterAvailable = runtime::lootFilterAvailable();
         s.settings.lootFilterConfig = loot_filter_service::config();
         s.settings.prefsInitialized = platform::user_prefs::initialized();
@@ -132,12 +131,8 @@ public:
         desc_refresh::requestRepair();
     }
 
-    bool setGroundPickupEnabled(bool enabled) override {
-        return item_transfer::setGroundPickupEnabled(enabled);
-    }
-
-    bool setExclusiveFsImeSuppress(bool enabled) override {
-        return overlay::ime::setExclusiveFsSuppressEnabled(enabled);
+    bool setInteraction(const InteractionPrefs& options) override {
+        return platform::user_prefs::setInteraction(options);
     }
 
     bool setLootFilterConfig(const loot_filter::Config& cfg) override {

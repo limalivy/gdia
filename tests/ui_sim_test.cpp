@@ -343,7 +343,21 @@ void testJourney2_SearchDebounceFiltersAndPaging() {
     drv.activate(toolbar, "镶嵌", host, state, 2);
     drv.activate(toolbar, "飞升", host, state, 2);
     check(state.ascendedOnly && state.query.matchedIds().size() == 1, "J2: 勾选飞升立即筛出 1 件飞升装备");
+    const auto wideIds = state.query.matchedIds();
     drv.activate(toolbar, "清除条件", host, state, 2);
+
+    drv.setDisplaySize(480.0f, 600.0f);
+    drv.stepFake(host, state, 2);
+    drv.activate(drv.findWindow("/toolbar_"), "###filters", host, state, 3);
+    auto* filters = drv.topPopup();
+    check(filters && drv.hasWidget(filters, "飞升"), "J2: 窄屏筛选弹窗包含飞升开关");
+    drv.activate(filters, "飞升", host, state, 2);
+    check(state.ascendedOnly && state.query.matchedIds() == wideIds, "J2: 宽窄屏勾选飞升命中同一件装备");
+    drv.pressKey(ImGuiKey_Escape, host, state, 2);
+    drv.setDisplaySize(1600.0f, 900.0f);
+    drv.stepFake(host, state, 2);
+    check(state.ascendedOnly && state.query.matchedIds() == wideIds, "J2: 恢复宽屏后保留筛选结果");
+    drv.activate(drv.findWindow("/toolbar_"), "清除条件", host, state, 2);
 
     // 仅选传奇（rar[4]=true，其余 false）
     for (int i = 0; i < 4; ++i) state.rar[i] = false;
@@ -564,7 +578,7 @@ void testJourney5_DeleteDebounceModalAndError() {
     check(host.hasCommand(HostCommandKind::ClearDeleteFailed), "J5: 点击删除失败提示按钮发出 clearDeleteFailed");
 }
 
-// ---------------------------------------------------------------- 旅程 6：存档只读恢复（[E208]/[E301]/[E132]）与各类横幅
+// ---------------------------------------------------------------- 旅程 6：存档只读恢复（[E208]/[E301]/[E108]）与各类横幅
 void testJourney6_StoreRecoveryAndBanners() {
     UiTestDriver drv(1600.0f, 900.0f);
     FakePanelHost host;
@@ -742,19 +756,20 @@ void testJourney9_SettingsPopupAndLootFilter() {
     check(settings != nullptr, "J9: 打开设置弹窗");
 
     // 1) 地面拾取开关与 [E508] 保存失败状态
-    host.failPickupSave = true;
+    host.failInteractionSave = true;
     host.clearCommands();
     drv.activate(settings, "捡起装备时自动存入盒子", host, state, 2);
-    check(host.hasCommand(HostCommandKind::SetGroundPickup) && host.rawSnapshot().settings.groundPickupEnabled &&
+    check(host.hasCommand(HostCommandKind::SetInteraction) && host.rawSnapshot().settings.interaction.groundPickup &&
               state.popups.pickupSaveFailed,
           "J9: 勾选自动入库发出指令，保存失败时置位 E508 提示态");
 
     // 2) 独占全屏防输入法切出与 [E509] 保存失败状态
-    host.failImeSave = true;
+    host.failInteractionSave = true;
     host.clearCommands();
     drv.activate(settings, "全屏独占下防输入法切出", host, state, 2);
-    check(host.hasCommand(HostCommandKind::SetExclusiveFsIme) &&
-              !host.rawSnapshot().settings.exclusiveFsImeSuppress && state.popups.imeSaveFailed,
+    check(host.hasCommand(HostCommandKind::SetInteraction) &&
+              !host.rawSnapshot().settings.interaction.exclusiveFsImeSuppress && state.popups.imeSaveFailed &&
+              host.rawSnapshot().settings.interaction.groundPickup,
           "J9: 切换全屏防切出发出指令，保存失败时置位 E509 提示态");
 
     // 3) 地面装备过滤总开关 + 专属/飞升强制显示 + [E510] 保存失败状态
@@ -792,7 +807,7 @@ void testJourney9_SettingsPopupAndLootFilter() {
     host.clearCommands();
     drv.activate(settings, "捡起装备时自动存入盒子", host, state, 2);
     drv.activate(settings, "启用地面装备过滤", host, state, 2);
-    check(!host.hasCommand(HostCommandKind::SetGroundPickup) && !host.hasCommand(HostCommandKind::SetLootFilter),
+    check(!host.hasCommand(HostCommandKind::SetInteraction) && !host.hasCommand(HostCommandKind::SetLootFilter),
           "J9: 接口不可用时点击禁用开关不发出配置修改");
 }
 
@@ -850,10 +865,15 @@ void testJourney10_CloseLayoutsImeAndToast() {
     check(runToast(8500) && alpha > 0.9f, "J10: Info Toast 正常绘制");
     toast::showWarnAt("警告 [W107]", "只读提醒", 3000, 9000);
     check(runToast(9500) && alpha > 0.9f, "J10: Warn Toast 正常绘制");
-    toast::showAlertAt("严重告警 [E132]", "接口不兼容", 3000, 10000);
+    toast::showAlertAt("严重告警 [E108]", "接口不兼容", 3000, 10000);
     check(runToast(10500) && alpha > 0.9f, "J10: Error Toast 正常绘制");
+    toast::showWarnAt("普通警告", "", 200, 10600);
+    toast::showInfoAt("普通提示", "", 200, 10650);
+    check(runToast(11200) && alpha > 0.9f, "J10: 短提示不会覆盖有效期内的严重告警");
+    toast::showInfoAt("下一条提示", "", 3000, 13000);
+    check(runToast(13500) && alpha > 0.9f, "J10: 严重告警到期后正常显示新提示");
     toast::cancel();
-    check(!runToast(10600), "J10: toast::cancel 立即取消悬浮提示");
+    check(!runToast(13600), "J10: toast::cancel 立即取消悬浮提示");
     toast::resetForTest();
 }
 
@@ -998,7 +1018,7 @@ void testSaveCopyGuardAndRealStoreE2E(const std::string& workRoot) {
     {
         LocalVaultPanelHost sandboxHost(copyDir, /*useVirtualClock=*/true, "e2esandbox");
         check(sandboxHost.opened() && sandboxHost.writable(), "E2E: 共用 LocalVaultPanelHost 成功打开隔离副本");
-        check(sandboxHost.snapshot().settings.exclusiveFsImeSuppress,
+        check(sandboxHost.snapshot().settings.interaction.exclusiveFsImeSuppress,
               "E2E: 副本宿主正确回显 panel.ini 中保存的独占全屏防切出偏好");
         UiTestDriver drv(1600.0f, 900.0f);
         PanelViewState state(QueryExecMode::SyncInline);
@@ -1043,7 +1063,7 @@ void testSaveCopyGuardAndRealStoreE2E(const std::string& workRoot) {
         LocalVaultPanelHost reopenedHost(copyDir, /*useVirtualClock=*/true, "e2ereopen");
         check(reopenedHost.opened() && reopenedHost.writable() && lib::count() == 2 &&
                   !reopenedHost.snapshot().settings.panelLayout.fullscreen &&
-                  reopenedHost.snapshot().settings.exclusiveFsImeSuppress,
+                  reopenedHost.snapshot().settings.interaction.exclusiveFsImeSuppress,
               "E2E: 重开隔离副本持久化状态完全一致（2 件 / 窗口模式 / IME 偏好完好）");
     }
 

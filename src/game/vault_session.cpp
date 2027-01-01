@@ -1,6 +1,7 @@
 // 存档业务会话实现：全仓业务层唯一持有 platform/store_control.h 与调用 lib::add/remove/markReturned/replaceAll 的文件。
-// 遵循 2 GSV + 4 WAL 后端无关原则，严禁感知本地/Steam 具体实现，严禁直调 game::api()，严禁反向依赖其他业务模块。
+// 遵循 2 GSV + 4 WAL 后端无关原则，严禁感知本地/Steam 具体实现，游戏操作经 ports 完成，严禁反向依赖其他业务模块。
 #include "game/vault_session.h"
+#include "app/store_messages.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -18,7 +19,6 @@
 #include "game/ports/abi_guard.h"
 #include "game/ports/world_port.h"
 #include "game/world_resources.h"
-#include "gdia.h"
 #include "platform/log.h"
 #include "platform/paths.h"
 #include "platform/store_control.h"
@@ -57,7 +57,8 @@ struct VaultSessionState {
     PendingRemoval pendingRemoval;   // 仅当前进程内存：AddItem 成功后移除瞬时失败时的短时补删
     uint64_t removalRetryAtMs = 0;
     GameCloudState activeCloudMode = GameCloudState::Unknown;
-    bool cloudModePaused = false;
+    enum class Pause { None, Unknown, Changed };
+    Pause pause = Pause::None;
 
     std::string dataStampSaved;
     std::string dataStampCurrent;
@@ -69,9 +70,7 @@ struct VaultSessionState {
     std::atomic<uint32_t> deleteRequest{0};
     uint64_t deleteGeneration = 0;
     uint64_t deleteSignature = 0;
-    std::atomic<bool> deleteFailed{false};
-    std::atomic<const char*> deleteFailMsg{nullptr};
-
+    std::atomic<StoreIssue> deleteIssue{StoreIssue::None};
     void reset() {
         storeDir.clear();
         storeInitialized.store(false, std::memory_order_release);
@@ -90,7 +89,7 @@ struct VaultSessionState {
         pendingRemoval.clear();
         removalRetryAtMs = 0;
         activeCloudMode = GameCloudState::Unknown;
-        cloudModePaused = false;
+        pause = Pause::None;
         dataStampSaved.clear();
         dataStampCurrent.clear();
         dataChanged.store(false, std::memory_order_release);
@@ -99,25 +98,20 @@ struct VaultSessionState {
         deleteRequest.store(0, std::memory_order_release);
         deleteGeneration = 0;
         deleteSignature = 0;
-        deleteFailed.store(false, std::memory_order_release);
-        deleteFailMsg.store(nullptr, std::memory_order_release);
+        deleteIssue.store(StoreIssue::None);
     }
 };
 
 VaultSessionState g_vs;
+using Pause = VaultSessionState::Pause;
+void (*onVaultChanged)() = nullptr;
 
-std::string computeStoreIssueText(const StoreStatus& st) {
-    if (g_vs.cloudModePaused) {
-        return "游戏云存档设置已变更，返回主菜单后将自动切换装备库 [W106]";
-    }
-    if (!st.writable) {
-        return st.blockReason.empty()
-                   ? "装备存档暂不可写，请检查磁盘或同步状态后点击「重试加载」[E219]"
-                   : st.blockReason;
-    }
-    if (g_vs.pendingRemoval) {
-        return "装备已放入共享仓库，正在等待盒子同步移除记录（如一直未恢复可重启游戏）[E505]";
-    }
+std::string computeStoreIssueText(const StoreStatusView& st) {
+    if (g_vs.pause == Pause::Unknown) return messages::issueText(StoreIssue::CloudUnreadable);
+    if (g_vs.pause == Pause::Changed) return messages::issueText(StoreIssue::ModeChanged);
+    if (!st.writable)
+        return st.blockReason.empty() ? messages::issueText(StoreIssue::Unavailable) : st.blockReason;
+    if (g_vs.pendingRemoval) return messages::issueText(StoreIssue::RemovalPending);
     return {};
 }
 
@@ -126,24 +120,22 @@ void setExplicitIssueText(const std::string& text) {
     g_vs.recoveryUiState.issueText = text;
 }
 
+void updateStoreViewLocked() {
+    const auto state = storeStatus();
+    auto& ui = g_vs.recoveryUiState;
+    ui.status = messages::storeView(state);
+    ui.issueText = computeStoreIssueText(ui.status);
+    ui.importMessage = messages::importText(state);
+}
+
 void refreshStoreRecoverySnapshot() {
-    const StoreStatus st = storeStatus();
-    const std::string importMsg = storeImportMessage();
-    std::string issue = computeStoreIssueText(st);
     std::lock_guard<std::mutex> lk(g_vs.statusMu);
-    g_vs.recoveryUiState.status = st;
-    g_vs.recoveryUiState.issueText = std::move(issue);
-    g_vs.recoveryUiState.importMessage = importMsg;
+    updateStoreViewLocked();
 }
 
 void syncStoreRecoverySnapshot(bool failed = false, const std::string& failReason = {}) {
-    const StoreStatus st = storeStatus();
-    const std::string importMsg = storeImportMessage();
-    std::string issue = computeStoreIssueText(st);
     std::lock_guard<std::mutex> lk(g_vs.statusMu);
-    g_vs.recoveryUiState.status = st;
-    g_vs.recoveryUiState.issueText = std::move(issue);
-    g_vs.recoveryUiState.importMessage = importMsg;
+    updateStoreViewLocked();
     g_vs.recoveryUiState.pending = false;
     g_vs.recoveryUiState.failed = failed;
     g_vs.recoveryUiState.failReason = failReason;
@@ -160,32 +152,21 @@ void clearPendingRemovalInternal(const char* reason) {
     g_vs.removalRetryAtMs = 0;
 }
 
-bool storeModeUnchangedInternal(void* engine) {
-    if (!g_vs.storeInitialized.load(std::memory_order_acquire)) return false;
-    if (g_vs.activeCloudMode == GameCloudState::Unknown) return false;
-    const GameCloudState cur = game::ports::queryCloudStorage(engine);
-    if (cur == GameCloudState::Unknown) {
-        g_vs.cloudModePaused = true;
-        setExplicitIssueText("无法读取游戏云存档设置，已暂停装备操作 [E203]");
-        return false;
-    }
-    if (cur == g_vs.activeCloudMode) {
-        if (g_vs.cloudModePaused) {
-            g_vs.cloudModePaused = false;
-            logf("STORE 游戏内云存档开关已恢复原值，解除暂停");
-            refreshStoreRecoverySnapshot();
-        }
-        return true;
-    }
-    if (!g_vs.cloudModePaused) {
-        g_vs.cloudModePaused = true;
-        logf("STORE 游戏内云存档开关已变更（%s → %s），%s",
-             g_vs.activeCloudMode == GameCloudState::Enabled ? "开" : "关",
-             cur == GameCloudState::Enabled ? "开" : "关",
-             runtime::worldAlive() ? "退回主菜单后将自动切换装备库" : "准备在主菜单自动切换装备库");
+GameCloudState checkCloudMode(void* engine) {
+    const auto cur = game::ports::queryCloudStorage(engine);
+    const auto pause = cur == GameCloudState::Unknown ? Pause::Unknown :
+                       cur == g_vs.activeCloudMode ? Pause::None : Pause::Changed;
+    if (pause != g_vs.pause) {
+        g_vs.pause = pause;
         refreshStoreRecoverySnapshot();
+        logf("STORE 云存档设置变化，当前状态=%d", int(pause));
     }
-    return false;
+    return cur;
+}
+
+bool storeModeUnchangedInternal(void* engine) {
+    return g_vs.storeInitialized.load() && g_vs.activeCloudMode != GameCloudState::Unknown &&
+           checkCloudMode(engine) == g_vs.activeCloudMode;
 }
 
 // 唯一整库发布通道：开库、热切库、恢复结果全部经此更新库存、数据指纹与界面状态
@@ -196,6 +177,10 @@ void publishVaultSnapshot(std::vector<ItemRecord> items, const std::string& acti
     g_vs.checkpointNextRetryMs = 0;
     std::string descStamp;
     lib::replaceAll(std::move(items), descStamp);
+    g_vs.deleteRequest.store(0);
+    vault::clearDeleteFailed();
+    vault::dismissStoreSwitchNotice();
+    if (onVaultChanged) onVaultChanged();
     if (descStampOut) *descStampOut = descStamp;
 
     if (platform::gameRoot().empty()) {
@@ -272,18 +257,20 @@ uint64_t itemContentSignature(const ItemRecord& r) {
     return h ? h : 1ULL;
 }
 
-void markOpenEnvFailed(const std::string& reason) {
+void markOpenEnvFailed() {
     vault_detail::g_vs.activeCloudMode = GameCloudState::Unknown;
-    vault_detail::g_vs.cloudModePaused = false;
+    vault_detail::g_vs.pause = vault_detail::Pause::None;
     vault_detail::g_vs.readonlyToastShown = false;
-    vault_detail::setExplicitIssueText(reason);
+    vault_detail::setExplicitIssueText(messages::issueText(StoreIssue::MissingRoot));
 }
+
+void setVaultChangedHandler(void (*handler)()) { vault_detail::onVaultChanged = handler; }
 
 void openVault(const std::string& root, GameCloudState cloudState, const std::string& activeMod) {
     using namespace vault_detail;
     g_vs.storeDir = root;
     g_vs.activeCloudMode = cloudState;
-    g_vs.cloudModePaused = false;
+    g_vs.pause = Pause::None;
     g_vs.readonlyToastShown = false;
     g_vs.checkpointNextRetryMs = 0;
 
@@ -374,7 +361,7 @@ bool commitWithdraw(uint32_t id, uint64_t vaultId, uint64_t contentSig) {
     return false;
 }
 
-bool retryPendingRemoval(void* engine, bool isRefreshBusy) {
+bool retryPendingRemoval(void* engine, bool isRefreshBusy, uint64_t now) {
     using namespace vault_detail;
     if (!g_vs.pendingRemoval) return false;
     if (!engine || !storeModeUnchangedInternal(engine)) return true;
@@ -391,7 +378,6 @@ bool retryPendingRemoval(void* engine, bool isRefreshBusy) {
     }
     if (!storeWritable() || game::ports::abiReadOnlyLock() || isRefreshBusy) return true;
 
-    const uint64_t now = GetTickCount64();
     if (now < g_vs.removalRetryAtMs) return true;
     g_vs.removalRetryAtMs = now + 5000;
     const uint32_t pendingId = g_vs.pendingRemoval.id;
@@ -447,23 +433,15 @@ void processDelete(bool isRefreshBusy) {
     void* const engine = runtime::gameEngine();
     const int mode = game::ports::currentMode(engine);
     const auto res = deleteItem(engine, id, g_vs.deleteGeneration, g_vs.deleteSignature, mode);
-    const bool deleted = (res == DeleteResult::Ok);
-    if (res == DeleteResult::PreconditionFailed) {
-        g_vs.deleteFailMsg.store("装备状态或当前模式已变更，本次删除已取消 [E512]", std::memory_order_release);
-    } else if (res == DeleteResult::WriteFailed) {
-        g_vs.deleteFailMsg.store("删除装备写入存档失败，请检查文件占用或 Steam 同步状态后重试 [E507]",
-                                 std::memory_order_release);
-    } else {
-        g_vs.deleteFailMsg.store(nullptr, std::memory_order_release);
-    }
-    g_vs.deleteFailed.store(!deleted, std::memory_order_release);
+    const auto issue = res == DeleteResult::WriteFailed ? StoreIssue::DeleteWrite :
+                       res == DeleteResult::PreconditionFailed ? StoreIssue::DeleteChanged : StoreIssue::None;
+    g_vs.deleteIssue.store(issue);
     g_vs.deleteRequest.store(0, std::memory_order_release);
 }
 
-void pollDataStamp(bool isRefreshBusy) {
+void pollDataStamp(bool isRefreshBusy, uint64_t now) {
     using namespace vault_detail;
     if (!storeInitialized() || platform::gameRoot().empty() || isRefreshBusy) return;
-    const unsigned long long now = GetTickCount64();
     if (now < g_vs.stampNextMs) return;
     g_vs.stampNextMs = now + 2000;
     std::string mod;
@@ -482,7 +460,7 @@ void pollDataStamp(bool isRefreshBusy) {
     }
 }
 
-void processCloudModeSync(bool isRefreshBusy, bool repairRunning) {
+void processCloudModeSync(bool isRefreshBusy) {
     using namespace vault_detail;
     void* const engine = runtime::gameEngine();
     if (!storeInitialized() || !engine) return;
@@ -496,32 +474,15 @@ void processCloudModeSync(bool isRefreshBusy, bool repairRunning) {
         }
     }
 
-    const GameCloudState cur = game::ports::queryCloudStorage(engine);
-    if (cur == GameCloudState::Unknown) return;
-    if (cur == g_vs.activeCloudMode) {
-        if (g_vs.cloudModePaused) {
-            g_vs.cloudModePaused = false;
-            logf("STORE 游戏内云存档开关已恢复原值，装备库恢复可写");
-            refreshStoreRecoverySnapshot();
-        }
-        return;
-    }
-
-    if (runtime::worldAlive()) {
-        if (!g_vs.cloudModePaused) {
-            g_vs.cloudModePaused = true;
-            logf("STORE 世界内检测到云存档开关变更，暂停新写入；返回主菜单后自动切换装备库");
-            refreshStoreRecoverySnapshot();
-        }
-        return;
-    }
+    const auto cur = checkCloudMode(engine);
+    if (cur == GameCloudState::Unknown || cur == g_vs.activeCloudMode || runtime::worldAlive()) return;
 
     bool busyAction = false;
     {
         std::lock_guard<std::mutex> lk(g_vs.statusMu);
         busyAction = g_vs.recoveryUiState.pending || g_vs.recoveryActionRequested;
     }
-    if (isRefreshBusy || repairRunning || g_vs.deleteRequest.load(std::memory_order_acquire) != 0 || busyAction) {
+    if (isRefreshBusy || g_vs.deleteRequest.load(std::memory_order_acquire) != 0 || busyAction) {
         return;
     }
 
@@ -549,7 +510,7 @@ void processCloudModeSync(bool isRefreshBusy, bool repairRunning) {
     overlay::showInfoToast("装备库已随游戏切换", notice, 4500);
 }
 
-void processStoreRecovery(bool isRefreshBusy, bool repairRunning) {
+void processStoreRecovery(bool isRefreshBusy) {
     using namespace vault_detail;
     if (!storeInitialized() || isRefreshBusy) return;
 
@@ -560,7 +521,7 @@ void processStoreRecovery(bool isRefreshBusy, bool repairRunning) {
         std::lock_guard<std::mutex> lk(g_vs.statusMu);
         dismissNotice = g_vs.dismissNoticeRequested;
         g_vs.dismissNoticeRequested = false;
-        if (!repairRunning && g_vs.recoveryActionRequested) {
+        if (g_vs.recoveryActionRequested) {
             runAction = true;
             g_vs.recoveryActionRequested = false;
             action = g_vs.requestedRecoveryAction;
@@ -575,19 +536,20 @@ void processStoreRecovery(bool isRefreshBusy, bool repairRunning) {
     if (!runAction) return;
 
     if (game::ports::abiReadOnlyLock()) {
-        syncStoreRecoverySnapshot(true, "当前游戏版本不兼容，已锁定只读以保护装备，请先更新盒子 [E132]");
+        syncStoreRecoverySnapshot(true, storeRecoveryUiState().issueText);
         return;
     }
     if (!storeModeUnchangedInternal(runtime::gameEngine())) {
-        syncStoreRecoverySnapshot(true, "游戏云存档设置已变更，请先返回主菜单完成切换后再操作 [W106]");
+        syncStoreRecoverySnapshot(true, storeRecoveryUiState().issueText);
         return;
     }
 
     std::vector<ItemRecord> newItems;
-    std::string err;
-    const StoreRecoveryResult res = storeRunRecovery(action, newItems, &err);
+    StoreIssue issue = StoreIssue::None;
+    const StoreRecoveryResult res = storeRunRecovery(action, newItems, &issue);
+    const auto err = messages::describe(issue, storeStatus());
     if (res == StoreRecoveryResult::Failed) {
-        syncStoreRecoverySnapshot(true, err.empty() ? "存档恢复操作失败，请检查文件占用或同步状态后重试 [E219]" : err);
+        syncStoreRecoverySnapshot(true, err.empty() ? messages::issueText(StoreIssue::Unavailable) : err);
         return;
     }
 
@@ -649,14 +611,7 @@ StoreRecoveryUiState storeRecoveryUiState() {
         std::lock_guard<std::mutex> lk(vault_detail::g_vs.statusMu);
         out = vault_detail::g_vs.recoveryUiState;
     }
-    if (game::ports::abiReadOnlyLock()) {
-        const char* code = game::ports::abiLockCode();
-        char buf[256] = {};
-        std::snprintf(buf, sizeof(buf),
-                      "游戏版本不兼容，盒子已切换为只读保护（仍可查看和搜索，请更新盒子）[%s]",
-                      code ? code : "E132");
-        out.issueText = buf;
-    }
+    if (const auto* code = game::ports::abiLockCode()) out.issueText = messages::protectionText(code);
     return out;
 }
 
@@ -681,7 +636,8 @@ std::string storeModeLabel() {
     if (!storeInitialized()) return "初始化中";
     const StoreRecoveryUiState ui = storeRecoveryUiState();
     const std::string base = ui.status.modeLabel.empty() ? "未知模式" : ui.status.modeLabel;
-    return ui.status.writable ? base : (base + "（只读）");
+    if (!ui.status.writable || game::ports::abiReadOnlyLock()) return base + "（只读）";
+    return ui.issueText.empty() ? base : (base + "（已暂停）");
 }
 
 std::string storeSwitchNotice() {
@@ -696,13 +652,12 @@ void dismissStoreSwitchNotice() {
 
 DeleteStatus deleteStatus() {
     if (vault_detail::g_vs.deleteRequest.load(std::memory_order_acquire)) return DeleteStatus::Pending;
-    return vault_detail::g_vs.deleteFailed.load(std::memory_order_acquire) ? DeleteStatus::Failed : DeleteStatus::Ready;
+    return vault_detail::g_vs.deleteIssue.load() == StoreIssue::None ? DeleteStatus::Ready : DeleteStatus::Failed;
 }
 
 const char* deleteFailMessage() {
-    if (deleteStatus() != DeleteStatus::Failed) return nullptr;
-    const char* msg = vault_detail::g_vs.deleteFailMsg.load(std::memory_order_acquire);
-    return msg ? msg : "删除装备失败，请重试或重启游戏 [E507]";
+    const auto issue = vault_detail::g_vs.deleteIssue.load();
+    return issue == StoreIssue::None || vault_detail::g_vs.deleteRequest.load() ? nullptr : messages::issueText(issue);
 }
 
 void requestDelete(uint32_t id) {
@@ -715,8 +670,7 @@ void requestDelete(uint32_t id) {
 }
 
 void clearDeleteFailed() {
-    vault_detail::g_vs.deleteFailed.store(false, std::memory_order_release);
-    vault_detail::g_vs.deleteFailMsg.store(nullptr, std::memory_order_release);
+    vault_detail::g_vs.deleteIssue.store(StoreIssue::None);
 }
 
 void resetForTest() {

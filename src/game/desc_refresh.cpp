@@ -3,11 +3,9 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <psapi.h>
 
 #include <algorithm>
 #include <atomic>
-#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -19,10 +17,8 @@
 #include "game/ports/abi_guard.h"
 #include "game/ports/item_port.h"
 #include "game/ports/world_port.h"
-#include "game/symbols.h"
 #include "game/vault_session.h"
 #include "game/world_resources.h"
-#include "gdia.h"
 #include "platform/log.h"
 
 namespace gdia {
@@ -47,16 +43,13 @@ struct RefreshState {
     std::atomic<long> failed{0};
     std::atomic<long> failedLast{0};
     std::atomic<long> totalLast{0};
-    std::atomic<const char*> failMsg{nullptr};
+    std::atomic<DescRebuildFailReason> failure{DescRebuildFailReason::None};
 
     unsigned long long startMs = 0;
     std::vector<uint32_t> ids;
     size_t idx = 0;
-    std::string pendingStamp;
     std::string mod;
     std::string sourceStamp;
-    size_t pendingCount = 0;
-    uint64_t writeStartMutationEpoch = 0;
     game::ports::DisplayTextBuffer textVec;
     RefreshPerf perf;
 
@@ -69,52 +62,78 @@ struct RefreshState {
         failed.store(0, std::memory_order_release);
         failedLast.store(0, std::memory_order_release);
         totalLast.store(0, std::memory_order_release);
-        failMsg.store(nullptr, std::memory_order_release);
+        failure.store(DescRebuildFailReason::None, std::memory_order_release);
         startMs = 0;
         ids.clear();
         idx = 0;
-        pendingStamp.clear();
         mod.clear();
         sourceStamp.clear();
-        pendingCount = 0;
-        writeStartMutationEpoch = 0;
         textVec.reset();
         perf = {};
     }
 };
 
 struct DescRepairState {
-    std::atomic<bool> req{false};
-    std::atomic<int> state{static_cast<int>(DescRepairStatus::Idle)};
-    std::atomic<const char*> failMsg{nullptr};
-    bool running = false;
-    int retries = 0;
-    uint64_t startMutationEpoch = 0;
+    std::atomic<DescRepairStatus> state{DescRepairStatus::Idle};
+    std::atomic<DescRebuildFailReason> failure{DescRebuildFailReason::None};
+    int retries = 0;  // 只在游戏线程更新
 
     void reset() {
-        req.store(false, std::memory_order_release);
-        state.store(static_cast<int>(DescRepairStatus::Idle), std::memory_order_release);
-        failMsg.store(nullptr, std::memory_order_release);
-        running = false;
         retries = 0;
-        startMutationEpoch = 0;
+        failure.store(DescRebuildFailReason::None);
+        state.store(DescRepairStatus::Idle);
     }
 };
+
+// 刷新与修复共用同一个后台写入任务。启动失败时走同步路径，完成后使用相同的处理逻辑。
+struct RebuildTask {
+    bool active = false;
+    uint64_t epoch = 0;
+    size_t count = 0;
+    std::string stamp;
+    bool ok = false;
+    double elapsed = 0;
+    DescRebuildInfo info;
+
+    bool advance(const std::string& newStamp, size_t refreshed) {
+        if (!active) {
+            epoch = lib::mutationEpoch();
+            auto items = lib::snapshot(nullptr);
+            count = items->size();
+            stamp = newStamp;
+            info = {};
+            const bool keepExisting = stamp.empty() || count != refreshed;
+            active = descRebuildStartAsync(items, stamp, keepExisting);
+            if (active) return false;
+            const auto start = PerfClock::now();
+            ok = descRebuild(*items, stamp, keepExisting, &info);
+            elapsed = perfMs(PerfClock::now() - start);
+        } else {
+            bool running = false;
+            if (!descRebuildPoll(running, ok, &elapsed, &info)) ok = false;
+            if (running) return false;
+            active = false;
+        }
+        if (!ok && info.failReason == DescRebuildFailReason::None)
+            info.failReason = DescRebuildFailReason::ReplaceFailed;
+        if (ok && epoch != lib::mutationEpoch()) {
+            ok = false;
+            info.failReason = DescRebuildFailReason::StaleRejected;
+        }
+        return true;
+    }
+};
+RebuildTask rebuild;
 
 RefreshState g_ref;
 DescRepairState g_rep;
 
 void logRefreshMemory(const char* phase) {
-    PROCESS_MEMORY_COUNTERS_EX mem{};
-    if (!K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&mem),
-                                 sizeof(mem))) {
-        logf("PERF REFRESH 内存 %s 采样失败 err=%lu", phase, GetLastError());
-        return;
-    }
-    constexpr double mib = 1024.0 * 1024.0;
+    ProcessMemSample mem{};
+    if (!sampleProcessMemory(mem)) return;
     logf("PERF REFRESH 内存 %s 进度=%ld/%ld 用时=%llums 私有=%.1fMiB 工作集=%.1fMiB",
-         phase, g_ref.done.load(std::memory_order_relaxed), g_ref.total.load(std::memory_order_relaxed),
-         GetTickCount64() - g_ref.startMs, mem.PrivateUsage / mib, mem.WorkingSetSize / mib);
+         phase, g_ref.done.load(), g_ref.total.load(),
+         GetTickCount64() - g_ref.startMs, mem.privateMiB, mem.workingSetMiB);
 }
 
 void logRefreshProgress(const char* phase) {
@@ -130,10 +149,7 @@ void logRefreshProgress(const char* phase) {
 
 void finishRefreshState(bool stampUpdated) {
     lib::clearAllLines();
-    if (stampUpdated && lib::mutationEpoch() == g_ref.writeStartMutationEpoch) lib::clearDescIndexFailed();
-    g_ref.pendingStamp.clear();
-    g_ref.pendingCount = 0;
-    g_ref.writeStartMutationEpoch = 0;
+    if (stampUpdated) lib::clearDescIndexFailed();
     g_ref.writing.store(false, std::memory_order_release);
     g_ref.busy.store(false, std::memory_order_release);
     lib::bumpVersion();
@@ -196,36 +212,6 @@ bool refreshOne(uint32_t id) {
     return true;
 }
 
-const char* refreshWriteFailMsgFor(DescRebuildFailReason reason) {
-    switch (reason) {
-    case DescRebuildFailReason::OpenTempFailed:
-        return "装备属性已读取，但无法创建本地临时缓存文件（请检查目录权限或磁盘空间）[E413]";
-    case DescRebuildFailReason::WriteFailed:
-        return "装备属性已读取，但写入本地临时缓存失败（请检查磁盘空间后重试）[E414]";
-    case DescRebuildFailReason::StaleRejected:
-        return "刷新缓存期间装备库发生变动，本次已保留旧缓存，请稍后重试 [E415]";
-    case DescRebuildFailReason::ReplaceFailed:
-    case DescRebuildFailReason::None:
-    default:
-        return "装备属性已读取，但替换本地缓存失败（可能正被其他程序占用），请稍后重试 [E407]";
-    }
-}
-
-const char* descRepairFailMsgFor(DescRebuildFailReason reason) {
-    switch (reason) {
-    case DescRebuildFailReason::OpenTempFailed:
-        return "检索索引修复失败：无法创建临时缓存文件，请检查目录权限或磁盘空间后重试 [E409]";
-    case DescRebuildFailReason::WriteFailed:
-        return "检索索引修复失败：写入临时缓存库失败，请检查磁盘空间后重试 [E410]";
-    case DescRebuildFailReason::StaleRejected:
-        return "检索索引修复失败：期间装备库持续变动，请等待存取完成后重试 [E411]";
-    case DescRebuildFailReason::ReplaceFailed:
-    case DescRebuildFailReason::None:
-    default:
-        return "检索索引修复失败：目标缓存文件可能正被其他程序占用或无写入权限，请稍后重试 [E404]";
-    }
-}
-
 void applyDescRepairSuccess(const DescRebuildInfo& info) {
     lib::clearDescIndexFailed();
     const bool hasCurMod = lib::count() > 0 && lib::hasItemsInMod(world_resources::activeMod());
@@ -235,8 +221,8 @@ void applyDescRepairSuccess(const DescRebuildInfo& info) {
                                          /*markChangedWhenSavedEmpty=*/hasCurMod);
     lib::bumpVersion();
     g_rep.retries = 0;
-    g_rep.failMsg.store(nullptr, std::memory_order_release);
-    g_rep.state.store(static_cast<int>(DescRepairStatus::Succeeded), std::memory_order_release);
+    g_rep.failure.store(DescRebuildFailReason::None, std::memory_order_release);
+    g_rep.state.store(DescRepairStatus::Succeeded);
 }
 
 }  // namespace desc_refresh_detail
@@ -244,14 +230,14 @@ void applyDescRepairSuccess(const DescRebuildInfo& info) {
 namespace desc_refresh {
 
 bool canRefresh() {
-    if (!storeInitialized() || !runtime::worldAlive()) return false;
-    if (!game::hasCapability(game::abi::CapCoreVault) || !game::hasCapability(game::abi::CapDisplayText))
-        return false;
-    if (game::ports::abiReadOnlyLock() || !game::ports::gameTextLineStrideProbed() ||
-        !game::ports::canCreateManagedItem())
-        return false;
+    if (!storeInitialized() || !runtime::worldAlive() || !world_resources::gameDataLoaded()) return false;
+    if (!game::ports::displayTextAvailable() || !game::ports::canCreateManagedItem()) return false;
     if (lib::count() == 0 || !world_resources::activeModKnown()) return false;
     return lib::hasItemsInMod(world_resources::activeMod());
+}
+
+bool maintenanceBusy() {
+    return busy() || desc_refresh_detail::g_ref.req.load() || repairStatus() == DescRepairStatus::Running;
 }
 
 bool busy() { return desc_refresh_detail::g_ref.busy.load(std::memory_order_acquire); }
@@ -259,57 +245,37 @@ bool writing() { return desc_refresh_detail::g_ref.writing.load(std::memory_orde
 long done() { return desc_refresh_detail::g_ref.done.load(std::memory_order_acquire); }
 long total() { return desc_refresh_detail::g_ref.total.load(std::memory_order_acquire); }
 
-std::string failMessage() {
+RefreshFailure refreshFailure() {
     using namespace desc_refresh_detail;
-    if (const char* msg = g_ref.failMsg.load(std::memory_order_acquire)) return msg;
-    const long failedLast = g_ref.failedLast.load(std::memory_order_acquire);
-    const long totalLast = g_ref.totalLast.load(std::memory_order_acquire);
-    if (failedLast > 0) {
-        char buf[160] = {};
-        if (totalLast > 0 && failedLast >= totalLast) {
-            std::snprintf(buf, sizeof(buf),
-                          "上次刷新缓存全部 %ld 件装备均未能生成属性，请确认当前角色世界与 Mod 后重试 [E408]",
-                          failedLast);
-        } else {
-            std::snprintf(buf, sizeof(buf),
-                          "上次刷新缓存有 %ld 件装备未能生成属性，其余装备已更新 [E406]",
-                          failedLast);
-        }
-        return buf;
-    }
-    return {};
+    return {g_ref.failure.load(), g_ref.failedLast.load(), g_ref.totalLast.load()};
 }
 
 void clearFailed() {
     using namespace desc_refresh_detail;
     g_ref.failedLast.store(0, std::memory_order_release);
     g_ref.totalLast.store(0, std::memory_order_release);
-    g_ref.failMsg.store(nullptr, std::memory_order_release);
+    g_ref.failure.store(DescRebuildFailReason::None, std::memory_order_release);
 }
 
 void requestRefresh() {
     using namespace desc_refresh_detail;
-    if (!busy() && !g_rep.running && canRefresh())
+    if (!maintenanceBusy() && canRefresh())
         g_ref.req.store(true, std::memory_order_release);
 }
 
 DescRepairStatus repairStatus() {
-    return static_cast<DescRepairStatus>(desc_refresh_detail::g_rep.state.load(std::memory_order_acquire));
+    return desc_refresh_detail::g_rep.state.load();
 }
 
-const char* repairFailMessage() {
-    if (repairStatus() != DescRepairStatus::Failed) return nullptr;
-    const char* msg = desc_refresh_detail::g_rep.failMsg.load(std::memory_order_acquire);
-    return msg ? msg : desc_refresh_detail::descRepairFailMsgFor(DescRebuildFailReason::ReplaceFailed);
+DescRebuildFailReason repairFailure() {
+    return desc_refresh_detail::g_rep.failure.load();
 }
 
 void requestRepair() {
     using namespace desc_refresh_detail;
-    if (busy() || g_rep.running) return;
-    g_rep.retries = 0;
-    g_rep.failMsg.store(nullptr, std::memory_order_release);
-    g_rep.state.store(static_cast<int>(DescRepairStatus::Running), std::memory_order_release);
-    g_rep.req.store(true, std::memory_order_release);
+    if (maintenanceBusy()) return;
+    g_rep.failure.store(DescRebuildFailReason::None);
+    g_rep.state.store(DescRepairStatus::Running);
 }
 
 void startRefresh() {
@@ -318,23 +284,7 @@ void startRefresh() {
         repairStatus() == DescRepairStatus::Running)
         return;
     g_ref.req.store(false, std::memory_order_release);
-    if (!game::hasCapability(game::abi::CapCoreVault) || !game::hasCapability(game::abi::CapDisplayText) ||
-        game::ports::abiReadOnlyLock() || !game::ports::mainPlayer(runtime::gameEngine())) {
-        logf("REFRESH 跳过：还没进世界或处于 ABI 只读保护模式");
-        return;
-    }
-    if (!game::ports::gameTextLineStrideProbed()) {
-        logf("REFRESH 跳过：尚未完成进世界接口自检，等待自检通过后再试");
-        return;
-    }
-    if (!game::ports::canCreateManagedItem()) {
-        logf("REFRESH 跳过：托管对象回收接口缺失，禁止批量造物防止内存泄漏");
-        return;
-    }
-    if (lib::count() == 0) {
-        logf("REFRESH 跳过：库里没有装备");
-        return;
-    }
+    if (!canRefresh() || !game::ports::mainPlayer(runtime::gameEngine())) return;
 
     const auto started = PerfClock::now();
     if (!game::ports::queryActiveModName(g_ref.mod)) return;
@@ -349,9 +299,7 @@ void startRefresh() {
     g_ref.idx = 0;
     g_ref.done.store(0, std::memory_order_release);
     g_ref.failed.store(0, std::memory_order_release);
-    g_ref.failedLast.store(0, std::memory_order_release);
-    g_ref.totalLast.store(0, std::memory_order_release);
-    g_ref.failMsg.store(nullptr, std::memory_order_release);
+    clearFailed();
     g_ref.total.store(static_cast<long>(g_ref.ids.size()), std::memory_order_release);
     g_ref.startMs = GetTickCount64();
     g_ref.perf = {};
@@ -362,34 +310,24 @@ void startRefresh() {
     logRefreshMemory("开始");
 }
 
+static void writeRefresh() {
+    using namespace desc_refresh_detail;
+    const auto& stamp = g_ref.sourceStamp;
+    if (!rebuild.advance(g_ref.failed.load() ? std::string{} : stamp, g_ref.ids.size())) return;
+    if (rebuild.ok) {
+        vault::setDataStampsAfterDescRebuild(stamp, rebuild.stamp, true, true);
+        logf("REFRESH 描述库重建完成（%zu 件，%.3f ms）", rebuild.count, rebuild.elapsed);
+    } else {
+        g_ref.failure.store(rebuild.info.failReason);
+        logf("REFRESH 描述库重建失败，保留旧缓存（原因=%d）", int(rebuild.info.failReason));
+    }
+    finishRefreshState(rebuild.ok);
+}
+
 void stepRefresh() {
     using namespace desc_refresh_detail;
     if (!busy()) return;
-
-    // 阶段 2：文本已全部生成完毕，后台线程正在异步写入 items.desc.db.tmp 并原子替换
-    if (writing()) {
-        bool running = false;
-        bool ok = false;
-        double writeMs = 0.0;
-        DescRebuildInfo info;
-        if (!descRebuildPoll(running, ok, &writeMs, &info) || !running) {
-            bool stampUpdated = false;
-            if (ok) {
-                vault::setDataStampsAfterDescRebuild(g_ref.sourceStamp, g_ref.pendingStamp,
-                                                     /*hasCurrentModItems=*/true, /*markChangedWhenSavedEmpty=*/true);
-                g_ref.failMsg.store(nullptr, std::memory_order_release);
-                stampUpdated = true;
-                logf("REFRESH 后台描述库重建完成（%zu 件，%.3f ms）", g_ref.pendingCount, writeMs);
-            } else {
-                const char* msg = refreshWriteFailMsgFor(info.failReason);
-                g_ref.failMsg.store(msg, std::memory_order_release);
-                logf("REFRESH 后台描述库重建失败（reason=%d），保持旧缓存：%s",
-                     static_cast<int>(info.failReason), msg);
-            }
-            finishRefreshState(stampUpdated);
-        }
-        return;
-    }
+    if (writing()) return writeRefresh();
 
     // G05：世界或角色退出时立即中止本轮刷新，防止带空角色调用 GetUIDisplayText
     std::string mod;
@@ -443,124 +381,50 @@ void stepRefresh() {
     }
     const auto sourceNow = world_resources::computeCurrentDataStamp();
     if (g_ref.sourceStamp != sourceNow) {
-        g_ref.failMsg.store("刷新缓存期间游戏数据或 Mod 发生变化，本轮刷新已放弃，请重试 [E417]",
-                            std::memory_order_release);
+        g_ref.failure.store(DescRebuildFailReason::SourceChanged);
         logf("REFRESH 中止：刷新期间数据指纹变化，保留旧缓存 [E417]");
         finishRefreshState(false);
         return;
     }
-    if (failedCnt < totalCnt) {
-        const auto stampStarted = PerfClock::now();
-        const std::string cur = failedCnt ? std::string{} : sourceNow;
-        const auto copying = PerfClock::now();
-        const uint64_t startMutEpoch = lib::mutationEpoch();
-        const auto all = lib::snapshot(nullptr);
-        const bool keepUnrefreshed = failedCnt > 0 || g_ref.ids.size() != all->size();
-        logf("PERF REFRESH 描述重建准备 件数=%zu 指纹=%.3fms 复制库存=%.3fms",
-             all->size(), perfMs(copying - stampStarted), perfMs(PerfClock::now() - copying));
-        logRefreshMemory("复制库存后");
-        g_ref.pendingStamp = cur;
-        g_ref.pendingCount = all->size();
-        g_ref.writeStartMutationEpoch = startMutEpoch;
-        if (descRebuildStartAsync(all, cur, keepUnrefreshed)) {
-            g_ref.writing.store(true, std::memory_order_release);
-            return;
-        }
-        const auto rebuilding = PerfClock::now();
-        DescRebuildInfo syncInfo;
-        const bool stampUpdated = descRebuild(*all, cur, keepUnrefreshed, &syncInfo);
-        if (stampUpdated) {
-            vault::setDataStampsAfterDescRebuild(sourceNow, cur, /*hasCurrentModItems=*/true,
-                                                 /*markChangedWhenSavedEmpty=*/true);
-            g_ref.failMsg.store(nullptr, std::memory_order_release);
-            logf("REFRESH 描述库同步重建完成（%zu 件，%.3f ms）", all->size(), perfMs(PerfClock::now() - rebuilding));
-        } else {
-            const char* msg = refreshWriteFailMsgFor(syncInfo.failReason);
-            g_ref.failMsg.store(msg, std::memory_order_release);
-            logf("REFRESH 描述库同步重建失败（reason=%d），保持旧缓存：%s",
-                 static_cast<int>(syncInfo.failReason), msg);
-        }
-        finishRefreshState(stampUpdated);
-        return;
-    }
-
-    finishRefreshState(false);
+    if (failedCnt == totalCnt) return finishRefreshState(false);
+    g_ref.writing.store(true);
+    writeRefresh();
 }
 
 void processDescRepair() {
     using namespace desc_refresh_detail;
-    if (g_rep.running) {
-        bool running = false;
-        bool ok = false;
-        double writeMs = 0.0;
-        DescRebuildInfo info;
-        if (!descRebuildPoll(running, ok, &writeMs, &info) || !running) {
-            g_rep.running = false;
-            const bool mutatedSinceStart = (lib::mutationEpoch() != g_rep.startMutationEpoch);
-            if (ok && !mutatedSinceStart) {
-                applyDescRepairSuccess(info);
-                logf("DESC 检索索引修复完成（%zu 件，全量保留详情=%d，%.3f ms）",
-                     lib::count(), info.allDetailsPresent ? 1 : 0, writeMs);
-            } else if ((info.staleRejected || (ok && mutatedSinceStart)) && g_rep.retries < 2) {
-                ++g_rep.retries;
-                logf("DESC 检索索引重建期间发生并发变动，保留新错误并自动重跑（第 %d 次）", g_rep.retries);
-                g_rep.req.store(true, std::memory_order_release);
-            } else {
-                const DescRebuildFailReason reason =
-                    (ok && mutatedSinceStart) ? DescRebuildFailReason::StaleRejected : info.failReason;
-                const char* msg = descRepairFailMsgFor(reason);
-                g_rep.retries = 0;
-                g_rep.failMsg.store(msg, std::memory_order_release);
-                g_rep.state.store(static_cast<int>(DescRepairStatus::Failed), std::memory_order_release);
-                logf("DESC 检索索引修复失败（reason=%d）：%s", static_cast<int>(reason), msg);
-            }
-        }
-        return;
-    }
-
-    if (!g_rep.req.load(std::memory_order_acquire) || busy()) return;
-    g_rep.req.store(false, std::memory_order_release);
+    if (repairStatus() != DescRepairStatus::Running || busy()) return;
+    DescRebuildFailReason failure;
     if (!storeInitialized()) {
-        const char* msg = "检索索引修复失败：装备库尚未完成初始化，请稍后重试 [E412]";
-        g_rep.failMsg.store(msg, std::memory_order_release);
-        g_rep.state.store(static_cast<int>(DescRepairStatus::Failed), std::memory_order_release);
-        logf("DESC %s", msg);
-        return;
-    }
-    const uint64_t startMutEpoch = lib::mutationEpoch();
-    const auto all = lib::snapshot(nullptr);
-    if (!all) {
-        const char* msg = "检索索引修复失败：装备库快照暂不可用，请稍后重试 [E419]";
-        g_rep.failMsg.store(msg, std::memory_order_release);
-        g_rep.state.store(static_cast<int>(DescRepairStatus::Failed), std::memory_order_release);
-        logf("DESC %s", msg);
-        return;
-    }
-    g_rep.startMutationEpoch = startMutEpoch;
-    logf("DESC 开始修复本地检索索引（%zu 件，优先保留健康属性，不改动装备主档）", all->size());
-    if (descRebuildStartAsync(all, "", true)) {
-        g_rep.running = true;
-        return;
-    }
-    const auto started = PerfClock::now();
-    DescRebuildInfo info;
-    const bool ok = descRebuild(*all, "", true, &info);
-    const bool mutatedSinceStart = (lib::mutationEpoch() != g_rep.startMutationEpoch);
-    if (ok && !mutatedSinceStart) {
-        applyDescRepairSuccess(info);
-        logf("DESC 检索索引同步修复完成（%zu 件，全量保留详情=%d，%.3f ms）",
-             all->size(), info.allDetailsPresent ? 1 : 0, perfMs(PerfClock::now() - started));
+        failure = DescRebuildFailReason::NotReady;
     } else {
-        const DescRebuildFailReason reason =
-            (ok && mutatedSinceStart) ? DescRebuildFailReason::StaleRejected : info.failReason;
-        const char* msg = descRepairFailMsgFor(reason);
-        g_rep.failMsg.store(msg, std::memory_order_release);
-        g_rep.state.store(static_cast<int>(DescRepairStatus::Failed), std::memory_order_release);
-        logf("DESC 检索索引同步修复失败（reason=%d）：%s", static_cast<int>(reason), msg);
+        if (!rebuild.advance({}, 0)) return;
+        if (rebuild.ok) {
+            applyDescRepairSuccess(rebuild.info);
+            logf("DESC 检索索引修复完成（%zu 件，%.3f ms）", rebuild.count, rebuild.elapsed);
+            return;
+        }
+        if (rebuild.info.failReason == DescRebuildFailReason::StaleRejected && g_rep.retries < 2) {
+            ++g_rep.retries;
+            logf("DESC 修复期间库存变化，下帧重试（第 %d 次）", g_rep.retries);
+            return;
+        }
+        failure = rebuild.info.failReason;
     }
+    g_rep.retries = 0;
+    g_rep.failure.store(failure);
+    g_rep.state.store(DescRepairStatus::Failed);
+    logf("DESC 检索索引修复失败（原因=%d）", int(failure));
+}
+
+void onVaultChanged() {
+    clearFailed();
+    desc_refresh_detail::g_rep.reset();
+    desc_refresh_detail::g_ref.req.store(false);
 }
 
 void resetForTest() {
+    desc_refresh_detail::rebuild = {};
     desc_refresh_detail::g_ref.reset();
     desc_refresh_detail::g_rep.reset();
 }

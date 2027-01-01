@@ -227,13 +227,11 @@ WalPrefixResult parseWalV2Prefix(const std::vector<uint8_t>& bytes, bool allowLe
 enum class ReadStatus : uint8_t { Ok, Missing, IoError };
 
 struct BackendMeta {
-    const char* displayName = "";     // "本地库" / "Steam 云库"
+    const char* logName = "";
     std::string cacheDir;             // 本机派生目录（items.desc.db + library.lock）
     std::string importTag;            // "local" / "<SteamID>"
-    const char* readErrMsg = "";      // [E208] 本地读失败 / [E212] Steam 读失败
-    const char* halfSyncHint = "";    // [E301] 情形 B 提示（含重试与次级逃生说明）
-    const char* stubSyncHint = "";    // [E301] 情形 A 提示（仅等待同步，禁强开/重置）
-    const char* syncNotice = nullptr; // 可选非阻塞弱提示（如 [W113]，本地恒为 nullptr）
+    StoreIssue readError = StoreIssue::LocalRead;
+    bool syncOff = false;
 };
 
 struct IVaultBackend {
@@ -268,10 +266,8 @@ private:
 struct BackendOpenResult {
     std::unique_ptr<IVaultBackend> backend;
     std::string cacheDir;
-    std::string modeLabel;
-    std::string blockReason;
+    StoreIssue issue = StoreIssue::None;
     StoreRecoveryAction primaryAction = StoreRecoveryAction::None;
-    const char* primaryLabel = nullptr;
 };
 
 BackendOpenResult createVaultBackend(const std::string& root, GameCloudState cloudState);
@@ -283,8 +279,7 @@ class VaultEngine {
 public:
     void reset();
     void attachFailedOpen(const std::string& root, GameCloudState cloudState,
-                          std::string modeLabel, std::string blockReason,
-                          StoreRecoveryAction primaryAction, const char* primaryLabel);
+                          StoreIssue issue, StoreRecoveryAction primaryAction);
     void attachBackend(std::unique_ptr<IVaultBackend> backend, const std::string& root,
                        GameCloudState cloudState, bool customTestBackend = false);
 
@@ -293,7 +288,7 @@ public:
     bool remove(uint32_t id);
     bool checkpoint(bool force);
     StoreRecoveryResult runRecovery(StoreRecoveryAction action, std::vector<ItemRecord>& outItems,
-                                    std::string* errOut = nullptr);
+                                    StoreIssue* errOut = nullptr);
 
     StoreStatus status() const;
     void dismissNotice();
@@ -309,7 +304,6 @@ public:
     bool liveIsEmpty() const { return liveCount() == 0; }
     bool fitsNextSnapshot(size_t payloadSize) const;
     const std::string& activeDisplayPath() const { return activePath_; }
-    const std::string& importMessage() const { return importMessage_; }
     bool hasBackend() const { return backend_ != nullptr; }
     const std::string& lastRoot() const { return lastRoot_; }
     GameCloudState lastCloudState() const { return lastCloudState_; }
@@ -332,11 +326,8 @@ private:
 
     void clearVaultMemory();
     void updateActiveDisplayPath();
-    void setBlocked(std::string reason, StoreRecoveryAction primary = StoreRecoveryAction::None,
-                    const char* primaryLabel = nullptr,
-                    StoreRecoveryAction secondary = StoreRecoveryAction::None,
-                    const char* secondaryLabel = nullptr,
-                    const char* secondaryConfirmText = nullptr);
+    void setBlocked(StoreIssue issue, StoreRecoveryAction primary = StoreRecoveryAction::None,
+                    StoreRecoveryAction secondary = StoreRecoveryAction::None);
     void setReadErrorBlocked();
     void setUnsupportedVersionBlocked(uint32_t ver);
     void setStubSyncBlocked();
@@ -367,7 +358,7 @@ private:
                                  ReadStatus legacyStatus = ReadStatus::Missing,
                                  const std::vector<uint8_t>* legacyBytes = nullptr);
     bool destructiveGuardMatchesBackend(bool& ioErrorOut) const;
-    StoreRecoveryResult reloadAfterDestructiveStateChange(std::vector<ItemRecord>& out, std::string* errOut);
+    StoreRecoveryResult reloadAfterDestructiveStateChange(std::vector<ItemRecord>& out, StoreIssue* errOut);
 
     struct PickedWal {
         int slot = -1;
@@ -383,10 +374,10 @@ private:
 
     void initFreshEmptyVault();
     LegacyUpgradeOutcome tryUpgradeLegacySingleGsv(std::vector<ItemRecord>& out);
-    StoreRecoveryResult doResetEmptyVault(std::vector<ItemRecord>& out, std::string* errOut);
-    StoreRecoveryResult doForceContinueOldBase(std::vector<ItemRecord>& out, std::string* errOut);
+    StoreRecoveryResult doResetEmptyVault(std::vector<ItemRecord>& out, StoreIssue* errOut);
+    StoreRecoveryResult doForceContinueOldBase(std::vector<ItemRecord>& out, StoreIssue* errOut);
     void checkIagdImport(std::vector<ItemRecord>& out);
-    const char* importIagdBytes(const std::vector<uint8_t>& bytes, std::vector<ItemRecord>& out, size_t& skipped);
+    StoreIssue importIagdBytes(const std::vector<uint8_t>& bytes, std::vector<ItemRecord>& out, size_t& skipped);
 
     std::unique_ptr<IVaultBackend> backend_;
     std::string lastRoot_;
@@ -397,17 +388,14 @@ private:
     bool loadedCleanly_ = false;
     bool hasDisplaySnapshot_ = false;
     bool vaultCommitted_ = false;
-    std::string modeLabel_ = "未知模式";
-    std::string blockReason_;
-    std::string notice_;
+    StoreIssue issue_ = StoreIssue::None;
+    uint32_t unsupportedVersion_ = 0;
+    bool recoveredLog_ = false;
     bool noticeDismissed_ = false;
     StoreRecoveryAction primaryAction_ = StoreRecoveryAction::None;
     StoreRecoveryAction secondaryAction_ = StoreRecoveryAction::None;
-    const char* primaryLabel_ = nullptr;
-    const char* secondaryLabel_ = nullptr;
-    const char* secondaryConfirmText_ = nullptr;
     std::string activePath_;
-    std::string importMessage_;
+    ImportResult imported_;
 
     int activeSet_ = 0;       // 0 -> vault_1, 1 -> vault_2
     int activeWalSlot_ = 1;   // 上次写成功的槽（0=a, 1=b）；初始 1 使第 1 笔写 0 (a)
@@ -444,7 +432,6 @@ bool openLocalNoLockForTest(const std::string& dir);
 size_t storeWalRecordCountForTest();
 bool storeCheckpointNowForTest();
 
-std::string combineNotices(const char* primary, const char* secondary);
 bool walMatchesAnchor(const WalPrefixResult& w, const Gsv2Anchor& a);
 bool decodeAllFromTable(const CompactPayloadTable& table, std::vector<ItemRecord>& out);
 void applyWalRecordsToMemory(const std::vector<ParsedWalRecord>& records,

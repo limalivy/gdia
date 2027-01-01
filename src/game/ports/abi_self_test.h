@@ -13,7 +13,6 @@ struct SelfTestSamples {
 struct SelfTestResult {
     bool ok = false;
     bool skipped = false;
-    std::string failReason;
 };
 
 // 进世界一次性活体探针：使用已知固定装备（优先原版出生盐袋 + 前缀 + 适用附魔）

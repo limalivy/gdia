@@ -40,7 +40,7 @@ void drawImportNotice(const PanelVaultView& vault, PanelPopupState& popups) {
 
 void drawStoreRecoveryBanner(IPanelHost& host, PanelPopupState& popups, bool busy,
                              const StoreRecoveryUiState& ui) {
-    const StoreStatus& st = ui.status;
+    const StoreStatusView& st = ui.status;
     const bool lockActions = busy || ui.pending;
 
     if (st.primaryAction != StoreRecoveryAction::None || st.secondaryAction != StoreRecoveryAction::None) {
@@ -79,7 +79,7 @@ void drawStoreRecoveryBanner(IPanelHost& host, PanelPopupState& popups, bool bus
         }
     }
 
-    // 破坏性次级恢复操作的二次确认弹窗（文案完全由 StoreStatus 驱动）
+    // 破坏性次级恢复操作的二次确认弹窗（文案完全由 StoreStatusView 提供）
     const float fs = ImGui::GetFontSize();
     if (ImGui::IsPopupOpen("确认存档操作")) {
         ImGui::SetNextWindowSizeConstraints(ImVec2(std::max(380.0f, fs * 22.0f), 0.0f),

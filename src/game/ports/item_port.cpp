@@ -96,6 +96,11 @@ bool readItemReplica(const void* item, ItemRecord& r) {
     return true;
 }
 
+bool displayTextAvailable() {
+    return game::hasCapability(abi::CapCoreVault | abi::CapDisplayText) && gameTextLineStrideProbed() &&
+           !abiReadOnlyLock();
+}
+
 bool isItemSoulbound(const void* item) {
     const auto& a = game::api();
     return item && a.isSoulbound && a.isSoulbound(item);

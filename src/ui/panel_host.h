@@ -69,8 +69,7 @@ struct PanelDeleteView {
 
 struct PanelSettingsView {
     bool groundPickupAvailable = false;
-    bool groundPickupEnabled = false;
-    bool exclusiveFsImeSuppress = false;
+    InteractionPrefs interaction;
     bool lootFilterAvailable = false;
     loot_filter::Config lootFilterConfig;
     bool prefsInitialized = false;
@@ -138,8 +137,7 @@ public:
     virtual void clearRefreshFailed() = 0;
     virtual void requestRepairDescIndex() = 0;
 
-    virtual bool setGroundPickupEnabled(bool enabled) = 0;
-    virtual bool setExclusiveFsImeSuppress(bool enabled) = 0;
+    virtual bool setInteraction(const InteractionPrefs& options) = 0;
     virtual bool setLootFilterConfig(const loot_filter::Config& cfg) = 0;
     virtual bool savePanelLayout(const PanelLayoutPrefs& prefs) = 0;
 

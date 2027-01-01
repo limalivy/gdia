@@ -1,8 +1,7 @@
 // 游戏与引擎钩子：两个 AddItem 重载、每帧 Update、两个地面直存钩子与可选的地面过滤。
-// 钩子里只做“最短路径”：判定 + 转交 ports/bridge/app，不在钩子里写业务。
+// 钩子接收原始事件，物品处理交给 item_transfer 和 loot_filter_service，每帧调度交给 app。
 #include <windows.h>
 
-#include <atomic>
 #include <iterator>
 
 #include "MinHook.h"
@@ -15,7 +14,8 @@
 #include "game/ports/object_lifecycle.h"
 #include "game/ports/world_port.h"
 #include "game/symbols.h"
-#include "gdia.h"
+#include "app/runtime_state.h"
+#include "platform/log.h"
 #include "game/ports/stash_port.h"
 
 namespace gdia {

@@ -54,8 +54,7 @@ struct DetailSlot {
 
 // 从主档快照聚合分组或按数量排序（纯数据运算，无 UI 依赖；restrictToSnapshot 用于只读预览时按快照限定可见 ID）
 bool collectMatches(const IPanelHost& host, DescQueryIdsResult& res, const DescQueryParams& params,
-                    bool grouped, uint64_t ver, panel::GroupedRows& groups, size_t& matchedCount,
-                    bool restrictToSnapshot = false);
+                    uint64_t ver, panel::GroupedRows& groups, size_t& matchedCount);
 
 class PanelQueryStore {
 public:
@@ -124,8 +123,7 @@ public:
     bool isReturned(uint32_t id) const { return !isQueued(id) && returnedIds_.find(id) != returnedIds_.end(); }
 
     // ---- 异步查询线程专项回归测试入口
-    uint64_t submitForTest(const IPanelHost& host, const DescQueryParams& params, uint64_t ver,
-                           bool needTypes, bool grouped, bool restrictToSnapshot = false);
+    uint64_t submitForTest(const IPanelHost& host, const DescQueryParams& params, uint64_t ver, bool needTypes);
     uint64_t workerResetCount() const;
     bool waitForSeqForTest(uint64_t seq, int timeoutMs, bool* okOut = nullptr, size_t* matchedOut = nullptr);
 

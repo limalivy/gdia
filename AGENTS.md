@@ -12,11 +12,11 @@
 
 | 位置 | 职责 |
 | --- | --- |
-| `src/app/` | 初始化、运行态总线（`runtime_state.h` / `state.cpp`）、通知通道（`notify.h`）、实机面板宿主适配器（`live_panel_host.{h,cpp}`）、异步托盘告警与游戏线程每帧调度（`frame.cpp`） |
-| `src/game/` | 游戏 ABI 单一事实源（`abi/version_spec.h`、`abi/msvc_abi.h`）、边界门面（`ports/{object_lifecycle,world_port,stash_port}`）、25 项符号解析、6 个 MinHook 钩子，以及按职责拆分的业务模块（`world_resources`、`vault_session`、`item_transfer`、`desc_refresh`、`loot_filter_service`） |
-| `src/core/` | 库存、不可变只读快照、拼音与属性筛选、属性对比、会话状态、地面过滤纯判定、纯存储状态类型（`store_types.h`）、纯本机偏好结构（`user_prefs.h`）和存储端口 |
-| `src/platform/` | 2 GSV + 4 WAL 极简双槽存储（`store_codec` / `store_backend` / `store_vault` / `store_desc`）、SQLite schema v2、统一本机偏好（`user_prefs.{h,cpp}`）、Steam Cloud（版本化接口自动扫描）、日志、游戏资源（ARZ/ARC）和按需 LRU 图标 |
-| `src/ui/` | D3D11 交换链渲染（`present.cpp`）、宿主解耦面板层（`panel_host.h` / `panel_query` / `panel_widgets.h` / `panel_popups` / `panel`）、Win32/DirectInput 8 输入（`input.cpp` / `dinput_hook.cpp` / `input_gate.h`）、IMM32 底部候选栏与悬浮提示 |
+| `src/app/` | 初始化、运行态总线（`runtime_state.h` / `state.cpp`）、通知通道（`notify.h`）、实机面板宿主（`live_panel_host`）、实机与沙盒副本共用的读取（`panel_reader`）、存档和缓存提示（`store_messages`）、异步托盘告警与游戏线程每帧调度（`frame.cpp`） |
+| `src/game/` | 游戏 ABI 单一事实源（`abi/version_spec.h`、`abi/msvc_abi.h`）、游戏接口（`ports/{object_lifecycle,world_port,stash_port,item_port,abi_guard,abi_self_test}`）、25 项符号解析、6 个游戏钩子，以及按职责拆分的业务模块（`world_resources`、`vault_session`、`item_transfer`、`desc_refresh`、`loot_filter_service`） |
+| `src/core/` | 库存、不可变只读快照、拼音与属性筛选、属性对比、会话状态、地面过滤纯判定、纯存储状态类型（`store_types.h`）、纯本机偏好结构（`user_prefs.h`）、提示编号（`error_codes.h`）、只读查询（`query_types.h` / `query_port.h`）和写入接口（`store_port.h`） |
+| `src/platform/` | 2 GSV + 4 WAL 极简双槽存储（`store_codec` / `store_backend` / `store_vault`）、单件编码（`item_codec`）、旧档升级与导入（`store_legacy` / `store_import`）、SQLite schema v2（`index/`）、统一本机偏好（`user_prefs.{h,cpp}`）、Steam Cloud（版本化接口自动扫描）、日志、游戏资源（ARZ/ARC）和按需 LRU 图标 |
+| `src/ui/` | D3D11 交换链渲染（`present.cpp`）、宿主解耦面板层（`panel_host.h` / `panel_query` / `panel_filters` / `panel_banners` / `panel_widgets.cpp` / `panel_popups` / `panel`）、Win32/DirectInput 8 输入（`input.cpp` / `dinput_hook.cpp` / `input_gate.h`）、IMM32 底部候选栏与悬浮提示 |
 | `src/proxy/` | x64 `d3dcompiler_43.dll` 代理及 17 项导出尾跳转发 |
 | `tests/`、`tools/` | 离线测试、安装、ABI 校验、冒烟与迁移工具 |
 | `research/` | 历史导出表、逆向资料和早期渲染示例 |
@@ -35,7 +35,7 @@
 .\tools\install_proxy.ps1 -Status
 ```
 
-- `-Test` 运行编译前架构边界门禁（含 `core/`、`ui/panel*` 宿主解耦与零 Win32/D3D11/ImGui 查询隔离、业务层零 `game::api()` 与零存储后端感知、存档单入口、INI 单入口、`gdia.h`/`ui/internal.h` 零裸 `extern`、零 `volatile long` 校验）、核心层单测、游戏 ABI/Hook/符号表与进世界活体自检离线测试（`tests/game_abi_test.cpp`、`tools/verify-game-abi.ps1 -Offline` 与 `tests/test_verify_game_abi.py` 反例回归）、维护工具回归（`tests/test_p2_tools.py`）、2 GSV + 4 WAL 双槽存储离线测试、SQLite schema v2 查询等价性与后台异步落盘测试、P1 存档/取回/地面拾取/ImGui/WARP 渲染回归，以及脱离游戏宿主的 UI 模拟自动化测试（`tests/ui_sim_test.cpp`，含 10 条用户旅程、只读存档副本闭环守卫与 WARP 渲染冒烟，绝不修改真实用户存档）。
+- `-Test` 运行编译前架构边界门禁（含 `core/`、`ui/panel*` 宿主解耦与零 Win32/D3D11/ImGui 查询隔离、业务层零 `game::api()` 与零存储后端感知、存档单入口、INI 单入口、`gdia.h`/`ui/internal.h` 零裸 `extern`、零 `volatile long` 校验）、核心层单测、游戏 ABI/Hook/符号表与进世界活体自检离线测试（`tests/game_abi_test.cpp`、`tools/verify-game-abi.ps1 -Offline` 与 `tests/test_verify_game_abi.py` 反例回归）、维护工具回归（`tests/test_p2_tools.py`）、2 GSV + 4 WAL 双槽存储离线测试、SQLite schema v2 查询等价性与后台异步落盘测试、独立装备流转测试（`tests/item_transfer_test.cpp`）、P1 存档/取回/地面拾取/ImGui/WARP 渲染回归，以及脱离游戏宿主的 UI 模拟自动化测试（`tests/ui_sim_test.cpp`，含 10 条用户旅程、只读存档副本闭环守卫与 WARP 渲染冒烟，绝不修改真实用户存档）。
 - `-Sandbox` 额外编译独立桌面 UI 沙盒 `build/gdib_ui_sandbox.exe`，支持脱离游戏切换模拟场景或通过 `--copy-save <dir>` / `--copy-local` 只读复制存档到 `%TEMP%` 隔离副本进行交互调试（严禁原位打开真实存档目录）。
 - GitHub Actions 在 `main`、`develop`、`codex/**` 推送、指向 `main` 的 PR 及手动触发时校验参考版本、编译、运行完整离线测试并打包上传 `gdib-package` 产物；其中仅推送到 `main` 时自动发布到 GitHub Releases。发布命名与本地打包见 [开发环境搭建指南](docs/development-setup.md#自动构建与发布)。
 - 安装脚本写入游戏的 `x64\d3dcompiler_43.dll` 与 `%LOCALAPPDATA%\GDIB\GDIB.dll`（若存在旧版自家 `x64\winmm.dll` / `x64\psapi.dll` 会自动清理，绝不改动第三方插件文件）。找不到 Steam 游戏目录时传入 `-GameDir`。

@@ -6,11 +6,6 @@
 
 namespace gdia::item_transfer {
 
-void initFromPrefs();
-
-bool groundPickupEnabled();
-bool setGroundPickupEnabled(bool enabled);
-
 // 钩子入口：共享仓库收货末页捕获 / 地面拾取进包前直存
 bool tryCapture(void* sack, void* item);
 bool canObserveGroundPickup();

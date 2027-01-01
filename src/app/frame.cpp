@@ -14,7 +14,7 @@
 #include "game/ports/world_port.h"
 #include "game/vault_session.h"
 #include "game/world_resources.h"
-#include "gdia.h"
+#include "ui/present.h"
 #include "platform/log.h"
 #include "platform/user_prefs.h"
 #include "platform/win_utf8.h"
@@ -38,17 +38,17 @@ void initStartupServices(GameCloudState gameCloudState) {
     const std::string local = platform::win_utf8::readEnvUtf8(L"LOCALAPPDATA");
     if (local.empty()) {
         logf("FATAL 取不到 LOCALAPPDATA [E201]");
-        vault::markOpenEnvFailed("打开装备库失败（无法读取系统用户目录），请检查系统环境变量后重启游戏 [E201]");
+        vault::markOpenEnvFailed();
         return;
     }
     const std::string rootDir = local + "\\GDIB";
     platform::win_utf8::ensureDirUtf8(rootDir);
 
     const std::string activeMod = world_resources::initForStartup();
+    vault::setVaultChangedHandler(desc_refresh::onVaultChanged);
     vault::openVault(rootDir, gameCloudState, activeMod);
 
     platform::user_prefs::init(rootDir);
-    item_transfer::initFromPrefs();
     loot_filter_service::initFromPrefs();
     logPerfMem("initStore.total", perfMs(PerfClock::now() - totalStarted));
 }
@@ -120,18 +120,16 @@ void onGameFrame(void* engine) {
     if (storeInitialized()) {
         world_resources::runStartupSelfTestIfNeeded();
     }
-    const bool refBusy = desc_refresh::busy();
-    vault::pollDataStamp(refBusy);
+    vault::pollDataStamp(desc_refresh::maintenanceBusy(), GetTickCount64());
     desc_refresh::startRefresh();
     desc_refresh::stepRefresh();
     desc_refresh::processDescRepair();
-    const bool refBusyNow = desc_refresh::busy();
-    const bool repRunning = (desc_refresh::repairStatus() == DescRepairStatus::Running);
-    vault::processCloudModeSync(refBusyNow, repRunning);
-    vault::processStoreRecovery(refBusyNow, repRunning);
-    vault::processDelete(refBusyNow);
-    item_transfer::processInserts(refBusyNow, GetTickCount64());
-    vault::processStoreCheckpoint(refBusyNow);
+    const bool busy = desc_refresh::maintenanceBusy();
+    vault::processCloudModeSync(busy);
+    vault::processStoreRecovery(busy);
+    vault::processDelete(busy);
+    item_transfer::processInserts(busy, GetTickCount64());
+    vault::processStoreCheckpoint(busy);
 }
 
 }  // namespace app

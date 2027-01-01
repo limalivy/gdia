@@ -30,10 +30,14 @@ inline PanelLayoutPrefs sanitizePanelLayout(PanelLayoutPrefs p) {
     return p;
 }
 
+struct InteractionPrefs {
+    bool groundPickup = false;
+    bool exclusiveFsImeSuppress = true;
+};
+
 struct UserPrefs {
     PanelLayoutPrefs layout;
-    bool groundPickup = false;
-    bool exclusiveFsImeSuppress = true;  // 仅控制全屏独占模式，默认开启
+    InteractionPrefs interaction;
     loot_filter::Config lootFilter;
 };
 

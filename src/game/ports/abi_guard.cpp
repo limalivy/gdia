@@ -16,10 +16,10 @@ std::atomic<AbiAlert> g_onAlert{nullptr};
 
 void setAbiAlert(AbiAlert callback) { g_onAlert.store(callback); }
 
-bool latchAbiFailure(AbiFailure failure, const char* code) {
+bool latchAbiFailure(AbiFailure failure, const char* code, bool duringSelfTest) {
     if (failure == AbiFailure::Replica) g_replicaLayoutMismatch.store(true);
     if (failure == AbiFailure::DisplayText) g_displayTextLayoutMismatch.store(true);
-    if (failure == AbiFailure::SelfTest) g_selfTestFailed.store(true);
+    if (duringSelfTest || failure == AbiFailure::SelfTest) g_selfTestFailed.store(true);
     const char* expected = nullptr;
     if (!g_abiLockCode.compare_exchange_strong(expected, code)) return false;
     if (auto alert = g_onAlert.load()) alert(code);
@@ -42,10 +42,10 @@ bool gameTextLineStrideProbed() {
     return g_gameTextLineStrideProbed.load(std::memory_order_acquire);
 }
 
-void setGameTextLineStride(size_t stride, bool probed) {
+void setGameTextLineStride(size_t stride) {
     g_gameTextLineStride.store(isValidGameTextLineStride(stride) ? stride : kDefaultGameTextLineStride,
                                std::memory_order_release);
-    g_gameTextLineStrideProbed.store(probed, std::memory_order_release);
+    g_gameTextLineStrideProbed.store(true, std::memory_order_release);
 }
 
 bool selfTestFailed() {

@@ -31,11 +31,8 @@ PanelLayoutPrefs panelLayout();
 bool layoutNeedsUpgrade();
 bool setPanelLayout(const PanelLayoutPrefs& layout);
 
-bool groundPickup();
-bool setGroundPickup(bool enabled);
-
-bool exclusiveFsImeSuppress();
-bool setExclusiveFsImeSuppress(bool enabled);
+InteractionPrefs interaction();
+bool setInteraction(const InteractionPrefs& options);
 
 loot_filter::Config lootFilter();
 bool setLootFilter(const loot_filter::Config& cfg);

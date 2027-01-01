@@ -1,9 +1,20 @@
+#include "gdia.h"
 #include "core/query_port.h"
-// 离线集成回归。直接编译业务实现以驱动帧内状态，测试替身和故障注入均不进入正式 DLL。
-#include "game/world_resources.cpp"
-#include "game/vault_session.cpp"
-#include "game/desc_refresh.cpp"
-#include "game/loot_filter_service.cpp"
+// 业务通过公开接口驱动。只有游戏钩子与渲染的内部状态测试仍直接编译实现。
+#include "app/store_messages.h"
+#include "game/world_resources.h"
+#include "game/vault_session.h"
+#include "game/desc_refresh.h"
+#include "game/loot_filter_service.h"
+#include "game/ports/abi_guard.h"
+#include "core/library.h"
+#include "core/store_port.h"
+#include "platform/store_control.h"
+#include "platform/arz.h"
+#include "platform/arc.h"
+#include "platform/paths.h"
+#include "platform/win_utf8.h"
+#include <tuple>
 #include "game/item_transfer.h"
 #include "game/ports/item_port.h"
 #include "game/ports/stash_port.h"
@@ -26,18 +37,17 @@
 #include <set>
 
 using namespace gdia;
-using namespace gdia::vault_detail;
-using namespace gdia::desc_refresh_detail;
 
 static void processInserts() {
     static uint64_t now = 10000;
-    item_transfer::processInserts(desc_refresh::busy(), now += 1000);
+    item_transfer::processInserts(desc_refresh::maintenanceBusy(), now += 1000);
 }
-static void processDelete() { vault::processDelete(desc_refresh::busy()); }
-static void processStoreRecovery() {
-    vault::processStoreRecovery(desc_refresh::busy(), desc_refresh::repairStatus() == DescRepairStatus::Running);
+static void processDelete() { vault::processDelete(desc_refresh::maintenanceBusy()); }
+static void processStoreRecovery() { vault::processStoreRecovery(desc_refresh::maintenanceBusy()); }
+static void pollDataStamp() {
+    static uint64_t now = 0;
+    vault::pollDataStamp(desc_refresh::maintenanceBusy(), now += 2100);
 }
-static void pollDataStamp() { vault::pollDataStamp(desc_refresh::busy()); }
 static void processDescRepair() { desc_refresh::processDescRepair(); }
 static void stepRefresh() { desc_refresh::stepRefresh(); }
 
@@ -51,7 +61,6 @@ static std::string storeSwitchNotice() { return vault::storeSwitchNotice(); }
 static void dismissStoreSwitchNotice() { vault::dismissStoreSwitchNotice(); }
 static DeleteStatus deleteStatus() { return vault::deleteStatus(); }
 static const char* deleteFailMessage() { return vault::deleteFailMessage(); }
-static void clearDeleteFailed() { vault::clearDeleteFailed(); }
 static bool dataChanged() { return vault::dataChanged(); }
 static bool canRefreshCache() { return desc_refresh::canRefresh(); }
 static DescRepairStatus descRepairStatus() { return desc_refresh::repairStatus(); }
@@ -59,6 +68,7 @@ static void requestRepairDescIndex() { desc_refresh::requestRepair(); }
 static bool setLootFilterConfig(const loot_filter::Config& cfg) { return loot_filter_service::setConfig(cfg); }
 
 static void openTestVault(const std::string& dir, GameCloudState cloudState = GameCloudState::Disabled) {
+    vault::setVaultChangedHandler(desc_refresh::onVaultChanged);
     platform::user_prefs::init(dir);
     vault::openVault(dir, cloudState, activeWorldMod());
 }
@@ -95,6 +105,35 @@ void check(bool ok, const char* message) {
     std::_Exit(1);
 }
 
+static void writeSyntheticArz(const std::string& path,
+                              const std::vector<std::tuple<std::string, std::string, std::string>>& recs);
+
+static void prepareRefresh(const std::string& dir) {
+    auto& a = game::api();
+    a.isTransferOpen = [](const void*) { return true; };
+    a.isSoulbound = [](const void*) { return false; };
+    a.addItem = [](void*, const void*, void*, bool) { return false; };
+    a.addItemDrop = [](void*, void*, bool, bool) { return false; };
+    a.update = [](void*, int) {};
+    if (!a.getPlayerTransfer) a.getPlayerTransfer = [](void*) -> MsvcVectorView<void*>* { return nullptr; };
+    if (!a.findNextPosition) a.findNextPosition = [](const void*, const void*, void*, bool) { return false; };
+    check(world_resources::refreshActiveMod(), "模拟角色 Mod 可读取");
+    arz::close();
+    check(!canRefreshCache(), "ARZ 未加载时禁止刷新");
+    const std::string db = dir + "\\database";
+    CreateDirectoryA(db.c_str(), nullptr);
+    writeSyntheticArz(db + "\\database.arz", {{"records/items/test/r01.dbr", "ArmorProtective_Head", "Rare"}});
+    check(arz::openAll(dir) && canRefreshCache(), "合成游戏数据已就绪，允许刷新");
+}
+
+static void finishRepair() {
+    for (int i = 0; i < 5000 && descRepairStatus() == DescRepairStatus::Running; ++i) {
+        processDescRepair();
+        Sleep(1);
+    }
+    check(descRepairStatus() != DescRepairStatus::Running, "索引修复按时结束");
+}
+
 static void testRecovery(const std::string& root) {
     static int engine;
     static void* engineSlot = &engine;
@@ -109,7 +148,6 @@ static void testRecovery(const std::string& root) {
     check(storeWritable() && storeInitialized(), "初始化拾取测试库");
     runtime::setWorldAlive(true);
     runtime::setStashOpen(true);
-    g_vs.dataStampCurrent = "test";
 
     ItemRecord x;
     x.baseRecord = "records/items/test/xa.dbr";
@@ -166,17 +204,9 @@ static void testRecovery(const std::string& root) {
     writeMsvcString(mod, "other");
     processInserts();
     check(!lib::pendingContains(1) && lib::contains(1), "跨 Mod 取消取回并保留原件");
-    check(lib::enqueueInsert(1), "未交付队首恢复可取回");
-    lib::pendingPop();
-    check(lib::markReturned(1), "交付后在内存中禁用重领");
-    g_vs.pendingRemoval = {1, storeVaultId(), g_vs.activeCloudMode, vault::itemContentSignature(now)};
-    refreshStoreRecoverySnapshot();
-    check(storeRecoveryUiState().issueText.find("[E505]") != std::string::npos,
-          "内存补交移除期间展示 E505 提示");
-    runtime::setStashOpen(false);
-    processInserts();
-    check(!lib::contains(1) && !g_vs.pendingRemoval && storeRecoveryUiState().issueText.empty() && storeWritable(),
-          "关仓后仍能在当前进程内存补交原件移除并自动恢复可写");
+    check(lib::enqueueInsert(1) && vault::commitWithdraw(1, storeVaultId(), vault::itemContentSignature(now)),
+          "交付成功后通过会话移除记录");
+    check(!lib::contains(1) && !vault::hasPendingRemoval() && !lib::pendingCount(), "队列与库存同步移除");
 
     // 端到端纯内存取回链路与边界回归：点击取回/仓库满/AddItem 拒收均零改档，仅真实转移成功后落盘，重启清空队列
     {
@@ -281,7 +311,7 @@ static void testRecovery(const std::string& root) {
         requestInsert(restartItem.id);
         check(lib::pendingContains(restartItem.id), "重启前在内存队列中");
         storeShutdown();
-        openTestVault(root, g_vs.activeCloudMode);
+        openTestVault(root);
         check(storeWritable() && lib::pendingCount() == 0 && lib::contains(restartItem.id),
               "进程重启后纯内存取回队列自动清空，装备安全保留在库中且可写");
 
@@ -294,11 +324,8 @@ static void testRecovery(const std::string& root) {
     ItemRecord updated;
     check(lib::updateDisplay(now.id, 50, "test", {}, "changed.tex") &&
           lib::read(now.id, updated) && updated.bitmapName == "changed.tex", "刷新同时更新贴图路径");
-    g_ref.mod = "other";
-    const auto skipped = g_ref.perf.skipped;
-    check(refreshOne(now.id) && g_ref.perf.skipped == skipped + 1, "其他来源记录不进入造物流程");
 
-    // R01 + R02 回归：操作中途触发 ABI 只读保护立即停提交、停造物；暂停条件下立清残留 g_pendingItem
+    // 刷新过程中触发只读后停止本批，下次取回遇满页时当帧交还临时物品。
     {
         static int r01Created = 0;
         static int r01Recycled = 0;
@@ -326,25 +353,26 @@ static void testRecovery(const std::string& root) {
         a.createItem = [](const Replica*) -> void* { ++r01Created; return &badFakeItem; };
         game::setDisplayTextSlotForTest(0);
         game::ports::resetAbiGuardsForTest();
-        game::ports::setGameTextLineStride(64, true);
+        game::ports::setGameTextLineStride(64);
         runtime::setWorldAlive(true);
         // R01 刷新：两件待刷新，第 1 件触发保护后不得再为第 2 件 CreateItem
         game::ports::resetAbiGuardsForTest();
-        game::ports::setGameTextLineStride(64, true);
+        game::ports::setGameTextLineStride(64);
         ItemRecord r1 = now;
         r1.id = 0;
         r1.mod.clear();
         ItemRecord r2 = r1;
         check(lib::add(r1, "A") && lib::add(r2, "A"), "R01: 准备两件待刷新装备");
-        g_ref.mod.clear();
-        g_ref.ids = {r1.id, r2.id};
-        g_ref.idx = 0;
-        g_ref.done.store(0);
-        g_ref.failed.store(0);
-        g_ref.total.store(2);
-        g_ref.busy.store(true);
+        prepareRefresh(root);
+        desc_refresh::requestRefresh();
+        check(desc_refresh::maintenanceBusy(), "排队的刷新也会阻止切库");
+        desc_refresh::requestRepair();
+        check(descRepairStatus() != DescRepairStatus::Running, "已排队的刷新优先于修复");
+        desc_refresh::startRefresh();
+        check(desc_refresh::busy(), "通过公开接口启动批量刷新");
         stepRefresh();
-        while (refreshBusy()) stepRefresh();
+        check(!refreshBusy() && !app::livePanelHost().snapshot().refresh.failMessage.empty(), "中止后保留本库失败提示");
+        arz::close();
         check(game::ports::abiReadOnlyLock() && r01Created == 1,
               "R01: 刷新第 1 件触发 ABI 保护后立即停批，禁止继续造物");
 
@@ -380,8 +408,7 @@ static void testRecovery(const std::string& root) {
         a = savedApi;
         runtime::setWorldAlive(true);
         runtime::setStashOpen(true);
-        g_vs.cloudModePaused = false;
-        refreshStoreRecoverySnapshot();
+        vault::processCloudModeSync(false);
     }
 }
 
@@ -574,7 +601,7 @@ static void testDelete() {
     results.ids = {1, 2, 3};
     panel::GroupedRows groups;
     size_t matched = 0;
-    check(collectMatches(host, results, {}, false, 0, groups, matched) && matched == 3 && groups.ids.size() == 3,
+    check(collectMatches(host, results, {}, 0, groups, matched) && matched == 3 && groups.ids.size() == 3,
           "移动普通列表后保留匹配数量");
     state.typeFilter = "B";
     for (auto types : {std::vector<std::string>{"A", "B"}, std::vector<std::string>{"A"}}) {
@@ -627,7 +654,7 @@ static void testDelete() {
     check(ctx.NavId == popup->GetID("取消") && !ctx.NavDisableHighlight, "方向键聚焦取消");
     io.AddKeyEvent(ImGuiKey_Enter, true);
     frame();
-    check(!state.popups.confirmDelete && !g_vs.deleteRequest.load(), "取消时 Enter 不请求删除");
+    check(!state.popups.confirmDelete && deleteStatus() != DeleteStatus::Pending, "取消时 Enter 不请求删除");
     io.AddKeyEvent(ImGuiKey_Enter, false);
     frame();
     state.popups.confirmDelete = sel.id;
@@ -637,7 +664,7 @@ static void testDelete() {
     check(ctx.NavId == popup->GetID("确认删除"), "方向键聚焦确认");
     io.AddKeyEvent(ImGuiKey_Enter, true);
     frame();
-    check(g_vs.deleteRequest.load() == sel.id, "明确聚焦确认按钮后仍可提交删除");
+    check(vault::isDeletePendingFor(sel.id), "明确聚焦确认按钮后仍可提交删除");
     state.pinned = state.selected = sel.id;
     const auto generation = lib::generation();
     std::string stamp;
@@ -700,8 +727,22 @@ static void testGraphics() {
     g_ov.boundHwnd = window;
     g_ov.boundWinTid = GetCurrentThreadId();
     runtime::setMainThreadId(GetCurrentThreadId());
+    runtime::setPanelVisible(true);
+    runtime::setPanelBlockMouse(false);
+    runtime::setPanelBlockKeyboard(false);
+    check(!inputPolicy(true).keyboard && !inputPolicy(true).mouse, "空闲面板允许游戏输入");
     inputGate().markImeStart();
+    check(inputPolicy(true).keyboard && !inputPolicy(true).mouse, "中文组合期间仅拦截键盘");
+    check(!inputPolicy(false).keyboard && !inputPolicy(false).visible, "呈现失联时立即释放中文组合拦截");
     feedMessage(window, WM_KEYDOWN, VK_ESCAPE, 0);
+    auto underCursor = inputPolicy(true);
+    underCursor.includeMouseHit(true);
+    check(underCursor.keyboard && underCursor.mouse, "刚移入面板时同时拦截鼠标与键盘");
+    runtime::setPanelBlockMouse(true);
+    check(inputPolicy(true).mouse && inputPolicy(true).keyboard, "面板捕获鼠标时按键不会穿透");
+    runtime::setPanelVisible(false);
+    check(!inputPolicy(true).mouse && !inputPolicy(true).keyboard, "面板收起时不受上一帧状态影响");
+    runtime::setPanelBlockMouse(false);
     check(!inputGate().imeComposing() && !inputGate().consumeEscape(), "Esc 只取消输入法组合");
     inputGate().markImeStart();
     ime::reset(nullptr);
@@ -1040,9 +1081,15 @@ static void testExclusiveFsImePrefs(const char* workDir) {
               legacyLay.winW == 1100 && legacyLay.winH == 680,
           "旧版 9 字段布局正确迁移坐标并标记需升级");
     gdia::platform::user_prefs::init(dir);
-    check(gdia::platform::user_prefs::initialized() && gdia::platform::user_prefs::groundPickup() &&
-              gdia::platform::user_prefs::exclusiveFsImeSuppress() && gdia::platform::user_prefs::layoutNeedsUpgrade(),
-          "user_prefs::init 一次性加载全部 4 组本机偏好");
+    auto options = platform::user_prefs::interaction();
+    check(platform::user_prefs::initialized() && options.groundPickup && options.exclusiveFsImeSuppress &&
+              platform::user_prefs::layoutNeedsUpgrade(), "一次加载面板布局、交互开关与过滤设置");
+    options.groundPickup = false;
+    check(app::livePanelHost().setInteraction(options), "实机宿主按组保存交互设置");
+    platform::user_prefs::init(dir);
+    const auto saved = platform::user_prefs::interaction();
+    check(!saved.groundPickup && saved.exclusiveFsImeSuppress && platform::user_prefs::layoutNeedsUpgrade(),
+          "重读设置时，修改拾取不影响输入法和布局");
     gdia::platform::user_prefs::resetForTest();
 }
 
@@ -1209,10 +1256,11 @@ static void testLootFilterPrefsAndHook(const char* workDir) {
     };
 
     // 仓库放入 1 件 kLeg（当前库已有之前测试数据，但 baseRecord 唯一不冲突）
-    g_vs.storeDir = dir;
+    storeShutdown();
+    openTestVault(dir);
+    check(app::livePanelHost().snapshot().refresh.failMessage.empty(), "换库后清除上一库的刷新失败提示");
     runtime::setHardcore(false);
     runtime::setWorldAlive(true);
-    g_vs.storeInitialized.store(true);
     game::ports::resetAbiGuardsForTest();
     ItemRecord ownedLeg;
     ownedLeg.baseRecord = kLeg;
@@ -1418,10 +1466,9 @@ static void testOverlayChainHook() {
     VirtualFree(roVtbl, 0, MEM_RELEASE);
 
     // 3) 真 WARP IDXGISwapChain / IDXGISwapChain1 槽位归属 + hkPresent ↔ hkPresent1 重入守卫
-    const bool savedStoreInit = g_vs.storeInitialized.load();
     const PresentFn savedPresent = g_ov.o_present;
     const Present1Fn savedPresent1 = g_ov.o_present1;
-    g_vs.storeInitialized.store(false);
+    vault::resetForTest();
     g_ov.resetForTest();
     runtime::setOverlayReady(false);
     runtime::setPanelVisible(false);
@@ -1641,7 +1688,6 @@ static void testOverlayChainHook() {
     runtime::setOverlayReady(false);
     g_ov.o_present = savedPresent;
     g_ov.o_present1 = savedPresent1;
-    g_vs.storeInitialized.store(savedStoreInit);
 }
 
 static void testProcessInstanceGuard() {
@@ -1725,9 +1771,6 @@ static void testCrucibleModCompatibility(const char* workDir) {
     const bool savedWorld = runtime::worldAlive();
     const bool savedStash = runtime::stashOpen();
     const bool savedHc = runtime::hardcore();
-    const auto savedStoreDir = g_vs.storeDir;
-    const auto savedCloud = g_vs.activeCloudMode;
-    const bool savedStoreInit = g_vs.storeInitialized.load();
 
     static int fakeEngine = 0;
     static void* fakeEngineSlot = &fakeEngine;
@@ -1805,7 +1848,7 @@ static void testCrucibleModCompatibility(const char* workDir) {
     runtime::setStashOpen(true);
     runtime::setHardcore(false);
     game::ports::resetAbiGuardsForTest();
-    game::ports::setGameTextLineStride(64, true);
+    game::ports::setGameTextLineStride(64);
 
     setMod("survivalmode");
 
@@ -1859,7 +1902,7 @@ static void testCrucibleModCompatibility(const char* workDir) {
     check(s_addItemCalls == 3 && !lib::contains(legacyCrucibleRec2.id),
           "主线内可正常取回历史 survivalmode 装备");
 
-    // 3) 刷新缓存：挂有效展示文本回调，断言 refreshOne 返回 true 且库存读回新文本，同时第三方 Mod 仍被跳过
+    // 3) 从公开接口刷新整库，对照当前来源和第三方 Mod 的刷新结果。
     ItemRecord refreshLegacy = vanillaRec;
     refreshLegacy.id = 0;
     refreshLegacy.seed = 105;
@@ -1891,20 +1934,26 @@ static void testCrucibleModCompatibility(const char* workDir) {
         return &s_refreshFakeItem;
     };
     game::setDisplayTextSlotForTest(0);
-    g_ref.mod.clear();
-    const auto skippedBefore = g_ref.perf.skipped;
-    check(refreshOne(customModRec.id) && g_ref.perf.skipped == skippedBefore + 1,
-          "原版刷新缓存跳过第三方 Mod 装备");
-    const auto createdBefore = g_ref.perf.created;
-    const auto skippedMid = g_ref.perf.skipped;
-    check(refreshOne(refreshLegacy.id) && g_ref.perf.created == createdBefore + 1 &&
-              g_ref.perf.skipped == skippedMid,
-          "原版刷新缓存成功刷新历史 survivalmode 装备并返回 true");
-    ItemRecord refreshedBack;
-    check(lib::read(refreshLegacy.id, refreshedBack, true) && refreshedBack.lines.size() == 1 &&
-              refreshedBack.lines[0].text == "Legacy",
-          "刷新后从库存读回历史 survivalmode 装备的新展示文本");
-    g_ref.textVec.reset();
+    prepareRefresh(dir);
+    requestRepairDescIndex();
+    desc_refresh::requestRefresh();
+    check(desc_refresh::maintenanceBusy(), "修复排队即忙");
+    finishRepair();
+    desc_refresh::startRefresh();
+    check(!desc_refresh::busy(), "排队期间不接受第二个刷新请求");
+    desc_refresh::requestRefresh();
+    desc_refresh::startRefresh();
+    check(desc_refresh::total() == 1 && desc_refresh::busy(), "原版刷新缓存只选择同来源装备");
+    for (int wait = 0; wait < 5000 && desc_refresh::busy(); ++wait) {
+        stepRefresh();
+        Sleep(1);
+    }
+    std::vector<TextLine> refreshedLines;
+    check(!desc_refresh::busy() && app::livePanelHost().snapshot().refresh.failMessage.empty() && desc_refresh::done() == 1 &&
+              descLoadLines(refreshLegacy.id, refreshedLines) && refreshedLines.size() == 1 &&
+              refreshedLines.front().text == "Legacy",
+          "通过实际缓存读回历史 survivalmode 装备的新展示文本");
+    arz::close();
     game::setDisplayTextSlotForTest(savedDisplaySlot);
     a.createItem = savedCreateItem;
 
@@ -1968,9 +2017,7 @@ static void testCrucibleModCompatibility(const char* workDir) {
 
     // 还原全局测试状态
     storeShutdown();
-    g_vs.storeDir = savedStoreDir;
-    g_vs.activeCloudMode = savedCloud;
-    g_vs.storeInitialized.store(savedStoreInit);
+    vault::resetForTest();
     runtime::setWorldAlive(savedWorld);
     runtime::setStashOpen(savedStash);
     runtime::setHardcore(savedHc);
@@ -2144,9 +2191,6 @@ static void testFreshUserAndDescRepair(const char* workDir) {
     const std::string dir = std::string(workDir) + "\\fresh_user_desc_test";
     CreateDirectoryA(dir.c_str(), nullptr);
     storeShutdown();
-    const std::string savedDir = g_vs.storeDir;
-    const GameCloudState savedCloud = g_vs.activeCloudMode;
-    const bool savedInit = g_vs.storeInitialized.load();
     openTestVault(dir, GameCloudState::Disabled);
     check(storeWritable() && lib::count() == 0, "全新用户空库初始化成功");
 
@@ -2275,9 +2319,7 @@ static void testFreshUserAndDescRepair(const char* workDir) {
     }
 
     storeShutdown();
-    g_vs.storeDir = savedDir;
-    g_vs.activeCloudMode = savedCloud;
-    g_vs.storeInitialized.store(savedInit);
+    vault::resetForTest();
 }
 
 static void testUxPromptsAndStateRegressions(const char* workDir) {
@@ -2285,15 +2327,9 @@ static void testUxPromptsAndStateRegressions(const char* workDir) {
     CreateDirectoryA(dir.c_str(), nullptr);
     storeShutdown();
 
-    const std::string savedDir = g_vs.storeDir;
-    const GameCloudState savedCloud = g_vs.activeCloudMode;
-    const bool savedInit = g_vs.storeInitialized.load();
     const auto savedApi = game::api();
     const bool savedWorld = runtime::worldAlive();
     const auto savedEngine = runtime::gameEngine();
-    const std::string savedStampCur = g_vs.dataStampCurrent;
-    const std::string savedStampSaved = g_vs.dataStampSaved;
-    const bool savedDataChanged = g_vs.dataChanged.load();
 
     static int fakeEngine = 0;
     static MsvcString s_modStr;
@@ -2316,13 +2352,7 @@ static void testUxPromptsAndStateRegressions(const char* workDir) {
     check(storeWritable() && lib::count() == 0, "UX1: 空库初始化成功");
 
     // 1) 新用户 0 件装备与首次入库：不误报 dataChanged；只有跨 Mod 装备时 dataChanged=false 且 canRefreshCache=false
-    g_vs.dataStampCurrent = "stamp_v1";
-    g_vs.dataStampSaved.clear();
-    g_vs.dataChanged.store(false, std::memory_order_release);
-    {
-        const bool hasCurMod = lib::count() > 0 && lib::hasItemsInMod(activeWorldMod());
-        g_vs.dataChanged.store(hasCurMod && g_vs.dataStampCurrent != g_vs.dataStampSaved, std::memory_order_release);
-    }
+    pollDataStamp();
     check(!dataChanged() && !canRefreshCache(), "UX1: 空库新用户绝不触发缓存更新提示且禁用刷新按钮");
 
     ItemRecord modOnly;
@@ -2346,9 +2376,21 @@ static void testUxPromptsAndStateRegressions(const char* workDir) {
     CreateDirectoryA(dir2.c_str(), nullptr);
     openTestVault(dir2, GameCloudState::Disabled);
     check(storeWritable(), "UX2: 初始化空库");
-    g_vs.dataStampCurrent = "stamp_fresh_1";
-    g_vs.dataStampSaved.clear();
-    g_vs.dataChanged.store(false, std::memory_order_release);
+    a.getCloudStorage = nullptr;
+    check(!vault::canDeposit(&fakeEngine, false), "云设置未知时暂停入库");
+    vault::processCloudModeSync(false);
+    requestStoreRecovery(StoreRecoveryAction::RetryReload);
+    processStoreRecovery();
+    check(storeRecoveryUiState().issueText.find("E203") != std::string::npos &&
+          storeRecoveryUiState().failReason.find("E203") != std::string::npos &&
+          vault::storeModeLabel().find("暂停") != std::string::npos, "E203 不被 W106 覆盖，模式标明暂停");
+    a.getCloudStorage = [](const void*) { return true; };
+    vault::processCloudModeSync(false);
+    check(storeRecoveryUiState().issueText.find("W106") != std::string::npos, "明确读到开关改变后提示 W106");
+    a.getCloudStorage = [](const void*) { return false; };
+    vault::processCloudModeSync(false);
+    check(storeRecoveryUiState().issueText.empty(), "云设置恢复后解除暂停");
+    const auto firstStamp = world_resources::computeCurrentDataStamp();
     ItemRecord first;
     first.baseRecord = "records/items/test/ux_first.dbr";
     first.name = "首件装备";
@@ -2356,14 +2398,15 @@ static void testUxPromptsAndStateRegressions(const char* workDir) {
     first.seed = 1;
     first.lines = {{7, "首件装备"}, {0, "+50% 火焰伤害"}};
     check(vault::depositItem(runtime::gameEngine(), desc_refresh::busy(), first, "测试"), "UX2: 首件入库");
-    check(!dataChanged() && g_vs.dataStampSaved == "stamp_fresh_1", "UX2: 首件入库后自动对齐数据指纹，不弹缓存更新提示");
+    pollDataStamp();
+    check(!dataChanged() && !firstStamp.empty(), "UX2: 首件入库后自动对齐数据指纹，不弹缓存更新提示");
 
     ItemRecord second = first;
     second.id = 0;
     second.seed = 2;
     second.name = "第二件装备";
     second.lines = {{6, "第二件装备"}, {0, "+40% 冰冷伤害"}};
-    check(lib::add(second, "stamp_fresh_1"), "UX2: 添加第二件装备");
+    check(lib::add(second, firstStamp), "UX2: 添加第二件装备");
 
     check(lib::enqueueInsert(first.id) && lib::markReturned(second.id), "UX2: 1号排队待入仓、2号标记已取回");
     const auto qIds = lib::queuedIds();
@@ -2401,7 +2444,7 @@ static void testUxPromptsAndStateRegressions(const char* workDir) {
         const int savedSlot = game::displayTextSlot();
         game::setDisplayTextSlotForTest(0);
         game::ports::resetAbiGuardsForTest();
-        game::ports::setGameTextLineStride(64, true);
+        game::ports::setGameTextLineStride(64);
         ItemRecord dummyRec;
         const auto st = game::ports::fillDisplayText(&fakeEngine, &badItem, dummyRec);
         const auto uiAbi = storeRecoveryUiState();
@@ -2410,6 +2453,10 @@ static void testUxPromptsAndStateRegressions(const char* workDir) {
                   std::string(game::ports::abiLockCode()) == "E108" &&
                   uiAbi.issueText.find("[E108]") != std::string::npos,
               "UX4: ABI 布局异常精确记录 E108 并实时透传到面板 UI 状态副本 issueText");
+        requestStoreRecovery(StoreRecoveryAction::RetryReload);
+        processStoreRecovery();
+        check(storeRecoveryUiState().failReason.find("E108") != std::string::npos &&
+              vault::storeModeLabel().find("只读") != std::string::npos, "恢复透传真实 ABI 错误码并显示只读");
         game::setDisplayTextSlotForTest(savedSlot);
         game::ports::resetAbiGuardsForTest();
         check(storeRecoveryUiState().issueText.empty(), "UX4: 解除 ABI 锁定后正常状态 issueText 为空允许操作");
@@ -2475,14 +2522,18 @@ static void testUxPromptsAndStateRegressions(const char* workDir) {
         ItemRecord delItem = rpItem;
         delItem.id = 0;
         check(lib::add(delItem, ""), "UX7: 存入待删测试件");
-        g_vs.deleteGeneration = lib::generation() + 99;
-        g_vs.deleteRequest.store(delItem.id);
+        vault::requestDelete(delItem.id);
+        check(vault::isDeletePendingFor(delItem.id), "正常状态申请删除");
+        a.isHardcore = [](const void*) { return true; };
         processDelete();
         check(deleteStatus() == DeleteStatus::Failed && deleteFailMessage() != nullptr &&
                   std::string(deleteFailMessage()).find("[E512]") != std::string::npos,
               "UX7: 删除前置状态变更精确返回 [E512]");
-        clearDeleteFailed();
-        check(deleteFailMessage() == nullptr, "UX7: clearDeleteFailed 清除失败文案");
+        a.isHardcore = [](const void*) { return false; };
+        storeShutdown();
+        openTestVault(rpDir);
+        check(deleteFailMessage() == nullptr && deleteStatus() == DeleteStatus::Ready,
+              "UX7: 重新载入后自动清除删除失败，不沿用旧提示");
     }
 
     // 8) 桥接层恢复完整回归：E207 锁占用 -> RetryReload 转入 E301 情形 B（立即展示只读旧库 1 件且不报恢复正常）
@@ -2517,9 +2568,6 @@ static void testUxPromptsAndStateRegressions(const char* workDir) {
                                    OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         check(lockH != INVALID_HANDLE_VALUE, "UX8-R: 占用 library.lock 触发启动 E207");
 
-        g_vs.dataStampSaved.clear();
-        g_vs.dataStampCurrent = expectedStamp;
-        g_vs.dataChanged.store(false, std::memory_order_release);
         openTestVault(brDir, GameCloudState::Disabled);
         dismissStoreSwitchNotice();
         check(!storeWritable() && lib::count() == 0 &&
@@ -2542,12 +2590,10 @@ static void testUxPromptsAndStateRegressions(const char* workDir) {
         processStoreRecovery();
         check(storeWritable() && lib::count() == 1 && !storeSwitchNotice().empty(),
               "UX8-R: ForceContinueOldBase 成功恢复可写");
-        check(g_vs.dataStampSaved == expectedStamp && !dataChanged(),
+        check(!dataChanged(),
               "UX8-R: 恢复成功后 g_dataStampSaved 同步更新，不误报缓存过期");
         // 验证跨越两次 2 秒轮询周期也不会因旧指纹误报缓存过期
-        g_vs.stampNextMs = 0;
         pollDataStamp();
-        g_vs.stampNextMs = 0;
         pollDataStamp();
         check(!dataChanged(), "UX8-R: 跨越两个轮询周期仍保持 dataChanged=false");
     }
@@ -2652,12 +2698,12 @@ static void testUxPromptsAndStateRegressions(const char* workDir) {
         }
         openTestVault(u12, GameCloudState::Disabled);
         check(storeRecoveryUiState().status.secondaryAction == StoreRecoveryAction::ResetEmptyVault, "UX12: E308 就绪");
-        g_rep.state.store(static_cast<int>(DescRepairStatus::Running), std::memory_order_release);
+        requestRepairDescIndex();
         requestStoreRecovery(StoreRecoveryAction::ResetEmptyVault);
         processStoreRecovery();
         check(!storeWritable() && storeRecoveryUiState().pending,
               "UX12: 索引修复运行中时保留恢复请求不提前执行，避免旧库修复结果写串到新库");
-        g_rep.state.store(static_cast<int>(DescRepairStatus::Idle), std::memory_order_release);
+        finishRepair();
         processStoreRecovery();
         check(storeWritable() && !storeRecoveryUiState().pending && lib::count() == 0,
               "UX12: 索引修复结束后下一帧自动执行已排队的恢复请求");
@@ -2680,14 +2726,39 @@ static void testUxPromptsAndStateRegressions(const char* workDir) {
             p2.hardcore = false;
             p2.search = "重连测试";
             const uint64_t verNow = lib::version();
-            (void)asyncQuery.submitForTest(liveHost, p1, verNow, false, false);
-            const uint64_t seq2 = asyncQuery.submitForTest(liveHost, p2, verNow, false, false);
+            (void)asyncQuery.submitForTest(liveHost, p1, verNow, false);
+            const uint64_t seq2 = asyncQuery.submitForTest(liveHost, p2, verNow, false);
             bool doneOk = false;
             size_t matchedLatest = 0;
             const bool doneLatest = asyncQuery.waitForSeqForTest(seq2, 2000, &doneOk, &matchedLatest);
             const uint64_t afterResets = asyncQuery.workerResetCount();
             check(doneLatest && doneOk && afterResets > beforeResets && matchedLatest == 1,
                   "UX13: 查询线程放锁后重连并按最新筛选条件命中 1 件，不丢失重连标记");
+
+            ItemRecord variant = qItem;
+            variant.id = 0;
+            variant.seed++;
+            check(lib::add(variant, "s13"), "添加同款不同随机属性的装备");
+            const auto version = lib::version();
+            overlay::PanelQueryStore syncQuery(overlay::QueryExecMode::SyncInline);
+            p2.sort = 4;
+            p2.restrictToSnapshot = true;
+            for (bool grouped : {false, true}) {
+                p2.grouped = grouped;
+                for (auto* q : {&syncQuery, &asyncQuery}) {
+                    const auto seq = q->submitForTest(liveHost, p2, version, true);
+                    bool ok = false;
+                    check(q->waitForSeqForTest(seq, 2000, &ok) && ok, "同步和后台查询均完成");
+                    uint32_t selected = variant.id;
+                    bool visible = false;
+                    q->pollCompleted(liveHost, 0, version, true, selected, visible);
+                    check(visible && q->appliedGrouped() == grouped && q->matchedCount() == 2 &&
+                          q->matchedIds().size() == (grouped ? 1u : 2u), "同款合并只改变显示行数");
+                }
+                check(syncQuery.matchedIds() == asyncQuery.matchedIds() &&
+                      syncQuery.groups().members == asyncQuery.groups().members &&
+                      syncQuery.types() == asyncQuery.types(), "同步与后台的装备顺序、分组和类型完全一致");
+            }
         }
 
         // UX14：真实交付后移除写盘失败立即停批、关仓补删、且跨库不误删同号装备
@@ -2716,14 +2787,19 @@ static void testUxPromptsAndStateRegressions(const char* workDir) {
                   "UX14: 存在待补删时第二件预检返回 Pause 立即停批");
             // 解锁并在关仓状态下补删成功
             CloseHandle(lockNextWal);
-            g_vs.removalRetryAtMs = 0;
-            check(!vault::retryPendingRemoval(runtime::gameEngine(), false) && !vault::hasPendingRemoval() &&
+            runtime::setStashOpen(false);
+            check(!vault::retryPendingRemoval(runtime::gameEngine(), false, GetTickCount64() + 5000) && !vault::hasPendingRemoval() &&
                       !lib::contains(w1.id) && lib::contains(w2.id) && storeRecoveryUiState().issueText.empty(),
                   "UX14: 解锁后补删自动完成并清除 E505，不影响第二件");
             // 同号异库防误删：把待补删登记为另一个 vaultId，补删必须安全取消而不删除当前库装备
-            g_vs.pendingRemoval = {w2.id, vid14 + 9999ULL, GameCloudState::Disabled, vault::itemContentSignature(w2)};
-            g_vs.removalRetryAtMs = 0;
-            check(!vault::retryPendingRemoval(runtime::gameEngine(), false) && !vault::hasPendingRemoval() && lib::contains(w2.id),
+            HANDLE lockSecond = CreateFileW(platform::pathToWide(u14 + "\\vault_1b.wal").c_str(),
+                                             GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            check(lockSecond != INVALID_HANDLE_VALUE &&
+                  !vault::commitWithdraw(w2.id, vid14 + 9999ULL, vault::itemContentSignature(w2)),
+                  "UX14: 为不同库编号的交付模拟移除失败");
+            CloseHandle(lockSecond);
+            check(!vault::retryPendingRemoval(runtime::gameEngine(), false, GetTickCount64() + 5000) &&
+                  !vault::hasPendingRemoval() && lib::contains(w2.id),
                   "UX14: 同号异库绝不误删当前库装备");
         }
     }
@@ -2889,8 +2965,10 @@ static void testUxPromptsAndStateRegressions(const char* workDir) {
             DescQueryParams qFire;
             qFire.statName = "Fire";
             DescQueryIdsResult rFire;
+            std::string stamp;
+            std::vector<ItemRecord> reloaded{r6a, r6b};
             check(descQueryIds(qFire, rFire) && rFire.ok && rFire.ids.size() == 2 &&
-                      g_vs.dataStampSaved == "s06",
+                      descFill(reloaded, stamp) && stamp == "s06",
                   "A06: descFill 检测到缺失 item_stats 行并从 item_detail 补算，保留指纹且属性检索命中全部 2 件");
         }
         // 再次删除 id=1 的 item_stats 行后走 descRebuild(keepUnrefreshed=true)，也必须保留其健康详情并重建 stats
@@ -2949,20 +3027,57 @@ static void testUxPromptsAndStateRegressions(const char* workDir) {
 
     freeMsvcString(s_modStr);
     storeShutdown();
-    g_vs.storeDir = savedDir;
-    g_vs.activeCloudMode = savedCloud;
-    g_vs.storeInitialized.store(savedInit);
+    vault::resetForTest();
     game::api() = savedApi;
     runtime::setWorldAlive(savedWorld);
     runtime::setGameEngine(savedEngine);
-    g_vs.dataStampCurrent = savedStampCur;
-    g_vs.dataStampSaved = savedStampSaved;
-    g_vs.dataChanged.store(savedDataChanged, std::memory_order_release);
+}
+
+static void testCacheMessages() {
+    using Reason = DescRebuildFailReason;
+    const struct { Reason reason; const char* refresh; const char* repair; } cases[] = {
+        {Reason::OpenTempFailed, "[E413]", "[E409]"},
+        {Reason::WriteFailed,    "[E414]", "[E410]"},
+        {Reason::StaleRejected,  "[E415]", "[E411]"},
+        {Reason::ReplaceFailed,  "[E407]", "[E404]"},
+    };
+    for (const auto& c : cases) {
+        check(messages::refreshText({c.reason, 1, 2}).find(c.refresh) != std::string::npos,
+              "写盘失败提示优先于部分装备生成失败");
+        check(std::string(messages::repairText(c.reason)).find(c.repair) != std::string::npos,
+              "修复失败按当前操作显示提示编号");
+    }
+    check(messages::refreshText({}).empty() && !*messages::repairText(Reason::None),
+          "操作成功无需显示失败提示");
+    check(messages::refreshText({Reason::None, 1, 2}).find("[E406]") != std::string::npos &&
+          messages::refreshText({Reason::None, 2, 2}).find("[E408]") != std::string::npos,
+          "部分和全部装备无法读取属性时分别提示");
+    check(messages::refreshText({Reason::SourceChanged}).find("[E417]") != std::string::npos,
+          "刷新期间切换资源时明确提示");
+    desc_refresh::requestRepair();
+    desc_refresh::processDescRepair();
+    check(desc_refresh::repairStatus() == DescRepairStatus::Failed &&
+          desc_refresh::repairFailure() == Reason::NotReady &&
+          app::livePanelHost().snapshot().refresh.repairFailMessage.find("[E412]") != std::string::npos,
+          "开库前修复失败，界面说明尚未完成初始化");
+    desc_refresh::onVaultChanged();
+    check(desc_refresh::repairStatus() == DescRepairStatus::Idle &&
+          app::livePanelHost().snapshot().refresh.repairFailMessage.empty(),
+          "更换装备库后清除上一库的修复提示");
 }
 
 int main(int argc, char** argv) {
     check(argc == 2, "必须提供空的临时测试目录");
     ScopedTestEnv env;
+    // 覆盖层启动失败后的清理。不接触游戏，不安装任何真实钩子。
+    check(MH_Initialize() == MH_OK, "准备覆盖层启动回滚测试");
+    runtime::setHookAvailability(true, true);
+    runtime::setCaptureReady(true);
+    uninstallHooks();
+    check(!runtime::captureReady() && !runtime::groundPickupAvailable() && !runtime::lootFilterAvailable(),
+          "启动回滚清空捕获和过滤能力");
+    check(MH_Initialize() == MH_OK && MH_Uninitialize() == MH_OK, "回滚后 MinHook 可正常重新初始化");
+    testCacheMessages();
     testStorage(argv[1]);
     testRecovery(argv[1]);
     testSearchFocus(false);

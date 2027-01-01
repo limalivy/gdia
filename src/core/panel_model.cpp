@@ -39,7 +39,6 @@ struct GroupEqual {
     }
 };
 
-// 关键词：空格分词，全部命中才算。范围 = 显示名 + 各条记录路径 + 每一行属性文本
 }  // namespace
 
 GroupedRows groupMatches(const ItemList& items, const std::vector<uint32_t>& ids,

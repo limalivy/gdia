@@ -18,29 +18,6 @@
 namespace gdia {
 
 namespace store_detail {
-namespace {
-
-constexpr const char* kDualWalCorruptNotice =
-    "检测到最近改动记录异常，已自动恢复到最近完整状态，可能丢失少量近期变动，可直接继续使用 [W114]";
-constexpr const char* kForceContinueConfirmText =
-    "将放弃其他设备尚未同步过来的近期改动（若另一台电脑刚执行过 IAGD 批量导入，这批导入也会丢失），"
-    "并以本机当前完好存档继续使用。建议先退出等待同步完成；确认继续？";
-constexpr const char* kResetEmptyConfirmText =
-    "将立即清空并新建一个干净的空装备库以恢复使用（原损坏的主存档将被覆盖，操作不可撤销）。确认继续？";
-constexpr const char* kSkipLegacyConfirmText =
-    "将原样保留损坏的旧版 items.gsv 文件不做修改，并新建一个全新的空装备库继续使用。确认继续？";
-
-}  // namespace
-
-std::string combineNotices(const char* primary, const char* secondary) {
-    const bool a = primary && primary[0];
-    const bool b = secondary && secondary[0];
-    if (a && b) return std::string(primary) + "；" + secondary;
-    if (a) return primary;
-    if (b) return secondary;
-    return {};
-}
-
 bool walMatchesAnchor(const WalPrefixResult& w, const Gsv2Anchor& a) {
     return w.kind == WalKind::Valid &&
            w.header.baseVaultId == a.vaultId &&
@@ -130,15 +107,13 @@ void VaultEngine::clearVaultMemory() {
     loadedCleanly_ = false;
     hasDisplaySnapshot_ = false;
     vaultCommitted_ = false;
-    blockReason_.clear();
-    notice_.clear();
+    issue_ = StoreIssue::None;
+    unsupportedVersion_ = 0;
+    recoveredLog_ = false;
     noticeDismissed_ = false;
     primaryAction_ = StoreRecoveryAction::None;
     secondaryAction_ = StoreRecoveryAction::None;
-    primaryLabel_ = nullptr;
-    secondaryLabel_ = nullptr;
-    secondaryConfirmText_ = nullptr;
-    importMessage_.clear();
+    imported_ = {};
 
     activeSet_ = 0;
     activeWalSlot_ = 1;
@@ -173,21 +148,18 @@ void VaultEngine::reset() {
     lastRoot_.clear();
     lastCloudState_ = GameCloudState::Unknown;
     customTestBackend_ = false;
-    modeLabel_ = "未知模式";
     activePath_.clear();
 }
 
 void VaultEngine::attachFailedOpen(const std::string& root, GameCloudState cloudState,
-                                   std::string modeLabel, std::string blockReason,
-                                   StoreRecoveryAction primaryAction, const char* primaryLabel) {
+                                   StoreIssue issue, StoreRecoveryAction primaryAction) {
     clearVaultMemory();
     backend_.reset();
     lastRoot_ = root;
     lastCloudState_ = cloudState;
     customTestBackend_ = false;
-    modeLabel_ = std::move(modeLabel);
     activePath_.clear();
-    setBlocked(std::move(blockReason), primaryAction, primaryLabel);
+    setBlocked(issue, primaryAction);
 }
 
 void VaultEngine::attachBackend(std::unique_ptr<IVaultBackend> backend, const std::string& root,
@@ -197,7 +169,6 @@ void VaultEngine::attachBackend(std::unique_ptr<IVaultBackend> backend, const st
     lastRoot_ = root;
     lastCloudState_ = cloudState;
     customTestBackend_ = customTestBackend;
-    modeLabel_ = backend_ ? backend_->meta().displayName : "未知模式";
     updateActiveDisplayPath();
 }
 
@@ -206,45 +177,29 @@ void VaultEngine::updateActiveDisplayPath() {
     else activePath_.clear();
 }
 
-void VaultEngine::setBlocked(std::string reason, StoreRecoveryAction primary, const char* primaryLabel,
-                             StoreRecoveryAction secondary, const char* secondaryLabel,
-                             const char* secondaryConfirmText) {
+void VaultEngine::setBlocked(StoreIssue issue, StoreRecoveryAction primary, StoreRecoveryAction secondary) {
     writable_ = false;
     loadedCleanly_ = false;
-    blockReason_ = std::move(reason);
+    issue_ = issue;
     primaryAction_ = primary;
-    primaryLabel_ = primaryLabel;
     secondaryAction_ = secondary;
-    secondaryLabel_ = secondaryLabel;
-    secondaryConfirmText_ = secondaryConfirmText;
 }
 
 void VaultEngine::setReadErrorBlocked() {
-    const char* msg = backend_ && backend_->meta().readErrMsg && backend_->meta().readErrMsg[0]
-                          ? backend_->meta().readErrMsg
-                          : "读取装备存档失败，请检查文件占用后点击「重试加载」[E208]";
-    setBlocked(msg, StoreRecoveryAction::RetryReload, "重试加载");
+    setBlocked(backend_ ? backend_->meta().readError : StoreIssue::LocalRead, StoreRecoveryAction::RetryReload);
 }
 
 void VaultEngine::setUnsupportedVersionBlocked(uint32_t ver) {
-    char buf[224] = {};
-    snprintf(buf, sizeof(buf),
-             "当前盒子版本过旧，无法读取新版存档（v%u），请退出游戏并更新 GDIB 至最新版本后再使用（原存档已保护）[E204]",
-             ver);
-    setBlocked(buf);
+    unsupportedVersion_ = ver;
+    setBlocked(StoreIssue::NewerVersion);
 }
 
 void VaultEngine::setStubSyncBlocked() {
-    const char* msg = backend_ && backend_->meta().stubSyncHint && backend_->meta().stubSyncHint[0]
-                          ? backend_->meta().stubSyncHint
-                          : "检测到旧版存档已升级到新版格式，但新版主存档尚未同步到位，请等待同步完成后点击「重试加载」[E301]";
-    setBlocked(msg, StoreRecoveryAction::RetryReload, "重试加载");
+    setBlocked(StoreIssue::UpgradePending, StoreRecoveryAction::RetryReload);
 }
 
 void VaultEngine::setLegacyMainMissingBlocked() {
-    setBlocked("检测到旧版装备改动日志，但旧版主存档 items.gsv 尚未完整就位 [E301]："
-               "请等待同步完成或检查文件后点击「重试加载」。",
-               StoreRecoveryAction::RetryReload, "重试加载");
+    setBlocked(StoreIssue::LegacyMissing, StoreRecoveryAction::RetryReload);
 }
 
 VaultEngine::ObservedKeyDigest VaultEngine::makeObservedDigest(ReadStatus status,
@@ -303,47 +258,33 @@ bool VaultEngine::destructiveGuardMatchesBackend(bool& ioErrorOut) const {
 }
 
 StoreRecoveryResult VaultEngine::reloadAfterDestructiveStateChange(std::vector<ItemRecord>& out,
-                                                                   std::string* errOut) {
+                                                                   StoreIssue* errOut) {
     logf("STORE 破坏性恢复前复核发现底层存档文件已变化，已取消覆盖并重新加载");
     loadAll(out, !customTestBackend_);
     if (writable_) return StoreRecoveryResult::CancelledReloadedWritable;
-    if (hasDisplaySnapshot_) {
-        if (errOut) {
-            *errOut = "检测到存档文件已变化，已取消原覆盖操作并刷新当前状态，请确认后再操作 [W115]";
-        }
-        return StoreRecoveryResult::LoadedReadOnly;
-    }
-    if (errOut) {
-        *errOut = "检测到存档文件已变化，已取消原覆盖操作并刷新状态 [W115]";
-    }
-    return StoreRecoveryResult::Failed;
+    if (errOut) *errOut = StoreIssue::FilesChanged;
+    return hasDisplaySnapshot_ ? StoreRecoveryResult::LoadedReadOnly : StoreRecoveryResult::Failed;
 }
 
 void VaultEngine::setDualGsvBlocked() {
-    setBlocked("装备库双主存档同时损坏，暂无法自动恢复 [E308]：请先排查同步或磁盘占用后点击「重试加载」；"
-               "若确认无法找回，可点击「重置为空仓库并继续」重新开始使用。",
-               StoreRecoveryAction::RetryReload, "重试加载",
-               StoreRecoveryAction::ResetEmptyVault, "重置为空仓库并继续", kResetEmptyConfirmText);
+    setBlocked(StoreIssue::BrokenVault, StoreRecoveryAction::RetryReload, StoreRecoveryAction::ResetEmptyVault);
 }
 
 void VaultEngine::setLegacyUpgradeFailedBlocked() {
-    setBlocked("首次自动升级旧版存档失败：原旧版 items.gsv 损坏或格式过旧（原文件已保留未改写）[E701]；"
-               "若不打算保留旧档，可点击下方按钮直接新建空仓库继续使用。",
-               StoreRecoveryAction::None, nullptr,
-               StoreRecoveryAction::ResetEmptyVault, "跳过旧档，新建空仓库继续使用", kSkipLegacyConfirmText);
+    setBlocked(StoreIssue::BrokenLegacy, StoreRecoveryAction::None, StoreRecoveryAction::ResetEmptyVault);
 }
 
 StoreStatus VaultEngine::status() const {
     StoreStatus st;
     st.writable = writable_;
-    st.modeLabel = modeLabel_;
-    st.blockReason = blockReason_;
-    st.notice = noticeDismissed_ ? std::string{} : notice_;
+    st.mode = lastCloudState_;
+    st.issue = issue_;
+    st.unsupportedVersion = unsupportedVersion_;
+    st.recoveredLog = !noticeDismissed_ && recoveredLog_;
+    st.syncOff = !noticeDismissed_ && writable_ && backend_ && backend_->meta().syncOff;
     st.primaryAction = primaryAction_;
     st.secondaryAction = secondaryAction_;
-    st.primaryLabel = primaryLabel_;
-    st.secondaryLabel = secondaryLabel_;
-    st.secondaryConfirmText = secondaryConfirmText_;
+    st.imported = imported_;
     return st;
 }
 
@@ -466,10 +407,9 @@ void VaultEngine::initFreshEmptyVault() {
     writable_ = true;
     loadedCleanly_ = true;
     hasDisplaySnapshot_ = true;
-    notice_ = combineNotices(nullptr, backend_ ? backend_->meta().syncNotice : nullptr);
     updateActiveDisplayPath();
     logf("STORE 初始化全新空装备库（%s，延迟首提交，vaultId=%llu）",
-         modeLabel_.c_str(), static_cast<unsigned long long>(vaultId_));
+         backend_->meta().logName, static_cast<unsigned long long>(vaultId_));
 }
 
 // ---------------------------------------------------------------- 核心启动加载流程（Step 0 ~ Step 5）
@@ -493,7 +433,6 @@ void VaultEngine::readSlots(std::vector<ItemRecord>& out) {
     }
 
     clearVaultMemory();
-    modeLabel_ = backend_->meta().displayName;
     updateActiveDisplayPath();
 
     // ---- Step 0：读取全部 6 个键，任一 IoError 立即返回重试
@@ -810,12 +749,8 @@ void VaultEngine::readSlots(std::vector<ItemRecord>& out) {
                 decodeAllFromTable(e301BasePayloads_, out);
                 hasDisplaySnapshot_ = true;
 
-                const char* hint = backend_->meta().halfSyncHint && backend_->meta().halfSyncHint[0]
-                                       ? backend_->meta().halfSyncHint
-                                       : "检测到存档未同步完整 [E301]：建议等待同步完成后点击「重试加载」。";
-                setBlocked(hint, StoreRecoveryAction::RetryReload, "重试加载",
-                           StoreRecoveryAction::ForceContinueOldBase, "放弃未同步改动，以当前旧存档继续",
-                           kForceContinueConfirmText);
+                setBlocked(StoreIssue::Incomplete, StoreRecoveryAction::RetryReload,
+                           StoreRecoveryAction::ForceContinueOldBase);
                 captureDestructiveGuard(gsvStatus, gsvRaw, walStatus, walRaw);
                 return;
             }
@@ -847,7 +782,6 @@ void VaultEngine::readSlots(std::vector<ItemRecord>& out) {
     walNeedsCheckpoint_ = false;
     updateActiveDisplayPath();
 
-    const char* walWarnNotice = nullptr;
     if (picked.slot != -1 && picked.parsed && picked.raw) {
         activeWalSlot_ = picked.slot;
         walSeq_ = picked.parsed->maxSeq;
@@ -856,7 +790,7 @@ void VaultEngine::readSlots(std::vector<ItemRecord>& out) {
             walBytes_ = *picked.raw;
         } else {
             walBytes_.assign(picked.raw->begin(), picked.raw->begin() + picked.parsed->validPrefixBytes);
-            walWarnNotice = kDualWalCorruptNotice;
+            recoveredLog_ = true;
             logf("WARN STORE Step5 双 WAL 均异常，已按槽 %s 连续合法前缀恢复（seq=%u，保持可写）[W114]",
                  kWalKeys[activeSet_][activeWalSlot_], walSeq_);
         }
@@ -868,7 +802,7 @@ void VaultEngine::readSlots(std::vector<ItemRecord>& out) {
         walRecordCount_ = 0;
         walBytes_ = makeEmptyWalV2Bytes(vaultId_, generation_, snapshotId_, contentHash_, mainItemCount_, mainBaseNextId_);
         if (picked.dualCorrupt) {
-            walWarnNotice = kDualWalCorruptNotice;
+            recoveredLog_ = true;
             logf("WARN STORE Step5 活跃代双 WAL 均不可读，已按主档恢复（0 条增量，保持可写）[W114]");
         }
         out = std::move(actGsv.items);
@@ -878,14 +812,13 @@ void VaultEngine::readSlots(std::vector<ItemRecord>& out) {
     writable_ = true;
     loadedCleanly_ = true;
     hasDisplaySnapshot_ = true;
-    notice_ = combineNotices(walWarnNotice, backend_->meta().syncNotice);
 
     // 重放后检查软/硬阈值（切代失败绝不影响已可写的启动状态）
     if (walRecordCount_ >= kWalSoftThreshold) walNeedsCheckpoint_ = true;
     if (walRecordCount_ >= kWalHardThreshold) checkpoint(true);
 
     logf("STORE 加载完成（%s，set=%d gen=%llu 主档=%u WAL=%zu 实存=%zu nextId=%u）",
-         modeLabel_.c_str(), activeSet_, static_cast<unsigned long long>(generation_),
+         backend_->meta().logName, activeSet_, static_cast<unsigned long long>(generation_),
          mainItemCount_, walRecordCount_, out.size(), nextId_);
 
     return;
@@ -954,7 +887,7 @@ uint32_t VaultEngine::append(ItemRecord& r) {
         walRemoved_.erase(assigned);
         updateActiveDisplayPath();
         logf("PERF STORE 首件建库入库 id=%u 模式=%s 编码=%.3fms 提交=%.3fms",
-             r.id, modeLabel_.c_str(), perfMs(encoded - started), perfMs(PerfClock::now() - encoded));
+             r.id, backend_->meta().logName, perfMs(encoded - started), perfMs(PerfClock::now() - encoded));
         return r.id;
     }
 
@@ -995,7 +928,7 @@ uint32_t VaultEngine::append(ItemRecord& r) {
     }
 
     logf("PERF STORE 入库 id=%u 模式=%s 槽=%s WAL条数=%zu 编码=%.3fms 提交=%.3fms",
-         r.id, modeLabel_.c_str(), kWalKeys[activeSet_][activeWalSlot_], walRecordCount_,
+         r.id, backend_->meta().logName, kWalKeys[activeSet_][activeWalSlot_], walRecordCount_,
          perfMs(encoded - started), perfMs(committed - encoded));
     return r.id;
 }
@@ -1094,19 +1027,15 @@ bool VaultEngine::checkpoint(bool /*force*/) {
 
 // ---------------------------------------------------------------- 统一恢复动作（RetryReload / ForceContinueOldBase / ResetEmptyVault）
 
-StoreRecoveryResult VaultEngine::doForceContinueOldBase(std::vector<ItemRecord>& out, std::string* errOut) {
+StoreRecoveryResult VaultEngine::doForceContinueOldBase(std::vector<ItemRecord>& out, StoreIssue* errOut) {
     if (!backend_ || !hasE301ContinueState_) {
-        if (errOut) *errOut = "当前状态不支持以旧存档继续，请先点击「重试加载」[E301]";
+        if (errOut) *errOut = StoreIssue::Unavailable;
         return StoreRecoveryResult::Failed;
     }
     bool ioErr = false;
     if (!destructiveGuardMatchesBackend(ioErr)) {
         if (ioErr) {
-            if (errOut) {
-                *errOut = (backend_->meta().readErrMsg && backend_->meta().readErrMsg[0])
-                              ? backend_->meta().readErrMsg
-                              : "复核存档状态失败，已取消操作，请稍后重试 [E208]";
-            }
+            if (errOut) *errOut = backend_->meta().readError;
             return StoreRecoveryResult::Failed;
         }
         return reloadAfterDestructiveStateChange(out, errOut);
@@ -1116,7 +1045,7 @@ StoreRecoveryResult VaultEngine::doForceContinueOldBase(std::vector<ItemRecord>&
     const std::vector<uint8_t> bytes =
         buildGsv2SnapshotFromTable(e301BasePayloads_, e301NextId_, e301VaultId_, e301TargetGen_, targetSnap, &targetHash);
     if (bytes.size() > kMaxVaultFileBytes || !backend_->writeKey(kGsvKeys[e301TargetSet_], bytes)) {
-        if (errOut) *errOut = "写入推进后的主存档失败，请检查磁盘空间或 Steam 状态后重试 [E301]";
+        if (errOut) *errOut = StoreIssue::ContinueFailed;
         return StoreRecoveryResult::Failed;
     }
 
@@ -1140,16 +1069,12 @@ StoreRecoveryResult VaultEngine::doForceContinueOldBase(std::vector<ItemRecord>&
 
     hasE301ContinueState_ = false;
     destructiveGuard_ = {};
-    blockReason_.clear();
+    issue_ = StoreIssue::None;
     primaryAction_ = StoreRecoveryAction::None;
     secondaryAction_ = StoreRecoveryAction::None;
-    primaryLabel_ = nullptr;
-    secondaryLabel_ = nullptr;
-    secondaryConfirmText_ = nullptr;
     writable_ = true;
     loadedCleanly_ = true;
     hasDisplaySnapshot_ = true;
-    notice_ = combineNotices(nullptr, backend_->meta().syncNotice);
     noticeDismissed_ = false;
     updateActiveDisplayPath();
 
@@ -1160,19 +1085,15 @@ StoreRecoveryResult VaultEngine::doForceContinueOldBase(std::vector<ItemRecord>&
     return StoreRecoveryResult::RecoveredWritable;
 }
 
-StoreRecoveryResult VaultEngine::doResetEmptyVault(std::vector<ItemRecord>& out, std::string* errOut) {
+StoreRecoveryResult VaultEngine::doResetEmptyVault(std::vector<ItemRecord>& out, StoreIssue* errOut) {
     if (!backend_) {
-        if (errOut) *errOut = "当前存储后端未就绪，无法重置空仓库 [E308]";
+        if (errOut) *errOut = StoreIssue::Unavailable;
         return StoreRecoveryResult::Failed;
     }
     bool ioErr = false;
     if (!destructiveGuardMatchesBackend(ioErr)) {
         if (ioErr) {
-            if (errOut) {
-                *errOut = (backend_->meta().readErrMsg && backend_->meta().readErrMsg[0])
-                              ? backend_->meta().readErrMsg
-                              : "复核存档状态失败，已取消重置，请稍后重试 [E208]";
-            }
+            if (errOut) *errOut = backend_->meta().readError;
             return StoreRecoveryResult::Failed;
         }
         return reloadAfterDestructiveStateChange(out, errOut);
@@ -1190,7 +1111,7 @@ StoreRecoveryResult VaultEngine::doResetEmptyVault(std::vector<ItemRecord>& out,
         BackendBatchGuard batch(*backend_);
         // 立即落盘含有效 gen=1 空主档的 vault_1.gsv 作为提交点（绝不触碰旧版 items.gsv）
         if (!backend_->writeKey(kGsvKeys[0], emptyGsv)) {
-            if (errOut) *errOut = "写入空仓库主档失败，请检查文件权限或 Steam 状态后重试 [E308]";
+            if (errOut) *errOut = StoreIssue::ResetFailed;
             return StoreRecoveryResult::Failed;
         }
         if (!backend_->writeKey(kGsvKeys[1], phGsv)) {
@@ -1220,22 +1141,21 @@ StoreRecoveryResult VaultEngine::doResetEmptyVault(std::vector<ItemRecord>& out,
     writable_ = true;
     loadedCleanly_ = true;
     hasDisplaySnapshot_ = true;
-    notice_ = combineNotices(nullptr, backend_->meta().syncNotice);
     updateActiveDisplayPath();
 
     out.clear();
     publishIndexScope(true);
     logf("STORE 已重置并落盘干净空仓库（%s，gen=1，vaultId=%llu）",
-         modeLabel_.c_str(), static_cast<unsigned long long>(vaultId_));
+         backend_->meta().logName, static_cast<unsigned long long>(vaultId_));
     return StoreRecoveryResult::RecoveredWritable;
 }
 
 StoreRecoveryResult VaultEngine::runRecovery(StoreRecoveryAction action, std::vector<ItemRecord>& outItems,
-                                             std::string* errOut) {
-    if (errOut) errOut->clear();
+                                             StoreIssue* errOut) {
+    if (errOut) *errOut = StoreIssue::None;
     if (action == StoreRecoveryAction::None) return StoreRecoveryResult::Failed;
     if (action != primaryAction_ && action != secondaryAction_) {
-        if (errOut) *errOut = "当前状态不支持该恢复操作，请确认最新提示后再试 [E219]";
+        if (errOut) *errOut = StoreIssue::Unavailable;
         return StoreRecoveryResult::Failed;
     }
 
@@ -1249,9 +1169,8 @@ StoreRecoveryResult VaultEngine::runRecovery(StoreRecoveryAction action, std::ve
             backend_.reset();
             auto opened = createVaultBackend(root, cloudState);
             if (!opened.backend) {
-                attachFailedOpen(root, cloudState, std::move(opened.modeLabel),
-                                 std::move(opened.blockReason), opened.primaryAction, opened.primaryLabel);
-                if (errOut) *errOut = blockReason_;
+                attachFailedOpen(root, cloudState, opened.issue, opened.primaryAction);
+                if (errOut) *errOut = issue_;
                 outItems.clear();
                 return StoreRecoveryResult::Failed;
             }
@@ -1260,7 +1179,7 @@ StoreRecoveryResult VaultEngine::runRecovery(StoreRecoveryAction action, std::ve
         }
         if (writable_) return StoreRecoveryResult::RecoveredWritable;
         if (hasDisplaySnapshot_) return StoreRecoveryResult::LoadedReadOnly;
-        if (errOut) *errOut = blockReason_;
+        if (errOut) *errOut = issue_;
         return StoreRecoveryResult::Failed;
     }
 
@@ -1309,16 +1228,11 @@ std::string storeOpenAndLoad(const std::string& root, GameCloudState gameCloudSt
     store_detail::descShutdown();
     auto opened = store_detail::createVaultBackend(root, gameCloudState);
     if (!opened.backend) {
-        store_detail::g_vault.attachFailedOpen(root, gameCloudState, std::move(opened.modeLabel),
-                                               std::move(opened.blockReason), opened.primaryAction,
-                                               opened.primaryLabel);
+        store_detail::g_vault.attachFailedOpen(root, gameCloudState, opened.issue, opened.primaryAction);
         return opened.cacheDir;
     }
     store_detail::g_vault.attachBackend(std::move(opened.backend), root, gameCloudState, false);
     store_detail::g_vault.loadAll(outItems, true);
-    if (!store_detail::g_vault.importMessage().empty()) {
-        logf("STORE %s", store_detail::g_vault.importMessage().c_str());
-    }
     return opened.cacheDir;
 }
 
@@ -1330,13 +1244,12 @@ StoreStatus storeStatus() { return store_detail::g_vault.status(); }
 void storeDismissNotice() { store_detail::g_vault.dismissNotice(); }
 
 StoreRecoveryResult storeRunRecovery(StoreRecoveryAction action, std::vector<ItemRecord>& outItems,
-                                     std::string* errOut) {
+                                     StoreIssue* errOut) {
     return store_detail::g_vault.runRecovery(action, outItems, errOut);
 }
 
 bool storeWritable() { return store_detail::g_vault.writable(); }
 uint64_t storeVaultId() { return store_detail::g_vault.vaultId(); }
-const std::string& storeImportMessage() { return store_detail::g_vault.importMessage(); }
 
 bool storeCanRemove(uint32_t id) {
     return store_detail::g_vault.writable() && store_detail::g_vault.liveContains(id);

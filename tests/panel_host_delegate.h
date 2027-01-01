@@ -20,8 +20,7 @@ public:
     void requestRefresh() override { inner_.requestRefresh(); }
     void clearRefreshFailed() override { inner_.clearRefreshFailed(); }
     void requestRepairDescIndex() override { inner_.requestRepairDescIndex(); }
-    bool setGroundPickupEnabled(bool v) override { return inner_.setGroundPickupEnabled(v); }
-    bool setExclusiveFsImeSuppress(bool v) override { return inner_.setExclusiveFsImeSuppress(v); }
+    bool setInteraction(const InteractionPrefs& v) override { return inner_.setInteraction(v); }
     bool setLootFilterConfig(const loot_filter::Config& c) override { return inner_.setLootFilterConfig(c); }
     bool savePanelLayout(const PanelLayoutPrefs& p) override { return inner_.savePanelLayout(p); }
     std::optional<text::Color> textStyleColor(uint32_t c) const override { return inner_.textStyleColor(c); }

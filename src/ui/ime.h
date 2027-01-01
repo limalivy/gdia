@@ -25,7 +25,6 @@ constexpr bool shouldSuppressInExclusiveFullscreen(bool exclusiveFs, bool worldA
     return exclusiveFs && worldAlive && !panelVisible && settingEnabled;
 }
 bool exclusiveFsSuppressEnabled();
-bool setExclusiveFsSuppressEnabled(bool enabled);
 bool isFullscreenSuppressed();
 void syncFullscreenSuppression(HWND hwnd, bool shouldSuppress);
 

@@ -460,6 +460,16 @@ void testLibraryNotifications() {
     CHECK((*refreshedSnapshot)[0]->level == 100 && (*refreshedSnapshot)[0]->lines.size() == 1 &&
           (*refreshedSnapshot)[0]->lines[0].text == "刷新后名称");
 
+    gdia::lib::clearAllLines();
+    const auto released = gdia::lib::snapshot(nullptr);
+    CHECK((*released)[0]->lines.capacity() == 0 && (*released)[1]->lines.capacity() == 0);
+    CHECK((*released)[0]->name == "刷新后名称" && (*released)[0]->returnState == gdia::ReturnState::Queued);
+    CHECK((*refreshedSnapshot)[0]->lines.size() == 1 && (*refreshedSnapshot)[1]->lines.size() == 1);
+
+    CHECK(gdia::lib::enqueueInsert(h1.id) && gdia::lib::pendingCount() == 2);
+    CHECK(gdia::lib::remove(h1.id) && gdia::lib::pendingContains(n1.id));
+    CHECK(!gdia::lib::pendingContains(h1.id) && gdia::lib::pendingCount() == 1);
+
     gdia::ItemRecord replacedItem = item;
     replacedItem.id = 99;
     replacedItem.name = "替换装备";

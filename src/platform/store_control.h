@@ -21,12 +21,11 @@ StoreStatus storeStatus();
 void storeDismissNotice();
 // 在游戏线程执行统一恢复动作：LoadedReadOnly/RecoveredWritable/CancelledReloadedWritable 时 outItems 返回最新快照。
 StoreRecoveryResult storeRunRecovery(StoreRecoveryAction action, std::vector<ItemRecord>& outItems,
-                                     std::string* errOut = nullptr);
+                                     StoreIssue* errOut = nullptr);
 
 bool storeWritable();
 uint64_t storeVaultId();
 const std::string& storePath();
-const std::string& storeImportMessage();   // 本次启动的导入结果，未发现任务时为空
 
 // 纯只读前置检查：交付游戏前确认当前装备库可写且装备仍在库中（零文件/云写入）。
 bool storeCanRemove(uint32_t id);

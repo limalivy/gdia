@@ -9,6 +9,7 @@
 #include "platform/steam_cloud.h"
 #include "platform/store_control.h"
 #include "platform/store_internal.h"
+#include "app/store_messages.h"
 #include "platform/win_fs.h"
 #include "platform/index/index_db.h"
 
@@ -162,14 +163,10 @@ struct MemoryStore {
 
 class MemoryBackend final : public IVaultBackend {
 public:
-    explicit MemoryBackend(MemoryStore* store, const char* syncNotice = nullptr) : store_(store) {
-        meta_.displayName = "内存测试库";
+    explicit MemoryBackend(MemoryStore* store) : store_(store) {
+        meta_.logName = "Memory";
         meta_.cacheDir = "";
         meta_.importTag = "mem";
-        meta_.readErrMsg = "内存后端读失败 [E208]";
-        meta_.halfSyncHint = "内存后端半同步 [E301]";
-        meta_.stubSyncHint = "内存后端升级标记等待同步 [E301]";
-        meta_.syncNotice = syncNotice;
     }
 
     const BackendMeta& meta() const override { return meta_; }
@@ -317,6 +314,43 @@ std::vector<ItemRecord> reloadMemoryEngine(VaultEngine& eng, MemoryStore& store,
 
 // ---------------------------------------------------------------- 测试组 1：基础读写、延迟首提交与 Ping-Pong
 
+void testStoreMessages() {
+    StoreStatus state;
+    state.mode = GameCloudState::Enabled;
+    state.issue = StoreIssue::NewerVersion;
+    state.unsupportedVersion = 9;
+    auto view = messages::storeView(state);
+    require(containsStr(view.blockReason, "v9") && !view.primaryLabel && !view.secondaryLabel,
+            "新版存档只报告版本，不提供重置操作");
+    state.issue = StoreIssue::BrokenLegacy;
+    state.secondaryAction = StoreRecoveryAction::ResetEmptyVault;
+    view = messages::storeView(state);
+    require(view.secondaryConfirmText && containsStr(view.secondaryConfirmText, "原样保留") && !view.primaryLabel,
+            "跳过损坏旧档时明确保留旧文件");
+    state.issue = StoreIssue::BrokenVault;
+    state.primaryAction = StoreRecoveryAction::RetryReload;
+    view = messages::storeView(state);
+    require(view.primaryLabel && view.secondaryConfirmText && containsStr(view.secondaryConfirmText, "不可撤销"),
+            "重置双主档有明确不可撤销提示");
+    state.issue = StoreIssue::Incomplete;
+    state.secondaryAction = StoreRecoveryAction::ForceContinueOldBase;
+    view = messages::storeView(state);
+    require(containsStr(view.blockReason, "Steam") && view.secondaryConfirmText &&
+            containsStr(view.secondaryConfirmText, "IAGD"), "以旧档继续时说明可能丢失的改动");
+    state = {};
+    state.writable = true;
+    state.syncOff = state.recoveredLog = true;
+    view = messages::storeView(state);
+    require(containsStr(view.notice, "W113") && containsStr(view.notice, "W114") && view.blockReason.empty(),
+            "关闭云同步和日志恢复可同时提示，不阻断操作");
+    state.imported = {StoreIssue::ImportCleanup, 4, 2, true};
+    const auto imported = messages::importText(state);
+    require(containsStr(imported, "新增 4 件") && containsStr(imported, "2 件") && containsStr(imported, "E612"),
+            "导入已写入但源文件未清理，显示准确的新增和跳过数量");
+    require(containsStr(messages::protectionText("E133"), "重启游戏") &&
+            containsStr(messages::protectionText("E108"), "[E108]"), "回收失败与版本不兼容分别提示");
+}
+
 void testBasicAndPingPong() {
     printf("[1] 基础读写、延迟首提交写序、Ping-Pong 失败不翻槽、600 切代容错与 nextId 上限...\n");
     MemoryStore store;
@@ -452,7 +486,7 @@ void testCheckpointAndMultiGen() {
 
     // 重启核对全部 1000 件 ID 与内容 100% 完整，且刚切代两槽为旧代时零提示
     auto items = reloadMemoryEngine(eng, store);
-    require(items.size() == 1000 && eng.writable() && eng.status().notice.empty() &&
+    require(items.size() == 1000 && eng.writable() && !eng.status().recoveredLog && !eng.status().syncOff &&
                 eng.generation() == 3 && eng.activeSetForTest() == 0,
             "同会话连续两代切代后重启：1000 件 100% 完整且零提示");
     for (uint32_t i = 0; i < 1000; ++i) {
@@ -470,7 +504,7 @@ void testCheckpointAndMultiGen() {
     require(!eng.checkpoint(true), "模拟切代写 vault_2.gsv 中途崩溃");
     store.clearFaults();
     items = reloadMemoryEngine(eng, store);
-    require(items.size() == 1002 && eng.writable() && eng.status().notice.empty() && eng.generation() == 3,
+    require(items.size() == 1002 && eng.writable() && !eng.status().recoveredLog && !eng.status().syncOff && eng.generation() == 3,
             "切代中途崩溃重启无感回退旧套，1002 件 0 丢件且零弹窗");
 
     // 2.3 连续轮转到 gen=6（验证跨多代旧 WAL 被安全忽略）
@@ -480,7 +514,7 @@ void testCheckpointAndMultiGen() {
                 "多代连续轮转");
     }
     items = reloadMemoryEngine(eng, store);
-    require(items.size() == 1005 && eng.generation() == 6 && eng.status().notice.empty(),
+    require(items.size() == 1005 && eng.generation() == 6 && !eng.status().recoveredLog && !eng.status().syncOff,
             "多代轮转后旧代残留 WAL 被安全忽略");
     printf("  PASS\n");
 }
@@ -502,14 +536,14 @@ void testFaultsSelfHealAndRecovery() {
         // 第 5 件在 vault_1a.wal，第 4 件在 vault_1b.wal
         store.kv["vault_1a.wal"].clear();  // 模拟 0 字节损坏文件
         auto items = reloadMemoryEngine(eng, store);
-        require(items.size() == 4 && eng.writable() && eng.status().notice.empty(),
+        require(items.size() == 4 && eng.writable() && !eng.status().recoveredLog && !eng.status().syncOff,
                 "0 字节 WAL 不触发 IoError，静默回退另一完好 WAL 槽");
 
         // 截断与位翻转同样静默回退
         store.kv["vault_1a.wal"] = store.kv["vault_1b.wal"];
         store.kv["vault_1a.wal"][20] ^= 0xFF;  // 破坏头 CRC
         items = reloadMemoryEngine(eng, store);
-        require(items.size() == 4 && eng.writable() && eng.status().notice.empty(),
+        require(items.size() == 4 && eng.writable() && !eng.status().recoveredLog && !eng.status().syncOff,
                 "位翻转 WAL 静默回退另一完好槽");
     }
 
@@ -528,7 +562,7 @@ void testFaultsSelfHealAndRecovery() {
         partial.insert(partial.end(), {'G', 'D', 'I', 'A', 'W', 'R', '0', '2', 1, 0, 0, 0});
         store.kv["vault_2a.wal"] = partial;
         auto items = reloadMemoryEngine(eng, store);
-        require(items.size() == 1 && eng.writable() && eng.status().notice.empty(),
+        require(items.size() == 1 && eng.writable() && !eng.status().recoveredLog && !eng.status().syncOff,
                 "切代后第 1 笔写 WAL 崩溃静默回退新 GSV，零弹窗");
     }
 
@@ -545,7 +579,7 @@ void testFaultsSelfHealAndRecovery() {
         const auto savedGsv1 = store.kv["vault_1.gsv"];
         store.kv["vault_1.gsv"] = {0x01, 0x02, 0x03};
         auto items = reloadMemoryEngine(eng, store);
-        require(items.size() == 10 && eng.writable() && eng.status().notice.empty() &&
+        require(items.size() == 10 && eng.writable() && !eng.status().recoveredLog && !eng.status().syncOff &&
                     parseGsv2Strict(store.kv["vault_1.gsv"]).kind == Gsv2Kind::Valid,
                 "Step 3.5：新库未切代前 vault_1.gsv 损坏，凭空基线 WAL 无损重建");
 
@@ -556,7 +590,7 @@ void testFaultsSelfHealAndRecovery() {
         store.kv["vault_1.gsv"] = {0xDE, 0xAD};
         store.kv["vault_2.gsv"] = {0xBE, 0xEF};
         items = reloadMemoryEngine(eng, store);
-        require(items.size() == 11 && eng.writable() && eng.status().notice.empty() && eng.generation() == 2 &&
+        require(items.size() == 11 && eng.writable() && !eng.status().recoveredLog && !eng.status().syncOff && eng.generation() == 2 &&
                     parseGsv2Strict(store.kv["vault_1.gsv"]).kind == Gsv2Kind::Valid &&
                     parseGsv2Strict(store.kv["vault_2.gsv"]).kind == Gsv2Kind::Valid,
                 "Step 3.5 → Step 4 链式无损自愈：双主档同毁仍自动重建第 1 代与第 2 代（11 件 0 丢件）");
@@ -582,7 +616,7 @@ void testFaultsSelfHealAndRecovery() {
         // 删除活跃的 vault_1.gsv (gen=3)，对槽 vault_2.gsv (gen=2) + vault_2a.wal 完好 → 自动重建
         store.kv.erase("vault_1.gsv");
         auto items = reloadMemoryEngine(eng, store);
-        require(items.size() == 7 && eng.writable() && eng.status().notice.empty() &&
+        require(items.size() == 7 && eng.writable() && !eng.status().recoveredLog && !eng.status().syncOff &&
                     eng.generation() == 3 && eng.activeSetForTest() == 0 &&
                     parseGsv2Strict(store.kv["vault_1.gsv"]).kind == Gsv2Kind::Valid,
                 "Step 4：活跃 GSV 缺失时用对槽前代无损重建并写回对槽（7 件 0 丢件）");
@@ -596,7 +630,7 @@ void testFaultsSelfHealAndRecovery() {
         store.kv.erase("vault_1b.wal");
         items = reloadMemoryEngine(eng, store);
         const auto st = eng.status();
-        require(!eng.writable() && containsStr(st.blockReason, "[E301]") &&
+        require(!eng.writable() && containsStr(messages::storeView(st).blockReason, "[E301]") &&
                     st.primaryAction == StoreRecoveryAction::RetryReload &&
                     st.secondaryAction == StoreRecoveryAction::ForceContinueOldBase &&
                     store.kv["vault_2.gsv"] == savedGsv2 && items.size() == 6,
@@ -604,14 +638,14 @@ void testFaultsSelfHealAndRecovery() {
 
         // 执行次级逃生按钮 ForceContinueOldBase：推进至 maxGen+1 = 6 写对槽 vault_1.gsv，立即可写
         std::vector<ItemRecord> recovered;
-        std::string err;
+        StoreIssue err = StoreIssue::None;
         require(eng.runRecovery(StoreRecoveryAction::ForceContinueOldBase, recovered, &err) ==
                         StoreRecoveryResult::RecoveredWritable &&
                     eng.writable() && eng.generation() == 6 && eng.activeSetForTest() == 0 &&
                     recovered.size() == 6,
                 "ForceContinueOldBase 推进至 maxGen+1 并立刻恢复可写");
         items = reloadMemoryEngine(eng, store);
-        require(items.size() == 6 && eng.writable() && eng.generation() == 6 && eng.status().notice.empty(),
+        require(items.size() == 6 && eng.writable() && eng.generation() == 6 && !eng.status().recoveredLog && !eng.status().syncOff,
                 "ForceContinueOldBase 后重启干净加载且自动忽略旧代 gen=5 WAL");
     }
 
@@ -628,7 +662,7 @@ void testFaultsSelfHealAndRecovery() {
         store.kv["vault_1a.wal"].resize(store.kv["vault_1a.wal"].size() - 5);
         store.kv["vault_1b.wal"].resize(store.kv["vault_1b.wal"].size() - 5);
         auto items = reloadMemoryEngine(eng, store);
-        require(items.size() == 5 && eng.writable() && containsStr(eng.status().notice, "[W114]") &&
+        require(items.size() == 5 && eng.writable() && eng.status().recoveredLog &&
                     eng.activeWalSlotForTest() == 1 && eng.walRecordCount() == 5,
                 "双 WAL 截断按较长前缀 1..5 恢复、弹 [W114]、保持可写并锁定来源槽 1");
         // 下一笔必须写槽 0（vault_1a.wal），绝不污染刚恢复前缀的槽 1
@@ -636,7 +670,7 @@ void testFaultsSelfHealAndRecovery() {
         require(eng.append(r7) == 6 && store.writeLog.back() == "vault_1a.wal" && eng.activeWalSlotForTest() == 0,
                 "前缀恢复后下一笔自然写入另一槽，无需强制切代");
         items = reloadMemoryEngine(eng, store);
-        require(items.size() == 6 && eng.writable() && eng.status().notice.empty(),
+        require(items.size() == 6 && eng.writable() && !eng.status().recoveredLog && !eng.status().syncOff,
                 "自然覆写另一槽后重启 100% 干净且 [W114] 消失");
 
         // 双 WAL 均在首帧前损坏 → 退回主档 + [W114] + 保持可写
@@ -649,7 +683,7 @@ void testFaultsSelfHealAndRecovery() {
         store.kv["vault_2a.wal"] = bad1;
         store.kv["vault_2b.wal"] = bad1;
         items = reloadMemoryEngine(eng, store);
-        require(items.size() == 6 && eng.writable() && containsStr(eng.status().notice, "[W114]"),
+        require(items.size() == 6 && eng.writable() && eng.status().recoveredLog,
                 "双绑定 WAL 正文均坏时按主档恢复、弹 [W114] 且保持可写");
     }
 
@@ -666,7 +700,7 @@ void testFaultsSelfHealAndRecovery() {
         store.kv.erase("vault_1b.wal");
         auto items = reloadMemoryEngine(eng, store);
         const auto st = eng.status();
-        require(!eng.writable() && containsStr(st.blockReason, "[E308]") &&
+        require(!eng.writable() && st.issue == StoreIssue::BrokenVault &&
                     st.primaryAction == StoreRecoveryAction::RetryReload &&
                     st.secondaryAction == StoreRecoveryAction::ResetEmptyVault,
                 "双 GSV 全毁进入 [E308] 并提供重试与重置空库按钮");
@@ -679,7 +713,7 @@ void testFaultsSelfHealAndRecovery() {
                 "ResetEmptyVault 立即落盘有效 gen=1 空主档与 5 占位");
         // 未存入任何装备直接重启，验证不再循环 [E308]
         items = reloadMemoryEngine(eng, store);
-        require(items.empty() && eng.writable() && eng.status().blockReason.empty(),
+        require(items.empty() && eng.writable() && eng.status().issue == StoreIssue::None,
                 "ResetEmptyVault 后零写入重启干净可写");
     }
 
@@ -692,7 +726,7 @@ void testFaultsSelfHealAndRecovery() {
         require(eng.append(r) == 1, "写 1 件");
         store.failReads.insert("vault_1a.wal");
         reloadMemoryEngine(eng, store);
-        require(!eng.writable() && containsStr(eng.status().blockReason, "[E208]") &&
+        require(!eng.writable() && eng.status().issue == StoreIssue::LocalRead &&
                     eng.status().primaryAction == StoreRecoveryAction::RetryReload,
                 "读 IoError 报 [E208] 并提供 RetryReload");
         store.clearFaults();
@@ -707,7 +741,7 @@ void testFaultsSelfHealAndRecovery() {
         v4Gsv[9] = 0;
         store.kv["vault_1.gsv"] = v4Gsv;
         reloadMemoryEngine(eng, store);
-        require(!eng.writable() && containsStr(eng.status().blockReason, "[E204]") &&
+        require(!eng.writable() && eng.status().issue == StoreIssue::NewerVersion &&
                     eng.status().primaryAction == StoreRecoveryAction::None &&
                     eng.status().secondaryAction == StoreRecoveryAction::None,
                 "高版本主档触发 [E204] 且不提供重置按钮");
@@ -726,7 +760,7 @@ void testFaultsSelfHealAndRecovery() {
         memcpy(v3Wal.data() + 8, &ver3, 4);
         store.kv["vault_2b.wal"] = v3Wal;
         reloadMemoryEngine(eng, store);
-        require(!eng.writable() && containsStr(eng.status().blockReason, "[E204]"),
+        require(!eng.writable() && eng.status().issue == StoreIssue::NewerVersion,
                 "高版本 WAL 同样触发 [E204]");
     }
 
@@ -790,14 +824,14 @@ void testFaultsSelfHealAndRecovery() {
         store.kv = good.kv;
         store.failReads.insert("vault_1.gsv");
         auto before = reloadMemoryEngine(eng, store);
-        require(!eng.writable() && before.empty() && containsStr(eng.status().blockReason, "[E208]"),
+        require(!eng.writable() && before.empty() && eng.status().issue == StoreIssue::LocalRead,
                 "G：首次读失败进入 [E208] 且 0 件");
         store.clearFaults();
         store.kv["vault_2a.wal"] =
             makeEmptyWalV2Bytes(creator.vaultId(), 5, generateRandom64(), 0x12345678ULL, 99, 100);
         out.clear();
         require(eng.runRecovery(StoreRecoveryAction::RetryReload, out) == StoreRecoveryResult::LoadedReadOnly &&
-                    !eng.writable() && containsStr(eng.status().blockReason, "[E301]") &&
+                    !eng.writable() && containsStr(messages::storeView(eng.status()).blockReason, "[E301]") &&
                     eng.status().secondaryAction == StoreRecoveryAction::ForceContinueOldBase &&
                     out.size() == 1 && out[0].seed == 10,
                 "G：RetryReload 转入 [E301] 情形 B 时明确返回 LoadedReadOnly 并同步产出可展示的 1 件旧库快照");
@@ -901,7 +935,7 @@ void testLegacyUpgradeAndAll64Combos() {
         store.failWrites.insert("vault_1.gsv");
         store.tornOnFail = true;
         reloadMemoryEngine(eng, store);
-        require(!eng.writable() && containsStr(eng.status().blockReason, "[E208]"),
+        require(!eng.writable() && eng.status().issue == StoreIssue::LocalRead,
                 "写 vault_1.gsv 失败报读/写错重试，且未触碰旧 items.gsv");
         require(store.kv["items.gsv"] == oldMain, "首次提交失败原旧档 100% 完好");
         store.clearFaults();
@@ -933,12 +967,12 @@ void testLegacyUpgradeAndAll64Combos() {
             const bool hasAnyGsv = (mask & 0x03) != 0;
             if (!hasAnyGsv) {
                 const auto st = e.status();
-                require(!e.writable() && containsStr(st.blockReason, "[E301]") &&
+                require(!e.writable() && containsStr(messages::storeView(st).blockReason, "[E301]") &&
                             st.primaryAction == StoreRecoveryAction::RetryReload &&
                             st.secondaryAction == StoreRecoveryAction::None,
                         "64 组合无主档子集（仅到 0..4 个占位 + v3 标记）必须全部命中 [E301] 情形 A，禁重置/强开");
             } else {
-                require(e.writable() && got.size() == 4 && e.status().notice.empty(),
+                require(e.writable() && got.size() == 4 && !e.status().recoveredLog && !e.status().syncOff,
                         "64 组合任一主档到达子集均 0 丢件正常加载");
             }
         }
@@ -952,7 +986,7 @@ void testLegacyUpgradeAndAll64Combos() {
         store.kv["vault_1a.wal"] = makeEmptyWalV2Bytes(0xCC03ULL, 5, generateRandom64(), 0x9999ULL, 50, 51);
         VaultEngine eng;
         reloadMemoryEngine(eng, store);
-        require(!eng.writable() && containsStr(eng.status().blockReason, "[E308]"),
+        require(!eng.writable() && eng.status().issue == StoreIssue::BrokenVault,
                 "存在正代新 WAL 时绝不回退重跑旧档升级，走 [E308] 保护现场");
     }
 
@@ -965,7 +999,7 @@ void testLegacyUpgradeAndAll64Combos() {
         store.failReads.insert("items.wal");
         VaultEngine eng;
         reloadMemoryEngine(eng, store);
-        require(!eng.writable() && containsStr(eng.status().blockReason, "[E208]") &&
+        require(!eng.writable() && eng.status().issue == StoreIssue::LocalRead &&
                     eng.status().primaryAction == StoreRecoveryAction::RetryReload,
                 "旧 items.wal IoError 返回 [E208] 重试，绝不静默丢弃旧日志");
 
@@ -976,7 +1010,7 @@ void testLegacyUpgradeAndAll64Combos() {
         futureV3[9] = 0;
         store.kv["items.gsv"] = futureV3;
         reloadMemoryEngine(eng, store);
-        require(!eng.writable() && containsStr(eng.status().blockReason, "[E204]"),
+        require(!eng.writable() && eng.status().issue == StoreIssue::NewerVersion,
                 "非约定升级标记的真实 v3 旧主档报 [E204] 而非 [E701]");
 
         // 损坏旧 WAL → 忽略旧 WAL 正常升级主档（3 件）
@@ -995,7 +1029,7 @@ void testLegacyUpgradeAndAll64Combos() {
         store.kv["items.gsv"] = v1Main;
         reloadMemoryEngine(eng, store);
         const auto st = eng.status();
-        require(!eng.writable() && containsStr(st.blockReason, "[E701]") &&
+        require(!eng.writable() && st.issue == StoreIssue::BrokenLegacy &&
                     st.primaryAction == StoreRecoveryAction::None &&
                     st.secondaryAction == StoreRecoveryAction::ResetEmptyVault &&
                     store.kv["items.gsv"] == v1Main,
@@ -1026,7 +1060,7 @@ void testLegacyUpgradeAndAll64Combos() {
         store = {};
         store.kv["items.wal"] = d1Wal;
         reloadMemoryEngine(eng, store);
-        require(!eng.writable() && containsStr(eng.status().blockReason, "[E301]") &&
+        require(!eng.writable() && containsStr(messages::storeView(eng.status()).blockReason, "[E301]") &&
                     eng.status().primaryAction == StoreRecoveryAction::RetryReload &&
                     eng.status().secondaryAction == StoreRecoveryAction::None &&
                     store.writeLog.empty(),
@@ -1048,7 +1082,7 @@ void testLegacyUpgradeAndAll64Combos() {
         memcpy(futureLegacyWal.data(), &fwh, sizeof(fwh));
         store.kv["items.wal"] = futureLegacyWal;
         reloadMemoryEngine(eng, store);
-        require(!eng.writable() && containsStr(eng.status().blockReason, "[E204]") && store.writeLog.empty(),
+        require(!eng.writable() && eng.status().issue == StoreIssue::NewerVersion && store.writeLog.empty(),
                 "D2：仅有高版本旧 items.wal 时进入 [E204] 且零写入");
 
         // D3：仅有 0 字节或损坏残留 items.wal 且无 items.gsv → 视为全新空库，不误锁新用户
@@ -1085,14 +1119,14 @@ void testSteamIsolationAndModes(const std::string& workDir) {
     // 5.2 游戏开云但未连 Steam → [E205] 只读，不触碰本地库
     g_steam.reset(steam_cloud::Status::Unavailable);
     cacheDir = storeOpenAndLoad(root, GameCloudState::Enabled, items);
-    require(items.empty() && !storeWritable() && containsStr(storeStatus().blockReason, "[E205]") &&
+    require(items.empty() && !storeWritable() && storeStatus().issue == StoreIssue::SteamUnavailable &&
                 descPath().empty(),
             "开云但未连 Steam 精确报 [E205] 且清空描述库路径");
     storeShutdown();
 
     // 5.3 游戏云开关不可读 → [E202]
     cacheDir = storeOpenAndLoad(root, GameCloudState::Unknown, items);
-    require(items.empty() && !storeWritable() && containsStr(storeStatus().blockReason, "[E202]") &&
+    require(items.empty() && !storeWritable() && storeStatus().issue == StoreIssue::CloudUnknown &&
                 descPath().empty(),
             "云开关 Unknown 精确报 [E202]");
     storeShutdown();
@@ -1101,10 +1135,10 @@ void testSteamIsolationAndModes(const std::string& workDir) {
     g_steam.reset(steam_cloud::Status::Disabled);
     cacheDir = storeOpenAndLoad(root, GameCloudState::Enabled, items);
     require(items.empty() && storeWritable() &&
-                containsStr(storeStatus().notice, "[W113]"),
+                storeStatus().syncOff,
             "本地库有装备时开云绝不自动搬迁，Steam 关同步正常可写并显示非阻塞 [W113]");
     storeDismissNotice();
-    require(storeStatus().notice.empty(), "非阻塞弱提示 [W113] 可关闭");
+    require(!storeStatus().recoveredLog && !storeStatus().syncOff, "非阻塞弱提示 [W113] 可关闭");
 
     ItemRecord st1 = makeSampleItem(501);
     require(storeAppend(st1) == 1 && storeCanRemove(1) &&
@@ -1147,7 +1181,7 @@ void testSteamIsolationAndModes(const std::string& workDir) {
     g_steam.files = steamFilesA;
     cacheDir = storeOpenAndLoad(root, GameCloudState::Enabled, items);
     require(items.size() == 1 && items[0].seed == 111 &&
-                storeWritable() && storeStatus().blockReason.empty() && storeStatus().notice.empty(),
+                storeWritable() && storeStatus().issue == StoreIssue::None && !storeStatus().recoveredLog && !storeStatus().syncOff,
             "Steam 官方冲突切换版本后无感加载、零弹窗");
     std::string stampOut;
     descFill(items, stampOut);
@@ -1175,7 +1209,7 @@ void testSteamIsolationAndModes(const std::string& workDir) {
         storeOpenAndLoad(lockDir, GameCloudState::Disabled, lockedItems);
         std::string lockedStamp;
         descFill(lockedItems, lockedStamp);
-        require(lockedItems.empty() && !storeWritable() && containsStr(storeStatus().blockReason, "[E207]") &&
+        require(lockedItems.empty() && !storeWritable() && storeStatus().issue == StoreIssue::LocalLocked &&
                     storeStatus().primaryAction == StoreRecoveryAction::RetryReload &&
                     descPath().empty() && !fileExists(targetDescDb),
                 "本地锁占用报 [E207] + 清空描述库路径，绝不无锁创建目标目录 items.desc.db");
@@ -1323,7 +1357,7 @@ void testIagdImport(const std::string& workDir) {
         store.failWrites.insert("vault_1.gsv");
         VaultEngine eng;
         auto items = reloadMemoryEngine(eng, store, impRoot, true);
-        require(items.empty() && containsStr(eng.importMessage(), "[E611]") &&
+        require(items.empty() && eng.status().imported.issue == StoreIssue::ImportWrite &&
                     fileExists(impRoot + "\\import\\iagd.mem.wal") && !store.kv.count("items.gsv"),
                 "空库首导入写 vault_1.gsv 失败：不发布、报 [E611]、保留认领包待重试");
 
@@ -1342,7 +1376,7 @@ void testIagdImport(const std::string& workDir) {
         // 再次导入相同包：全部 650 件按指纹抵扣跳过，0 重复
         require(writeRawFile(impRoot + "\\import\\iagd.wal", pkgBytes), "重投相同导入包");
         items = reloadMemoryEngine(eng, store, impRoot, true);
-        require(items.size() == 650 && containsStr(eng.importMessage(), "未重复添加"),
+        require(items.size() == 650 && containsStr(messages::importText(eng.status()), "未重复添加"),
                 "重复 IAGD 导入包 100% 幂等去重");
 
         // B2：非原子后端首导入写出 20B 残片后，[E611] 提示不绝对承诺自动重试，重开保持 [E308]+[E603] 且导入包保留
@@ -1355,13 +1389,13 @@ void testIagdImport(const std::string& workDir) {
         store.failOnWriteIndex = 1;
         store.tornOnFail = true;
         items = reloadMemoryEngine(eng, store, tornRoot, true);
-        require(items.empty() && containsStr(eng.importMessage(), "[E611]") &&
-                    containsStr(eng.importMessage(), "确认装备库可写后"),
+        require(items.empty() && eng.status().imported.issue == StoreIssue::ImportWrite &&
+                    containsStr(messages::importText(eng.status()), "确认装备库可写后"),
                 "B2：首次导入写失败返回修正后的 [E611]");
         store.clearFaults();
         items = reloadMemoryEngine(eng, store, tornRoot, true);
-        require(items.empty() && !eng.writable() && containsStr(eng.status().blockReason, "[E308]") &&
-                    containsStr(eng.importMessage(), "[E603]") &&
+        require(items.empty() && !eng.writable() && eng.status().issue == StoreIssue::BrokenVault &&
+                    eng.status().imported.issue == StoreIssue::ImportBlocked &&
                     fileExists(tornRoot + "\\import\\iagd.mem.wal"),
                 "B2：来源不明的残片主档仍受 [E308] 保护且导入包完整保留");
     }
@@ -1378,7 +1412,8 @@ void testIagdImport(const std::string& workDir) {
         std::vector<ItemRecord> items;
         const std::string cacheDir = storeOpenAndLoad(impRoot, GameCloudState::Enabled, items);
         require(items.size() == 5 && storeWritable() &&
-                    containsStr(storeImportMessage(), "Steam 云库导入完成") &&
+                    storeStatus().imported.added == 5 && storeStatus().imported.completed &&
+                    containsStr(messages::importText(storeStatus()), "Steam 云库导入完成") &&
                     !fileExists(cacheDir + "\\vault_1.gsv") &&
                     !fileExists(impRoot + "\\import\\iagd.wal") &&
                     !fileExists(impRoot + "\\import\\iagd.76561198000099999.wal"),
@@ -1434,13 +1469,13 @@ void runEquivalenceScenario(const std::string& root, GameCloudState cloudState, 
     }
     for (uint32_t i = 1; i <= 5; ++i) require(storeRemove(i), tag);
     openAndLoad(items);
-    require(items.size() == 600 && storeWritable() && storeStatus().notice.empty(), tag);
+    require(items.size() == 600 && storeWritable() && !storeStatus().recoveredLog && !storeStatus().syncOff, tag);
 
     // 2) 损坏活跃主档（Set1 vault_2.gsv）→ Step 4 无损自愈重建
     deleteBackendKey("vault_2.gsv");
     openAndLoad(items);
     std::vector<uint8_t> healed;
-    require(items.size() == 600 && storeWritable() && storeStatus().notice.empty() &&
+    require(items.size() == 600 && storeWritable() && !storeStatus().recoveredLog && !storeStatus().syncOff &&
                 readBackendKey("vault_2.gsv", healed) && parseGsv2Strict(healed).kind == Gsv2Kind::Valid,
             tag);
 
@@ -1452,7 +1487,7 @@ void runEquivalenceScenario(const std::string& root, GameCloudState cloudState, 
     writeBackendKey("vault_2a.wal", wA);
     writeBackendKey("vault_2b.wal", wB);
     openAndLoad(items);
-    require(storeWritable() && containsStr(storeStatus().notice, "[W114]") && items.size() >= 600, tag);
+    require(storeWritable() && storeStatus().recoveredLog && items.size() >= 600, tag);
 
     // 4) 双 GSV 同毁 → [E308] → ResetEmptyVault 恢复可写且重启干净
     writeBackendKey("vault_1.gsv", {1, 2, 3});
@@ -1460,7 +1495,7 @@ void runEquivalenceScenario(const std::string& root, GameCloudState cloudState, 
     deleteBackendKey("vault_1a.wal");
     deleteBackendKey("vault_1b.wal");
     openAndLoad(items);
-    require(!storeWritable() && containsStr(storeStatus().blockReason, "[E308]") &&
+    require(!storeWritable() && storeStatus().issue == StoreIssue::BrokenVault &&
                 storeStatus().secondaryAction == StoreRecoveryAction::ResetEmptyVault,
             tag);
     std::vector<ItemRecord> resetItems;
@@ -1469,7 +1504,7 @@ void runEquivalenceScenario(const std::string& root, GameCloudState cloudState, 
                 storeWritable() && resetItems.empty(),
             tag);
     openAndLoad(items);
-    require(storeWritable() && items.empty() && storeStatus().blockReason.empty(), tag);
+    require(storeWritable() && items.empty() && storeStatus().issue == StoreIssue::None, tag);
     storeShutdown();
 }
 
@@ -1534,6 +1569,7 @@ int main(int argc, char** argv) {
     const std::string work = root + "\\store-v3-" + std::to_string(GetCurrentProcessId());
     makeDir(work);
 
+    testStoreMessages();
     testBasicAndPingPong();
     testCheckpointAndMultiGen();
     testFaultsSelfHealAndRecovery();

@@ -45,6 +45,9 @@ void setToastAt(Kind kind, const char* title, const char* detail, unsigned long 
                 unsigned long long nowMs) {
     if (!ms || !title || !title[0]) return;
     std::lock_guard<std::mutex> lock(g_toast.mutex);
+    const auto& current = g_toast.state;
+    if (current.kind == Kind::Error && kind != Kind::Error && nowMs >= current.startMs &&
+        nowMs - current.startMs < current.durationMs) return;
     g_toast.state.kind = kind;
     g_toast.state.startMs = nowMs;
     g_toast.state.durationMs = ms;

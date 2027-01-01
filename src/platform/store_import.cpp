@@ -10,16 +10,9 @@ namespace gdia::store_detail {
 
 // ---------------------------------------------------------------- IAGD 批量导入（100% 后端无关，直写对槽主档）
 
-const char* VaultEngine::importIagdBytes(const std::vector<uint8_t>& bytes,
+StoreIssue VaultEngine::importIagdBytes(const std::vector<uint8_t>& bytes,
                                          std::vector<ItemRecord>& out, size_t& skipped) {
-    constexpr auto invalidHeader =
-        "导入失败：导入文件损坏或版本不兼容（文件头校验未通过），请退出游戏移走该文件后重新生成 [E607]";
-    constexpr auto invalidRecord =
-        "导入失败：导入文件损坏或版本不兼容（装备记录校验未通过），请退出游戏移走该文件后重新生成 [E613]";
-    constexpr auto invalidTail =
-        "导入失败：导入文件损坏或版本不兼容（尾部长度异常），请退出游戏移走该文件后重新生成 [E614]";
-
-    if (bytes.size() < kWalHeaderSize) return invalidHeader;
+    if (bytes.size() < kWalHeaderSize) return StoreIssue::ImportHeader;
     WalHeaderV2 h{};
     memcpy(&h, bytes.data(), sizeof(h));
     const auto saved = h.headerCrc;
@@ -28,7 +21,7 @@ const char* VaultEngine::importIagdBytes(const std::vector<uint8_t>& bytes,
         memcmp(h.reserved, "IAGDIMP1", 8) || h.baseVaultId || h.baseGeneration || h.baseSnapshotId ||
         h.baseContentHash || h.baseNextId || !h.baseItemCount || h.baseItemCount > kMaxItems ||
         crc32(reinterpret_cast<const uint8_t*>(&h), sizeof(h)) != saved) {
-        return invalidHeader;
+        return StoreIssue::ImportHeader;
     }
 
     std::unordered_map<std::string, size_t> existing;
@@ -49,7 +42,7 @@ const char* VaultEngine::importIagdBytes(const std::vector<uint8_t>& bytes,
         WalRecordHeader hdr{};
         if (!validWalRecordHeaderAtV2(bytes, pos, hdr, false) || hdr.seq != i || hdr.itemId != i ||
             hdr.op != kWalOpAdd) {
-            return invalidRecord;
+            return StoreIssue::ImportRecord;
         }
         pos += kWalRecordHeaderSize;
         const auto* p = bytes.data() + pos;
@@ -57,10 +50,10 @@ const char* VaultEngine::importIagdBytes(const std::vector<uint8_t>& bytes,
         ParsedWalRecord rec;
         if (pos > bytes.size() || crc32(p, hdr.payloadLen) != hdr.payloadCrc ||
             !decodeCompactPayload(p, hdr.payloadLen, i, rec.item) || rec.item.stackSize != 1) {
-            return invalidRecord;
+            return StoreIssue::ImportRecord;
         }
         const auto key = extractIagdIdentity(rec.item);
-        if (key.empty()) return invalidRecord;
+        if (key.empty()) return StoreIssue::ImportRecord;
         auto it = existing.find(key);
         if (it != existing.end() && it->second) {
             --it->second;
@@ -68,10 +61,10 @@ const char* VaultEngine::importIagdBytes(const std::vector<uint8_t>& bytes,
             continue;
         }
         if (out.size() + adds.size() >= kMaxItems)
-            return "导入暂缓：导入后将超过 50 万件上限，请腾出空间后重启游戏 [E608]";
+            return StoreIssue::ImportFull;
         const auto limit = (std::numeric_limits<uint32_t>::max)();
         if (nextId_ + adds.size() >= limit)
-            return "导入失败：装备库编号已达上限，无法继续添加，原导入文件已保留 [E609]";
+            return StoreIssue::ImportId;
 
         const auto offset = static_cast<uint32_t>(adds.size());
         rec.item.id = nextId_ + offset;
@@ -79,10 +72,10 @@ const char* VaultEngine::importIagdBytes(const std::vector<uint8_t>& bytes,
         mainSize += kFrameOverhead + rec.payload.size();
         adds.push_back(std::move(rec));
     }
-    if (pos != bytes.size()) return invalidTail;
-    if (adds.empty()) return nullptr;
+    if (pos != bytes.size()) return StoreIssue::ImportTail;
+    if (adds.empty()) return StoreIssue::None;
     if (mainSize > kMaxVaultFileBytes)
-        return "导入失败：导入后存档体积过大，请减少本次导入的装备数量 [E610]";
+        return StoreIssue::ImportSize;
 
     // 合并全部存量 + 本批新增，直接生成目标主档快照
     std::unordered_map<uint32_t, std::vector<uint8_t>> mergedAdded = walItems_;
@@ -102,12 +95,12 @@ const char* VaultEngine::importIagdBytes(const std::vector<uint8_t>& bytes,
         const std::vector<uint8_t> gsv1Bytes =
             buildGsv2SnapshotFromTable(nextPayloads, nextNextId, vaultId_, 2, snap2, &nextHash);
         if (gsv1Bytes.size() > kMaxVaultFileBytes)
-            return "导入失败：导入后存档体积过大，请减少本次导入的装备数量 [E610]";
+            return StoreIssue::ImportSize;
 
         {
             BackendBatchGuard batch(*backend_);
             if (!backend_->writeKey(kGsvKeys[0], gsv1Bytes))
-                return "导入失败：写入装备库失败，原导入文件已保留，确认装备库可写后重启游戏即可自动重试 [E611]";
+                return StoreIssue::ImportWrite;
 
             const std::vector<uint8_t> gsv2Bytes =
                 buildGsv2SnapshotFromTable(nextPayloads, nextNextId, vaultId_, 1, snap1);
@@ -138,9 +131,9 @@ const char* VaultEngine::importIagdBytes(const std::vector<uint8_t>& bytes,
         const std::vector<uint8_t> nextMainBytes =
             buildGsv2SnapshotFromTable(nextPayloads, nextNextId, vaultId_, targetGen, targetSnap, &nextHash);
         if (nextMainBytes.size() > kMaxVaultFileBytes)
-            return "导入失败：导入后存档体积过大，请减少本次导入的装备数量 [E610]";
+            return StoreIssue::ImportSize;
         if (!backend_->writeKey(kGsvKeys[targetSet], nextMainBytes))
-            return "导入失败：写入装备库失败，原导入文件已保留，确认装备库可写后重启游戏即可自动重试 [E611]";
+            return StoreIssue::ImportWrite;
 
         activeSet_ = targetSet;
         generation_ = targetGen;
@@ -163,7 +156,7 @@ const char* VaultEngine::importIagdBytes(const std::vector<uint8_t>& bytes,
 
     out.reserve(out.size() + count);
     for (auto& rec : adds) out.push_back(std::move(rec.item));
-    return nullptr;
+    return StoreIssue::None;
 }
 
 void VaultEngine::checkIagdImport(std::vector<ItemRecord>& out) {
@@ -178,7 +171,7 @@ void VaultEngine::checkIagdImport(std::vector<ItemRecord>& out) {
     const std::wstring wsource = toWidePath(source);
     if (!backend_ || backend_->meta().importTag.empty()) {
         if (!wsource.empty() && GetFileAttributesW(wsource.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            importMessage_ = "导入暂缓：无法确定目标装备库，请确认当前账号和云存档设置后重启游戏 [E601]";
+            imported_.issue = StoreIssue::ImportTarget;
         }
         return;
     }
@@ -189,20 +182,20 @@ void VaultEngine::checkIagdImport(std::vector<ItemRecord>& out) {
     if (GetFileAttributesW(wpending.c_str()) == INVALID_FILE_ATTRIBUTES) {
         if (wsource.empty() || !MoveFileExW(wsource.c_str(), wpending.c_str(), MOVEFILE_WRITE_THROUGH)) {
             if (!isMissingWinError(GetLastError())) {
-                importMessage_ = "导入失败：无法接收导入文件，请检查文件是否被占用或受权限限制后重启游戏 [E602]";
+                imported_.issue = StoreIssue::ImportClaim;
             }
             return;
         }
     }
     if (!writable_) {
-        importMessage_ = "导入暂缓：当前装备库暂不可写，请先处理顶部提示后再重启游戏 [E603]";
+        imported_.issue = StoreIssue::ImportBlocked;
         return;
     }
 
     HANDLE file = CreateFileW(wpending.c_str(), GENERIC_READ | DELETE, 0, nullptr, OPEN_EXISTING,
                               FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
-        importMessage_ = "导入失败：无法打开导入文件，请关闭占用程序并检查权限后重启游戏 [E605]";
+        imported_.issue = StoreIssue::ImportOpen;
         return;
     }
     BY_HANDLE_FILE_INFORMATION info{};
@@ -216,20 +209,16 @@ void VaultEngine::checkIagdImport(std::vector<ItemRecord>& out) {
     const size_t before = out.size();
     size_t skipped = 0;
     if (bytes.empty() || !ReadFile(file, bytes.data(), info.nFileSizeLow, &got, nullptr) || got != bytes.size()) {
-        importMessage_ = "导入失败：无法读取导入文件，原文件已保留，请检查文件是否完整可读 [E606]";
-    } else if (const char* error = importIagdBytes(bytes, out, skipped)) {
-        importMessage_ = error;
+        imported_.issue = StoreIssue::ImportRead;
     } else {
-        FILE_DISPOSITION_INFO done{TRUE};
-        const size_t added = out.size() - before;
-        importMessage_ = std::string(backend_->meta().displayName) + "导入完成。";
-        if (added == 0) {
-            importMessage_ += "这批装备共 " + std::to_string(skipped) + " 件，库中都已存在，未重复添加。";
-        } else {
-            importMessage_ += "新增 " + std::to_string(added) + " 件，跳过已有装备 " + std::to_string(skipped) + " 件。";
-        }
-        if (!SetFileInformationByHandle(file, FileDispositionInfo, &done, sizeof(done))) {
-            importMessage_ += " 导入文件未能自动清理，请退出游戏后手动移走 [E612]";
+        imported_.issue = importIagdBytes(bytes, out, skipped);
+        if (imported_.issue == StoreIssue::None) {
+            imported_.completed = true;
+            imported_.added = static_cast<uint32_t>(out.size() - before);
+            imported_.skipped = static_cast<uint32_t>(skipped);
+            FILE_DISPOSITION_INFO done{TRUE};
+            if (!SetFileInformationByHandle(file, FileDispositionInfo, &done, sizeof(done)))
+                imported_.issue = StoreIssue::ImportCleanup;
         }
     }
     CloseHandle(file);

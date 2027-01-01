@@ -13,26 +13,6 @@
 namespace gdia::store_detail {
 namespace {
 
-constexpr const char* kLocalReadErr =
-    "读取本地装备存档失败（文件可能被占用或权限受限），关闭占用程序后点击「重试加载」[E208]";
-constexpr const char* kSteamReadErr =
-    "读取 Steam 云存档失败（可能正在同步或暂不可用），等待同步完成后点击「重试加载」[E212]";
-
-constexpr const char* kLocalHalfSyncHint =
-    "检测到本地装备存档存在更新但主档未同步到位 [E301]：建议先排查网盘/同步工具或关闭占用后点「重试加载」；"
-    "若多次重试仍无果，可点击下方按钮以当前完好旧存档继续。";
-constexpr const char* kLocalStubSyncHint =
-    "检测到旧版存档已升级到新版格式，但新版主存档尚未完整就位 [E301]：请等待同步完成后点击「重试加载」。";
-
-constexpr const char* kSteamHalfSyncHint =
-    "检测到 Steam 云存档尚未同步完整 [E301]：推荐先退出游戏等待 Steam 云同步完成后重开，或点击「重试加载」；"
-    "若多次重开仍无法同步到最新主档，可点击下方按钮放弃未同步改动并以当前旧存档继续。";
-constexpr const char* kSteamStubSyncHint =
-    "检测到另一台设备已升级存档格式，但新版云存档尚未同步到本机 [E301]：请先退出游戏等待 Steam 云同步完成后重开，或点击「重试加载」。";
-
-constexpr const char* kSteamSyncOffNotice =
-    "Steam 云同步已关闭，当前仅保存在本机 Steam 目录。重新开启后，请等 Steam 显示同步完成再换电脑 [W113]";
-
 struct ScopedLibraryLock {
     HANDLE handle = INVALID_HANDLE_VALUE;
 
@@ -80,13 +60,9 @@ class LocalFsBackend final : public IVaultBackend {
 public:
     LocalFsBackend(std::string dir, ScopedLibraryLock lock)
         : dir_(std::move(dir)), lock_(std::move(lock)) {
-        meta_.displayName = "本地库";
+        meta_.logName = "Local";
         meta_.cacheDir = dir_;
         meta_.importTag = "local";
-        meta_.readErrMsg = kLocalReadErr;
-        meta_.halfSyncHint = kLocalHalfSyncHint;
-        meta_.stubSyncHint = kLocalStubSyncHint;
-        meta_.syncNotice = nullptr;
     }
 
     const BackendMeta& meta() const override { return meta_; }
@@ -167,13 +143,11 @@ class SteamRemoteBackend final : public IVaultBackend {
 public:
     SteamRemoteBackend(uint64_t account, std::string cacheDir, bool cloudSyncOn, ScopedLibraryLock lock)
         : lock_(std::move(lock)), importTag_(std::to_string(account)) {
-        meta_.displayName = "Steam 云库";
+        meta_.logName = "Steam";
         meta_.cacheDir = std::move(cacheDir);
         meta_.importTag = importTag_;
-        meta_.readErrMsg = kSteamReadErr;
-        meta_.halfSyncHint = kSteamHalfSyncHint;
-        meta_.stubSyncHint = kSteamStubSyncHint;
-        meta_.syncNotice = cloudSyncOn ? nullptr : kSteamSyncOffNotice;
+        meta_.readError = StoreIssue::CloudRead;
+        meta_.syncOff = !cloudSyncOn;
     }
 
     const BackendMeta& meta() const override { return meta_; }
@@ -224,14 +198,12 @@ private:
 BackendOpenResult createVaultBackend(const std::string& root, GameCloudState cloudState) {
     BackendOpenResult res;
     if (root.empty()) {
-        res.modeLabel = "未知模式";
-        res.blockReason = "打开装备库失败（无法读取系统用户目录），请检查系统环境变量后重启游戏 [E201]";
+        res.issue = StoreIssue::MissingRoot;
         return res;
     }
 
     if (cloudState == GameCloudState::Unknown) {
-        res.modeLabel = "未知模式";
-        res.blockReason = "无法读取游戏云存档设置，已暂停装备存取以防误切存档（请重启游戏或更新盒子）[E202]";
+        res.issue = StoreIssue::CloudUnknown;
         logf("STORE 游戏云存档开关不可读，已锁定只读 [E202]");
         return res;
     }
@@ -240,16 +212,13 @@ BackendOpenResult createVaultBackend(const std::string& root, GameCloudState clo
         platform::win_utf8::ensureDirUtf8(root);
         ScopedLibraryLock lock(acquireLibraryLock(root + "\\library.lock"));
         if (!lock.valid()) {
-            res.modeLabel = "本地库";
             res.cacheDir = root;
-            res.blockReason = "本地装备库已被另一个游戏实例或程序占用，关闭占用后点击「重试加载」[E207]";
+            res.issue = StoreIssue::LocalLocked;
             res.primaryAction = StoreRecoveryAction::RetryReload;
-            res.primaryLabel = "重试加载";
             logf("STORE 本地 library.lock 获取失败（dir=%s）[E207]", root.c_str());
             return res;
         }
         res.cacheDir = root;
-        res.modeLabel = "本地库";
         res.backend = std::make_unique<LocalFsBackend>(root, std::move(lock));
         logf("STORE 已装配后端：本地库（dir=%s）", root.c_str());
         return res;
@@ -259,8 +228,7 @@ BackendOpenResult createVaultBackend(const std::string& root, GameCloudState clo
     uint64_t account = 0;
     const auto status = steam_cloud::connect(account);
     if (status == steam_cloud::Status::Unavailable || account == 0) {
-        res.modeLabel = "Steam 云库";
-        res.blockReason = "游戏开启了云存档，但未检测到 Steam 接口（请退出并通过 Steam 启动游戏，或回主菜单关闭「云存档」改用本地库）[E205]";
+        res.issue = StoreIssue::SteamUnavailable;
         logf("STORE 游戏开启云存档但 Steam Remote Storage 不可用 [E205]");
         return res;
     }
@@ -273,11 +241,9 @@ BackendOpenResult createVaultBackend(const std::string& root, GameCloudState clo
 
     ScopedLibraryLock lock(acquireLibraryLock(cacheDir + "\\library.lock"));
     if (!lock.valid()) {
-        res.modeLabel = "Steam 云库";
         res.cacheDir = cacheDir;
-        res.blockReason = "Steam 装备库缓存目录已被另一个游戏实例或程序占用，关闭占用后点击「重试加载」[E206]";
+        res.issue = StoreIssue::CloudLocked;
         res.primaryAction = StoreRecoveryAction::RetryReload;
-        res.primaryLabel = "重试加载";
         logf("STORE Steam library.lock 获取失败（cacheDir=%s）[E206]", cacheDir.c_str());
         return res;
     }
@@ -294,7 +260,6 @@ BackendOpenResult createVaultBackend(const std::string& root, GameCloudState clo
     }
 
     res.cacheDir = cacheDir;
-    res.modeLabel = "Steam 云库";
     res.backend = std::make_unique<SteamRemoteBackend>(account, cacheDir, cloudSyncOn, std::move(lock));
     return res;
 }

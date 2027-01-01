@@ -1,5 +1,7 @@
 // dxgi Present 钩子 + ImGui 面板（渲染线程）。复用 overlay/ 里已验证过的做法。
-#include "gdia.h"
+#include "platform/log.h"
+#include "app/runtime_state.h"
+#include "ui/present.h"
 
 #include <d3d11.h>
 #include <dxgi1_2.h>

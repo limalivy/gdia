@@ -14,6 +14,7 @@
 #include "core/library.h"
 #include "core/store_port.h"
 #include "platform/store_control.h"
+#include "app/store_messages.h"
 #include "platform/user_prefs.h"
 #include "ui/panel_host.h"
 
@@ -77,7 +78,7 @@ public:
         s.vault.pendingInsertCount = lib::pendingCount();
         s.vault.descIndexFailedCount = lib::descIndexFailedCount();
         s.vault.storeModeLabel = "隔离临时副本（绝不改动原档）";
-        s.vault.storeUi.status = storeStatus();
+        s.vault.storeUi.status = messages::storeView(storeStatus());
         s.vault.storeUi.issueText = s.vault.storeUi.status.blockReason;
 
         // 完整回显本机偏好，防止沙盒打开设置时覆写已有开关
@@ -85,8 +86,7 @@ public:
         s.settings.lootFilterAvailable = false;
         s.settings.prefsInitialized = platform::user_prefs::initialized();
         if (s.settings.prefsInitialized) {
-            s.settings.groundPickupEnabled = platform::user_prefs::groundPickup();
-            s.settings.exclusiveFsImeSuppress = platform::user_prefs::exclusiveFsImeSuppress();
+            s.settings.interaction = platform::user_prefs::interaction();
             s.settings.lootFilterConfig = platform::user_prefs::lootFilter();
             s.settings.panelLayout = platform::user_prefs::panelLayout();
             s.settings.layoutNeedsUpgrade = platform::user_prefs::layoutNeedsUpgrade();
@@ -114,9 +114,8 @@ public:
         }
     }
 
-    bool setGroundPickupEnabled(bool enabled) override { return platform::user_prefs::setGroundPickup(enabled); }
-    bool setExclusiveFsImeSuppress(bool enabled) override {
-        return platform::user_prefs::setExclusiveFsImeSuppress(enabled);
+    bool setInteraction(const InteractionPrefs& options) override {
+        return platform::user_prefs::setInteraction(options);
     }
     bool setLootFilterConfig(const loot_filter::Config& cfg) override {
         return platform::user_prefs::setLootFilter(cfg);

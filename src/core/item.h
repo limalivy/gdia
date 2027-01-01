@@ -11,7 +11,7 @@
 
 namespace gdia {
 
-// ItemReplicaInfo 的字段（按 iagd 的 GrimTypes.h 对齐 GD 1.3.0.8，sizeof == 0x190）
+// 游戏生成的属性文本，由检索库缓存。
 struct TextLine {
     uint32_t cls = 0;   // GAME::GameTextClass
     std::string text;   // UTF-8
@@ -26,7 +26,7 @@ struct ItemRecord {
     uint64_t timeMs = 0;
     uint32_t level = 0;
     std::string name;     // 显示名（优先用游戏给的名称行）
-    std::string bitmapName;   // 游戏给的贴图名（GetBitmapName），用于从 Items.arc 取图标
+    std::string bitmapName;   // 从 ARZ 读取的贴图名，用于从 ARC 取图标
     std::vector<TextLine> lines;   // 游戏 GetUIDisplayText 生成的本地化文本（含名称/属性/词缀）
     ReturnState returnState = ReturnState::Available;
 

@@ -40,11 +40,10 @@ namespace overlay {
 void showWarnToast(const char*, const char* detail, unsigned long long) { sim.warning = detail; }
 void showAlertToast(const char*, const char*, unsigned long long) {}
 }
-namespace desc_refresh { bool busy() { return sim.refreshing; } }
+namespace desc_refresh { bool maintenanceBusy() { return sim.refreshing; } }
 namespace world_resources { std::string offlineBitmapName(const ItemRecord&) { return {}; } }
 namespace platform::user_prefs {
-bool groundPickup() { return true; }
-bool setGroundPickup(bool) { return true; }
+InteractionPrefs interaction() { return {true, true}; }
 }
 namespace game::ports {
 void* mainPlayer(void*) { return &sim.player; }
@@ -92,7 +91,7 @@ bool depositItem(void* engine, bool busy, ItemRecord& r, const char*) {
     return canDeposit(engine, busy) && lib::add(r, "test");
 }
 std::string activeStorePath() { return {}; }
-bool retryPendingRemoval(void*, bool) { return false; }
+bool retryPendingRemoval(void*, bool, uint64_t) { return false; }
 bool canProcessInserts(void*, bool busy) { return sim.writable && !busy; }
 uint64_t itemContentSignature(const ItemRecord& r) { return r.id; }
 WithdrawCheck checkWithdraw(void*, uint32_t, uint64_t* id) { *id = 1; return WithdrawCheck::Ready; }
@@ -109,7 +108,6 @@ int main() {
     runtime::setMainThreadId(GetCurrentThreadId());
     runtime::setCaptureReady(true);
     runtime::setHookAvailability(true, false);
-    initFromPrefs();
     auto capture = [] { return tryCapture(&sim.intake, &sim.item); };
     check(!tryCapture(&sim.output, &sim.item) && !sim.reads, "只从收货页接收");
     sim.writable = false;

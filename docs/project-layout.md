@@ -1,6 +1,6 @@
 # 项目根目录与迁移说明
 
-> 本文记录仓库目录结构迁移时的实测快照（仓库根目录名保留 `gdia/`）。产品现已由 GDIA 升级为 **GDIB** 并演进为聚焦装备仓库的 Vault-Only 架构（`src/game/ports/` 仅保留 3 个边界门面、`tools/` 精简为 15 个活跃维护脚本），现行部署、架构与存档路径以 [README](../README.md)、[DESIGN](../DESIGN.md) 和 [AGENTS](../AGENTS.md) 为准。
+> 本文保留目录迁移时的快照。产品已由 GDIA 升级为 **GDIB**，仓库目录名沿用 `gdia/`。现行模块职责与测试入口见 [新功能应该放在哪里](../DESIGN.md#新功能应该放在哪里)，安装与存档路径见 [README](../README.md)，开发约定见 [AGENTS](../AGENTS.md)。
 
 项目根目录与 Git 根目录统一为仓库根目录：
 
@@ -51,13 +51,12 @@ gdia/
 ## 从新根目录使用
 
 ```powershell
-cd <repo-root>
-.\build.ps1 -Test
-.\tools\install_proxy.ps1 -Status
-python tools\dump_exports.py "C:\Program Files (x86)\Steam\steamapps\common\Grim Dawn\x64\Game.dll"
+git rev-parse --show-toplevel
+.\build.ps1 -Test -Sandbox
+.\tools\verify-game-abi.ps1 -RequireGame
 ```
 
-`tools/dump_exports.py` 根据自身位置加载 `research/pe.py`，不依赖外层工作区。研究脚本仍可在 `research/` 中直接调用。
+上述命令从 Git 根目录执行。最后一步读取本机游戏 DLL 核对接口，需要已安装游戏。只做离线测试时，运行前两条即可。
 
 ## 迁移与校验记录
 

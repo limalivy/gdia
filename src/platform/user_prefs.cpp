@@ -165,8 +165,8 @@ void init(const std::string& dir) {
     UserPrefs loaded;
     if (!dir.empty()) {
         loaded.layout = loadPanelLayout(dir, &needsUpgrade);
-        loaded.groundPickup = loadGroundPickup(dir);
-        loaded.exclusiveFsImeSuppress = loadExclusiveFsImeSuppress(dir);
+        loaded.interaction.groundPickup = loadGroundPickup(dir);
+        loaded.interaction.exclusiveFsImeSuppress = loadExclusiveFsImeSuppress(dir);
         loaded.lootFilter = loadLootFilter(dir);
     }
     {
@@ -176,7 +176,8 @@ void init(const std::string& dir) {
         g_state.layoutUpgradePending = needsUpgrade;
         g_state.loaded = !dir.empty();
     }
-    logf("IME 独占全屏防切出设置：%s", loaded.exclusiveFsImeSuppress ? "开" : "关");
+    logf("地面拾取自动入库设置：%s", loaded.interaction.groundPickup ? "开" : "关");
+    logf("IME 独占全屏防切出设置：%s", loaded.interaction.exclusiveFsImeSuppress ? "开" : "关");
 }
 
 bool initialized() {
@@ -211,34 +212,27 @@ bool setPanelLayout(const PanelLayoutPrefs& raw) {
     return ok;
 }
 
-bool groundPickup() {
+InteractionPrefs interaction() {
     std::lock_guard<std::mutex> lk(g_state.mu);
-    return g_state.prefs.groundPickup;
+    return g_state.prefs.interaction;
 }
 
-bool setGroundPickup(bool enabled) {
+bool setInteraction(const InteractionPrefs& options) {
     std::string dir;
+    InteractionPrefs previous;
     {
         std::lock_guard<std::mutex> lk(g_state.mu);
-        g_state.prefs.groundPickup = enabled;
+        previous = g_state.prefs.interaction;
+        g_state.prefs.interaction = options;
         dir = g_state.dir;
     }
-    return !dir.empty() && saveGroundPickup(dir, enabled);
-}
-
-bool exclusiveFsImeSuppress() {
-    std::lock_guard<std::mutex> lk(g_state.mu);
-    return g_state.prefs.exclusiveFsImeSuppress;
-}
-
-bool setExclusiveFsImeSuppress(bool enabled) {
-    std::string dir;
-    {
-        std::lock_guard<std::mutex> lk(g_state.mu);
-        g_state.prefs.exclusiveFsImeSuppress = enabled;
-        dir = g_state.dir;
-    }
-    return !dir.empty() && saveExclusiveFsImeSuppress(dir, enabled);
+    if (dir.empty()) return false;
+    // 本次游戏立即生效。只写发生变化的键，保留现有 INI 格式和其它偏好。
+    const bool pickupOk = previous.groundPickup == options.groundPickup ||
+                          saveGroundPickup(dir, options.groundPickup);
+    const bool imeOk = previous.exclusiveFsImeSuppress == options.exclusiveFsImeSuppress ||
+                       saveExclusiveFsImeSuppress(dir, options.exclusiveFsImeSuppress);
+    return pickupOk && imeOk;
 }
 
 loot_filter::Config lootFilter() {

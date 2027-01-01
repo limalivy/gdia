@@ -60,17 +60,9 @@ SelfTestResult runStartupSelfTest(void* engine, const SelfTestSamples& samples) 
         res.skipped = true;
         return res;
     }
-    if (abiReadOnlyLock()) {
-        res.ok = false;
-        res.failReason = "已处于 ABI 只读熔断状态";
-        return res;
-    }
     auto fail = [&](const char* code, const char* reason, AbiFailure kind = AbiFailure::SelfTest) {
-        res.ok = false;
-        res.failReason = reason ? reason : "接口自检失败";
-        latchAbiFailure(kind, code);
-        if (kind != AbiFailure::SelfTest) latchAbiFailure(AbiFailure::SelfTest, code);
-        logf("FATAL 进世界接口自检未通过（%s），已切换为只读保护 [%s]", res.failReason.c_str(), abiLockCode());
+        latchAbiFailure(kind, code, true);
+        logf("FATAL 进世界接口自检未通过（%s），已切换为只读保护 [%s]", reason, abiLockCode());
         return res;
     };
 

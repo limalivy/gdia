@@ -12,5 +12,11 @@ WNDPROC origWndProc();
 // 客户区坐标是否落在面板矩形内（input.cpp）
 bool pointInPanel(int x, int y);
 
+// 窗口消息与呈现状态由输入层和绘制层共用。
+void feedMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+bool isGameMessageContext(HWND msgHwnd);
+bool isPresentAliveForInput();
+bool isPresentStalled();
+
 }  // namespace overlay
 }  // namespace gdia

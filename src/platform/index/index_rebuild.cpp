@@ -174,10 +174,7 @@ bool writeSchemaV2TempAndReplace(const std::string& targetPath, size_t count, co
     }
     if (staleRejected) {
         removeDiskFile(tmp);
-        if (infoOut) {
-            infoOut->staleRejected = true;
-            infoOut->failReason = DescRebuildFailReason::StaleRejected;
-        }
+        if (infoOut) infoOut->failReason = DescRebuildFailReason::StaleRejected;
         logf("DESC 异步重建期间装备库发生变更，已放弃覆盖新缓存");
         return false;
     }

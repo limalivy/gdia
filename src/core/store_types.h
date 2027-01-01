@@ -1,4 +1,5 @@
 #pragma once
+#include "core/error_codes.h"
 // 存储公共纯值类型（零函数、零平台头）：供 core / game / ui / platform 共享，避免透传底层控制接口。
 
 #include <cstdint>
@@ -22,7 +23,20 @@ enum class StoreRecoveryResult : uint8_t {
     CancelledReloadedWritable, // 破坏性操作前复核发现文件已更新，已取消覆盖并自动重载恢复可写
 };
 
+// 存储层只提供事实，界面层根据模式和操作生成文案。
 struct StoreStatus {
+    bool writable = false;
+    GameCloudState mode = GameCloudState::Unknown;
+    StoreIssue issue = StoreIssue::None;
+    uint32_t unsupportedVersion = 0;
+    bool recoveredLog = false;
+    bool syncOff = false;
+    StoreRecoveryAction primaryAction = StoreRecoveryAction::None;
+    StoreRecoveryAction secondaryAction = StoreRecoveryAction::None;
+    ImportResult imported;
+};
+
+struct StoreStatusView {
     bool writable = false;
     std::string modeLabel;                       // 如 "本地库" / "Steam 云库" / "未知模式"
     std::string blockReason;                     // 非空 = 当前只读原因（含唯一 [E###] 编号与明确处置步骤）
@@ -35,7 +49,7 @@ struct StoreStatus {
 };
 
 struct StoreRecoveryUiState {
-    StoreStatus status;
+    StoreStatusView status;
     std::string issueText;      // 非空 = 当前只读或阻断原因（实时优先反映运行期游戏接口不兼容保护）
     std::string importMessage;
     bool pending = false;
@@ -44,6 +58,12 @@ struct StoreRecoveryUiState {
 };
 
 enum class DeleteStatus : uint8_t { Ready, Pending, Failed };
+
+struct RefreshFailure {
+    DescRebuildFailReason reason = DescRebuildFailReason::None;
+    long failed = 0;
+    long total = 0;
+};
 
 enum class DescRepairStatus : uint8_t { Idle, Running, Succeeded, Failed };
 

@@ -24,7 +24,6 @@
 #include "game/ports/stash_port.h"
 #include "game/ports/world_port.h"
 #include "game/symbols.h"
-#include "gdia.h"
 #include "platform/arz.h"
 
 namespace gdia {
@@ -324,7 +323,8 @@ void testSymbolTableInvariants() {
 
     for (size_t i = 0; i < count; ++i) {
         const SymDef& s = table[i];
-        CHECK(s.module != nullptr && s.module[0] != '\0');
+        CHECK(s.module != nullptr && (std::strcmp(s.module, "Game.dll") == 0 ||
+                                      std::strcmp(s.module, "Engine.dll") == 0));
         CHECK(s.name != nullptr && s.name[0] != '\0');
         CHECK(s.slot != nullptr);
         CHECK(s.rva == 0);
@@ -687,90 +687,59 @@ void testHookInstallPlanRecoveryAndRollback() {
     };
 
     auto ptr = [](uintptr_t n) { return reinterpret_cast<void*>(0x20000 + n * 0x10); };
-    void* origs[8] = {};
+    void* origs[6]{};
+    HookSpec required[] = {{"AddItem", ptr(1), ptr(101), &origs[0]},
+                           {"AddItemDrop", ptr(2), ptr(102), &origs[1]},
+                           {"Update", ptr(3), ptr(103), &origs[2]}};
+    HookSpec filter[] = {{"PassLootFilter", ptr(4), ptr(104), &origs[3]}};
+    HookSpec pickup[] = {{"ExecutePickup", ptr(5), ptr(105), &origs[4]},
+                         {"GiveItemToCharacter", ptr(6), ptr(106), &origs[5]}};
+    auto install = [&] {
+        return runHookInstallPlan(ops, required, std::size(required), filter, std::size(filter),
+                                  pickup, std::size(pickup));
+    };
 
-    // 7.1 场景 A：批量启用全部成功
     g_mh = {};
-    HookSpec reqA[3] = {{"AddItem", ptr(1), ptr(101), &origs[0]},
-                        {"AddItemDrop", ptr(2), ptr(102), &origs[1]},
-                        {"Update", ptr(3), ptr(103), &origs[2]}};
-    HookSpec optA[2] = {{"Unpause", ptr(4), ptr(104), &origs[3]},
-                        {"PeekMsg", ptr(5), ptr(105), &origs[4]}};
-    HookSpec grpA[3] = {{"ExecPickup", ptr(6), ptr(106), &origs[5]},
-                        {"RemEnt", ptr(7), ptr(107), &origs[6]},
-                        {"GiveItem", ptr(8), ptr(108), &origs[7]}};
-    HookInstallReport rA = runHookInstallPlan(ops, reqA, 3, optA, 2, grpA, 3);
-    CHECK(rA.requiredOk && rA.batchEnableOk && rA.atomicGroupEnabled && !rA.rolledBack);
-    CHECK(g_mh.hooks.size() == 8);
+    const auto all = install();
+    CHECK(all.requiredOk && all.batchEnableOk && all.atomicGroupEnabled && !all.rolledBack);
+    CHECK(g_mh.hooks.size() == 6 && filter[0].enabled);
+    for (size_t i = 0; i < std::size(origs); ++i) CHECK(origs[i] == ptr(i + 1));
 
-    // 7.2 场景 B：批量启用在可选钩子 optB[1] 失败
-    g_mh = {};
-    g_mh.failEnableTarget = ptr(5);
-    HookSpec reqB[3] = {{"AddItem", ptr(1), ptr(101), &origs[0]},
-                        {"AddItemDrop", ptr(2), ptr(102), &origs[1]},
-                        {"Update", ptr(3), ptr(103), &origs[2]}};
-    HookSpec optB[2] = {{"Unpause", ptr(4), ptr(104), &origs[3]},
-                        {"PeekMsg", ptr(5), ptr(105), &origs[4]}};
-    HookSpec grpB[3] = {{"ExecPickup", ptr(6), ptr(106), &origs[5]},
-                        {"RemEnt", ptr(7), ptr(107), &origs[6]},
-                        {"GiveItem", ptr(8), ptr(108), &origs[7]}};
-    HookInstallReport rB = runHookInstallPlan(ops, reqB, 3, optB, 2, grpB, 3);
-    CHECK(rB.requiredOk && !rB.batchEnableOk && !rB.rolledBack);
-    CHECK(reqB[0].enabled && reqB[1].enabled && reqB[2].enabled);
-    CHECK(optB[0].enabled && !optB[1].enabled && !optB[1].created);
-    CHECK(origs[3] == ptr(4) && !origs[4]);
-    CHECK(rB.atomicGroupEnabled);
-    CHECK(g_mh.find(ptr(5)) == nullptr);
-    CHECK(g_mh.hooks.size() == 7);
-
-    // H01 恢复暂停时不得再调用已移除的跳板。移除失败须停止安装并回滚。
+    // 可选过滤失败，必需项与地面拾取仍然可以启用。
     g_mh = {};
     g_mh.failEnableTarget = ptr(4);
-    const auto unpause = runHookInstallPlan(ops, reqB, 3, optB, 2, nullptr, 0);
-    CHECK(unpause.requiredOk && !origs[3] && origs[4] == ptr(5));
+    const auto withoutFilter = install();
+    CHECK(withoutFilter.requiredOk && !withoutFilter.batchEnableOk && !withoutFilter.rolledBack);
+    CHECK(required[0].enabled && required[1].enabled && required[2].enabled);
+    CHECK(!filter[0].enabled && !filter[0].created && !origs[3] && !g_mh.find(ptr(4)));
+    CHECK(withoutFilter.atomicGroupEnabled && g_mh.hooks.size() == 5);
+
+    // 可选项卸载失败或任一必需项启用失败，都应完全回滚。
     g_mh = {};
     g_mh.failEnableTarget = g_mh.failRemoveTarget = ptr(4);
-    const auto failedRemove = runHookInstallPlan(ops, reqB, 3, optB, 2, nullptr, 0);
+    const auto failedRemove = install();
     CHECK(!failedRemove.requiredOk && failedRemove.rolledBack && !g_mh.initialized && !origs[3]);
+    for (int i = 1; i <= 3; ++i) {
+        g_mh = {};
+        g_mh.failEnableTarget = ptr(i);
+        const auto failed = install();
+        CHECK(!failed.requiredOk && failed.rolledBack && !failed.atomicGroupEnabled);
+        CHECK(!g_mh.initialized && g_mh.uninitCalls == 1 && g_mh.hooks.empty());
+        for (auto* original : origs) CHECK(!original);
+    }
 
-    // 7.3 场景 C：批量启用在必需钩子 reqC[2] 失败 -> 全量回滚
-    g_mh = {};
-    g_mh.failEnableTarget = ptr(3);
-    HookSpec reqC[3] = {{"AddItem", ptr(1), ptr(101), &origs[0]},
-                        {"AddItemDrop", ptr(2), ptr(102), &origs[1]},
-                        {"Update", ptr(3), ptr(103), &origs[2]}};
-    HookSpec optC[2] = {{"Unpause", ptr(4), ptr(104), &origs[3]},
-                        {"PeekMsg", ptr(5), ptr(105), &origs[4]}};
-    HookSpec grpC[3] = {{"ExecPickup", ptr(6), ptr(106), &origs[5]},
-                        {"RemEnt", ptr(7), ptr(107), &origs[6]},
-                        {"GiveItem", ptr(8), ptr(108), &origs[7]}};
-    HookInstallReport rC = runHookInstallPlan(ops, reqC, 3, optC, 2, grpC, 3);
-    CHECK(!rC.requiredOk && rC.rolledBack && !rC.atomicGroupEnabled);
-    CHECK(!g_mh.initialized && g_mh.uninitCalls == 1);
-    CHECK(g_mh.hooks.empty());
-    for (auto* original : origs) CHECK(!original);
-
-    // 7.4 场景 D：原子地面拾取组第 2 个钩子启用失败 -> 整组 3 个钩子全部回滚
-    g_mh = {};
-    g_mh.failEnableTarget = ptr(7);
-    HookSpec reqD[3] = {{"AddItem", ptr(1), ptr(101), &origs[0]},
-                        {"AddItemDrop", ptr(2), ptr(102), &origs[1]},
-                        {"Update", ptr(3), ptr(103), &origs[2]}};
-    HookSpec optD[1] = {{"Unpause", ptr(4), ptr(104), &origs[3]}};
-    HookSpec grpD[3] = {{"ExecPickup", ptr(6), ptr(106), &origs[5]},
-                        {"RemEnt", ptr(7), ptr(107), &origs[6]},
-                        {"GiveItem", ptr(8), ptr(108), &origs[7]}};
-    HookInstallReport rD = runHookInstallPlan(ops, reqD, 3, optD, 1, grpD, 3);
-    CHECK(rD.requiredOk && !rD.rolledBack && !rD.atomicGroupEnabled);
-    CHECK(g_mh.find(ptr(6)) == nullptr && g_mh.find(ptr(7)) == nullptr && g_mh.find(ptr(8)) == nullptr);
-    CHECK(g_mh.hooks.size() == 4);
-    CHECK(!origs[5] && !origs[6] && !origs[7]);
-
-    // 原子组在创建阶段中途失败也会释放已创建的跳板
-    g_mh = {};
-    g_mh.failCreateTarget = ptr(7);
-    const auto partial = runHookInstallPlan(ops, reqA, 3, optA, 2, grpA, 3);
-    CHECK(partial.requiredOk && !partial.atomicGroupEnabled && !origs[5] && !g_mh.find(ptr(6)));
+    // 任一拾取目标创建或启用失败时，撤销整组，保留仓库和过滤。
+    for (int i : {5, 6}) {
+        for (bool failCreate : {true, false}) {
+            g_mh = {};
+            if (failCreate) g_mh.failCreateTarget = ptr(i);
+            else g_mh.failEnableTarget = ptr(i);
+            const auto partial = install();
+            CHECK(partial.requiredOk && !partial.rolledBack && !partial.atomicGroupEnabled);
+            CHECK(!g_mh.find(ptr(5)) && !g_mh.find(ptr(6)));
+            CHECK(g_mh.hooks.size() == 4 && filter[0].enabled && !origs[4] && !origs[5]);
+        }
+    }
 }
 
 // ---- 8) 进世界活体自检探针测试（正例 + 8 类异常均锁只读并告警，且所有临时探针零泄漏）
@@ -845,7 +814,7 @@ void testStartupCanarySelfTest() {
 
     auto resetEnv = [&]() {
         env = {};
-    resetAbiGuardsForTest();
+        resetAbiGuardsForTest();
         api() = Api{};
         static int dummyEngine = 1, dummyPlayer = 2, dummyObjMgr = 3;
         (void)dummyEngine;
@@ -915,7 +884,10 @@ void testStartupCanarySelfTest() {
     {
         const SelfTestResult r = runStartupSelfTest(&engineTok, samples);
         CHECK(!r.ok && !r.skipped && abiReadOnlyLock() && selfTestFailed());
-        CHECK(env.notifyCount >= 1);
+        CHECK(env.notifyCount == 1 && abiLockCode() && std::string(abiLockCode()) == "E105");
+        const auto again = runStartupSelfTest(&engineTok, samples);
+        CHECK(!again.ok && again.skipped && env.notifyCount == 1 && env.created == 0 &&
+              abiLockCode() && std::string(abiLockCode()) == "E105");
     }
 
     // 8.3 反例：CreateItem 失败 -> 只读并告警
@@ -1007,7 +979,7 @@ void testStartupCanarySelfTest() {
         void* badVt[1] = {reinterpret_cast<void*>(tailBadFn)};
         struct { void** vt; } fakeObj{badVt};
         setDisplayTextSlotForTest(0);
-        setGameTextLineStride(64, true);
+        setGameTextLineStride(64);
         ItemRecord rec{};
         DisplayTextBuffer scratch{};
         const auto st = fillDisplayText(&engineTok, &fakeObj, rec, true, &scratch);

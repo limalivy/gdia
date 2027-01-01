@@ -135,12 +135,7 @@ ImeBarView currentBarView() {
 }
 
 bool exclusiveFsSuppressEnabled() {
-    return platform::user_prefs::exclusiveFsImeSuppress();
-}
-
-bool setExclusiveFsSuppressEnabled(bool enabled) {
-    logf("IME 独占全屏防切出设置已切换：%s", enabled ? "开" : "关");
-    return platform::user_prefs::setExclusiveFsImeSuppress(enabled);
+    return platform::user_prefs::interaction().exclusiveFsImeSuppress;
 }
 
 bool isFullscreenSuppressed() {

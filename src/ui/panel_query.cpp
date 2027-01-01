@@ -16,15 +16,14 @@ double elapsedMs(SteadyClock::duration d) {
 }  // namespace
 
 bool collectMatches(const IPanelHost& host, DescQueryIdsResult& res, const DescQueryParams& params,
-                    bool grouped, uint64_t ver, panel::GroupedRows& groups, size_t& matchedCount,
-                    bool restrictToSnapshot) {
-    const bool needSnapshot = restrictToSnapshot || grouped || params.sort == 4;
+                    uint64_t ver, panel::GroupedRows& groups, size_t& matchedCount) {
+    const bool needSnapshot = params.restrictToSnapshot || params.grouped || params.sort == 4;
     std::shared_ptr<const ItemList> items;
     if (needSnapshot) {
         uint64_t snapshotVer = 0;
         items = host.reader().readSnapshot(&snapshotVer);
         if (!items || snapshotVer != ver) return false;
-        if (restrictToSnapshot) {
+        if (params.restrictToSnapshot) {
             std::vector<uint32_t> filtered;
             filtered.reserve(res.ids.size());
             for (uint32_t id : res.ids) {
@@ -36,7 +35,7 @@ bool collectMatches(const IPanelHost& host, DescQueryIdsResult& res, const DescQ
             res.ids = std::move(filtered);
         }
     }
-    if (grouped) {
+    if (params.grouped) {
         groups = panel::groupMatches(*items, res.ids, params.pinnedId, params.sort == 4);
         size_t kept = groups.ids.size();
         for (const auto& [repId, members] : groups.members) {
@@ -295,8 +294,7 @@ bool PanelQueryStore::executeQuery(WorkerState& state, const IPanelHost& host, u
 
     size_t matchedCount = 0;
     panel::GroupedRows groups;
-    if (ok && !collectMatches(host, res, params, params.grouped, ver, groups, matchedCount,
-                              params.restrictToSnapshot)) return true;
+    if (ok && !collectMatches(host, res, params, ver, groups, matchedCount)) return true;
 
     const double ms = elapsedMs(SteadyClock::now() - started);
     std::lock_guard<std::mutex> lk(state.mu);
@@ -471,12 +469,9 @@ const ItemRecord* PanelQueryStore::loadDetailSlot(const IPanelHost& host, int sl
     return &slot.record;
 }
 
-uint64_t PanelQueryStore::submitForTest(const IPanelHost& host, const DescQueryParams& params, uint64_t ver,
-                                        bool needTypes, bool grouped, bool restrictToSnapshot) {
-    auto request = params;
-    request.grouped = grouped;
-    request.restrictToSnapshot = restrictToSnapshot;
-    submitQuery(host, request, ver, needTypes);
+uint64_t PanelQueryStore::submitForTest(const IPanelHost& host, const DescQueryParams& params,
+                                        uint64_t ver, bool needTypes) {
+    submitQuery(host, params, ver, needTypes);
     return submittedSeq_;
 }
 

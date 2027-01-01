@@ -4,6 +4,15 @@
 // - 覆盖层门控状态（overlayReady / panelVisible / panelBlockMouse / panelBlockKeyboard / panelRect）由 ui/ 写入。
 #include <cstdint>
 
+struct ID3D11Device;
+
+namespace gdia {
+// 渲染线程只读取会话状态，图标纹理由持有设备的线程更新。
+bool storeInitialized();
+bool refreshBusy();       // 正在重建缓存（Present 帧状态机期间禁止收起面板）
+void pumpGameIcons(ID3D11Device* device);
+}  // namespace gdia
+
 namespace gdia::runtime {
 
 struct PanelRect {

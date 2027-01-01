@@ -42,10 +42,10 @@ void drawGroundPickupOption(IPanelHost& host, const PanelHostSnapshot& snap, Pan
     if (resetFailed) popups.pickupSaveFailed = false;
     const bool available = snap.settings.groundPickupAvailable;
     const bool writable = snap.vault.storeInitialized && !storeBlocked;
-    bool enabled = snap.settings.groundPickupEnabled;
+    auto options = snap.settings.interaction;
     ImGui::BeginDisabled(!available || !writable || snap.refresh.busy);
-    if (ImGui::Checkbox("捡起装备时自动存入盒子", &enabled))
-        popups.pickupSaveFailed = !host.setGroundPickupEnabled(enabled);
+    if (ImGui::Checkbox("捡起装备时自动存入盒子", &options.groundPickup))
+        popups.pickupSaveFailed = !host.setInteraction(options);
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
         ImGui::SetTooltip(available ? "单人模式下捡起地面未绑定装备时直接存入盒子（不占用背包）。"
@@ -60,10 +60,9 @@ void drawGroundPickupOption(IPanelHost& host, const PanelHostSnapshot& snap, Pan
 void drawExclusiveFsImeOption(IPanelHost& host, const PanelHostSnapshot& snap, PanelPopupState& popups,
                               bool resetFailed) {
     if (resetFailed) popups.imeSaveFailed = false;
-    bool enabled = snap.settings.exclusiveFsImeSuppress;
-    if (ImGui::Checkbox("全屏独占下防输入法切出", &enabled)) {
-        popups.imeSaveFailed = !host.setExclusiveFsImeSuppress(enabled);
-    }
+    auto options = snap.settings.interaction;
+    if (ImGui::Checkbox("全屏独占下防输入法切出", &options.exclusiveFsImeSuppress))
+        popups.imeSaveFailed = !host.setInteraction(options);
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("仅在游戏处于全屏独占模式且盒子面板关闭时生效：\n"
                           "进世界后临时禁用窗口输入法，防止按键弹出中文候选窗把游戏顶出全屏。\n"

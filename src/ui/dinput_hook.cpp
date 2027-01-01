@@ -11,7 +11,8 @@
 
 #include "MinHook.h"
 
-#include "gdia.h"
+#include "platform/log.h"
+#include "app/runtime_state.h"
 #include "ui/dinput_filter.h"
 #include "ui/internal.h"
 #include "ui/executable_module.h"

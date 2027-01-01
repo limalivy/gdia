@@ -1,5 +1,12 @@
 // GDIB.dll 入口：一切初始化都放到独立线程（DllMain 里不能建 D3D 设备）
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
 #include "gdia.h"
+#include "app/notify.h"
+#include "app/store_messages.h"
+#include "platform/log.h"
+#include "ui/present.h"
 #include "game/hooks.h"
 #include "game/ports/abi_guard.h"
 #include "app/live_panel_host.h"
@@ -125,13 +132,9 @@ void notifyRuntimeIncompatibleAsync(const char* titleUtf8, const char* detailUtf
 }
 
 void onAbiFailure(const char* code) {
-    const bool recycle = std::strcmp(code, "E133") == 0;
-    const char* detail = recycle ? "临时装备未能交还引擎，请重启游戏后再试。"
-                                 : "仍可查看和搜索已有装备，暂不能存入或取出，请更新盒子。";
-    char title[128]{};
-    std::snprintf(title, sizeof(title), "装备盒子已切换只读保护 [%s]", code);
-    gdia::overlay::showAlertToast(title, detail, 10000);
-    notifyRuntimeIncompatibleAsync(title, detail);
+    const auto detail = gdia::messages::protectionText(code);
+    gdia::overlay::showAlertToast("装备盒子已切换只读保护", detail.c_str(), 10000);
+    notifyRuntimeIncompatibleAsync("装备盒子已切换只读保护", detail.c_str());
 }
 }  // namespace
 

@@ -168,12 +168,11 @@ VaultEngine::LegacyUpgradeOutcome VaultEngine::tryUpgradeLegacySingleGsv(std::ve
     writable_ = true;
     loadedCleanly_ = true;
     hasDisplaySnapshot_ = true;
-    notice_ = combineNotices(nullptr, backend_->meta().syncNotice);
     updateActiveDisplayPath();
 
     decodeAllFromTable(mainPayloads_, out);
     logf("UPGRADE 已无感完成旧版单槽存档升级（%s，共 %zu 件，含旧日志 %zu 条，vaultId=%llu）",
-         modeLabel_.c_str(), out.size(), replayedLegacyWal, static_cast<unsigned long long>(vaultId_));
+         backend_->meta().logName, out.size(), replayedLegacyWal, static_cast<unsigned long long>(vaultId_));
     return LegacyUpgradeOutcome::Upgraded;
 }
 

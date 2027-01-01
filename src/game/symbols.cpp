@@ -157,7 +157,6 @@ static const SymDef kSymbols[] = {
     {"Game.dll", "?PassLootFilter@Item@GAME@@QEBA_NW4ItemIgnore@InGameUIActorCapture@2@@Z", 0, false,
      (void**)&api().passLootFilter},
 
-    // ---- 输入：与游戏版本无关，但需确认可挂钩
 };
 
 int findUniqueSlotInVtable(void* const* vtable, int maxSlots, const void* targetFn) {

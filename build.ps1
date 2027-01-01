@@ -57,7 +57,7 @@ $vaultSources = @(Get-SourcePaths 'platform\item_codec','platform\store_codec','
 $indexSources = @(Get-SourcePaths 'platform\index\index_db','platform\index\index_query',
     'platform\index\index_write','platform\index\index_rebuild')
 $storeSources = $vaultSources + $indexSources + (Get-SourcePaths 'platform\store_backend')
-$panelSources = @(Get-SourcePaths 'app\panel_reader','ui\panel','ui\panel_query','ui\panel_banners','ui\panel_filters','ui\panel_widgets','ui\panel_popups','ui\toast')
+$panelSources = @(Get-SourcePaths 'app\store_messages','app\panel_reader','ui\panel','ui\panel_query','ui\panel_banners','ui\panel_filters','ui\panel_widgets','ui\panel_popups','ui\toast')
 $bizFiles = @(Get-SourcePaths 'game\world_resources','game\vault_session','game\item_transfer','game\desc_refresh','game\loot_filter_service','app\frame')
 $gameSources = $portSources + $bizFiles + @(Get-SourcePaths 'app\live_panel_host','app\state','game\hooks','game\symbols',
     'ui\present','ui\ime','ui\input','ui\dinput_hook','platform\icons','platform\arz','platform\arc')
@@ -91,12 +91,12 @@ $flags = @(
 
 # ---------- 架构门禁：core 层必须与平台/UI 无关；业务编排层不得直触底层偏移或 game::api()
 $coreFiles = @(Get-ChildItem (Join-Path $root 'src\core') -File -Include *.cpp, *.h -Recurse)
-$leak = $coreFiles | Select-String -Pattern '#\s*include\s*[<"](windows|d3d11|dxgi|imgui|sqlite3|MinHook)'
+$leak = $coreFiles | Select-String -Pattern '#\s*include\s*[<"](windows|d3d11|dxgi|imgui|sqlite3|MinHook|platform/|ui/|game/|app/)'
 if ($leak) {
     $leak | ForEach-Object { Write-Host "core 越层：$($_.Path):$($_.LineNumber) $($_.Line.Trim())" }
     throw 'core 层禁止依赖平台/UI/游戏头'
 }
-$abiLeak = Select-String -LiteralPath $bizFiles -Pattern 'game::api\(\)|kOff[A-Z]|MsvcSackMap|findSRV|game/abi/msvc_abi\.h|MsvcGameTextVector'
+$abiLeak = Select-String -LiteralPath $bizFiles -Pattern 'game::api\(\)|kOff[A-Z]|MsvcSackMap|findSRV|game/(?:abi/msvc_abi|symbols|api)\.h|MsvcGameTextVector'
 if ($abiLeak) {
     $abiLeak | ForEach-Object { Write-Host "业务层越界访问底层 ABI：$($_.Path):$($_.LineNumber) $($_.Line.Trim())" }
     throw '业务编排层（game/* 与 frame.cpp）禁止直调 game::api() 或定义裸偏移'
@@ -120,6 +120,13 @@ if ($storeLeak) {
 
 # ---------- 存档单入口门禁（按调用者允许表阻止绕过 vault_session / library 直改存档）
 $allSrcFiles = @(Get-ChildItem (Join-Path $root 'src') -File -Include *.cpp, *.h -Recurse)
+# 提示编号集中登记，文案留在各展示模块。
+$codePattern = '\b[EW]\d{3}\b'
+$registered = (Select-String -LiteralPath (Join-Path $root 'src\core\error_codes.h') -Pattern $codePattern -AllMatches).Matches.Value
+$unregistered = ($allSrcFiles | Select-String -Pattern $codePattern -AllMatches).Matches.Value |
+    Sort-Object -Unique | Where-Object { $_ -notin $registered }
+if ($unregistered) { throw "请在 core/error_codes.h 登记新增提示编号 $unregistered" }
+
 function Assert-SrcAllowList {
     param(
         [string]$Pattern,
@@ -149,7 +156,7 @@ Assert-SrcAllowList -Pattern '#\s*include\s*"platform/store_control\.h"' -ErrorT
 Assert-SrcAllowList -Pattern '#\s*include\s*"platform/store_internal\.h"' -ErrorTitle '业务与界面层禁止包含 platform/store_internal.h' -AllowedRelativePaths @('src\platform\store_codec.cpp', 'src\platform\store_backend.cpp',
                             'src\platform\store_vault.cpp', 'src\platform\store_legacy.cpp', 'src\platform\store_import.cpp')
 
-Assert-SrcAllowList -Pattern '\b(storeOpenAndLoad|storeOpen|storeInit|storeLoadAll|storeStatus|storeDismissNotice|storeRunRecovery|storeWritable|storeVaultId|storePath|storeImportMessage|storeCanRemove|storeNeedsCheckpoint|storeCheckpointIfNeeded|storeShutdown)\s*\(' -ErrorTitle '仅 vault_session.cpp 允许调用底层存储控制函数' -AllowedRelativePaths @('src\platform\store_control.h', 'src\platform\store_vault.cpp', 'src\game\vault_session.cpp')
+Assert-SrcAllowList -Pattern '\b(storeOpenAndLoad|storeOpen|storeInit|storeLoadAll|storeStatus|storeDismissNotice|storeRunRecovery|storeWritable|storeVaultId|storePath|storeCanRemove|storeNeedsCheckpoint|storeCheckpointIfNeeded|storeShutdown)\s*\(' -ErrorTitle '仅 vault_session.cpp 允许调用底层存储控制函数' -AllowedRelativePaths @('src\platform\store_control.h', 'src\platform\store_vault.cpp', 'src\game\vault_session.cpp')
 
 Assert-SrcAllowList -Pattern '\b(storeAppend|storeRemove|descFill|descUpsert|descDelete)\s*\(' -ErrorTitle '仅 core/library.cpp 与平台存储实现允许调用单条增删与描述增量接口' -AllowedRelativePaths @('src\core\store_port.h', 'src\core\library.cpp',
                             'src\platform\store_vault.cpp', 'src\platform\index\index_write.cpp')
@@ -179,7 +186,6 @@ if ($platLeak) {
     throw 'src/platform/ 禁止反向引入顶层 gdia.h'
 }
 
-$portFiles = @(Get-ChildItem (Join-Path $root 'src\game\ports') -File -Include *.cpp, *.h -Recurse)
 $portLeak = $portFiles | Select-String -Pattern '#\s*include\s*"gdia\.h"'
 if ($portLeak) {
     $portLeak | ForEach-Object { Write-Host "game/ports 层反向引入顶层头：$($_.Path):$($_.LineNumber) $($_.Line.Trim())" }
@@ -307,7 +313,7 @@ if ($Test) {
 
     Write-Host "== 运行双槽存储引擎离线测试（2 GSV + 4 WAL / 内存+本地+Steam 等价 / 故障注入与升级） =="
     $steamTestExe = Join-Path $build 'gdib_steam_store_tests.exe'
-    $steamTestSources = @((Join-Path $root 'tests\steam_store.cpp')) + (Get-Objects ($storeSources + $searchSources))
+    $steamTestSources = @((Join-Path $root 'tests\steam_store.cpp')) + (Get-Objects ($storeSources + $searchSources + (Get-SourcePaths 'app\store_messages')))
     & $Compiler @flags -static -static-libgcc -static-libstdc++ -o $steamTestExe @steamTestSources $sqliteObj
     if ($LASTEXITCODE -ne 0) { throw "双槽存储测试编译失败" }
     $testWork = Join-Path $env:TEMP ("gdib-build-test-" + $PID)
@@ -345,9 +351,8 @@ if ($Test) {
 
     # 跳过 DLL 入口及集成测试中直接编译的实现。
     Write-Host "== 运行存档、取回、地面拾取、ImGui 和渲染状态回归 =="
-    $included = @('src\app\main.cpp', 'src\game\world_resources.cpp', 'src\game\vault_session.cpp',
-                  'src\game\desc_refresh.cpp', 'src\game\loot_filter_service.cpp',
-                  'src\game\hooks.cpp', 'src\ui\present.cpp') | ForEach-Object { Join-Path $root $_ }
+    $included = @('src\app\main.cpp', 'src\game\hooks.cpp', 'src\ui\present.cpp') |
+        ForEach-Object { Join-Path $root $_ }
     $integrationSources = @(Get-Objects ($sources | Where-Object { $_ -notin $included })) +
         @((Join-Path $root 'tests\p1_regression.cpp'), (Join-Path $root 'tests\p1_storage.cpp'))
     $integrationExe = Join-Path $build 'gdib_p1_tests.exe'

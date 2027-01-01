@@ -10,7 +10,6 @@
 #include "game/ports/item_port.h"
 #include "game/ports/world_port.h"
 #include "game/world_resources.h"
-#include "gdia.h"
 #include "platform/log.h"
 #include "platform/user_prefs.h"
 
