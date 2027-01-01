@@ -16,6 +16,7 @@ void resetPanel(HWND hwnd, const char* reason);
 void resetDirectInputFilter();
 void resetText();
 void commitImeResult(const std::wstring& text);
+void resetForTest();
 
 }  // namespace input
 }  // namespace overlay

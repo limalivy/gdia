@@ -1,6 +1,6 @@
 # GDIB 架构与运行机制
 
-面向维护者（产品已由 GDIA 升级为 GDIB，源码内部 C++ 命名空间仍保留 `gdia`）。当前架构聚焦**装备仓库核心能力（Vault-Only）**，采用 **24 项导出符号 + 6 个游戏/消息 MinHook（另含系统 `dinput8` COM 虚表拦截）+ 零游戏内部成员偏移 + 零栈命令 ABI** 的极简耦合设计。玩家操作见 [README](README.md)，构建、验证与必须遵守的约束见 [AGENTS](AGENTS.md)。
+面向维护者（产品已由 GDIA 升级为 GDIB，源码内部 C++ 命名空间仍保留 `gdia`）。当前架构聚焦**装备仓库核心能力（Vault-Only）**，采用 **25 项导出符号 + 6 个游戏/消息 MinHook（另含系统 `dinput8` COM 虚表拦截）+ 零游戏内部成员偏移 + 零栈命令 ABI** 的极简耦合设计。玩家操作见 [README](README.md)，构建、验证与必须遵守的约束见 [AGENTS](AGENTS.md)。
 
 ## 运行结构
 
@@ -8,22 +8,22 @@ GDIB 由 x64 `d3dcompiler_43.dll` 代理和 `GDIB.dll` 组成。代理随 Grim D
 
 | 层 | 职责 | 主要入口 |
 | --- | --- | --- |
-| `app` | 初始化、同进程单实例防重入（按 PID 内核互斥体）与防混装、异步托盘告警、共享状态、游戏线程每帧调度 | `main.cpp`、`frame.cpp`、`state.cpp` |
+| `app` | 初始化、同进程单实例防重入与防混装、异步托盘告警、运行态总线与通知通道、实机面板宿主适配器、游戏线程每帧调度 | `main.cpp`、`frame.cpp`、`state.cpp`、`runtime_state.h`、`notify.h`、`live_panel_host.cpp` |
 | `game/abi` | 公共 ABI 常量与能力位（SSOT）、MSVC 字符串/副本/文本行布局与 128 B 哨兵 | `abi/version_spec.h`、`abi/msvc_abi.h` |
 | `game/ports` | 按业务能力划分的游戏边界门面（对象生命周期 / 世界状态 / 仓库与自检） | `ports/object_lifecycle.cpp`、`world_port.cpp`、`stash_port.cpp` |
-| `game` | 24 项符号表、6 钩子安装计划与回滚、仓库与地面拾取用例编排 | `api.h`、`symbols.cpp`、`hook_plan.h`、`hooks.cpp`、`bridge.cpp` |
-| `core` | 库存、不可变快照、取回队列、拼音与属性筛选/对比、会话判断和存储端口 | `library.cpp`、`panel_model.cpp`、`query.cpp`、`compare.cpp`、`pinyin.cpp`、`session.cpp`、`store_port.h` |
-| `platform` | GSV2/WAL v2 主档、SQLite schema v2、Steam Cloud 自动版本化扫描、UTF-8 工具、Mod 感知 ARZ/ARC 与纯 ARC LRU 图标 | `store.cpp`、`steam_cloud.cpp`、`win_utf8.h`、`arc.cpp`、`arz.cpp`、`icons.cpp` |
-| `ui` | 交换链绘制、ImGui 面板、统一输入门控、IMM32 底部候选栏与悬浮提示 | `present.cpp`、`panel.cpp`、`input.cpp`、`input_gate.h`、`ime.cpp`、`toast.cpp` |
+| `game` | 25 项符号表、6 钩子安装计划与回滚、资源协调、唯一存档业务会话、装备流转、描述刷新与地面过滤 | `api.h`、`symbols.cpp`、`hook_plan.h`、`hooks.cpp`、`world_resources.cpp`、`vault_session.cpp`、`item_transfer.cpp`、`desc_refresh.cpp`、`loot_filter_service.cpp` |
+| `core` | 库存、不可变快照、取回队列、拼音与属性筛选/对比、会话判断、地面过滤、纯偏好与纯存储状态类型和存储端口 | `library.cpp`、`panel_model.cpp`、`query.cpp`、`compare.cpp`、`pinyin.cpp`、`session.cpp`、`loot_filter.cpp`、`user_prefs.h`、`store_types.h`、`store_port.h` |
+| `platform` | 2 GSV + 4 WAL 双槽存储与编解码、SQLite schema v2、统一本机偏好（UTF-16 INI）、Steam Cloud 自动版本化扫描、UTF-8 工具、Mod 感知 ARZ/ARC 与纯 ARC LRU 图标 | `store_codec.cpp`、`store_backend.cpp`、`store_vault.cpp`、`store_desc.cpp`、`user_prefs.cpp`、`steam_cloud.cpp`、`win_utf8.h`、`arc.cpp`、`arz.cpp`、`icons.cpp` |
+| `ui` | 交换链绘制、宿主解耦 ImGui 面板层（`IPanelHost`）、Win32/DirectInput 8 输入与门控、IMM32 底部候选栏与悬浮提示 | `present.cpp`、`panel_host.h`、`panel_query.cpp`、`panel_widgets.h`、`panel_popups.cpp`、`panel.cpp`、`input.cpp`、`dinput_hook.cpp`、`input_gate.h`、`ime.cpp`、`toast.cpp` |
 | `proxy` | 加载主 DLL 并尾跳转发系统 `d3dcompiler_43` 全部 17 项导出 | `d3dcompiler_43_proxy.cpp`、`d3dcompiler_43_exports.inc` |
 
 ### 线程与数据归属
 
-- `GameEngine::Update` 提供游戏线程调度点。游戏线程每帧读取当前角色、模式与共享仓库状态，按需同步活跃 Mod 资源、触发进世界活体自检，并推进取回回填、删除、分帧缓存重建、云模式热切换、冲突裁决与定期合并。
-- `core::lib` 管理装备记录、500,000 件全库上限（`kMaxItems`）、取回队列和数据版本。快照采用 `shared_ptr<const ItemList>`（元素为不可变 `shared_ptr<const ItemRecord>`）配合 `store.cpp` 的紧凑载荷池，变更只替换受影响条目并浅拷贝指针数组，避免面板每帧深拷贝。
+- `GameEngine::Update` 提供游戏线程调度点。游戏线程每帧读取当前角色、模式与共享仓库状态，按需同步活跃 Mod 资源、触发进世界活体自检，并推进取回回填、删除、分帧缓存重建、云模式热切换、存档恢复动作与定期切代。
+- `core::lib` 管理装备记录、500,000 件全库上限（`kMaxItems`）、取回队列和数据版本。快照采用 `shared_ptr<const ItemList>`（元素为不可变 `shared_ptr<const ItemRecord>`）配合 `store_codec.cpp` / `store_vault.cpp` 的紧凑载荷池，变更只替换受影响条目并浅拷贝指针数组，避免面板每帧深拷贝。
 - DXGI 渲染线程从快照和 SQLite `items.desc.db` schema v2 只读连接（`SQLITE_THREADSAFE=1`）驱动筛选、排序与按需详情展示；后台线程异步完成描述库落盘，落盘完成后释放常驻内存中的属性行以降低内存占用。面板提交取回、删除或分帧刷新请求，游戏线程按帧预算处理。
 - 图标系统按规范化贴图路径去重，在渲染线程按需懒加载并维护 512 张上限的 GPU 纹理 LRU 池；淘汰的旧 SRV 延迟至下一帧 `pump()` 释放，启动阶段零全库预加载。图标全部通过本体/资料片/活跃 Mod 的 ARC + ARZ 离线加载（检测到 Mod 切换时自动热重载），不再扫描 `RenderTexture` COM 指针或从 D3D11 Staging 纹理回读落盘。
-- `core/` 只引用标准类型和存储端口，且 `bridge.cpp` / `app/frame.cpp` 只能通过 `src/game/ports/` 访问游戏接口（两项均由 `build.ps1` 编译前门禁校验）。保持游戏 ABI、Windows、D3D11、SQLite 和 ImGui 头在各自的集成层内。
+- `core/` 只引用标准类型和存储端口；`src/game/*.cpp` 与 `app/frame.cpp` 只能通过 `src/game/ports/` 访问游戏接口；`src/ui/panel*.{h,cpp}` 只通过 `IPanelHost` 访问宿主能力且与 Win32/D3D11/游戏/平台彻底解耦（均由 `build.ps1` 编译前门禁校验）。保持游戏 ABI、Windows、D3D11、SQLite 和 ImGui 头在各自的集成层内。
 
 ## 装备转移
 
@@ -51,7 +51,7 @@ GDIB 由 x64 `d3dcompiler_43.dll` 代理和 `GDIB.dll` 组成。代理随 Grim D
 
 1. 面板将取回请求放入纯内存队列并标成「待入仓」，此时不修改任何本地或云存档文件，并支持在列表顶部一键取消排队；详情栏提供带二次确认的「删除」操作，直接从正式库与描述缓存移除记录。
 2. 共享仓库打开后，游戏线程重新检查角色模式、活跃 Mod、只读状态与目标页。严格只使用倒数第二页（只有一页时用该页）；该页空间不足时暂停回填并按本次开仓会话 / 队首 ID / 待取回数量去重弹出一次性提醒，不向前顺延，也不回填收货末页；期间以 200ms 有界间隔复检 `FindNextPosition`，玩家整理出空位后立即自动恢复。
-3. 使用 `Item::CreateItem` 经严格 `tryBuildItemReplica` 与 `verifyReconstructedItem` 回读一致性校验重建副本，经 `FindNextPosition` 与纯只读前置校验（确认当前库可写且 Steam 云未关闭）后调用原版 `AddItem` 回填，单帧最多连续回填 8 件（300ms 内连续音效去重）。回填过程中用 `g_inserting` 抑制再次捕获；共享仓库关闭、退出世界或切换角色时立即回收任何未投递的临时对象。
+3. 使用 `Item::CreateItem` 经严格 `tryBuildItemReplica` 与 `verifyReconstructedItem` 回读一致性校验重建副本，经 `FindNextPosition` 与纯只读前置校验（确认当前库可写且装备仍在库中）后调用原版 `AddItem` 回填，单帧最多连续回填 8 件（300ms 内连续音效去重）。回填过程中用 `g_inserting` 抑制再次捕获；共享仓库关闭、退出世界或切换角色时立即回收任何未投递的临时对象。
 4. 只有在 `AddItem` 返回成功（装备已真实进入共享仓库）后，才修改 GDIB 存档与描述缓存移除对应记录。不再使用也不读取任何磁盘 `return.pending` 文件，取回队列仅限当前进程内存，进程退出或重启后未交付的排队自动取消；若 `AddItem` 成功后移除写盘瞬时失败，仅在当前进程内短时重试移除并暂止后续写入。
 
 普通与专家模式按 `Player::IsHardcore()` 划分。捕获时写入模式，面板按当前模式显示，取回前再次核对。
@@ -86,7 +86,7 @@ GDIB 由 x64 `d3dcompiler_43.dll` 代理和 `GDIB.dll` 组成。代理随 Grim D
 - **显示文本与字体**。捕获、分帧刷新与活体自检从物品主虚表槽位调用游戏的 `GetUIDisplayText`，由游戏按当前语言生成名称、属性和词缀。槽位在初始化阶段通过 `ItemEquipment` 主虚表锚点 O(1) 唯一求得（拒绝 ICF 碰撞）。详情区逐段处理 `^X` 颜色码以及 `^n`、`^-` 等状态，列表按稀有度着色。面板使用原生 **30px**（1.5× 缩放）微软雅黑（`msyh.ttc`，完整中文字形范围）并合并 `seguisym.ttf` 符号范围（`0x2070..0x2BFF`），配合 `OversampleH=1, OversampleV=1, PixelSnapH=true` 将全中文图集稳定控制在 `4096×4096`，界面控件按 `ScaleAllSizes(1.5f)` 同步缩放。
 - **属性与拼音筛选**。关键词按空格切分并要求全匹配，支持中文全拼/首字母匹配（`core/pinyin.cpp`）。数值筛选在包含属性名的同一行生效；原行有数值区间时按区间相交判定。面板筛选与排序通过 SQLite `items.desc.db` schema v2 只读连接及自定义标量函数 `gdib_stat_match` / `gdib_pinyin_match` 执行，与核心层 `core/query.cpp` / `core/panel_model.cpp` 保持等价。固定装备保持可见，取消固定后重新参与匹配。
 - **游戏图标与镶嵌物小图**。主图标和镶嵌物小图共用渲染线程的 **512 张有界 LRU 纹理池**，以规范化贴图路径为键去重。离线路径从基础、资料片及当前活跃 Mod（`GameInfo::GetModName`）的 ARZ 数据库读取 `bitmap`（镶嵌物按 `materiaRecord` 查 `relicBitmap`，缺失时查 `shardBitmap`），再从对应 ARC 资源包按需单张提取并 LZ4 解压 `.tex`（由 DDS 头确定格式），附带内存路径映射缓存与负缓存。资料片从游戏根目录的 `gdx<数字>` 动态发现，活跃 Mod 资源随 Mod 切换热重载，已彻底移除磁盘 `.icon`/`.ovl` 文件与 D3D11 Staging 回读。
-- **存档与缓存**。`items.gsv`（GSV2）与 `items.wal`（WAL v2）保存可恢复的装备本体；`items.desc.db`（SQLite schema v2）保存可重建的描述、筛选索引与详情。主库完整时按有效装备集合清理孤儿描述，支持游戏内统一冲突对比裁决与 `history\` 滚动历史恢复。文件布局、品牌迁移隔离、阈值和同步流程见 [存储格式](docs/store-format.md)。
+- **存档与缓存**。采用 2 GSV + 4 WAL 极简双槽架构（`vault_1.gsv` / `vault_2.gsv` 与 `vault_1a/1b/2a/2b.wal`）保存装备本体，本地磁盘（`LocalFsBackend`）与 Steam Remote Storage（`SteamRemoteBackend`）共享同一套后端无关核心引擎（`store_vault.cpp`）且彻底隔离，日常多机云冲突交由 Steam 官方弹窗统一处理；`items.desc.db`（SQLite schema v2）作为纯本机可重建缓存保存描述、筛选索引与详情，干净载入时自动清理孤儿行。文件布局、阈值、升级与异常恢复见 [存储格式](docs/store-format.md) 与 [双槽存储设计方案](docs/store-v3-design.md)。
 
 ## 会话与输入
 

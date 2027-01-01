@@ -107,6 +107,32 @@ if ([WaitTest]::Run(0, $true) -ne '等待初始化' -or -not [WaitTest]::freed) 
             subprocess.run(["pwsh", "-NoProfile", "-File", path], cwd=ROOT,
                            env=dict(os.environ, TEMP=temp, TMP=temp), check=True, timeout=30)
 
+    def test_smoke_log_contract(self):
+        # 校验 tools/e2e_smoke.ps1 的 F8 / ESC 匹配正则与 src/ui/present.cpp 生产日志格式一致
+        smoke_text = (ROOT / "tools" / "e2e_smoke.ps1").read_text(encoding="utf-8")
+        present_text = (ROOT / "src" / "ui" / "present.cpp").read_text(encoding="utf-8")
+
+        import re
+        f8_pat = re.search(r"Invoke-CheckedKey\s+0x77\s+'([^']+)'", smoke_text)
+        esc_pat = re.search(r"Invoke-CheckedKey\s+0x1B\s+'([^']+)'", smoke_text)
+        self.assertIsNotNone(f8_pat, "e2e_smoke.ps1 缺少 F8 日志契约")
+        self.assertIsNotNone(esc_pat, "e2e_smoke.ps1 缺少 ESC 日志契约")
+        self.assertIn('logf("F8 → 面板意图=%s"', present_text)
+        self.assertIn('logf("ESC → 收起面板")', present_text)
+        self.assertIn('logf("关闭按钮 → 收起面板")', present_text)
+
+        # 用 PowerShell 原生正则验证正例匹配且关闭按钮日志不会被误判为 ESC
+        ps_check = (
+            "$ErrorActionPreference = 'Stop'\n"
+            f"$f8 = '{f8_pat.group(1)}'\n"
+            f"$esc = '{esc_pat.group(1)}'\n"
+            "if ('[00:01] F8 → 面板意图=开' -notmatch $f8) { throw 'F8 正例未命中' }\n"
+            "if ('[00:01] F8 → 面板意图=关' -match $f8) { throw 'F8 反例误命中' }\n"
+            "if ('[00:02] ESC → 收起面板' -notmatch $esc) { throw 'ESC 正例未命中' }\n"
+            "if ('[00:02] 关闭按钮 → 收起面板' -match $esc) { throw '关闭按钮日志误命中 ESC 正则' }\n"
+        )
+        subprocess.run(["pwsh", "-NoProfile", "-Command", ps_check], cwd=ROOT, check=True, timeout=20)
+
 
 if __name__ == "__main__":
     unittest.main()

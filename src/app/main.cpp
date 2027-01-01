@@ -1,5 +1,7 @@
 // GDIB.dll 入口：一切初始化都放到独立线程（DllMain 里不能建 D3D 设备）
 #include "gdia.h"
+#include "app/live_panel_host.h"
+#include "game/symbols.h"
 #include "platform/game_executable.h"
 #include "platform/instance_guard.h"
 #include "platform/win_utf8.h"
@@ -173,7 +175,7 @@ static DWORD WINAPI worker(LPVOID) {
     gdia::logPerfMem("worker.begin", 0.0);
 
     const auto tPreflight = gdia::PerfClock::now();
-    if (!gdia::preflight()) {
+    if (!gdia::game::preflight()) {
         gdia::logf("预检未通过：GDIB 本次不启用 [E102]");
         notifyStartupIncompatible(L"装备盒子暂不支持当前游戏版本 [E102]",
                                   L"游戏可能已更新，盒子已安全停用（不影响正常游戏与已有装备），请更新盒子。");
@@ -182,7 +184,7 @@ static DWORD WINAPI worker(LPVOID) {
     gdia::logPerfMem("worker.preflight", gdia::perfMs(gdia::PerfClock::now() - tPreflight));
 
     const auto tSymbols = gdia::PerfClock::now();
-    const bool symbolsOk = gdia::resolveSymbols();
+    const bool symbolsOk = gdia::game::resolveSymbols();
     gdia::logPerfMem("worker.resolveSymbols", gdia::perfMs(gdia::PerfClock::now() - tSymbols));
     if (!symbolsOk) {
         gdia::logf("符号解析失败：停止初始化，不安装钩子与 overlay [E103]");
@@ -206,6 +208,7 @@ static DWORD WINAPI worker(LPVOID) {
     const auto tOverlay = gdia::PerfClock::now();
     const char* overlayFailCode = nullptr;
     const char* overlayFailReason = nullptr;
+    gdia::overlay::setPanelHost(&gdia::app::livePanelHost());
     const bool overlayOk = gdia::overlay::install(&overlayFailCode, &overlayFailReason);
     gdia::logPerfMem("worker.overlayInstall", gdia::perfMs(gdia::PerfClock::now() - tOverlay));
     gdia::logPerfMem("worker.total", gdia::perfMs(gdia::PerfClock::now() - initStarted));

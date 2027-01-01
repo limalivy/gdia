@@ -1,18 +1,30 @@
-// 只在独立测试进程中构造边界快照、历史以及文件拒写，不向 DLL 增加测试入口。
+// 只在独立测试进程中验证 SQLite 并发点查、无 return.pending 与 50 万件 / 100 MiB 主档体积上限，不向 DLL 增加测试入口。
 #include "core/library.h"
-#include "platform/store.cpp"
+#include "platform/steam_cloud.h"
+#include "platform/store_control.h"
+#include "platform/store_internal.h"
+
+#include <windows.h>
+
+#include <chrono>
+#include <cstdio>
 #include <fstream>
 #include <future>
+#include <mutex>
+
+namespace gdia::store_detail {
+extern std::mutex g_queryExecMu;
+}  // namespace gdia::store_detail
 
 using namespace gdia;
+using namespace gdia::store_detail;
 
 void check(bool ok, const char* message);
 
 static void openLocal(const std::string& dir, std::vector<ItemRecord>& rows) {
     CreateDirectoryW(toWidePath(dir).c_str(), nullptr);
-    check(storeInit(prepareStore(dir, GameCloudState::Disabled)), "打开临时本地库");
-    rows.clear();
-    storeLoadAll(rows);
+    storeOpenAndLoad(dir, GameCloudState::Disabled, rows);
+    check(storeWritable(), "打开临时本地库");
 }
 
 void testStorage(const std::string& root) {
@@ -52,6 +64,7 @@ void testStorage(const std::string& root) {
               "长查询期间独立点查，保留未刷新来源的旧详情");
     }
     storeShutdown();
+
     openLocal(root + "\\return", rows);
     check(storeAppend(item) == 1 && storeCanRemove(1), "本地入库后只读前置校验通过");
     check(GetFileAttributesW(toWidePath(root + "\\return\\return.pending").c_str()) == INVALID_FILE_ATTRIBUTES,
@@ -80,47 +93,34 @@ void testStorage(const std::string& root) {
         for (uint32_t id = 1; id <= lib::kMaxItems; ++id)
             sample.appendRaw(id, raw.data(), static_cast<uint16_t>(raw.size()), computeFramePayCrc(id, raw));
         const auto bytes = buildGsv2SnapshotFromTable(sample, lib::kMaxItems + 1, storeVaultId(), 1, 1);
-        const auto parsed = parseGsv2File(bytes);
-        check(bytes.size() <= steam_cloud::kMaxBytes && parsed.exactComplete &&
+        const auto parsed = parseGsv2Strict(bytes);
+        check(bytes.size() <= steam_cloud::kMaxBytes && parsed.kind == Gsv2Kind::Valid &&
               parsed.items.size() == lib::kMaxItems && parsed.maxItemId == lib::kMaxItems,
-              "50 万件合成样例主档完整编解码");
+              "50 万件合成样例主档完整严格编解码");
         printf("50 万件合成样例的主档实际体积 %zu 字节\n", bytes.size());
     }
-    // 用长字段放大单件体积，在一次合并内建立接近 100 MiB 的可读主档。
+    // 用长字段放大单件体积，在一次切代内建立接近 100 MiB 的可读主档。
     item.prefixRecord = item.suffixRecord = item.modifierRecord = item.relicBonus =
         item.enchantmentRecord = item.materiaRecord = item.transmuteRecord =
         item.ascendant1 = item.ascendant2 = std::string(245, 'a');
     check(encodeCompactPayload(item, raw), "编码极端长字段装备");
+    // 先落盘 1 件激活 6 槽，再注入临界件数验证 100 MiB 边界与单文件原子切代
+    ItemRecord seedItem = item;
+    check(storeAppend(seedItem) == 1, "激活临界测试库 6 槽");
     const uint32_t count = (steam_cloud::kMaxBytes - 2 * kGsv2AnchorSize) / (raw.size() + kFrameOverhead);
-    for (uint32_t i = 1; i <= count; ++i) g_walItems[i] = raw;
-    g_nextId = count + 1;
-    check(storeCheckpointNow(), "写入临界主档");
+    auto& engine = globalVaultEngine();
+    for (uint32_t i = 2; i <= count; ++i) engine.injectWalItemForTest(i, raw);
+    engine.setNextIdForTest(count + 1);
+    check(storeCheckpointNowForTest(), "单文件原子切代写入临界主档");
     const size_t space = steam_cloud::kMaxBytes - 2 * kGsv2AnchorSize - count * (raw.size() + kFrameOverhead);
     check(space > kFrameOverhead + 1, "临界样例仍能容纳小帧");
     const size_t exact = space - kFrameOverhead;
-    check(fitsNextSnapshot(exact - 1) && fitsNextSnapshot(exact) && !fitsNextSnapshot(exact + 1),
+    check(engine.fitsNextSnapshot(exact - 1) && engine.fitsNextSnapshot(exact) && !engine.fitsNextSnapshot(exact + 1),
           "主档字节上限前一字节、恰好等于上限、超过一字节");
     check(!storeAppend(item), "拒绝会产生不可读主档的新增");
-    check(storeRemove(1) && storeAppend(item) == count + 1 && storeCheckpointNow(), "释放空间后可再次入库");
+    check(storeRemove(1) && storeAppend(item) == count + 1 && storeCheckpointNowForTest(), "释放空间后可再次入库并切代");
     storeShutdown();
     openLocal(root + "\\size", rows);
-    check(rows.size() == count && storeWritable(), "临界合并后仍可重启");
+    check(rows.size() == count && storeWritable(), "临界切代后仍可重启");
     storeShutdown();
-}
-
-std::string makeHistory(const ItemRecord& replacement) {
-    std::vector<uint8_t> raw;
-    check(encodeCompactPayload(replacement, raw), "编码同号历史装备");
-    const auto bytes = buildGsv2Snapshot({{1, raw}}, 2, storeVaultId(), g_generation, generateRandom64());
-    StoreVaultSummary sum{};
-    sum.valid = true;
-    sum.totalCount = 1;
-    sum.normalCount = replacement.hardcore ? 0 : 1;
-    sum.hardcoreCount = replacement.hardcore ? 1 : 0;
-    sum.vaultId = storeVaultId();
-    sum.generation = g_generation;
-    sum.nextId = 2;
-    std::string id;
-    check(archiveHistorySnapshot("test", "同号历史", bytes, {}, sum, id), "创建同库历史");
-    return id;
 }

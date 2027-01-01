@@ -52,24 +52,34 @@ bool isDurationTail(const std::string& t, size_t from) {
            text::containsCI(tail, "over ") || text::containsCI(tail, "second");
 }
 
-// 显式语义方向表：判定“数值更小/更负代表更优”的属性（严格单调，不随样本正负个数反转）
-bool preferLowerDirection(std::string_view line) {
-    constexpr std::string_view kLowerBetter[] = {
-        "冷却", "恢复时间", "shield recovery", "recovery time", "cooldown", "recharge",
-        "需求降低", "要求降低", "requirement reduction", "less ",
-    };
-    for (const auto kw : kLowerBetter) {
-        if (text::containsCI(line, kw)) return true;
+enum class RankDirection : uint8_t { Higher, Lower, Ambiguous };
+
+// 显式语义方向判定：区分正数缩减比例（越高越优）、实际时长/负值变化（越低越优）与语义不明文本（不标最优）
+RankDirection rankDirectionOf(std::string_view line) {
+    const bool neg = !line.empty() && line.front() == '-';
+    const bool hasReduceWord = text::containsCI(line, "缩短") || text::containsCI(line, "降低") ||
+                               text::containsCI(line, "减少") || text::containsCI(line, "reduction") ||
+                               text::containsCI(line, "reduced") || text::containsCI(line, "less ");
+    const bool isCooldownOrRecovery =
+        text::containsCI(line, "冷却") || text::containsCI(line, "恢复时间") ||
+        text::containsCI(line, "shield recovery") || text::containsCI(line, "recovery time") ||
+        text::containsCI(line, "cooldown") || text::containsCI(line, "recharge");
+    if (isCooldownOrRecovery) {
+        if (neg) return RankDirection::Lower;
+        if (hasReduceWord) return RankDirection::Higher;
+        if (text::containsCI(line, "秒") || text::containsCI(line, "second")) return RankDirection::Lower;
+        return RankDirection::Ambiguous;
     }
-    // 明确标注“降低目标/敌人抗性或伤害”且为负值表达（如 "-12% 目标元素抗性"）时，越负越强
-    if (!line.empty() && line.front() == '-') {
-        if (text::containsCI(line, "目标") || text::containsCI(line, "敌人") ||
+    if (neg) {
+        if (hasReduceWord || text::containsCI(line, "目标") || text::containsCI(line, "敌人") ||
             text::containsCI(line, "target") || text::containsCI(line, "enemy") ||
-            text::containsCI(line, "reduced")) {
-            return true;
+            text::containsCI(line, "需求") || text::containsCI(line, "要求") ||
+            text::containsCI(line, "requirement")) {
+            return RankDirection::Lower;
         }
+        return RankDirection::Higher;
     }
-    return false;
+    return RankDirection::Higher;
 }
 
 bool isSectionHeaderClass(uint32_t cls) {
@@ -320,8 +330,8 @@ bool rankValue(const std::string& raw, double& out) {
         "energy reserved", "active energy cost", "seconds skill recharge",
     };
     const bool isReductionLine = (!t.empty() && t.front() == '-') ||
-                                 text::containsCI(t, "降低") || text::containsCI(t, "减少") ||
-                                 text::containsCI(t, "reduction");
+                                 text::containsCI(t, "缩短") || text::containsCI(t, "降低") ||
+                                 text::containsCI(t, "减少") || text::containsCI(t, "reduction");
     if (!isReductionLine) {
         for (const auto kw : excludedContains) {
             if (text::containsCI(t, kw)) return false;
@@ -433,11 +443,30 @@ std::vector<Row> buildRows(const std::vector<const ItemRecord*>& items) {
                 }
             }
             if (allRanked && ranked >= 2 && hi - lo >= kEps) {
-                const bool preferMin = preferLowerDirection(first);
-                const double target = preferMin ? lo : hi;
-                for (int i = 0; i < total; ++i)
-                    if (!row.cells[(size_t)i].empty() && std::fabs(vals[(size_t)i] - target) < 1e-9)
-                        row.best[(size_t)i] = 1;
+                RankDirection dir = RankDirection::Ambiguous;
+                bool dirSet = false;
+                bool dirConsistent = true;
+                for (int i = 0; i < total; ++i) {
+                    if (row.cells[(size_t)i].empty()) continue;
+                    const RankDirection d = rankDirectionOf(row.cells[(size_t)i]);
+                    if (d == RankDirection::Ambiguous) {
+                        dirConsistent = false;
+                        break;
+                    }
+                    if (!dirSet) {
+                        dir = d;
+                        dirSet = true;
+                    } else if (dir != d) {
+                        dirConsistent = false;
+                        break;
+                    }
+                }
+                if (dirConsistent && dirSet) {
+                    const double target = (dir == RankDirection::Lower) ? lo : hi;
+                    for (int i = 0; i < total; ++i)
+                        if (!row.cells[(size_t)i].empty() && std::fabs(vals[(size_t)i] - target) < 1e-9)
+                            row.best[(size_t)i] = 1;
+                }
             }
         }
         rows.push_back(std::move(row));

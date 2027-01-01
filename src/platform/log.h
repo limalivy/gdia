@@ -5,6 +5,7 @@ namespace gdia {
 
 // 日志写入 %TEMP%\gdib.log，每行记录时间、游戏主线程与当前线程，并立即刷新。
 void logInit();
+void logSetMainThreadId(unsigned long tid);
 void logf(const char* fmt, ...);
 
 struct ProcessMemSample {

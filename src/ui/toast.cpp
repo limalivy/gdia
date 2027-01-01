@@ -9,7 +9,7 @@
 
 #include "imgui.h"
 
-#include "gdia.h"
+#include "app/notify.h"
 #include "platform/log.h"
 
 namespace gdia {
@@ -27,62 +27,89 @@ struct ToastState {
     std::string detail;
 };
 
-std::mutex g_mutex;
-ToastState g_state;
-bool g_injectLogged = false;
+struct ToastRuntime {
+    std::mutex mutex;
+    ToastState state;
+    bool injectLogged = false;
 
-void setToast(Kind kind, const char* title, const char* detail, unsigned long long ms) {
+    void reset() {
+        std::lock_guard<std::mutex> lock(mutex);
+        state = {};
+        injectLogged = false;
+    }
+};
+
+ToastRuntime g_toast;
+
+void setToastAt(Kind kind, const char* title, const char* detail, unsigned long long ms,
+                unsigned long long nowMs) {
     if (!ms || !title || !title[0]) return;
-    std::lock_guard<std::mutex> lock(g_mutex);
-    g_state.kind = kind;
-    g_state.startMs = GetTickCount64();
-    g_state.durationMs = ms;
-    g_state.title = title;
-    g_state.detail = detail ? detail : "";
+    std::lock_guard<std::mutex> lock(g_toast.mutex);
+    g_toast.state.kind = kind;
+    g_toast.state.startMs = nowMs;
+    g_toast.state.durationMs = ms;
+    g_toast.state.title = title;
+    g_toast.state.detail = detail ? detail : "";
 }
 
 }  // namespace
 
+void showForAt(unsigned long long ms, unsigned long long nowMs) {
+    setToastAt(Kind::InjectOk, "恐怖黎明装备盒子已就绪", "进游戏后按 F8 打开（需先关闭共享仓库）", ms, nowMs);
+}
+
+void showInfoAt(const char* title, const char* detail, unsigned long long ms, unsigned long long nowMs) {
+    setToastAt(Kind::Info, title, detail, ms, nowMs);
+}
+
+void showWarnAt(const char* title, const char* detail, unsigned long long ms, unsigned long long nowMs) {
+    setToastAt(Kind::Warn, title, detail, ms, nowMs);
+}
+
+void showAlertAt(const char* title, const char* detail, unsigned long long ms, unsigned long long nowMs) {
+    setToastAt(Kind::Error, title, detail, ms, nowMs);
+}
+
 void showFor(unsigned long long ms) {
-    if (!ms) return;
-    std::lock_guard<std::mutex> lock(g_mutex);
-    g_state.kind = Kind::InjectOk;
-    g_state.startMs = GetTickCount64();
-    g_state.durationMs = ms;
-    g_state.title = "恐怖黎明装备盒子已就绪";
-    g_state.detail = "进游戏后按 F8 打开（需先关闭共享仓库）";
+    showForAt(ms, GetTickCount64());
 }
 
 void cancel() {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    g_state.kind = Kind::None;
-    g_state.durationMs = 0;
+    std::lock_guard<std::mutex> lock(g_toast.mutex);
+    g_toast.state.kind = Kind::None;
+    g_toast.state.durationMs = 0;
 }
 
-void drawIfDue(long exclusiveFs) {
+bool drawIfDueAt(long exclusiveFs, unsigned long long now, float* alphaOut) {
+    if (alphaOut) *alphaOut = 0.0f;
     ToastState snap;
+    bool shouldLogInject = false;
     {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        snap = g_state;
+        std::lock_guard<std::mutex> lock(g_toast.mutex);
+        snap = g_toast.state;
+        if (snap.kind == Kind::InjectOk && !g_toast.injectLogged && snap.durationMs &&
+            now >= snap.startMs && now - snap.startMs < snap.durationMs) {
+            g_toast.injectLogged = true;
+            shouldLogInject = true;
+        }
     }
-    const unsigned long long now = GetTickCount64();
     if (snap.kind == Kind::None || !snap.durationMs || now < snap.startMs ||
         now - snap.startMs >= snap.durationMs)
-        return;
+        return false;
 
-    const double elapsed = (double)(now - snap.startMs) / 1000.0;
-    const double total = (double)snap.durationMs / 1000.0;
+    const double elapsed = static_cast<double>(now - snap.startMs) / 1000.0;
+    const double total = static_cast<double>(snap.durationMs) / 1000.0;
     const double fadeIn = elapsed < 0.25 ? elapsed / 0.25 : 1.0;
     const double remain = total - elapsed;
     const double fadeOut = remain < 0.8 ? remain / 0.8 : 1.0;
     double a = fadeIn * fadeOut;
     if (a < 0.0) a = 0.0;
     if (a > 1.0) a = 1.0;
-    const float alpha = (float)a;
+    const float alpha = static_cast<float>(a);
+    if (alphaOut) *alphaOut = alpha;
 
     ImGuiIO& io = ImGui::GetIO();
-    if (snap.kind == Kind::InjectOk && !g_injectLogged) {
-        g_injectLogged = true;
+    if (shouldLogInject) {
         logf("TOAST 注入成功提示（exclusive=%ld 尺寸 %.0fx%.0f）", exclusiveFs, io.DisplaySize.x,
              io.DisplaySize.y);
     }
@@ -125,20 +152,29 @@ void drawIfDue(long exclusiveFs) {
     ImGui::End();
     if (hasBorder) ImGui::PopStyleColor();
     ImGui::PopStyleVar(4);
+    return true;
+}
+
+void drawIfDue(long exclusiveFs) {
+    (void)drawIfDueAt(exclusiveFs, GetTickCount64());
+}
+
+void resetForTest() {
+    g_toast.reset();
 }
 
 }  // namespace toast
 
 void showInfoToast(const char* title, const char* detail, unsigned long long ms) {
-    toast::setToast(toast::Kind::Info, title, detail, ms);
+    toast::showInfoAt(title, detail, ms, GetTickCount64());
 }
 
 void showWarnToast(const char* title, const char* detail, unsigned long long ms) {
-    toast::setToast(toast::Kind::Warn, title, detail, ms);
+    toast::showWarnAt(title, detail, ms, GetTickCount64());
 }
 
 void showAlertToast(const char* title, const char* detail, unsigned long long ms) {
-    toast::setToast(toast::Kind::Error, title, detail, ms);
+    toast::showAlertAt(title, detail, ms, GetTickCount64());
 }
 
 }  // namespace overlay

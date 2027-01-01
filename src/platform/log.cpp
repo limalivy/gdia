@@ -1,45 +1,59 @@
-#include "gdia.h"
+#include "platform/log.h"
 
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #include <psapi.h>
 
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
+#include <mutex>
+#include <string>
 
 namespace gdia {
 namespace {
 
-FILE* g_log = nullptr;
-CRITICAL_SECTION g_logLock;
+std::atomic<FILE*> g_log{nullptr};
+std::atomic<unsigned long> g_logMainTid{0};
+std::mutex g_logMutex;
 
 }  // namespace
 
+void logSetMainThreadId(unsigned long tid) {
+    g_logMainTid.store(tid, std::memory_order_release);
+}
+
 void logInit() {
-    InitializeCriticalSection(&g_logLock);
     wchar_t tmp[MAX_PATH] = {};
     const DWORD n = GetTempPathW(MAX_PATH, tmp);
     if (n == 0 || n >= MAX_PATH) return;
     std::wstring path(tmp, n);
     path += L"gdib.log";
     // 先清空旧日志，再以追加模式打开：即使重复实例或其他句柄并发追加告警，主实例后续写入也不会覆盖。
+    std::lock_guard<std::mutex> lk(g_logMutex);
+    if (FILE* old = g_log.exchange(nullptr, std::memory_order_acq_rel)) {
+        fclose(old);
+    }
     if (FILE* trunc = _wfopen(path.c_str(), L"w")) fclose(trunc);
-    g_log = _wfopen(path.c_str(), L"a");
+    g_log.store(_wfopen(path.c_str(), L"a"), std::memory_order_release);
 }
 
 void logf(const char* fmt, ...) {
-    if (!g_log) return;
-    EnterCriticalSection(&g_logLock);
+    if (!g_log.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lk(g_logMutex);
+    FILE* f = g_log.load(std::memory_order_relaxed);
+    if (!f) return;
     SYSTEMTIME st;
     GetLocalTime(&st);
-    const auto mainTid = static_cast<unsigned long>(InterlockedCompareExchange(&g_updateTid, 0, 0));
-    fprintf(g_log, "[%02d:%02d:%02d.%03d] [main_tid=%lu tid=%lu] ",
+    const unsigned long mainTid = g_logMainTid.load(std::memory_order_acquire);
+    fprintf(f, "[%02d:%02d:%02d.%03d] [main_tid=%lu tid=%lu] ",
             st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, mainTid, GetCurrentThreadId());
     va_list ap;
     va_start(ap, fmt);
-    vfprintf(g_log, fmt, ap);
+    vfprintf(f, fmt, ap);
     va_end(ap);
-    fputc('\n', g_log);
-    fflush(g_log);
-    LeaveCriticalSection(&g_logLock);
+    fputc('\n', f);
+    fflush(f);
 }
 
 bool sampleProcessMemory(ProcessMemSample& out) {

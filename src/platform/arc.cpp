@@ -209,7 +209,7 @@ bool openAll(const std::string& gameDir, const std::string& modName) {
                     g_archives.push_back(std::move(archive));
             }
         }
-        g_activeMod = normMod;
+        if (!g_archives.empty()) g_activeMod = normMod;
     }
     return !g_archives.empty();
 }

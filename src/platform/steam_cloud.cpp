@@ -16,19 +16,24 @@ using FileExists = bool (*)(void*, const char*);
 using FileSize = int32_t (*)(void*, const char*);
 using FileRead = int32_t (*)(void*, const char*, void*, int32_t);
 using FileWrite = bool (*)(void*, const char*, const void*, int32_t);
-using FileTimestamp = int64_t (*)(void*, const char*);
+using GetQuotaFn = bool (*)(void*, uint64_t*, uint64_t*);
 using BatchFn = bool (*)(void*);
 
-void* g_storage = nullptr;
-IsEnabled g_accountEnabled = nullptr;
-IsEnabled g_appEnabled = nullptr;
-FileExists g_exists = nullptr;
-FileSize g_size = nullptr;
-FileRead g_read = nullptr;
-FileWrite g_write = nullptr;
-FileTimestamp g_timestamp = nullptr;
-BatchFn g_beginBatch = nullptr;
-BatchFn g_endBatch = nullptr;
+// 全部 Steamworks RemoteStorage 动态绑定收拢为单结构体，connect() 开头整体清零避免部分残留
+struct SteamRemoteBindings {
+    void* storage = nullptr;
+    IsEnabled accountEnabled = nullptr;
+    IsEnabled appEnabled = nullptr;
+    FileExists exists = nullptr;
+    FileSize size = nullptr;
+    FileRead read = nullptr;
+    FileWrite write = nullptr;
+    GetQuotaFn getQuota = nullptr;
+    BatchFn beginBatch = nullptr;
+    BatchFn endBatch = nullptr;
+};
+
+SteamRemoteBindings g_steam;
 
 template <typename Fn>
 Fn load(HMODULE module, const char* name) {
@@ -79,10 +84,7 @@ Fn loadVersioned(HMODULE module, const char* prefix) {
 
 Status connect(uint64_t& account) {
     account = 0;
-    g_storage = nullptr;
-    g_timestamp = nullptr;
-    g_beginBatch = nullptr;
-    g_endBatch = nullptr;
+    g_steam = {};
     // 复用游戏已经初始化的会话。Steam 初始化、回调和关闭仍由游戏负责。
     HMODULE steam = GetModuleHandleW(L"steam_api64.dll");
     if (!steam) return Status::Unavailable;
@@ -91,69 +93,77 @@ Status connect(uint64_t& account) {
     const auto getUtils = loadVersioned<GetInterface>(steam, "SteamAPI_SteamUtils_v");
     const auto getSteamId = load<uint64_t (*)(void*)>(steam, "SteamAPI_ISteamUser_GetSteamID");
     const auto getAppId = load<uint32_t (*)(void*)>(steam, "SteamAPI_ISteamUtils_GetAppID");
-    g_accountEnabled = load<IsEnabled>(steam, "SteamAPI_ISteamRemoteStorage_IsCloudEnabledForAccount");
-    g_appEnabled = load<IsEnabled>(steam, "SteamAPI_ISteamRemoteStorage_IsCloudEnabledForApp");
-    g_exists = load<FileExists>(steam, "SteamAPI_ISteamRemoteStorage_FileExists");
-    g_size = load<FileSize>(steam, "SteamAPI_ISteamRemoteStorage_GetFileSize");
-    g_read = load<FileRead>(steam, "SteamAPI_ISteamRemoteStorage_FileRead");
-    g_write = load<FileWrite>(steam, "SteamAPI_ISteamRemoteStorage_FileWrite");
-    // 可选增强接口：缺失时自动降级（时间戳返回 0；批写起止接口必须成对存在才启用，防止单边失配，D03）。
-    g_timestamp = load<FileTimestamp>(steam, "SteamAPI_ISteamRemoteStorage_GetFileTimestamp");
-    g_beginBatch = load<BatchFn>(steam, "SteamAPI_ISteamRemoteStorage_BeginFileWriteBatch");
-    g_endBatch = load<BatchFn>(steam, "SteamAPI_ISteamRemoteStorage_EndFileWriteBatch");
-    if (!g_beginBatch || !g_endBatch) {
-        g_beginBatch = nullptr;
-        g_endBatch = nullptr;
+    g_steam.accountEnabled = load<IsEnabled>(steam, "SteamAPI_ISteamRemoteStorage_IsCloudEnabledForAccount");
+    g_steam.appEnabled = load<IsEnabled>(steam, "SteamAPI_ISteamRemoteStorage_IsCloudEnabledForApp");
+    g_steam.exists = load<FileExists>(steam, "SteamAPI_ISteamRemoteStorage_FileExists");
+    g_steam.size = load<FileSize>(steam, "SteamAPI_ISteamRemoteStorage_GetFileSize");
+    g_steam.read = load<FileRead>(steam, "SteamAPI_ISteamRemoteStorage_FileRead");
+    g_steam.write = load<FileWrite>(steam, "SteamAPI_ISteamRemoteStorage_FileWrite");
+    g_steam.getQuota = load<GetQuotaFn>(steam, "SteamAPI_ISteamRemoteStorage_GetQuota");
+    // 批写起止接口必须成对存在才启用，防止单边失配。
+    g_steam.beginBatch = load<BatchFn>(steam, "SteamAPI_ISteamRemoteStorage_BeginFileWriteBatch");
+    g_steam.endBatch = load<BatchFn>(steam, "SteamAPI_ISteamRemoteStorage_EndFileWriteBatch");
+    if (!g_steam.beginBatch || !g_steam.endBatch) {
+        g_steam.beginBatch = nullptr;
+        g_steam.endBatch = nullptr;
     }
     if (!getStorage || !getUser || !getUtils || !getSteamId || !getAppId ||
-        !g_accountEnabled || !g_appEnabled || !g_exists || !g_size || !g_read || !g_write) {
+        !g_steam.accountEnabled || !g_steam.appEnabled || !g_steam.exists ||
+        !g_steam.size || !g_steam.read || !g_steam.write) {
+        g_steam = {};
         return Status::Unavailable;
     }
 
-    g_storage = getStorage();
+    g_steam.storage = getStorage();
     void* user = getUser();
     void* utils = getUtils();
-    if (!g_storage || !user || !utils || getAppId(utils) != kGrimDawnAppId) {
-        g_storage = nullptr;
+    if (!g_steam.storage || !user || !utils || getAppId(utils) != kGrimDawnAppId) {
+        g_steam = {};
         return Status::Unavailable;
     }
     account = getSteamId(user);
     if (!account) {
-        g_storage = nullptr;
+        g_steam = {};
         return Status::Unavailable;
     }
     return enabled() ? Status::Ready : Status::Disabled;
 }
 
 bool enabled() {
-    return g_storage && g_accountEnabled && g_appEnabled &&
-           g_accountEnabled(g_storage) && g_appEnabled(g_storage);
+    return g_steam.storage && g_steam.accountEnabled && g_steam.appEnabled &&
+           g_steam.accountEnabled(g_steam.storage) && g_steam.appEnabled(g_steam.storage);
 }
 
-bool readFile(const char* name, std::vector<uint8_t>& bytes) {
+ReadResult readFile(const char* name, std::vector<uint8_t>& bytes) {
     bytes.clear();
-    if (!g_storage || !g_exists || !g_size || !g_read || !name || !name[0]) return false;
-    if (!g_exists(g_storage, name)) return true;
-    const int32_t size = g_size(g_storage, name);
-    if (size <= 0 || static_cast<size_t>(size) > kMaxBytes) return false;
+    if (!g_steam.storage || !g_steam.exists || !g_steam.size || !g_steam.read || !name || !name[0])
+        return ReadResult::IoError;
+    // 必须先检查 FileExists：实机观察删档后 GetFileSize 可能短暂滞留旧长度。
+    if (!g_steam.exists(g_steam.storage, name)) return ReadResult::Missing;
+    const int32_t size = g_steam.size(g_steam.storage, name);
+    if (size < 0 || static_cast<size_t>(size) > kMaxBytes) return ReadResult::IoError;
+    if (size == 0) return ReadResult::Ok;
     bytes.resize(static_cast<size_t>(size));
-    return g_read(g_storage, name, bytes.data(), size) == size;
+    if (g_steam.read(g_steam.storage, name, bytes.data(), size) != size) {
+        bytes.clear();
+        return ReadResult::IoError;
+    }
+    return ReadResult::Ok;
 }
 
 bool writeFile(const char* name, const std::vector<uint8_t>& bytes) {
-    return g_storage && g_write && name && name[0] && !bytes.empty() && bytes.size() <= kMaxBytes &&
-           enabled() && g_write(g_storage, name, bytes.data(), static_cast<int32_t>(bytes.size()));
+    return g_steam.storage && g_steam.write && name && name[0] && !bytes.empty() && bytes.size() <= kMaxBytes &&
+           g_steam.write(g_steam.storage, name, bytes.data(), static_cast<int32_t>(bytes.size()));
 }
 
-int64_t fileTimestamp(const char* name) {
-    if (!g_storage || !g_exists || !g_timestamp || !name || !name[0]) return 0;
-    if (!g_exists(g_storage, name)) return 0;
-    const int64_t ts = g_timestamp(g_storage, name);
-    return ts > 0 ? ts : 0;
+bool getQuota(uint64_t& totalBytes, uint64_t& availableBytes) {
+    totalBytes = 0;
+    availableBytes = 0;
+    return g_steam.storage && g_steam.getQuota && g_steam.getQuota(g_steam.storage, &totalBytes, &availableBytes);
 }
 
-bool beginBatch() { return g_storage && g_beginBatch && g_endBatch && g_beginBatch(g_storage); }
+bool beginBatch() { return g_steam.storage && g_steam.beginBatch && g_steam.endBatch && g_steam.beginBatch(g_steam.storage); }
 
-bool endBatch() { return g_storage && g_beginBatch && g_endBatch && g_endBatch(g_storage); }
+bool endBatch() { return g_steam.storage && g_steam.beginBatch && g_steam.endBatch && g_steam.endBatch(g_steam.storage); }
 
 }  // namespace gdia::steam_cloud

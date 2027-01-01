@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <string>
 
-#include "gdia.h"
+#include "core/item.h"
 
 struct ID3D11Device;
 struct ID3D11ShaderResourceView;

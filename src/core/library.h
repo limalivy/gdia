@@ -11,21 +11,13 @@
 namespace gdia {
 namespace lib {
 
-struct InitResult {
-    bool storeOk = false;      // items.gsv 是否可用（失败时本次只能内存运行）
-    size_t loaded = 0;         // 载入件数
-    std::string descStamp;     // 描述缓存对应的数据指纹（空 = 缓存缺失）
-};
-
-// 全库最大装备数上限（普通 + 专家共用主存档 items.gsv）
-constexpr size_t kMaxItems = 500000;
-
-// 打开两个 store、载入全部装备、填描述缓存
-InitResult init(const std::string& dir);
+// 全库最大装备数上限（普通 + 专家共用主存档）
+constexpr size_t kMaxItems = gdia::kMaxItems;
 
 // ---- 读
 uint64_t version();
-uint64_t generation();  // 仅初始化、整库替换时变化
+uint64_t generation();     // 仅初始化、整库替换时变化
+uint64_t mutationEpoch();  // 仅装备本体增删或整库替换时递增（不含取回排队等纯内存状态变更）
 // 只包含仍在本地的记录；成功回填并移除的装备不再出现在快照中。
 // 快照元素为不可变共享指针，变更时仅替换受影响的条目并浅拷贝指针数组。
 std::shared_ptr<const ItemList> snapshot(uint64_t* version);

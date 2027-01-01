@@ -7,27 +7,22 @@
 namespace gdia::steam_cloud {
 
 constexpr size_t kMaxBytes = 100u * 1024u * 1024u;
-constexpr char kMainFile[] = "gdib/items.gsv";
-constexpr char kWalFile[] = "gdib/items.wal";
-constexpr char kMigrationMetaFile[] = "gdib/migration.meta";
-// 旧版 GDIA（origin/main v1 及开发版）只读迁移源与禁写墓碑键
-constexpr char kLegacyMainFile[] = "gdia/items.gsv";
-constexpr char kLegacyWalFile[] = "gdia/items.wal";
 
 enum class Status { Disabled, Ready, Unavailable };
+enum class ReadResult : uint8_t { Ok, Missing, IoError };
 
 Status connect(uint64_t& account);
 bool enabled();
-// 文件确实不存在时成功并返回空内容，其他读失败返回 false。
-bool readFile(const char* name, std::vector<uint8_t>& bytes);
+// 必须先检查 FileExists：不存在返回 Missing；存在且为 0 字节返回 Ok（空字节数组）；读失败或超限返回 IoError。
+ReadResult readFile(const char* name, std::vector<uint8_t>& bytes);
+// 阶段 0 实机已验证：游戏内开云而 Steam 关同步时原生 FileWrite 仍可正常读写本机 Steam 目录，
+// 因此不再按 enabled() 阻断写入，仅把关闭同步作为非阻塞提示 [W113]。
 bool writeFile(const char* name, const std::vector<uint8_t>& bytes);
-// 返回 Steam Remote Storage 中该文件的 Unix 秒时间戳；接口缺失或文件不存在返回 0。
-int64_t fileTimestamp(const char* name);
+bool getQuota(uint64_t& totalBytes, uint64_t& availableBytes);
 bool beginBatch();
 bool endBatch();
 
-// RAII 批写守卫：确保仅在 beginBatch() 实际开启时成对调用一次 endBatch()，
-// 杜绝早退分支遗漏或未开启时误调。
+// RAII 批写守卫：确保仅在 beginBatch() 实际开启时成对调用一次 endBatch()。
 class WriteBatchGuard {
 public:
     explicit WriteBatchGuard(bool enable = true) : active_(enable && beginBatch()) {}

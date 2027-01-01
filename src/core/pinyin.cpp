@@ -139,8 +139,8 @@ constexpr PolyEntry kPolyphonic[] = {
     {0x6BBA, "sha", nullptr},    // 殺
     {0x6C89, "chen", nullptr},   // 沉
     {0x6CA1, "mo", "mei"},       // 没
-    {0x6CCA, "po", "bo"},        // 泊
     {0x6CC4, "yi", "xie"},       // 泄
+    {0x6CCA, "po", "bo"},        // 泊
     {0x6D45, "jian", "qian"},    // 浅
     {0x6D6E, "fu", nullptr},     // 浮
     {0x70AE, "pao", "bao"},      // 炮
@@ -186,6 +186,15 @@ constexpr PolyEntry kPolyphonic[] = {
     {0x9AA8, "gu", nullptr},     // 骨
     {0x9F9F, "jun", "gui"},      // 龟
 };
+
+constexpr bool polyphonicTableStrictlySorted() {
+    constexpr size_t n = sizeof(kPolyphonic) / sizeof(kPolyphonic[0]);
+    for (size_t i = 1; i < n; ++i) {
+        if (kPolyphonic[i - 1].cp >= kPolyphonic[i].cp) return false;
+    }
+    return true;
+}
+static_assert(polyphonicTableStrictlySorted(), "kPolyphonic 必须按 Unicode 码点严格递增");
 
 struct Readings {
     std::array<std::string_view, 5> items{};

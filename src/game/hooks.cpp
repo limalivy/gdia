@@ -8,9 +8,10 @@
 #include "MinHook.h"
 #include "app/frame.h"
 #include "game/api.h"
-#include "game/bridge.h"
 #include "game/hook_plan.h"
 #include "game/hooks.h"
+#include "game/item_transfer.h"
+#include "game/loot_filter_service.h"
 #include "game/ports/object_lifecycle.h"
 #include "game/ports/world_port.h"
 #include "game/symbols.h"
@@ -46,14 +47,15 @@ bool lootFilterAvailable() { return g_lootFilterAvailable.load(); }
 // 有限功能地面装备过滤钩子：仅在正常显示模式（ignoreMode == 0）下先走 GDIB，
 // 命中规则强制返回 true，否则一律交回原版 Item::PassLootFilter（保留 Alt 显全/全隐藏快捷键等原生行为）。
 static bool hkPassLootFilter(const void* item, int ignoreMode) {
-    if (ignoreMode == 0 && item && shouldForceShowGroundItem(item)) return true;
+    if (ignoreMode == 0 && item && loot_filter_service::shouldForceShowGroundItem(item)) return true;
     return o_passLootFilter(item, ignoreMode);
 }
 
 static void hkExecutePickup(void* command) {
     GroundPickupScope scope;
     auto* previous = g_groundPickup;
-    if (!previous && canObserveGroundPickup()) scope.player = game::ports::mainPlayer(g_engine);
+    if (!previous && item_transfer::canObserveGroundPickup())
+        scope.player = game::ports::mainPlayer(runtime::gameEngine());
     g_groundPickup = scope.player ? &scope : nullptr;
     o_executePickup(command);
     g_groundPickup = previous;
@@ -62,7 +64,7 @@ static void hkExecutePickup(void* command) {
 
 static void hkGiveItemToCharacter(void* player, void* item, bool skipSound, bool flag) {
     if (g_groundPickup && !g_groundPickup->capturedItem && player && item &&
-        player == g_groundPickup->player && tryCaptureGroundPickup(player, item)) {
+        player == g_groundPickup->player && item_transfer::tryCaptureGroundPickup(player, item)) {
         g_groundPickup->capturedItem = item;
         return;
     }
@@ -74,13 +76,13 @@ bool callOriginalAddItem(void* sack, const void* pos, void* item, bool skipSound
 }
 
 static bool hkAddItem(void* sack, const void* pos, void* item, bool skipSound) {
-    if (tryCapture(sack, item)) return true;
+    if (item_transfer::tryCapture(sack, item)) return true;
     return o_addItem(sack, pos, item, skipSound);
 }
 
 // 另一个重载：AddItem(Item*, bool findPosition, bool skipSound) —— 拖放/未指定坐标时走这里
 static bool hkAddItemDrop(void* sack, void* item, bool findPosition, bool skipSound) {
-    if (tryCapture(sack, item)) return true;
+    if (item_transfer::tryCapture(sack, item)) return true;
     return o_addItemDrop(sack, item, findPosition, skipSound);
 }
 
@@ -104,14 +106,15 @@ static BOOL WINAPI hkPeekMessageA(LPMSG msg, HWND hwnd, UINT min, UINT max, UINT
         if (!overlay::isGameMessageContext(msg->hwnd)) return got;
         if (!overlay::isPresentAliveForInput()) return got;
 
-        if (g_panelVisible) {
+        const bool panelVis = runtime::panelVisible();
+        if (panelVis) {
             if (msg->message == WM_IME_STARTCOMPOSITION)
                 overlay::inputGate().markImeStart();
             else if (msg->message == WM_IME_ENDCOMPOSITION)
                 overlay::inputGate().markImeEnd();
         }
 
-        if (g_panelVisible &&
+        if (panelVis &&
             (msg->message == WM_KEYDOWN || msg->message == WM_SYSKEYDOWN || msg->message == WM_KEYUP ||
              msg->message == WM_SYSKEYUP) &&
             msg->wParam == VK_ESCAPE) {
@@ -119,7 +122,8 @@ static BOOL WINAPI hkPeekMessageA(LPMSG msg, HWND hwnd, UINT min, UINT max, UINT
             continue;
         }
 
-        const bool blockKeyboard = g_panelVisible && (g_panelBlockInput || g_panelBlockKeyboard);
+        const bool blockMouse = runtime::panelBlockMouse();
+        const bool blockKeyboard = panelVis && (blockMouse || runtime::panelBlockKeyboard());
         if (blockKeyboard &&
             (msg->message == WM_CHAR || msg->message == WM_IME_CHAR ||
              msg->message == WM_KEYDOWN || msg->message == WM_KEYUP || msg->message == WM_SYSKEYDOWN ||
@@ -128,11 +132,11 @@ static BOOL WINAPI hkPeekMessageA(LPMSG msg, HWND hwnd, UINT min, UINT max, UINT
             overlay::feedMessage(msg->hwnd, msg->message, msg->wParam, msg->lParam);
             continue;
         }
-        if (!g_panelBlockInput || !isMouseMessage(msg->message)) return got;
+        if (!blockMouse || !isMouseMessage(msg->message)) return got;
 
         overlay::feedMessage(msg->hwnd, msg->message, msg->wParam, msg->lParam);
     }
-    if (g_panelVisible) logf("FOCUS 队列连续拦截达到 256 条，下一条直接放行");
+    if (runtime::panelVisible()) logf("FOCUS 队列连续拦截达到 256 条，下一条直接放行");
     return o_peekMessageA(msg, hwnd, min, max, remove);
 }
 

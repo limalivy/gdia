@@ -44,6 +44,9 @@ struct ItemRecord {
     uint32_t stackSize = 0, seedRerolls = 0, affixRerolls = 0;
 };
 
+// 全库最大装备数上限（普通 + 专家共用主存档）
+inline constexpr size_t kMaxItems = 500000;
+
 // 不可变装备句柄与快照列表：UI 快照只拷贝指针数组，避免 50 万件整库深拷贝。
 using ItemPtr = std::shared_ptr<const ItemRecord>;
 using ItemList = std::vector<ItemPtr>;

@@ -1,6 +1,6 @@
 # GDIB 代理工作指南
 
-> 产品已由 GDIA 升级为 **GDIB（Grim Dawn Item Box）**，仓库目录与历史命名空间仍保留 `gdia`。当前分支为 **Vault-Only 极简低耦合架构**（仅保留装备仓库相关功能，已移除图鉴、装备过滤与世界时间暂停）。
+> 产品已由 GDIA 升级为 **GDIB（Grim Dawn Item Box）**，仓库目录与历史命名空间仍保留 `gdia`。当前分支为 **Vault-Only 极简低耦合架构**（仅保留装备仓库核心能力与设置内轻量地面装备过滤开关，已移除图鉴、重型过滤独立页与世界时间暂停）。
 
 ## 工作入口
 
@@ -12,11 +12,11 @@
 
 | 位置 | 职责 |
 | --- | --- |
-| `src/app/` | 初始化、共享状态、异步托盘不兼容告警、游戏线程每帧调度 |
-| `src/game/` | 游戏 ABI 单一事实源（`abi/version_spec.h`、`abi/msvc_abi.h`）、边界门面（`ports/{object_lifecycle,world_port,stash_port}`）、24 项符号解析、6 个 MinHook 钩子与仓库编排（`bridge.cpp`） |
-| `src/core/` | 库存、不可变只读快照、拼音与属性筛选、属性对比、会话状态和存储端口 |
-| `src/platform/` | GSV2/WAL v2、SQLite schema v2、Steam Cloud（版本化接口自动扫描）、日志、游戏资源（ARZ/ARC）和按需 LRU 图标 |
-| `src/ui/` | D3D11 画面、ImGui 面板、统一输入门控、IMM32 底部候选栏和悬浮提示 |
+| `src/app/` | 初始化、运行态总线（`runtime_state.h` / `state.cpp`）、通知通道（`notify.h`）、实机面板宿主适配器（`live_panel_host.{h,cpp}`）、异步托盘告警与游戏线程每帧调度（`frame.cpp`） |
+| `src/game/` | 游戏 ABI 单一事实源（`abi/version_spec.h`、`abi/msvc_abi.h`）、边界门面（`ports/{object_lifecycle,world_port,stash_port}`）、25 项符号解析、6 个 MinHook 钩子，以及按职责拆分的业务模块（`world_resources`、`vault_session`、`item_transfer`、`desc_refresh`、`loot_filter_service`） |
+| `src/core/` | 库存、不可变只读快照、拼音与属性筛选、属性对比、会话状态、地面过滤纯判定、纯存储状态类型（`store_types.h`）、纯本机偏好结构（`user_prefs.h`）和存储端口 |
+| `src/platform/` | 2 GSV + 4 WAL 极简双槽存储（`store_codec` / `store_backend` / `store_vault` / `store_desc`）、SQLite schema v2、统一本机偏好（`user_prefs.{h,cpp}`）、Steam Cloud（版本化接口自动扫描）、日志、游戏资源（ARZ/ARC）和按需 LRU 图标 |
+| `src/ui/` | D3D11 交换链渲染（`present.cpp`）、宿主解耦面板层（`panel_host.h` / `panel_query` / `panel_widgets.h` / `panel_popups` / `panel`）、Win32/DirectInput 8 输入（`input.cpp` / `dinput_hook.cpp` / `input_gate.h`）、IMM32 底部候选栏与悬浮提示 |
 | `src/proxy/` | x64 `d3dcompiler_43.dll` 代理及 17 项导出尾跳转发 |
 | `tests/`、`tools/` | 离线测试、安装、ABI 校验、冒烟与迁移工具 |
 | `research/` | 历史导出表、逆向资料和早期渲染示例 |
@@ -30,11 +30,13 @@
 ```powershell
 .\build.ps1
 .\build.ps1 -Test
+.\build.ps1 -Sandbox
 .\tools\install_proxy.ps1
 .\tools\install_proxy.ps1 -Status
 ```
 
-- `-Test` 运行编译前架构边界门禁、核心层单测、游戏 ABI/Hook/符号表与进世界活体自检离线测试（`tests/game_abi_test.cpp`、`tools/verify-game-abi.ps1 -Offline` 与 `tests/test_verify_game_abi.py` 反例回归）、维护工具回归（`tests/test_p2_tools.py`）、GSV2/WAL v2 与 GDIA→GDIB 迁移离线测试（含 `--edge` 边界套件）、SQLite schema v2 查询等价性与后台异步落盘测试、基于冻结旧版标签的真实线上 v1 交叉测试（I1–I8），以及 P1 存档/取回/地面拾取/ImGui/WARP 渲染回归。
+- `-Test` 运行编译前架构边界门禁（含 `core/`、`ui/panel*` 宿主解耦与零 Win32/D3D11/ImGui 查询隔离、业务层零 `game::api()` 与零存储后端感知、存档单入口、INI 单入口、`gdia.h`/`ui/internal.h` 零裸 `extern`、零 `volatile long` 校验）、核心层单测、游戏 ABI/Hook/符号表与进世界活体自检离线测试（`tests/game_abi_test.cpp`、`tools/verify-game-abi.ps1 -Offline` 与 `tests/test_verify_game_abi.py` 反例回归）、维护工具回归（`tests/test_p2_tools.py`）、2 GSV + 4 WAL 双槽存储离线测试、SQLite schema v2 查询等价性与后台异步落盘测试、P1 存档/取回/地面拾取/ImGui/WARP 渲染回归，以及脱离游戏宿主的 UI 模拟自动化测试（`tests/ui_sim_test.cpp`，含 10 条用户旅程、只读存档副本闭环守卫与 WARP 渲染冒烟，绝不修改真实用户存档）。
+- `-Sandbox` 额外编译独立桌面 UI 沙盒 `build/gdib_ui_sandbox.exe`，支持脱离游戏切换模拟场景或通过 `--copy-save <dir>` / `--copy-local` 只读复制存档到 `%TEMP%` 隔离副本进行交互调试（严禁原位打开真实存档目录）。
 - GitHub Actions 在 `main`、`develop`、`codex/**` 推送、指向 `main` 的 PR 及手动触发时校验参考版本、编译、运行完整离线测试并打包上传 `gdib-package` 产物；其中仅推送到 `main` 时自动发布到 GitHub Releases。发布命名与本地打包见 [开发环境搭建指南](docs/development-setup.md#自动构建与发布)。
 - 安装脚本写入游戏的 `x64\d3dcompiler_43.dll` 与 `%LOCALAPPDATA%\GDIB\GDIB.dll`（若存在旧版自家 `x64\winmm.dll` / `x64\psapi.dll` 会自动清理，绝不改动第三方插件文件）。找不到 Steam 游戏目录时传入 `-GameDir`。
 - `install_proxy.ps1 -Uninstall` 在核验代理归属后移除 GDIB 的两个 DLL，保留装备数据。
@@ -54,7 +56,7 @@
 
 - 使用 C++17，避免对异常和 C++ RTTI 的依赖。注释、日志、提交信息用中文。产品日志统一走 `gdia::logf`。
 - 优先使用已有的小函数和类型，保持改动范围与任务一致。发现无关死代码时在结果中说明，留待单独处理。
-- `core/` 只依赖可移植类型和存储端口，禁止平台及 UI 头文件。公共 ABI 常量与能力位集中在 `src/game/abi/version_spec.h`（零内部成员偏移），跨 ABI 结构集中在 `src/game/abi/msvc_abi.h`，游戏 API 集中在 `game::api()`，符号在 `kSymbols` 登记，外部交互封装在 `src/game/ports/`，业务由 `bridge.cpp` 和 `app/frame.cpp` 编排（严禁绕过 `ports/` 直接访问 `game::api()` 或硬编码偏移）。
+- `core/` 只依赖可移植类型和存储端口，禁止平台及 UI 头文件。公共 ABI 常量与能力位集中在 `src/game/abi/version_spec.h`（零内部成员偏移），跨 ABI 结构集中在 `src/game/abi/msvc_abi.h`，游戏 API 集中在 `game::api()`，符号在 `kSymbols` 登记，外部交互封装在 `src/game/ports/`，业务由 `src/game/{world_resources,vault_session,item_transfer,desc_refresh,loot_filter_service}.cpp` 与 `app/frame.cpp` 分工编排（严禁绕过 `ports/` 直接访问 `game::api()` 或硬编码偏移）。面板层 `src/ui/panel*.{h,cpp}` 只通过 `IPanelHost` 访问宿主能力，严禁引入 Win32/D3D11/`gdia.h`/`game/*`/`platform/*`/`app/*`。
 - 优先使用导出修饰名，禁止任何非零硬编码回退 RVA（`kSymbols` 的 `rva` 必须为 `0`）。无导出名且可选的功能须按 `required=false` 降级。新增或修改游戏接口/Hook 前须核对 MSVC x64 ABI：按值返回非平凡类/结构时 `RDX` 为隐式 `sret` 输出指针、显式参数从 `R8` 起；MSVC `std::basic_string` SSO 必须按 `cap < 16` / `cap < 8` 判定而非 `size`；多继承 `Item` 主虚表为 `??_7<Cls>@GAME@@6BObject@1@@`；重建副本须对照 `ItemEquipment::InitializeItem` 与 `WriteProperties`。适配新版本前完整阅读 [符号维护手册](docs/symbols.md)。
 - 每次适配新游戏大版本，先运行 `.\tools\verify-game-abi.ps1 -RequireGame` 一键扫描失效符号（含候选替代）、全部 `Item` 族主虚表槽位与 `ItemReplicaInfo`/`GameTextLine`/地面拾取 2 钩子链路；需要更新参考基线时同步更新 `game-version.json` 和 `README.md` 的已验证版本号，并运行 `.\tools\check-game-version.ps1` 与 `.\tools\verify-game-abi.ps1 -RequireGame` 双重核对。游戏原始 DLL 只在本机读取，禁止提交或上传到仓库、CI 和发布包。
 - 装备类型和灵魂绑定检查只用于入库（结合 `Item::IsSoulbound` 与离线 ARZ `Class`/`soulbound`，零内部偏移）。既有库存按记录读取。装备数据与描述、图标缓存分开维护。写盘、压缩和恢复须遵循 [存储不变式](docs/store-format.md#4-不变式改格式时必须守住)。
@@ -76,6 +78,7 @@
 - [运行机制、线程、输入与渲染](DESIGN.md)
 - [Steam 载入设计与实测](docs/steam-auto-inject.md)
 - [装备存储格式与中断恢复](docs/store-format.md)
+- [极简双槽存储架构设计方案（2 GSV + 4 WAL）](docs/store-v3-design.md)
 - [目录迁移记录](docs/project-layout.md)
 - [历史性能测试](docs/stress-report.md)
 - [兼容性设计草案](docs/compatibility-design.md)

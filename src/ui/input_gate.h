@@ -1,6 +1,6 @@
 #pragma once
 // 覆盖层输入门控与 IME 状态收口：
-// 统一管理渲染线程与 Win32 消息钩子之间的共享状态，替代分散在多处的裸原子与全局变量操作。
+// 统一管理渲染线程与 Win32 消息钩子之间的共享请求，替代分散在顶层头文件的裸全局变量。
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -8,12 +8,20 @@
 #include <atomic>
 #include <cstdint>
 
-#include "gdia.h"
+#include "app/runtime_state.h"
 
 namespace gdia::overlay {
 
+enum class ClosePanelReason : uint8_t {
+    None = 0,
+    Escape = 1,
+    Button = 2,
+};
+
 struct InputGate {
     std::atomic<uint64_t> imeComposeUntil{0};
+    std::atomic<bool> escapeRequested{false};
+    std::atomic<uint8_t> closePanelReason{static_cast<uint8_t>(ClosePanelReason::None)};
 
     void markImeStart(uint64_t timeoutMs = 10000) {
         imeComposeUntil.store(GetTickCount64() + timeoutMs, std::memory_order_release);
@@ -29,27 +37,29 @@ struct InputGate {
     }
 
     void requestEscape() {
-        InterlockedExchange(&g_requestEscape, 1);
+        escapeRequested.store(true, std::memory_order_release);
     }
 
     bool consumeEscape() {
-        return InterlockedExchange(&g_requestEscape, 0) != 0;
+        return escapeRequested.exchange(false, std::memory_order_acq_rel);
     }
 
-    void requestClosePanel() {
-        InterlockedExchange(&g_requestClosePanel, 1);
+    void requestClosePanel(ClosePanelReason reason = ClosePanelReason::Button) {
+        if (reason == ClosePanelReason::None) reason = ClosePanelReason::Button;
+        closePanelReason.store(static_cast<uint8_t>(reason), std::memory_order_release);
     }
 
-    bool consumeClosePanel() {
-        return InterlockedExchange(&g_requestClosePanel, 0) != 0;
+    bool consumeClosePanel(ClosePanelReason* reasonOut = nullptr) {
+        const auto raw = static_cast<ClosePanelReason>(
+            closePanelReason.exchange(static_cast<uint8_t>(ClosePanelReason::None), std::memory_order_acq_rel));
+        if (reasonOut) *reasonOut = raw;
+        return raw != ClosePanelReason::None;
     }
 
     void resetAll() {
-        g_panelVisible = 0;
-        g_panelBlockInput = 0;
-        g_panelBlockKeyboard = 0;
-        InterlockedExchange(&g_requestClosePanel, 0);
-        InterlockedExchange(&g_requestEscape, 0);
+        runtime::resetOverlayGate();
+        closePanelReason.store(static_cast<uint8_t>(ClosePanelReason::None), std::memory_order_release);
+        escapeRequested.store(false, std::memory_order_release);
         markImeEnd();
     }
 };

@@ -19,11 +19,18 @@ std::deque<uint32_t> g_pending;
 // 渲染侧发现版本变了才浅拷贝一次指针数组（50 万件约 5ms / 8MiB），避免整库深拷贝。
 std::atomic<uint64_t> g_version{0};
 std::atomic<uint64_t> g_generation{0};
+std::atomic<uint64_t> g_mutationEpoch{0};
 std::atomic<size_t> g_count{0};
 std::atomic<size_t> g_maxItems{kMaxItems};
 std::atomic<size_t> g_descIndexFailed{0};
 std::shared_ptr<const ItemList> g_published;
 uint64_t g_publishedVersion = 0;   // g_published 对应的版本（持 g_mutex 写）
+size_t g_normalCount = 0;          // 持 g_mutex 增量维护，供 countByMode O(1) 返回
+size_t g_hardcoreCount = 0;
+uint64_t g_modCheckVersion = 0;    // hasItemsInMod 轻量缓存，避免 50 万件每帧全扫
+bool g_modCheckValid = false;
+std::string g_modCheckNorm;
+bool g_modCheckResult = false;
 
 void bumpLocked() { g_version.fetch_add(1, std::memory_order_release); }
 
@@ -88,35 +95,9 @@ ItemRecord copyWithoutLines(const ItemRecord& src) {
 
 }  // namespace
 
-InitResult init(const std::string& dir) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    g_pending.clear();
-    g_published.reset();
-    g_records.clear();
-    g_descIndexFailed.store(0, std::memory_order_release);
-    InitResult r;
-    r.storeOk = storeInit(dir);
-    std::vector<ItemRecord> loaded;
-    storeLoadAll(loaded);
-    std::sort(loaded.begin(), loaded.end(),
-              [](const ItemRecord& a, const ItemRecord& b) { return a.id < b.id; });
-    // 描述缓存（SQLite，可重建）：填 name / 文本行 / level / bitmap，同时取出它对应的数据指纹
-    descFill(loaded, r.descStamp);
-    g_records.reserve(loaded.size());
-    for (auto& item : loaded) {
-        item.returnState = ReturnState::Available;
-        g_records.push_back(std::make_shared<const ItemRecord>(std::move(item)));
-    }
-    r.loaded = g_records.size();
-    g_count.store(g_records.size(), std::memory_order_release);
-    g_descIndexFailed.store(0, std::memory_order_release);
-    g_generation.fetch_add(1, std::memory_order_release);
-    bumpLocked();
-    return r;
-}
-
 uint64_t version() { return g_version.load(std::memory_order_acquire); }
 uint64_t generation() { return g_generation.load(std::memory_order_acquire); }
+uint64_t mutationEpoch() { return g_mutationEpoch.load(std::memory_order_acquire); }
 
 std::shared_ptr<const ItemList> snapshot(uint64_t* versionOut) {
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -142,20 +123,29 @@ void setMaxItemsForTest(size_t limit) {
 
 void countByMode(size_t& normal, size_t& hardcore) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    normal = 0;
-    hardcore = 0;
-    for (const auto& r : g_records) {
-        if (r->hardcore) ++hardcore;
-        else ++normal;
-    }
+    normal = g_normalCount;
+    hardcore = g_hardcoreCount;
 }
 
 bool hasItemsInMod(std::string_view mod) {
+    const std::string norm = normalizeModName(mod);
     std::lock_guard<std::mutex> lock(g_mutex);
-    for (const auto& r : g_records) {
-        if (r && sameModName(r->mod, mod)) return true;
+    const uint64_t curVer = g_version.load(std::memory_order_relaxed);
+    if (g_modCheckValid && g_modCheckVersion == curVer && g_modCheckNorm == norm) {
+        return g_modCheckResult;
     }
-    return false;
+    bool found = false;
+    for (const auto& r : g_records) {
+        if (r && sameModName(r->mod, norm)) {
+            found = true;
+            break;
+        }
+    }
+    g_modCheckVersion = curVer;
+    g_modCheckNorm = norm;
+    g_modCheckResult = found;
+    g_modCheckValid = true;
+    return found;
 }
 
 bool contains(uint32_t id) {
@@ -208,6 +198,7 @@ bool add(ItemRecord& r, const std::string& stamp) {
     auto ptr = std::make_shared<const ItemRecord>(r);
     {
         std::lock_guard<std::mutex> lock(g_mutex);
+        const bool isHc = ptr->hardcore;
         if (g_records.empty() || ptr->id > g_records.back()->id) {
             g_records.push_back(std::move(ptr));
         } else {
@@ -215,7 +206,11 @@ bool add(ItemRecord& r, const std::string& stamp) {
                                        [](const ItemPtr& x, uint32_t key) { return x->id < key; });
             g_records.insert(it, std::move(ptr));
         }
+        if (isHc) ++g_hardcoreCount;
+        else ++g_normalCount;
+        g_modCheckValid = false;
         g_count.store(g_records.size(), std::memory_order_release);
+        g_mutationEpoch.fetch_add(1, std::memory_order_release);
         bumpLocked();
     }
     return true;
@@ -229,26 +224,44 @@ void replaceAll(std::vector<ItemRecord> items, std::string& descStampOut) {
     g_pending.clear();
     g_published.reset();
     g_records.clear();
+    g_normalCount = 0;
+    g_hardcoreCount = 0;
+    g_modCheckValid = false;
     g_descIndexFailed.store(0, std::memory_order_release);
     g_records.reserve(items.size());
     for (auto& item : items) {
         item.returnState = ReturnState::Available;
+        if (item.hardcore) ++g_hardcoreCount;
+        else ++g_normalCount;
         g_records.push_back(std::make_shared<const ItemRecord>(std::move(item)));
     }
     g_count.store(g_records.size(), std::memory_order_release);
     g_generation.fetch_add(1, std::memory_order_release);
+    g_mutationEpoch.fetch_add(1, std::memory_order_release);
     bumpLocked();
 }
 
 bool remove(uint32_t id) {
     if (!storeRemove(id)) return false;   // 清块失败时保留内存记录和描述缓存
-    descDelete(id);
+    // 描述索引删除失败不回滚已持久化的本体删除，登记未同步计数触发面板 [E405] 一键修复提示
+    if (!descDelete(id)) {
+        g_descIndexFailed.fetch_add(1, std::memory_order_acq_rel);
+    }
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         const auto it = findRecordLocked(id);
-        if (it != g_records.end()) g_records.erase(it);
+        if (it != g_records.end()) {
+            if ((*it)->hardcore) {
+                if (g_hardcoreCount > 0) --g_hardcoreCount;
+            } else {
+                if (g_normalCount > 0) --g_normalCount;
+            }
+            g_records.erase(it);
+            g_modCheckValid = false;
+        }
         if (!g_pending.empty() && g_pending.front() == id) g_pending.pop_front();
         g_count.store(g_records.size(), std::memory_order_release);
+        g_mutationEpoch.fetch_add(1, std::memory_order_release);
         bumpLocked();
     }
     return true;

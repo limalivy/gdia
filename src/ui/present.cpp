@@ -6,14 +6,11 @@
 
 #include <atomic>
 #include <cstdio>
+#include <mutex>
 #include <string>
 #include <type_traits>
 
 #include "core/session.h"
-#include "platform/arc.h"
-#include "platform/arz.h"
-#include "platform/icons.h"
-#include "platform/paths.h"
 #include "platform/win_utf8.h"
 #include "ui/ime.h"
 #include "ui/input.h"
@@ -39,74 +36,152 @@ typedef HRESULT(WINAPI* PresentFn)(IDXGISwapChain*, UINT, UINT);
 typedef HRESULT(WINAPI* Present1Fn)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
 typedef HRESULT(WINAPI* ResizeFn)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
 
-static PresentFn o_present = nullptr;
-static Present1Fn o_present1 = nullptr;
-static ResizeFn o_resize = nullptr;
+struct OverlayRuntime {
+    PresentFn o_present = nullptr;
+    Present1Fn o_present1 = nullptr;
+    ResizeFn o_resize = nullptr;
 
-static ID3D11Device* g_device = nullptr;
-static ID3D11DeviceContext* g_context = nullptr;
-static ID3D11RenderTargetView* g_rtv = nullptr;
-static IDXGISwapChain* g_swapChain = nullptr;  // 已绑定的主交换链身份（避免污染辅助/第三方交换链）
-static std::atomic<IDXGISwapChain*> g_boundSwapChain{nullptr};
-static PresentWatchdog g_presentWatchdog;
-static session::State g_sessionState;
-static ULONGLONG g_nextInitTry = 0;
-static std::atomic<bool> g_captureReady{false};
-static bool g_dxObjectsReady = false;
+    ID3D11Device* device = nullptr;
+    ID3D11DeviceContext* context = nullptr;
+    ID3D11RenderTargetView* rtv = nullptr;
+    IDXGISwapChain* swapChain = nullptr;  // 已绑定的主交换链身份（避免污染辅助/第三方交换链）
+    std::atomic<IDXGISwapChain*> boundSwapChain{nullptr};
+    PresentWatchdog watchdog;
+    session::State sessionState;
+    ULONGLONG nextInitTry = 0;
+    std::atomic<bool> captureReady{false};
+    bool dxObjectsReady = false;
+    IPanelHost* panelHost = nullptr;
 
-bool captureReady() { return g_captureReady.load(std::memory_order_acquire); }
-bool g_ready = false;
-static bool g_disabled = false;          // 设备丢失后永久停手，绝不再碰 D3D
-static ID3D11Texture2D* g_bb = nullptr;  // 当前 RTV 对应的后缓冲，用于识别交换链重建
-bool g_visible = false;      // 实际是否绘制（默认静默）
-static bool g_cjk = false;
-static volatile long g_exclusiveFs = 0;   // 交换链是否独占全屏（仅用于日志）
+    bool disabled = false;          // 设备丢失后永久停手，绝不再碰 D3D
+    std::atomic<HRESULT> pendingDeviceLossHr{S_OK};        // 异线程主链回报的设备丢失错误，由主线程安全消费停用
+    std::atomic<const char*> pendingDeviceLossWhat{nullptr};
+    std::mutex targetMu;            // 仅保护 bb / rtv 与 resizeInFlight（绝不在持锁期间调 DXGI 或 ImGui 弹窗）
+    int resizeInFlight = 0;         // 绑定主链正在执行 ResizeBuffers 的嵌套计数
+    ID3D11Texture2D* bb = nullptr;  // 当前 RTV 对应的后缓冲，用于识别交换链重建
+    bool cjk = false;
+    std::atomic<bool> exclusiveFs{false};  // 交换链是否独占全屏（仅用于日志与 IME 保护）
+    bool threadMismatchWarned = false;
+    bool f8Held = false;
 
-static unsigned g_frame = 0;
-HWND g_hwnd = nullptr;
-WNDPROC g_origWndProc = nullptr;
-static std::atomic<HWND> g_boundHwnd{nullptr};
-static std::atomic<DWORD> g_boundWinTid{0};
+    unsigned frame = 0;
+    HWND hwnd = nullptr;
+    WNDPROC origWndProc = nullptr;
+    std::atomic<HWND> boundHwnd{nullptr};
+    std::atomic<DWORD> boundWinTid{0};
+
+    void resetForTest() {
+        o_present = nullptr;
+        o_present1 = nullptr;
+        o_resize = nullptr;
+        device = nullptr;
+        context = nullptr;
+        rtv = nullptr;
+        swapChain = nullptr;
+        boundSwapChain.store(nullptr, std::memory_order_release);
+        watchdog.reset();
+        sessionState = {};
+        nextInitTry = 0;
+        captureReady.store(false, std::memory_order_release);
+        dxObjectsReady = false;
+        disabled = false;
+        pendingDeviceLossHr.store(S_OK, std::memory_order_release);
+        pendingDeviceLossWhat.store(nullptr, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(targetMu);
+            resizeInFlight = 0;
+            bb = nullptr;
+            rtv = nullptr;
+        }
+        cjk = false;
+        exclusiveFs.store(false, std::memory_order_release);
+        threadMismatchWarned = false;
+        f8Held = false;
+        frame = 0;
+        hwnd = nullptr;
+        origWndProc = nullptr;
+        boundHwnd.store(nullptr, std::memory_order_release);
+        boundWinTid.store(0, std::memory_order_release);
+    }
+};
+
+static OverlayRuntime g_ov;
+
+HWND boundHwnd() { return g_ov.boundHwnd.load(std::memory_order_acquire); }
+WNDPROC origWndProc() { return g_ov.origWndProc; }
+
+void setPanelHost(IPanelHost* host) { g_ov.panelHost = host; }
+bool captureReady() { return g_ov.captureReady.load(std::memory_order_acquire); }
+
+static void releaseTargetLocked() {
+    g_ov.captureReady.store(false, std::memory_order_release);
+    if (g_ov.rtv) { g_ov.rtv->Release(); g_ov.rtv = nullptr; }
+    if (g_ov.bb) { g_ov.bb->Release(); g_ov.bb = nullptr; }
+}
 
 static void releaseTarget() {
-    g_captureReady.store(false, std::memory_order_release);
-    if (g_rtv) { g_rtv->Release(); g_rtv = nullptr; }
-    if (g_bb) { g_bb->Release(); g_bb = nullptr; }
+    std::lock_guard<std::mutex> lk(g_ov.targetMu);
+    releaseTargetLocked();
 }
 
 static void suspendPanel(const char* reason) {
-    const bool wasVisible = g_visible;
-    g_captureReady.store(false, std::memory_order_release);
+    const bool wasVisible = runtime::panelVisible();
+    g_ov.captureReady.store(false, std::memory_order_release);
     // I03：非永久渲染失败或呈现停摆暂停绘制时同步解除独占全屏 IME 暂挂，恢复正常帧后再按当前状态重新决策
-    ime::syncFullscreenSuppression(g_hwnd, false);
-    if (g_visible || g_panelVisible || g_panelBlockInput || g_panelBlockKeyboard) {
+    ime::syncFullscreenSuppression(g_ov.hwnd, false);
+    if (wasVisible || runtime::panelBlockMouse() || runtime::panelBlockKeyboard()) {
         logf("FOCUS 暂停绘制并重置输入 原因=%s", reason);
-        input::resetPanel(g_hwnd, reason);
+        input::resetPanel(g_ov.hwnd, reason);
     }
-    g_visible = false;
-    g_sessionState = {};
+    runtime::setPanelVisible(false);
+    g_ov.sessionState = {};
     if (wasVisible) onPanelHidden();
     input::resetDirectInputFilter();
     inputGate().resetAll();
 }
 
 bool isPresentStalled() {
-    return g_presentWatchdog.isStalled();
+    return g_ov.watchdog.isStalled();
 }
 
 bool isPresentAliveForInput() {
-    const HWND hw = g_boundHwnd.load(std::memory_order_acquire);
+    const HWND hw = g_ov.boundHwnd.load(std::memory_order_acquire);
     const bool fgActive = (hw != nullptr) && (GetForegroundWindow() == hw) && !IsIconic(hw);
-    return g_presentWatchdog.allowInputBlocking(GetTickCount64(), fgActive);
+    return g_ov.watchdog.allowInputBlocking(GetTickCount64(), fgActive);
+}
+
+static bool isDeviceLossHr(HRESULT hr) {
+    return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET;
+}
+
+static void disableOverlay(const char* why, HRESULT hr);
+
+static void latchOffThreadDeviceLoss(HRESULT hr, const char* what) {
+    if (!isDeviceLossHr(hr)) return;
+    HRESULT expected = S_OK;
+    if (g_ov.pendingDeviceLossHr.compare_exchange_strong(expected, hr, std::memory_order_acq_rel)) {
+        g_ov.pendingDeviceLossWhat.store(what, std::memory_order_release);
+    }
+}
+
+static bool consumePendingDeviceLossOnMainThread() {
+    const HRESULT hr = g_ov.pendingDeviceLossHr.exchange(S_OK, std::memory_order_acq_rel);
+    if (hr == S_OK) return false;
+    const char* what = g_ov.pendingDeviceLossWhat.exchange(nullptr, std::memory_order_acq_rel);
+    disableOverlay(what ? what : "异线程返回设备丢失", hr);
+    return true;
 }
 
 void tickPresentWatchdog() {
-    if (!g_ready || g_disabled) return;
-    const HWND hw = g_boundHwnd.load(std::memory_order_acquire);
+    if (g_ov.disabled) return;
+    if (consumePendingDeviceLossOnMainThread()) return;
+    if (!runtime::overlayReady()) return;
+    const HWND hw = g_ov.boundHwnd.load(std::memory_order_acquire);
     const bool fgActive = (hw != nullptr) && (GetForegroundWindow() == hw) && !IsIconic(hw);
-    const bool hasActiveGuard = g_visible || g_panelVisible || g_panelBlockInput || g_panelBlockKeyboard ||
+    const bool hasActiveGuard = runtime::panelVisible() || runtime::panelBlockMouse() ||
+                                runtime::panelBlockKeyboard() ||
                                 ime::isFullscreenSuppressed() || captureReady();
-    const auto action = g_presentWatchdog.onGameUpdate(GetTickCount64(), true, fgActive, hasActiveGuard);
+    const auto action = g_ov.watchdog.onGameUpdate(GetTickCount64(), true, fgActive, hasActiveGuard);
     if (action == PresentWatchdog::Action::ReleaseOffThread) {
         logf("OVERLAY 主交换链 Present 已切换至非主线程，静默释放输入拦截");
         suspendPanel("Present 切换至非主线程");
@@ -117,27 +192,27 @@ void tickPresentWatchdog() {
 }
 
 bool isGameMessageContext(HWND msgHwnd) {
-    const HWND hw = g_boundHwnd.load(std::memory_order_acquire);
-    const DWORD tid = g_boundWinTid.load(std::memory_order_acquire);
+    const HWND hw = g_ov.boundHwnd.load(std::memory_order_acquire);
+    const DWORD tid = g_ov.boundWinTid.load(std::memory_order_acquire);
     if (!hw || !tid || !msgHwnd) return false;
-    if (GetCurrentThreadId() != tid || tid != static_cast<DWORD>(g_updateTid)) return false;
+    if (GetCurrentThreadId() != tid || tid != runtime::mainThreadId()) return false;
     return msgHwnd == hw || IsChild(hw, msgHwnd) != FALSE;
 }
 
 // 设备丢失后永久停手，但必须把面板留下的输入门控清干净：否则输入会被
 // hkPeekMessageA / DirectInput 钩子继续吞掉，玩家无法正常操作游戏。
 static void disableOverlay(const char* why, HRESULT hr) {
-    if (g_disabled) return;
+    if (g_ov.disabled) return;
     logf("OVERLAY 设备丢失 0x%08lX → 永久停手（%s）", (unsigned long)hr, why);
-    g_disabled = true;
-    g_ready = false;
-    g_boundSwapChain.store(nullptr, std::memory_order_release);
-    g_presentWatchdog.reset();
-    ime::syncFullscreenSuppression(g_hwnd, false);
+    g_ov.disabled = true;
+    runtime::setOverlayReady(false);
+    g_ov.boundSwapChain.store(nullptr, std::memory_order_release);
+    g_ov.watchdog.reset();
+    ime::syncFullscreenSuppression(g_ov.hwnd, false);
     suspendPanel(why);
     releaseTarget();
-    g_boundHwnd.store(nullptr, std::memory_order_release);
-    g_boundWinTid.store(0, std::memory_order_release);
+    g_ov.boundHwnd.store(nullptr, std::memory_order_release);
+    g_ov.boundWinTid.store(0, std::memory_order_release);
 }
 
 
@@ -161,9 +236,9 @@ static void loadFont(ImGuiIO& io) {
     fontCfg.OversampleV = 1;
     fontCfg.PixelSnapH = true;
     if (GetFileAttributesA(msyh) != INVALID_FILE_ATTRIBUTES) {
-        g_cjk = io.Fonts->AddFontFromFileTTF(msyh, kFontSize, &fontCfg, glyphRanges.Data) != nullptr;
+        g_ov.cjk = io.Fonts->AddFontFromFileTTF(msyh, kFontSize, &fontCfg, glyphRanges.Data) != nullptr;
     }
-    if (!g_cjk) {
+    if (!g_ov.cjk) {
         ImFontConfig defaultCfg;
         defaultCfg.SizePixels = 13.0f * kFontScale;
         io.Fonts->AddFontDefault(&defaultCfg);
@@ -171,33 +246,38 @@ static void loadFont(ImGuiIO& io) {
     if (GetFileAttributesA(symbols) != INVALID_FILE_ATTRIBUTES) {
         ImFontConfig config = fontCfg;
         config.MergeMode = true;
-        io.Fonts->AddFontFromFileTTF(symbols, g_cjk ? kFontSize : 13.0f * kFontScale, &config, symbolRanges);
+        io.Fonts->AddFontFromFileTTF(symbols, g_ov.cjk ? kFontSize : 13.0f * kFontScale, &config, symbolRanges);
     }
 }
 
 // 首帧和切屏共用。只发布成对的缓冲与视图，失败时不占用 ResizeBuffers 所需的引用。
 static HRESULT ensureTarget(IDXGISwapChain* sc) {
+    std::lock_guard<std::mutex> lk(g_ov.targetMu);
+    if (g_ov.resizeInFlight > 0) {
+        releaseTargetLocked();
+        return DXGI_ERROR_WAS_STILL_DRAWING;
+    }
     ID3D11Texture2D* bb = nullptr;
     HRESULT hr = sc->GetBuffer(0, IID_ID3D11Texture2D, (void**)&bb);
     if (FAILED(hr) || !bb) {
         if (bb) bb->Release();
-        releaseTarget();
+        releaseTargetLocked();
         return FAILED(hr) ? hr : E_FAIL;
     }
-    if (bb == g_bb && g_rtv) {
+    if (bb == g_ov.bb && g_ov.rtv) {
         bb->Release();
         return S_OK;
     }
-    releaseTarget();
+    releaseTargetLocked();
     ID3D11RenderTargetView* view = nullptr;
-    hr = g_device->CreateRenderTargetView(bb, nullptr, &view);
+    hr = g_ov.device->CreateRenderTargetView(bb, nullptr, &view);
     if (FAILED(hr) || !view) {
         if (view) view->Release();
         bb->Release();
         return FAILED(hr) ? hr : E_FAIL;
     }
-    g_bb = bb;
-    g_rtv = view;
+    g_ov.bb = bb;
+    g_ov.rtv = view;
     return S_OK;
 }
 
@@ -214,22 +294,22 @@ static void initGraphics(IDXGISwapChain* sc) {
     }
     DWORD pid = 0;
     const DWORD winThread = GetWindowThreadProcessId(desc.OutputWindow, &pid);
-    if (pid != GetCurrentProcessId() || !sameUiThread(winThread, GetCurrentThreadId(), g_updateTid)) {
-        static bool warned = false;
-        if (g_updateTid && !warned) {
-            warned = true;
+    const uint32_t updateTid = runtime::mainThreadId();
+    if (pid != GetCurrentProcessId() || !sameUiThread(winThread, GetCurrentThreadId(), updateTid)) {
+        if (updateTid && !g_ov.threadMismatchWarned) {
+            g_ov.threadMismatchWarned = true;
             logf("THREAD 窗口、呈现、更新线程不一致，跳过覆盖层初始化");
         }
         return;
     }
     const auto started = PerfClock::now();
     logPerfMem("overlay.initGraphics.begin", 0.0);
-    g_nextInitTry = GetTickCount64() + 1000;
-    if (FAILED(sc->GetDevice(IID_ID3D11Device, (void**)&g_device)) || !g_device) {
+    g_ov.nextInitTry = GetTickCount64() + 1000;
+    if (FAILED(sc->GetDevice(IID_ID3D11Device, (void**)&g_ov.device)) || !g_ov.device) {
         logf("OVERLAY GetDevice 失败");
         return;
     }
-    g_device->GetImmediateContext(&g_context);
+    g_ov.device->GetImmediateContext(&g_ov.context);
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -238,85 +318,42 @@ static void initGraphics(IDXGISwapChain* sc) {
     io.LogFilename = nullptr;
     loadFont(io);
     panelStyle::apply();
-    g_hwnd = desc.OutputWindow;
-    const bool dxReady = ImGui_ImplDX11_Init(g_device, g_context);
-    const bool winReady = dxReady && winThread && pid == GetCurrentProcessId() && ImGui_ImplWin32_Init(g_hwnd);
+    g_ov.hwnd = desc.OutputWindow;
+    const bool dxReady = ImGui_ImplDX11_Init(g_ov.device, g_ov.context);
+    const bool winReady = dxReady && winThread && pid == GetCurrentProcessId() && ImGui_ImplWin32_Init(g_ov.hwnd);
     const HRESULT targetHr = winReady ? ensureTarget(sc) : E_FAIL;
     // 光标全程使用游戏自己的。窗口过程最后安装，失败时不发布输入或捕获能力。
     io.MouseDrawCursor = false;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NoMouseCursorChange;
-    if (SUCCEEDED(targetHr)) g_origWndProc = input::install(g_hwnd);
-    if (!g_origWndProc) {
+    if (SUCCEEDED(targetHr)) g_ov.origWndProc = input::install(g_ov.hwnd);
+    if (!g_ov.origWndProc) {
         logf("OVERLAY 图形或输入初始化失败（RTV=0x%08lX），回滚后重试", (unsigned long)targetHr);
         releaseTarget();
         if (winReady) ImGui_ImplWin32_Shutdown();
         if (dxReady) ImGui_ImplDX11_Shutdown();
         ImGui::DestroyContext();
-        g_context->Release();
-        g_context = nullptr;
-        g_device->Release();
-        g_device = nullptr;
-        g_hwnd = nullptr;
+        g_ov.context->Release();
+        g_ov.context = nullptr;
+        g_ov.device->Release();
+        g_ov.device = nullptr;
+        g_ov.hwnd = nullptr;
         if (targetHr == DXGI_ERROR_DEVICE_REMOVED || targetHr == DXGI_ERROR_DEVICE_RESET)
             disableOverlay("初始化 RTV", targetHr);
         return;
     }
-    g_boundWinTid.store(winThread, std::memory_order_release);
-    g_boundHwnd.store(g_hwnd, std::memory_order_release);
-    logf("OVERLAY 输入已接管 hwnd=%p（原 WndProc=%p）", (void*)g_hwnd, (void*)g_origWndProc);
-    g_swapChain = sc;
-    g_boundSwapChain.store(sc, std::memory_order_release);
-    g_ready = true;
+    g_ov.boundWinTid.store(winThread, std::memory_order_release);
+    g_ov.boundHwnd.store(g_ov.hwnd, std::memory_order_release);
+    logf("OVERLAY 输入已接管 hwnd=%p（原 WndProc=%p）", (void*)g_ov.hwnd, (void*)g_ov.origWndProc);
+    g_ov.swapChain = sc;
+    g_ov.boundSwapChain.store(sc, std::memory_order_release);
+    runtime::setOverlayReady(true);
     logf("THREAD Present=%lu Update=%lu Window=%lu", GetCurrentThreadId(),
-         static_cast<DWORD>(g_updateTid), winThread);
+         static_cast<unsigned long>(runtime::mainThreadId()), winThread);
     toast::showFor(6000);  // 注入成功提示：6 秒
 
-    logf("OVERLAY ready（%s 字体）· 窗口线程=%lu 当前线程=%lu", g_cjk ? "中文" : "ASCII",
+    logf("OVERLAY ready（%s 字体）· 窗口线程=%lu 当前线程=%lu", g_ov.cjk ? "中文" : "ASCII",
          (unsigned long)winThread, (unsigned long)GetCurrentThreadId());
     logPerfMem("overlay.initGraphics.done", perfMs(PerfClock::now() - started));
-}
-
-// ---------------------------------------------------------------- 图标
-// 抓取/复制/落盘/释放全部收在 icons.cpp（单一 owner），这里只负责启动时打开资源包、
-// 调一次 loadAll，以及每帧调 pump。
-static bool g_iconsLoaded = false;
-
-static void loadIconsOnce() {
-    if (g_iconsLoaded || !g_device) return;
-    g_iconsLoaded = true;
-    const auto totalStarted = PerfClock::now();
-    logPerfMem("overlay.loadIconsOnce.begin", 0.0);
-    const std::string& gameDir = gdia::platform::gameRoot();
-
-    const auto tArc = PerfClock::now();
-    if (gdia::arc::openAll(gameDir, gdia::arz::activeMod()))
-        logf("ARC 已打开（%zu 个条目，含资料片包）", gdia::arc::entryCount());
-    else
-        logf("ARC 打开失败: %s", gameDir.c_str());
-    {
-        char extra[96] = {};
-        snprintf(extra, sizeof(extra), "entries=%zu", gdia::arc::entryCount());
-        logPerfMem("overlay.arcOpenAll", perfMs(PerfClock::now() - tArc), extra);
-    }
-
-    const auto tArz = PerfClock::now();
-    if (!gdia::arz::isOpen()) {
-        if (gdia::arz::openAll(gameDir))
-            logf("ARZ 已打开（%zu 条记录，含资料片库）", gdia::arz::recordCount());
-        else
-            logf("ARZ 打开失败: %s", gameDir.c_str());
-    }
-    {
-        char extra[96] = {};
-        snprintf(extra, sizeof(extra), "records=%zu", gdia::arz::recordCount());
-        logPerfMem("overlay.arzOpenAll", perfMs(PerfClock::now() - tArz), extra);
-    }
-
-    // 图标改为按贴图路径去重 + 详情页按需懒加载 + LRU 缓存，启动阶段零全库拷贝、零纹理预加载。
-    const auto tPrepare = PerfClock::now();
-    gdia::icons::prepare(g_device);
-    logPerfMem("overlay.iconsPrepare", perfMs(PerfClock::now() - tPrepare));
-    logPerfMem("overlay.loadIconsOnce.done", perfMs(PerfClock::now() - totalStarted));
 }
 
 // ---------------------------------------------------------------- 每帧
@@ -335,19 +372,21 @@ static bool escapeHasOwner() {
 
 static void finishEscape(bool wasIme, bool escapeOwned, bool popupAfter) {
     if (!inputGate().consumeEscape()) return;
-    if (wasIme) ime::reset(g_hwnd);
-    else if (!escapeOwned && !popupAfter) inputGate().requestClosePanel();
+    if (wasIme) ime::reset(g_ov.hwnd);
+    else if (!escapeOwned && !popupAfter) inputGate().requestClosePanel(ClosePanelReason::Escape);
 }
 
 static void renderOverlayDrawData(ImDrawData* data) {
+    std::lock_guard<std::mutex> lk(g_ov.targetMu);
+    if (g_ov.resizeInFlight > 0 || !g_ov.rtv || !g_ov.context) return;
     // 后端自行保存和恢复全部视口。外层只切换输出目标。
     constexpr UINT count = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;
     ID3D11RenderTargetView* targets[count]{};
     ID3D11DepthStencilView* depth = nullptr;
-    g_context->OMGetRenderTargets(count, targets, &depth);
-    g_context->OMSetRenderTargets(1, &g_rtv, nullptr);
+    g_ov.context->OMGetRenderTargets(count, targets, &depth);
+    g_ov.context->OMSetRenderTargets(1, &g_ov.rtv, nullptr);
     ImGui_ImplDX11_RenderDrawData(data);
-    g_context->OMSetRenderTargets(count, targets, depth);
+    g_ov.context->OMSetRenderTargets(count, targets, depth);
     for (auto* target : targets) if (target) target->Release();
     if (depth) depth->Release();
 }
@@ -356,12 +395,13 @@ static void drawFrame(IDXGISwapChain* sc) {
     const auto frameStarted = PerfClock::now();
     if (sc) {
         BOOL fs = FALSE;
-        if (SUCCEEDED(sc->GetFullscreenState(&fs, nullptr))) g_exclusiveFs = fs ? 1 : 0;
+        if (SUCCEEDED(sc->GetFullscreenState(&fs, nullptr)))
+            g_ov.exclusiveFs.store(fs != FALSE, std::memory_order_release);
     }
-    if (!g_ready || g_disabled) return;
+    if (!runtime::overlayReady() || g_ov.disabled) return;
     const HRESULT targetHr = ensureTarget(sc);
     if (FAILED(targetHr)) {
-        const HRESULT dr = g_device->GetDeviceRemovedReason();
+        const HRESULT dr = g_ov.device->GetDeviceRemovedReason();
         if (FAILED(dr) || targetHr == DXGI_ERROR_DEVICE_REMOVED || targetHr == DXGI_ERROR_DEVICE_RESET)
             disableOverlay("后缓冲不可用", FAILED(dr) ? dr : targetHr);
         else
@@ -370,36 +410,35 @@ static void drawFrame(IDXGISwapChain* sc) {
     }
 
     DXGI_SWAP_CHAIN_DESC bd = {};
-    if (FAILED(sc->GetDesc(&bd)) || bd.OutputWindow != g_hwnd ||
+    if (FAILED(sc->GetDesc(&bd)) || bd.OutputWindow != g_ov.hwnd ||
         !bd.BufferDesc.Width || !bd.BufferDesc.Height) {
         releaseTarget();
         suspendPanel("交换链窗口或尺寸无效");
         return;
     }
     // 后端的 NewFrame 会忽略着色器创建失败。在处理输入前确认资源，失败后下一帧重试。
-    if (!g_dxObjectsReady) {
+    if (!g_ov.dxObjectsReady) {
         if (!ImGui_ImplDX11_CreateDeviceObjects()) {
             ImGui_ImplDX11_InvalidateDeviceObjects();
             releaseTarget();
             suspendPanel("绘制资源创建失败");
             return;
         }
-        g_dxObjectsReady = true;
+        g_ov.dxObjectsReady = true;
     }
 
     // ---- 会话状态：可见性 / F8 / ESC 全部由 core/session 的纯函数决定
     {
         session::World w;
-        w.playerAlive = g_worldAlive != 0;
-        w.stashOpen = g_stashOpen != 0;
+        w.playerAlive = runtime::worldAlive();
+        w.stashOpen = runtime::stashOpen();
         w.refreshBusy = refreshBusy();
 
         // F8：只有进了世界、且共享仓库没打开才允许切换
         bool toggle = false;
         {
-            static bool f8Held = false;
             const bool down = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
-            if (f8Pressed(f8Held, down, GetForegroundWindow() == g_hwnd) && w.playerAlive && !w.refreshBusy) {
+            if (f8Pressed(g_ov.f8Held, down, GetForegroundWindow() == g_ov.hwnd) && w.playerAlive && !w.refreshBusy) {
                 if (w.stashOpen) {
                     logf("F8 被忽略：共享仓库打开中（面板保持关闭）");
                 } else {
@@ -407,22 +446,26 @@ static void drawFrame(IDXGISwapChain* sc) {
                 }
             }
         }
-        // ESC：收起面板（游戏菜单不弹出）。重建期间不收，进度要一直看得见
-        const bool close = inputGate().consumeClosePanel();
+        // ESC / 关闭按钮：收起面板（游戏菜单不弹出）。重建期间不收，进度要一直看得见
+        ClosePanelReason closeReason = ClosePanelReason::None;
+        const bool close = inputGate().consumeClosePanel(&closeReason);
 
-        const bool wasWanted = g_sessionState.wanted;
-        g_sessionState = session::step(g_sessionState, w, toggle, close);
-        if (toggle) logf("F8 → 面板意图=%s", g_sessionState.wanted ? "开" : "关");
-        if (close && !w.refreshBusy && wasWanted) logf("收起面板（ESC / 关闭按钮）");
+        const bool wasWanted = g_ov.sessionState.wanted;
+        g_ov.sessionState = session::step(g_ov.sessionState, w, toggle, close);
+        if (toggle) logf("F8 → 面板意图=%s", g_ov.sessionState.wanted ? "开" : "关");
+        if (close && !w.refreshBusy && wasWanted) {
+            if (closeReason == ClosePanelReason::Escape) logf("ESC → 收起面板");
+            else logf("关闭按钮 → 收起面板");
+        }
 
-        const bool wasVisible = g_visible;
-        g_visible = g_sessionState.visible;
-        g_panelVisible = g_visible ? 1 : 0;
+        const bool wasVisible = runtime::panelVisible();
+        const bool nowVisible = g_ov.sessionState.visible;
+        runtime::setPanelVisible(nowVisible);
 
         // 面板切换时清除上一轮残留的按键和输入法组合。
-        if (wasVisible != g_visible) {
-            input::resetPanel(g_hwnd, g_visible ? "打开" : "收起");
-            if (g_visible) {
+        if (wasVisible != nowVisible) {
+            input::resetPanel(g_ov.hwnd, nowVisible ? "打开" : "收起");
+            if (nowVisible) {
                 toast::cancel();  // 仅在面板打开瞬间清掉已有悬浮提示，避免吞掉面板内随后触发的告警
             } else {
                 onPanelHidden();
@@ -431,32 +474,32 @@ static void drawFrame(IDXGISwapChain* sc) {
         }
     }
 
-    if (!storeDir().empty()) ime::initExclusiveFsSuppressPref(storeDir());
+    const bool exclusiveFs = g_ov.exclusiveFs.load(std::memory_order_acquire);
+    const bool visibleNow = runtime::panelVisible();
     ime::syncFullscreenSuppression(
-        g_hwnd,
-        ime::shouldSuppressInExclusiveFullscreen(g_exclusiveFs != 0, g_worldAlive != 0, g_visible,
+        g_ov.hwnd,
+        ime::shouldSuppressInExclusiveFullscreen(exclusiveFs, runtime::worldAlive(), visibleNow,
                                                  ime::exclusiveFsSuppressEnabled()));
 
-    if (storeInitialized()) {
-        loadIconsOnce();
-        if (SUCCEEDED(g_device->GetDeviceRemovedReason())) icons::pump(g_device);
+    if (storeInitialized() && SUCCEEDED(g_ov.device->GetDeviceRemovedReason())) {
+        pumpGameIcons(g_ov.device);
     }
 
     // 指针是否在面板上（含弹窗/下拉框）→ 决定是否屏蔽游戏鼠标
-    if (g_hwnd && g_visible) {
+    if (g_ov.hwnd && visibleNow) {
         POINT pt = {};
         if (GetCursorPos(&pt)) {
-            ScreenToClient(g_hwnd, &pt);
+            ScreenToClient(g_ov.hwnd, &pt);
             const ImGuiIO& prevIo = ImGui::GetIO();
-            const long want = (pointInPanel(pt.x, pt.y) || prevIo.WantCaptureMouse || popupOpen()) ? 1 : 0;
-            if (want != g_panelBlockInput) {
-                g_panelBlockInput = want;
+            const bool want = pointInPanel(pt.x, pt.y) || prevIo.WantCaptureMouse || popupOpen();
+            if (want != runtime::panelBlockMouse()) {
+                runtime::setPanelBlockMouse(want);
                 logf("指针%s面板 → 游戏鼠标%s", want ? "在" : "离开", want ? "屏蔽" : "恢复");
             }
         }
     } else {
-        g_panelBlockInput = 0;
-        g_panelBlockKeyboard = 0;
+        runtime::setPanelBlockMouse(false);
+        runtime::setPanelBlockKeyboard(false);
     }
 
 
@@ -468,87 +511,93 @@ static void drawFrame(IDXGISwapChain* sc) {
     // NewFrame 内的键盘导航就可能关闭弹窗，必须提前记录本次 Esc 的接收者。
     const bool escapeOwned = escapeHasOwner();
     ImGui::NewFrame();
-    if (g_frame == 0) {
+    if (g_ov.frame == 0) {
         const ImFontAtlas* atlas = ImGui::GetIO().Fonts;
-        logf("FRAME 首帧已渲染（exclusive=%ld 字体图集=%dx%d）", (long)g_exclusiveFs,
+        logf("FRAME 首帧已渲染（exclusive=%d 字体图集=%dx%d）", exclusiveFs ? 1 : 0,
              atlas ? atlas->TexWidth : 0, atlas ? atlas->TexHeight : 0);
     }
-    if (g_visible) {
+    if (visibleNow) {
         const bool wasIme = ime::active() || imeComposing();
-        drawPanel(&g_visible);
+        bool panelKeepOpen = true;
+        if (g_ov.panelHost) drawPanel(*g_ov.panelHost, &panelKeepOpen);
+        if (!panelKeepOpen) inputGate().requestClosePanel();
         const bool hadPopupAfter = popupOpen();
         finishEscape(wasIme, escapeOwned, hadPopupAfter);
         // 键盘与弹窗鼠标拦截与主面板矩形解耦：输入框/弹窗/下拉框活跃期间按键与弹窗点击均不穿透给游戏
         const ImGuiIO& io = ImGui::GetIO();
-        g_panelBlockKeyboard = (io.WantCaptureKeyboard || io.WantTextInput || ime::active() || hadPopupAfter) ? 1 : 0;
-        if (io.WantCaptureMouse || hadPopupAfter) g_panelBlockInput = 1;
+        runtime::setPanelBlockKeyboard(io.WantCaptureKeyboard || io.WantTextInput || ime::active() || hadPopupAfter);
+        if (io.WantCaptureMouse || hadPopupAfter) runtime::setPanelBlockMouse(true);
     } else {
         (void)inputGate().consumeEscape();
-        g_panelBlockKeyboard = 0;
-        toast::drawIfDue((long)g_exclusiveFs);
+        runtime::setPanelBlockKeyboard(false);
+        toast::drawIfDue(exclusiveFs ? 1L : 0L);
     }
     ImGui::Render();
 
     renderOverlayDrawData(ImGui::GetDrawData());
 
-    const HRESULT dr = g_device->GetDeviceRemovedReason();
+    const HRESULT dr = g_ov.device->GetDeviceRemovedReason();
     if (dr != S_OK) {
         disableOverlay("Present 绘制后设备丢失", dr);
         return;
     }
-    ++g_frame;
-    g_presentWatchdog.onValidMainThreadPresent(GetTickCount64());
-    if (g_frame <= 3 || g_frame == 60 || g_frame == 300) {
+    ++g_ov.frame;
+    g_ov.watchdog.onValidMainThreadPresent(GetTickCount64());
+    if (g_ov.frame <= 3 || g_ov.frame == 60 || g_ov.frame == 300) {
         char extra[96] = {};
-        snprintf(extra, sizeof(extra), "frame=%u storeInit=%d iconsLoaded=%d",
-                 g_frame, storeInitialized() ? 1 : 0, g_iconsLoaded ? 1 : 0);
+        snprintf(extra, sizeof(extra), "frame=%u storeInit=%d",
+                 g_ov.frame, storeInitialized() ? 1 : 0);
         logPerfMem("overlay.drawFrame", perfMs(PerfClock::now() - frameStarted), extra);
     }
-    if (g_frame % 600 == 0) {
+    if (g_ov.frame % 600 == 0) {
         ProcessMemSample mem{};
         if (sampleProcessMemory(mem)) {
             logf("OVERLAY 已绘制 %u 帧（私有=%.1fMiB 工作集=%.1fMiB 峰值=%.1fMiB）",
-                 g_frame, mem.privateMiB, mem.workingSetMiB, mem.peakWorkingSetMiB);
+                 g_ov.frame, mem.privateMiB, mem.workingSetMiB, mem.peakWorkingSetMiB);
         } else {
-            logf("OVERLAY 已绘制 %u 帧", g_frame);
+            logf("OVERLAY 已绘制 %u 帧", g_ov.frame);
         }
     }
 }
 
 // ---------------------------------------------------------------- 钩子
 
-static void beforePresent(IDXGISwapChain* sc, bool& isBoundOut) {
-    if (static_cast<DWORD>(g_updateTid) != GetCurrentThreadId()) {
+static void beforePresent(IDXGISwapChain* sc, bool& isBoundOut, bool& isBoundOffThreadOut) {
+    isBoundOut = false;
+    isBoundOffThreadOut = false;
+    if (runtime::mainThreadId() != GetCurrentThreadId()) {
         // 已绑定主交换链被外部渲染层/帧生成切到非主线程调用：零延迟记为失联，由输入钩子与游戏主线程静默释放拦截
-        if (sc && sc == g_boundSwapChain.load(std::memory_order_acquire)) {
-            g_presentWatchdog.onBoundSwapChainOffThread();
+        if (sc && sc == g_ov.boundSwapChain.load(std::memory_order_acquire)) {
+            g_ov.watchdog.onBoundSwapChainOffThread();
+            isBoundOffThreadOut = true;
         }
         return;
     }
-    if (!g_disabled && !g_ready && GetTickCount64() >= g_nextInitTry) initGraphics(sc);
-    if (g_ready && sc && sc != g_swapChain) {
+    if (consumePendingDeviceLossOnMainThread()) return;
+    if (!g_ov.disabled && !runtime::overlayReady() && GetTickCount64() >= g_ov.nextInitTry) initGraphics(sc);
+    if (runtime::overlayReady() && sc && sc != g_ov.swapChain) {
         // 交换链整体替换时仅接受同一游戏窗口、同一设备的有效新链。
         DXGI_SWAP_CHAIN_DESC desc = {};
-        if (SUCCEEDED(sc->GetDesc(&desc)) && desc.OutputWindow == g_hwnd &&
+        if (SUCCEEDED(sc->GetDesc(&desc)) && desc.OutputWindow == g_ov.hwnd &&
             desc.BufferDesc.Width >= 64 && desc.BufferDesc.Height >= 64) {
             ID3D11Device* device = nullptr;
             if (SUCCEEDED(sc->GetDevice(IID_ID3D11Device, (void**)&device)) && device) {
-                const bool sameDevice = device == g_device;
+                const bool sameDevice = device == g_ov.device;
                 device->Release();
                 if (!sameDevice) {
                     // 同一窗口也可能有其他设备的辅助链，只有原设备确实丢失才永久停用。
-                    const HRESULT reason = g_device->GetDeviceRemovedReason();
+                    const HRESULT reason = g_ov.device->GetDeviceRemovedReason();
                     if (FAILED(reason)) disableOverlay("原设备已丢失", reason);
                     return;
                 }
                 releaseTarget();
-                g_swapChain = sc;
-                g_boundSwapChain.store(sc, std::memory_order_release);
+                g_ov.swapChain = sc;
+                g_ov.boundSwapChain.store(sc, std::memory_order_release);
             }
         }
     }
-    isBoundOut = (sc != nullptr && sc == g_swapChain);
-    if (isBoundOut && g_ready && !g_disabled) drawFrame(sc);
+    isBoundOut = (sc != nullptr && sc == g_ov.swapChain);
+    if (isBoundOut && runtime::overlayReady() && !g_ov.disabled) drawFrame(sc);
 }
 
 static void afterPresent(bool isBound, HRESULT hr, const char* what) {
@@ -558,9 +607,12 @@ static void afterPresent(bool isBound, HRESULT hr, const char* what) {
     } else if (hr != S_OK) {
         suspendPanel("呈现未成功");
     } else {
-        g_presentWatchdog.onValidMainThreadPresent(GetTickCount64());
-        g_captureReady.store(g_ready && g_origWndProc && g_dxObjectsReady && g_bb && g_rtv,
-                             std::memory_order_release);
+        g_ov.watchdog.onValidMainThreadPresent(GetTickCount64());
+        std::lock_guard<std::mutex> lk(g_ov.targetMu);
+        g_ov.captureReady.store(
+            runtime::overlayReady() && g_ov.origWndProc && g_ov.dxObjectsReady &&
+                g_ov.resizeInFlight == 0 && g_ov.bb && g_ov.rtv,
+            std::memory_order_release);
     }
 }
 
@@ -585,12 +637,8 @@ struct PresentDepthGuard {
     }
 };
 
-static bool isDeviceLossHr(HRESULT hr) {
-    return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET;
-}
-
 static void recordInnerBoundDeviceLoss(IDXGISwapChain* sc, HRESULT hr, const char* what) {
-    if (sc != nullptr && sc == g_swapChain && isDeviceLossHr(hr) && t_presentState.boundDeviceLoss == S_OK) {
+    if (sc != nullptr && sc == g_ov.swapChain && isDeviceLossHr(hr) && t_presentState.boundDeviceLoss == S_OK) {
         t_presentState.boundDeviceLoss = hr;
         t_presentState.boundLossWhat = what;
     }
@@ -607,46 +655,72 @@ static void finishPresentCall(bool isBound, HRESULT hr, const char* what) {
 }
 
 static HRESULT WINAPI hkPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
-    if (flags & DXGI_PRESENT_TEST) return o_present(sc, sync, flags);
+    if (flags & DXGI_PRESENT_TEST) return g_ov.o_present(sc, sync, flags);
     PresentDepthGuard guard;
     if (t_presentState.boundHandled) {
-        const HRESULT hr = o_present(sc, sync, flags);
+        const HRESULT hr = g_ov.o_present(sc, sync, flags);
         recordInnerBoundDeviceLoss(sc, hr, "Present 返回设备丢失");
         return hr;
     }
     bool isBound = false;
-    beforePresent(sc, isBound);
+    bool isBoundOffThread = false;
+    beforePresent(sc, isBound, isBoundOffThread);
     if (isBound) t_presentState.boundHandled = true;
-    const HRESULT hr = o_present(sc, sync, flags);
+    const HRESULT hr = g_ov.o_present(sc, sync, flags);
+    if (isBoundOffThread) latchOffThreadDeviceLoss(hr, "异线程 Present 返回设备丢失");
     finishPresentCall(isBound, hr, "Present 返回设备丢失");
     return hr;
 }
 
 static HRESULT WINAPI hkPresent1(IDXGISwapChain1* sc, UINT sync, UINT flags,
                                  const DXGI_PRESENT_PARAMETERS* params) {
-    if (flags & DXGI_PRESENT_TEST) return o_present1(sc, sync, flags, params);
+    if (flags & DXGI_PRESENT_TEST) return g_ov.o_present1(sc, sync, flags, params);
     PresentDepthGuard guard;
     if (t_presentState.boundHandled) {
-        const HRESULT hr = o_present1(sc, sync, flags, params);
+        const HRESULT hr = g_ov.o_present1(sc, sync, flags, params);
         recordInnerBoundDeviceLoss(sc, hr, "Present1 返回设备丢失");
         return hr;
     }
     bool isBound = false;
-    beforePresent(sc, isBound);
+    bool isBoundOffThread = false;
+    beforePresent(sc, isBound, isBoundOffThread);
     if (isBound) t_presentState.boundHandled = true;
-    const HRESULT hr = o_present1(sc, sync, flags, params);
+    const HRESULT hr = g_ov.o_present1(sc, sync, flags, params);
+    if (isBoundOffThread) latchOffThreadDeviceLoss(hr, "异线程 Present1 返回设备丢失");
     finishPresentCall(isBound, hr, "Present1 返回设备丢失");
     return hr;
 }
 
 static HRESULT WINAPI hkResize(IDXGISwapChain* sc, UINT count, UINT w, UINT h, DXGI_FORMAT fmt,
                                UINT flags) {
-    const bool isBound = (sc != nullptr && sc == g_swapChain);
-    if (!isBound) return o_resize(sc, count, w, h, fmt, flags);
-    releaseTarget();
-    if (g_ready) ImGui_ImplDX11_InvalidateDeviceObjects();
-    g_dxObjectsReady = false;
-    const HRESULT hr = o_resize(sc, count, w, h, fmt, flags);
+    const bool onMainThread = (runtime::mainThreadId() == GetCurrentThreadId());
+    const IDXGISwapChain* bound = g_ov.boundSwapChain.load(std::memory_order_acquire);
+    const bool isBound = (sc != nullptr && (onMainThread ? (sc == g_ov.swapChain) : (sc == bound)));
+    if (!isBound) return g_ov.o_resize(sc, count, w, h, fmt, flags);
+
+    // 无论主线程还是异线程，转发绑定主链的 ResizeBuffers 前都必须先释放 bb/rtv，
+    // 并在缩放期间阻断主线程重取旧后缓冲（绝不在持锁时调 DXGI，也不在异线程触碰 ImGui）。
+    {
+        std::lock_guard<std::mutex> lk(g_ov.targetMu);
+        ++g_ov.resizeInFlight;
+        releaseTargetLocked();
+    }
+    struct ResizeInFlightGuard {
+        ~ResizeInFlightGuard() {
+            std::lock_guard<std::mutex> lk(g_ov.targetMu);
+            if (g_ov.resizeInFlight > 0) --g_ov.resizeInFlight;
+        }
+    } resizeGuard;
+
+    if (!onMainThread) {
+        g_ov.watchdog.onBoundSwapChainOffThread();
+        const HRESULT hr = g_ov.o_resize(sc, count, w, h, fmt, flags);
+        latchOffThreadDeviceLoss(hr, "异线程 ResizeBuffers 返回设备丢失");
+        return hr;
+    }
+    if (runtime::overlayReady()) ImGui_ImplDX11_InvalidateDeviceObjects();
+    g_ov.dxObjectsReady = false;
+    const HRESULT hr = g_ov.o_resize(sc, count, w, h, fmt, flags);
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
         disableOverlay("ResizeBuffers", hr);
     else if (FAILED(hr))
@@ -859,8 +933,8 @@ bool install(const char** failCodeOut, const char** failReasonOut) {
     // 必须先能在 ResizeBuffers 前清理资源，再开放任一种 Present。
     // 若第二步失败，未绑定任何交换链的 Resize 钩子只透传原调用。
     const bool installed =
-        patchSlot(vtbl, kIdxResize, (void*)hkResize, "ResizeBuffers", (void**)&o_resize) &&
-        patchSlot(vtbl, kIdxPresent, (void*)hkPresent, "Present", (void**)&o_present);
+        patchSlot(vtbl, kIdxResize, (void*)hkResize, "ResizeBuffers", (void**)&g_ov.o_resize) &&
+        patchSlot(vtbl, kIdxPresent, (void*)hkPresent, "Present", (void**)&g_ov.o_present);
     IDXGISwapChain1* sc1 = nullptr;
     if (installed && SUCCEEDED(sc->QueryInterface(IID_IDXGISwapChain1, (void**)&sc1)) && sc1) {
         void** vtbl1 = *(void***)sc1;
@@ -875,7 +949,7 @@ bool install(const char** failCodeOut, const char** failReasonOut) {
             if (present1Owner.module != dxgi) {
                 logf("OVERLAY 检测到第三方 Present1 钩子（%s）→ 链式挂钩", present1Owner.name);
             }
-            patchSlot(vtbl, kIdxPresent1, (void*)hkPresent1, "Present1", (void**)&o_present1);
+            patchSlot(vtbl, kIdxPresent1, (void*)hkPresent1, "Present1", (void**)&g_ov.o_present1);
         }
         sc1->Release();
     }

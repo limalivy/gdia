@@ -4,7 +4,7 @@
 #include "game/api.h"
 #include "game/ports/stash_port.h"
 #include "game/symbols.h"
-#include "gdia.h"
+#include "platform/log.h"
 #include <atomic>
 
 namespace gdia::game::ports {

@@ -4,12 +4,13 @@
 #include <cstdio>
 #include <cstring>
 
-#include "gdia.h"
+#include "app/notify.h"
 #include "game/api.h"
 #include "game/ports/object_lifecycle.h"
 #include "game/ports/world_port.h"
 #include "game/symbols.h"
 #include "platform/arz.h"
+#include "platform/log.h"
 
 namespace gdia::game::ports {
 namespace {
@@ -52,6 +53,16 @@ bool sameTextLines(const std::vector<TextLine>& a, const std::vector<TextLine>& 
     return true;
 }
 
+void emitAbiReadOnlyAlert(const char* code, const char* trayDetail, unsigned long long toastMs = 8000) {
+    const char* effCode = (code && code[0]) ? code : "E132";
+    char toastTitle[96] = {};
+    std::snprintf(toastTitle, sizeof(toastTitle), "游戏版本不兼容，盒子已切换只读保护 [%s]", effCode);
+    overlay::showAlertToast(toastTitle, "仍可查看和搜索已有装备，暂不能存入或取出，请更新盒子。", toastMs);
+    char trayTitle[96] = {};
+    std::snprintf(trayTitle, sizeof(trayTitle), "装备盒子已切换只读保护 [%s]", effCode);
+    notifyIncompatibleAlert(trayTitle, trayDetail);
+}
+
 void latchSelfTestFailure(const char* code, const char* reason) {
     const char* text = (reason && reason[0]) ? reason : "接口自检失败";
     const char* effCode = (code && code[0]) ? code : "E105";
@@ -60,16 +71,8 @@ void latchSelfTestFailure(const char* code, const char* reason) {
         const char* activeCode = g_abiLockCode.load(std::memory_order_acquire);
         if (!activeCode || !activeCode[0]) activeCode = effCode;
         logf("FATAL 进世界接口活体自检未通过（%s），仓库已自动切换为只读保护模式 [%s]", text, activeCode);
-        char toastTitle[96] = {};
-        std::snprintf(toastTitle, sizeof(toastTitle), "游戏版本不兼容，盒子已切换只读保护 [%s]", activeCode);
-        overlay::showAlertToast(
-            toastTitle,
-            "仍可查看和搜索已有装备，暂不能存入或取出，请更新盒子。", 10000);
-        char trayTitle[96] = {};
-        std::snprintf(trayTitle, sizeof(trayTitle), "装备盒子已切换只读保护 [%s]", activeCode);
-        notifyIncompatibleAlert(
-            trayTitle,
-            "检测到当前游戏版本暂未适配，盒子已自动锁定只读以保护存档，请更新盒子。");
+        emitAbiReadOnlyAlert(activeCode,
+                             "检测到当前游戏版本暂未适配，盒子已自动锁定只读以保护存档，请更新盒子。", 10000);
     }
 }
 
@@ -177,11 +180,8 @@ bool readItemReplica(const void* item, ItemRecord& r) {
             recordAbiLockCode("E106");
             logf("FATAL 检测到游戏 ItemReplicaInfo 结构扩容（128B SSO 尾部哨兵在 +0x%zX 被覆写），已自动切换只读保护模式 [E106]",
                  mutOff);
-            overlay::showAlertToast("游戏版本不兼容，盒子已切换只读保护 [E106]",
-                                    "仍可查看和搜索已有装备，暂不能存入或取出，请更新盒子。", 8000);
-            notifyIncompatibleAlert(
-                "装备盒子已切换只读保护 [E106]",
-                "检测到当前游戏版本装备数据变化，盒子已自动锁定只读以保护存档，请更新盒子。");
+            emitAbiReadOnlyAlert("E106",
+                                 "检测到当前游戏版本装备数据变化，盒子已自动锁定只读以保护存档，请更新盒子。");
         }
         return false;
     }
@@ -202,11 +202,8 @@ bool readItemReplica(const void* item, ItemRecord& r) {
         if (!g_replicaLayoutMismatch.exchange(true, std::memory_order_acq_rel)) {
             recordAbiLockCode("E107");
             logf("FATAL 检测到 ItemReplicaInfo 字段布局异常（字符串指针/容量校验失败），已自动切换只读保护模式 [E107]");
-            overlay::showAlertToast("游戏版本不兼容，盒子已切换只读保护 [E107]",
-                                    "仍可查看和搜索已有装备，暂不能存入或取出，请更新盒子。", 8000);
-            notifyIncompatibleAlert(
-                "装备盒子已切换只读保护 [E107]",
-                "检测到当前游戏版本装备数据异常，盒子已自动锁定只读以保护存档，请更新盒子。");
+            emitAbiReadOnlyAlert("E107",
+                                 "检测到当前游戏版本装备数据异常，盒子已自动锁定只读以保护存档，请更新盒子。");
         }
         return false;
     }
@@ -315,11 +312,8 @@ DisplayTextStatus fillDisplayText(void* engine, void* item, ItemRecord& r, bool 
         if (!g_displayTextLayoutMismatch.exchange(true, std::memory_order_acq_rel)) {
             recordAbiLockCode("E108");
             logf("FATAL 检测到 GameTextLine 布局异常（向量跨度非法，当前步长=%zu），仓库已自动切换为只读保护模式 [E108]", stride);
-            overlay::showAlertToast("游戏版本不兼容，盒子已切换只读保护 [E108]",
-                                    "仍可查看和搜索已有装备，暂不能存入或取出，请更新盒子。", 8000);
-            notifyIncompatibleAlert(
-                "装备盒子已切换只读保护 [E108]",
-                "检测到当前游戏版本属性文本格式变化，盒子已自动锁定只读以保护存档，请更新盒子。");
+            emitAbiReadOnlyAlert("E108",
+                                 "检测到当前游戏版本属性文本格式变化，盒子已自动锁定只读以保护存档，请更新盒子。");
         }
         return DisplayTextStatus::LayoutMismatch;
     }
@@ -341,11 +335,8 @@ DisplayTextStatus fillDisplayText(void* engine, void* item, ItemRecord& r, bool 
             if (!g_displayTextLayoutMismatch.exchange(true, std::memory_order_acq_rel)) {
                 recordAbiLockCode("E109");
                 logf("FATAL 检测到 GameTextLine 行 #%zu 宽串布局异常（步长=%zu），仓库已自动切换为只读保护模式 [E109]", i, stride);
-                overlay::showAlertToast("游戏版本不兼容，盒子已切换只读保护 [E109]",
-                                        "仍可查看和搜索已有装备，暂不能存入或取出，请更新盒子。", 8000);
-                notifyIncompatibleAlert(
-                    "装备盒子已切换只读保护 [E109]",
-                    "检测到当前游戏版本属性文本格式异常，盒子已自动锁定只读以保护存档，请更新盒子。");
+                emitAbiReadOnlyAlert("E109",
+                                     "检测到当前游戏版本属性文本格式异常，盒子已自动锁定只读以保护存档，请更新盒子。");
             }
             return DisplayTextStatus::LayoutMismatch;
         }
@@ -359,11 +350,8 @@ DisplayTextStatus fillDisplayText(void* engine, void* item, ItemRecord& r, bool 
             if (!g_displayTextLayoutMismatch.exchange(true, std::memory_order_acq_rel)) {
                 recordAbiLockCode("E110");
                 logf("FATAL 检测到 GameTextLine 尾部行 #%zu 宽串布局异常（步长=%zu），仓库已自动切换为只读保护模式 [E110]", i, stride);
-                overlay::showAlertToast("游戏版本不兼容，盒子已切换只读保护 [E110]",
-                                        "仍可查看和搜索已有装备，暂不能存入或取出，请更新盒子。", 8000);
-                notifyIncompatibleAlert(
-                    "装备盒子已切换只读保护 [E110]",
-                    "检测到当前游戏版本属性文本格式异常，盒子已自动锁定只读以保护存档，请更新盒子。");
+                emitAbiReadOnlyAlert("E110",
+                                     "检测到当前游戏版本属性文本格式异常，盒子已自动锁定只读以保护存档，请更新盒子。");
             }
             return DisplayTextStatus::LayoutMismatch;
         }

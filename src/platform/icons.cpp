@@ -16,6 +16,7 @@
 #include "core/item.h"
 #include "platform/arc.h"
 #include "platform/arz.h"
+#include "platform/log.h"
 #include "platform/paths.h"
 
 namespace gdia {
@@ -130,10 +131,10 @@ ID3D11ShaderResourceView* textureFromImage(const arc::TexImage& img) {
 
 std::string resolveRawTexKey(const std::string& raw) {
     if (raw.empty()) return {};
+    if (!arc::isOpen()) return toLowerSlash(raw);
     const auto it = g_rawKeyCache.find(raw);
     if (it != g_rawKeyCache.end()) return it->second;
-    std::string resolved;
-    if (arc::isOpen()) resolved = arc::resolve(raw);
+    std::string resolved = arc::resolve(raw);
     if (resolved.empty()) resolved = toLowerSlash(raw);
     g_rawKeyCache.emplace(raw, resolved);
     return resolved;
@@ -142,30 +143,26 @@ std::string resolveRawTexKey(const std::string& raw) {
 std::string resolvePrimaryKey(const ItemRecord& item) {
     if (!item.bitmapName.empty()) return resolveRawTexKey(item.bitmapName);
     const std::string& rec = !item.transmuteRecord.empty() ? item.transmuteRecord : item.baseRecord;
-    if (rec.empty()) return {};
+    if (rec.empty() || !arz::isOpen()) return {};
     const auto it = g_baseKeyCache.find(rec);
     if (it != g_baseKeyCache.end()) return it->second;
     std::string resolved;
-    if (arz::isOpen()) {
-        std::string bmp = arz::bitmapOf(rec);
-        if (bmp.empty() && !item.transmuteRecord.empty() && !item.baseRecord.empty())
-            bmp = arz::bitmapOf(item.baseRecord);
-        if (!bmp.empty()) resolved = resolveRawTexKey(bmp);
-    }
-    g_baseKeyCache.emplace(rec, resolved);
+    std::string bmp = arz::bitmapOf(rec);
+    if (bmp.empty() && !item.transmuteRecord.empty() && !item.baseRecord.empty())
+        bmp = arz::bitmapOf(item.baseRecord);
+    if (!bmp.empty()) resolved = resolveRawTexKey(bmp);
+    if (arc::isOpen()) g_baseKeyCache.emplace(rec, resolved);
     return resolved;
 }
 
 std::string resolveOverlayKey(const ItemRecord& item) {
-    if (item.materiaRecord.empty()) return {};
+    if (item.materiaRecord.empty() || !arz::isOpen()) return {};
     const auto it = g_materiaKeyCache.find(item.materiaRecord);
     if (it != g_materiaKeyCache.end()) return it->second;
     std::string resolved;
-    if (arz::isOpen()) {
-        const std::string bmp = arz::relicBitmapOf(item.materiaRecord);
-        if (!bmp.empty()) resolved = resolveRawTexKey(bmp);
-    }
-    g_materiaKeyCache.emplace(item.materiaRecord, resolved);
+    const std::string bmp = arz::relicBitmapOf(item.materiaRecord);
+    if (!bmp.empty()) resolved = resolveRawTexKey(bmp);
+    if (arc::isOpen()) g_materiaKeyCache.emplace(item.materiaRecord, resolved);
     return resolved;
 }
 
@@ -179,18 +176,17 @@ ID3D11ShaderResourceView* getOrLoadTex(const std::string& key, uint32_t* w, uint
         if (h) *h = it->second->tex.h;
         return it->second->tex.srv;
     }
+    if (!arc::isOpen()) return nullptr;
     if (g_failedTexKeys.count(key)) return nullptr;
 
     IconTex loaded{};
     bool ok = false;
-    if (arc::isOpen()) {
-        arc::TexImage img;
-        if (arc::loadTex(key, img)) {
-            ID3D11ShaderResourceView* srv = textureFromImage(img);
-            if (srv) {
-                loaded = IconTex{srv, img.width, img.height};
-                ok = true;
-            }
+    arc::TexImage img;
+    if (arc::loadTex(key, img)) {
+        ID3D11ShaderResourceView* srv = textureFromImage(img);
+        if (srv) {
+            loaded = IconTex{srv, img.width, img.height};
+            ok = true;
         }
     }
     if (!ok) {
@@ -237,7 +233,7 @@ void pump(ID3D11Device* dev) {
         if (srv) srv->Release();
     }
 
-    if (reloadMod && !platform::gameRoot().empty() && arc::activeMod() != targetMod) {
+    if (reloadMod && !platform::gameRoot().empty() && (!arc::isOpen() || arc::activeMod() != targetMod)) {
         if (arc::openAll(platform::gameRoot(), targetMod)) {
             clearRenderCaches();
             logf("ARC 已随活跃 Mod 切换重载（mod=\"%s\" 条目=%zu）",

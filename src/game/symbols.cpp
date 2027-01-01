@@ -3,12 +3,15 @@
 // GetUIDisplayText、ObjectManager、地面拾取、地面装备过滤均为独立可降级能力。
 #include "game/symbols.h"
 
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
 #include <atomic>
 #include <cstring>
 
-#include "gdia.h"
 #include "game/abi/version_spec.h"
 #include "game/api.h"
+#include "platform/log.h"
 
 namespace gdia {
 namespace game {

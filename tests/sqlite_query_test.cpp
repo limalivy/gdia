@@ -7,6 +7,7 @@
 #include "platform/log.h"
 #include "platform/steam_cloud.h"
 #include "platform/store_control.h"
+#include "platform/store_internal.h"
 
 #include <windows.h>
 #include <psapi.h>
@@ -33,9 +34,9 @@ void logPerfMem(const char*, double, const char*) {}
 namespace steam_cloud {
 Status connect(uint64_t&) { return Status::Unavailable; }
 bool enabled() { return false; }
-bool readFile(const char*, std::vector<uint8_t>&) { return false; }
+ReadResult readFile(const char*, std::vector<uint8_t>&) { return ReadResult::IoError; }
 bool writeFile(const char*, const std::vector<uint8_t>&) { return false; }
-int64_t fileTimestamp(const char*) { return 0; }
+bool getQuota(uint64_t&, uint64_t&) { return false; }
 bool beginBatch() { return true; }
 bool endBatch() { return true; }
 }  // namespace steam_cloud
@@ -251,7 +252,7 @@ void testEquivalenceSuite(const std::string& workDir) {
     printf("[1] 等价性测试（SQLite vs 内存 panel::compute，验证 0 漏查/0 误查）...\n");
     const std::string dir = workDir + "\\eq";
     makeDir(dir);
-    require(gdia::storeInit(dir), "storeInit(eq)");
+    require(gdia::store_detail::openLocalNoLockForTest(dir), "openLocalNoLockForTest(eq)");
     gdia::descSetTypeResolver(nullptr);
 
     auto items = buildAdversarialDataset();
@@ -445,7 +446,7 @@ void testLegacyMigrationAndAsyncConcurrency(const std::string& workDir) {
     printf("[2] 测试 schema=1 自动升级、缺缓存骨架恢复与后台异步写盘并发替换...\n");
     const std::string dir = workDir + "\\mig";
     makeDir(dir);
-    require(gdia::storeInit(dir), "storeInit(mig)");
+    require(gdia::store_detail::openLocalNoLockForTest(dir), "openLocalNoLockForTest(mig)");
 
     // 手造一个旧版 schema=1 数据库
     const std::string dbPath = gdia::descPath();
@@ -580,7 +581,7 @@ void testStressScale(const std::string& workDir, size_t count) {
     printf("[3] %zu 件压力与零漏查测试...\n", count);
     const std::string dir = workDir + "\\stress";
     makeDir(dir);
-    require(gdia::storeInit(dir), "storeInit(stress)");
+    require(gdia::store_detail::openLocalNoLockForTest(dir), "openLocalNoLockForTest(stress)");
 
     // 32 种多样模板，精确可预测各类查询的数学命中数
     static const char* kFolders[] = {"gearhead", "geartorso", "gearhands", "gearfeet",

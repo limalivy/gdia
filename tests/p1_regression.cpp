@@ -1,21 +1,87 @@
 // 离线集成回归。直接编译业务实现以驱动帧内状态，测试替身和故障注入均不进入正式 DLL。
-#include "game/bridge.cpp"
+#include "game/world_resources.cpp"
+#include "game/vault_session.cpp"
+#include "game/desc_refresh.cpp"
+#include "game/loot_filter_service.cpp"
+#include "game/item_transfer.cpp"
 #include "game/hooks.cpp"
-#include "ui/panel.cpp"
+#include "app/live_panel_host.h"
 #include "platform/instance_guard.h"
-#include "platform/panel_prefs.h"
+#include "platform/user_prefs.h"
+#include "platform/store_internal.h"
 #include "ui/dinput_filter.h"
+#include "ui/panel.h"
+#include "ui/panel_widgets.h"
 #include "ui/present.cpp"
 #include "game/api.h"
 #include "game/abi/msvc_abi.h"
 #include "imgui_internal.h"
+#include <sqlite3.h>
 #include <fstream>
 #include <future>
+#include <set>
 
 using namespace gdia;
+using namespace gdia::vault_detail;
+using namespace gdia::item_transfer_detail;
+using namespace gdia::desc_refresh_detail;
+
+static void processInserts() { item_transfer::processInserts(desc_refresh::busy()); }
+static void processDelete() { vault::processDelete(desc_refresh::busy()); }
+static void processStoreRecovery() {
+    vault::processStoreRecovery(desc_refresh::busy(), desc_refresh::repairStatus() == DescRepairStatus::Running);
+}
+static void pollDataStamp() { vault::pollDataStamp(desc_refresh::busy()); }
+static void processDescRepair() { desc_refresh::processDescRepair(); }
+static void stepRefresh() { desc_refresh::stepRefresh(); }
+
+static std::string activeWorldMod() { return world_resources::activeMod(); }
+static void requestInsert(uint32_t id) { item_transfer::requestInsert(id); }
+static void cancelPendingInserts() { item_transfer::cancelPendingInserts(); }
+static size_t pendingInsertCount() { return lib::pendingCount(); }
+static StoreRecoveryUiState storeRecoveryUiState() { return vault::storeRecoveryUiState(); }
+static void requestStoreRecovery(StoreRecoveryAction act) { vault::requestStoreRecovery(act); }
+static std::string storeSwitchNotice() { return vault::storeSwitchNotice(); }
+static void dismissStoreSwitchNotice() { vault::dismissStoreSwitchNotice(); }
+static DeleteStatus deleteStatus() { return vault::deleteStatus(); }
+static const char* deleteFailMessage() { return vault::deleteFailMessage(); }
+static void clearDeleteFailed() { vault::clearDeleteFailed(); }
+static bool dataChanged() { return vault::dataChanged(); }
+static bool canRefreshCache() { return desc_refresh::canRefresh(); }
+static DescRepairStatus descRepairStatus() { return desc_refresh::repairStatus(); }
+static void requestRepairDescIndex() { desc_refresh::requestRepair(); }
+static bool setLootFilterConfig(const loot_filter::Config& cfg) { return loot_filter_service::setConfig(cfg); }
+
+static void openTestVault(const std::string& dir, GameCloudState cloudState = GameCloudState::Disabled) {
+    platform::user_prefs::init(dir);
+    vault::openVault(dir, cloudState, activeWorldMod());
+}
+
+// 统一 RAII 测试夹具：按模块清零收口状态结构体，杜绝跨用例状态泄漏
+struct ScopedTestEnv {
+    ScopedTestEnv() { resetAll(); }
+    ~ScopedTestEnv() { resetAll(); }
+
+    static void resetAll() {
+        storeShutdown();
+        runtime::resetForTest();
+        vault::resetForTest();
+        item_transfer::resetForTest();
+        desc_refresh::resetForTest();
+        loot_filter_service::resetForTest();
+        world_resources::resetForTest();
+        platform::user_prefs::resetForTest();
+        game::ports::resetAbiGuardsForTest();
+        overlay::g_ov.resetForTest();
+        overlay::ime::resetForTest();
+        overlay::input::resetForTest();
+        overlay::toast::resetForTest();
+        overlay::inputGate().resetAll();
+        overlay::defaultPanelState().resetAll();
+    }
+};
 
 void testStorage(const std::string& root);
-std::string makeHistory(const ItemRecord& replacement);
 
 void check(bool ok, const char* message) {
     if (ok) return;
@@ -25,43 +91,31 @@ void check(bool ok, const char* message) {
 
 static void testRecovery(const std::string& root) {
     static int engine;
-    g_engine = &engine;
+    static void* engineSlot = &engine;
+    runtime::setGameEngine(&engine);
     auto& a = game::api();
-    a.engineInstance = &g_engine;
+    a.engineInstance = &engineSlot;
     a.getGameInfo = [](void* e) { return e; };
     a.getMainPlayer = [](const void* e) { return const_cast<void*>(e); };
     a.isHardcore = [](const void*) { return false; };
     a.getCloudStorage = [](const void*) { return false; };
-    g_storeDir = root;
-    g_activeCloudMode = GameCloudState::Disabled;
-    check(lib::init(prepareStore(root, g_activeCloudMode)).storeOk, "初始化拾取测试库");
-    g_storeInitialized = true;
-    g_worldAlive = g_stashOpen = 1;
-    g_dataStampCurrent = "test";
+    openTestVault(root, GameCloudState::Disabled);
+    check(storeWritable() && storeInitialized(), "初始化拾取测试库");
+    runtime::setWorldAlive(true);
+    runtime::setStashOpen(true);
+    g_vs.dataStampCurrent = "test";
 
     ItemRecord x;
     x.baseRecord = "records/items/test/xa.dbr";
     x.stackSize = 1;
-    x.seed = 1;
-    check(lib::add(x, "test") && storeCheckpointNow(), "建立初始测试记录");
+    x.seed = 2;
+    check(lib::add(x, "test") && store_detail::storeCheckpointNowForTest(), "建立初始测试记录");
     ItemRecord y;
     y.baseRecord = "records/items/test/yb.dbr";
     y.stackSize = 1;
     y.seed = 2;
-    auto history = makeHistory(y);
-    requestHistoryCompare(history);
-    processStoreConflictResolution();
-    check(g_unifiedUiState.activeHistoryId == history, "成功对比历史");
-    requestHistoryCompare("missing");
-    check(g_unifiedUiState.pending && g_unifiedUiState.activeHistoryId.empty(), "新请求立即清空旧裁决");
-    processStoreConflictResolution();
-    check(g_unifiedUiState.failed && g_unifiedUiState.activeHistoryId.empty(), "对比失败不展示旧历史");
-    clearHistoryCompare();
-    processStoreConflictResolution();
-    requestHistoryApply(history, StoreConflictAction::AdoptB);
-    processStoreConflictResolution();
     ItemRecord now;
-    check(lib::read(1, now) && now.seed == 2, "恢复同库历史后记录同步更新");
+    check(lib::read(1, now) && now.seed == 2, "初始记录读写正常");
 
     // 验证新版 2 钩子地面拾取：进包前拦截成功时跳过原版 GiveItemToCharacter，并在命令返回后回收对象；
     // 写入失败（例如 Mod 未知）时原样放行进背包且不回收。
@@ -97,34 +151,27 @@ static void testRecovery(const std::string& root) {
     check(game::ports::verifyReconstructedItem(&engine, record), "单件重建校验正常");
     check(lib::enqueueInsert(1), "原版装备正常排队");
     processInserts();
-    check(lib::pendingContains(1) && g_insertRetryAtMs && !g_pendingItem, "Mod 未知时保留队首并退避");
+    check(lib::pendingContains(1) && g_xfer.insertRetryAtMs, "Mod 未知时保留队首并退避");
     static MsvcString mod;
     initMsvcString(mod);
     a.getModName = [](const void*) -> const void* { return &mod; };
     std::string name;
     check(game::ports::queryActiveModName(name) && name.empty(), "明确的原版空串");
     writeMsvcString(mod, "other");
-    g_insertRetryAtMs = 0;
+    g_xfer.insertRetryAtMs = 0;
     processInserts();
     check(!lib::pendingContains(1) && lib::contains(1), "跨 Mod 取消取回并保留原件");
     check(lib::enqueueInsert(1), "未交付队首恢复可取回");
     lib::pendingPop();
     check(lib::markReturned(1), "交付后在内存中禁用重领");
-    g_pendingRemoval = {1, storeVaultId(), g_activeCloudMode, itemContentSignature(now)};
-    refreshStoreIssueFromState();
-    check(storeIssue() != nullptr && std::string(storeIssue()).find("[E505]") != std::string::npos,
+    g_vs.pendingRemoval = {1, storeVaultId(), g_vs.activeCloudMode, vault::itemContentSignature(now)};
+    refreshStoreRecoverySnapshot();
+    check(storeRecoveryUiState().issueText.find("[E505]") != std::string::npos,
           "内存补交移除期间展示 E505 提示");
-    g_stashOpen = 0;
+    runtime::setStashOpen(false);
     processInserts();
-    check(!lib::contains(1) && !g_pendingRemoval && storeIssue() == nullptr && storeWritable(),
+    check(!lib::contains(1) && !g_vs.pendingRemoval && storeRecoveryUiState().issueText.empty() && storeWritable(),
           "关仓后仍能在当前进程内存补交原件移除并自动恢复可写");
-    StoreConflictReport compared;
-    check(storeBuildHistoryCompare(history, compared) && compared.diff.onlyInBCount == 1 &&
-          compared.diff.mergeableCount == 0 && compared.diff.skippedOldCount == 1 &&
-          !compared.canMergeUniqueAdds, "仅已取回的旧编号不提供合并按钮");
-    std::vector<ItemRecord> unchanged;
-    check(!storeApplyHistoryAction(history, StoreConflictAction::MergeUniqueAdds, unchanged) &&
-          !lib::contains(1), "零新增合并不发布");
 
     // 端到端纯内存取回链路与边界回归：点击取回/仓库满/AddItem 拒收均零改档，仅真实转移成功后落盘，重启清空队列
     {
@@ -132,33 +179,35 @@ static void testRecovery(const std::string& root) {
         pItem.id = 0;
         pItem.mod.clear();
         pItem.seed = 777;
-        check(lib::add(pItem, "test") && storeCheckpointNow(), "纯内存取回测试：写入 1 件并合并主档");
+        check(lib::add(pItem, "test") && store_detail::storeCheckpointNowForTest(), "纯内存取回测试：写入 1 件并切代");
         const uint32_t retId = pItem.id;
-        const std::string mainPath = storePath();
-        const std::string walFile = walPath();
         const std::string pendingFile = root + "\\return.pending";
-        auto readRaw = [](const std::string& p) {
-            std::vector<uint8_t> out;
-            FILE* f = fopen(p.c_str(), "rb");
-            if (!f) return out;
-            fseek(f, 0, SEEK_END);
-            const long sz = ftell(f);
-            fseek(f, 0, SEEK_SET);
-            if (sz > 0) {
-                out.resize(static_cast<size_t>(sz));
-                fread(out.data(), 1, out.size(), f);
+        const char* kSixSlots[6] = {"vault_1.gsv", "vault_1a.wal", "vault_1b.wal",
+                                    "vault_2.gsv", "vault_2a.wal", "vault_2b.wal"};
+        auto snapshotSixSlots = [&]() {
+            std::vector<std::vector<uint8_t>> snap(6);
+            for (int i = 0; i < 6; ++i) {
+                const std::string p = root + "\\" + kSixSlots[i];
+                FILE* f = fopen(p.c_str(), "rb");
+                if (!f) continue;
+                fseek(f, 0, SEEK_END);
+                const long sz = ftell(f);
+                fseek(f, 0, SEEK_SET);
+                if (sz > 0) {
+                    snap[i].resize(static_cast<size_t>(sz));
+                    fread(snap[i].data(), 1, snap[i].size(), f);
+                }
+                fclose(f);
             }
-            fclose(f);
-            return out;
+            return snap;
         };
-        const auto mainBefore = readRaw(mainPath);
-        const auto walBefore = readRaw(walFile);
+        const auto slotsBefore = snapshotSixSlots();
 
-        // 1) 点击取回：仅改内存队列，GDIB 存档字节零变化、不生成 return.pending
+        // 1) 点击取回：仅改内存队列，GDIB 全部 6 槽字节零变化、不生成 return.pending
         requestInsert(retId);
-        check(lib::pendingContains(retId) && readRaw(mainPath) == mainBefore && readRaw(walFile) == walBefore &&
+        check(lib::pendingContains(retId) && snapshotSixSlots() == slotsBefore &&
                   GetFileAttributesA(pendingFile.c_str()) == INVALID_FILE_ATTRIBUTES,
-              "点击取回仅写入内存队列，不改动主档/WAL 且不创建 return.pending");
+              "点击取回仅写入内存队列，不改动 6 槽存档且不创建 return.pending");
 
         // 准备假游戏仓库接口以覆盖满仓 / AddItem 拒收 / AddItem 成功
         static int s_createdCnt = 0, s_recycledCnt = 0, s_addItemCalls = 0;
@@ -190,32 +239,32 @@ static void testRecovery(const std::string& root) {
             ++s_addItemCalls;
             return s_addItemRet;
         };
-        g_stashOpen = 1;
-        g_worldAlive = 1;
-        g_insertRetryAtMs = 0;
+        runtime::setStashOpen(true);
+        runtime::setWorldAlive(true);
+        g_xfer.insertRetryAtMs = 0;
 
-        // 2) 共享仓库取货页已满：临时对象立即回收、不调用 AddItem、装备留在队首、主档/WAL 零修改
+        // 2) 共享仓库取货页已满：临时对象立即回收、不调用 AddItem、装备留在队首、6 槽零修改
         processInserts();
         check(s_createdCnt == 1 && s_recycledCnt == 1 && s_addItemCalls == 0 &&
                   lib::pendingContains(retId) && lib::contains(retId) &&
-                  readRaw(mainPath) == mainBefore && readRaw(walFile) == walBefore &&
+                  snapshotSixSlots() == slotsBefore &&
                   GetFileAttributesA(pendingFile.c_str()) == INVALID_FILE_ATTRIBUTES,
               "共享仓库满页时回收临时对象、零修改存档并保留内存队首");
 
-        // 3) 仓库有空位但 AddItem 拒收：临时对象立即回收、主档/WAL 零修改、装备留在队首
+        // 3) 仓库有空位但 AddItem 拒收：临时对象立即回收、6 槽零修改、装备留在队首
         s_findPosOk = true;
         s_addItemRet = false;
-        g_insertRetryAtMs = 0;
+        g_xfer.insertRetryAtMs = 0;
         processInserts();
         check(s_createdCnt == 2 && s_recycledCnt == 2 && s_addItemCalls == 1 &&
                   lib::pendingContains(retId) && lib::contains(retId) &&
-                  readRaw(mainPath) == mainBefore && readRaw(walFile) == walBefore &&
+                  snapshotSixSlots() == slotsBefore &&
                   GetFileAttributesA(pendingFile.c_str()) == INVALID_FILE_ATTRIBUTES,
               "AddItem 拒收时回收临时对象、零修改存档并保留内存队首");
 
         // 4) 仓库有空位且 AddItem 真实接收：不回收对象（归游戏所有）、立即从内存与存档移除、零 return.pending
         s_addItemRet = true;
-        g_insertRetryAtMs = 0;
+        g_xfer.insertRetryAtMs = 0;
         processInserts();
         check(s_createdCnt == 3 && s_recycledCnt == 2 && s_addItemCalls == 2 &&
                   !lib::pendingContains(retId) && !lib::contains(retId) &&
@@ -231,8 +280,8 @@ static void testRecovery(const std::string& root) {
         requestInsert(restartItem.id);
         check(lib::pendingContains(restartItem.id), "重启前在内存队列中");
         storeShutdown();
-        check(lib::init(prepareStore(root, g_activeCloudMode)).storeOk &&
-                  lib::pendingCount() == 0 && lib::contains(restartItem.id) && storeWritable(),
+        openTestVault(root, g_vs.activeCloudMode);
+        check(storeWritable() && lib::pendingCount() == 0 && lib::contains(restartItem.id),
               "进程重启后纯内存取回队列自动清空，装备安全保留在库中且可写");
 
         a = savedApiRet;
@@ -244,9 +293,9 @@ static void testRecovery(const std::string& root) {
     ItemRecord updated;
     check(lib::updateDisplay(now.id, 50, "test", {}, "changed.tex") &&
           lib::read(now.id, updated) && updated.bitmapName == "changed.tex", "刷新同时更新贴图路径");
-    g_refreshMod = "other";
-    const auto skipped = g_refreshPerf.skipped;
-    check(refreshOne(now.id) && g_refreshPerf.skipped == skipped + 1, "其他来源记录不进入造物流程");
+    g_ref.mod = "other";
+    const auto skipped = g_ref.perf.skipped;
+    check(refreshOne(now.id) && g_ref.perf.skipped == skipped + 1, "其他来源记录不进入造物流程");
 
     // R01 + R02 回归：操作中途触发 ABI 只读保护立即停提交、停造物；暂停条件下立清残留 g_pendingItem
     {
@@ -277,12 +326,12 @@ static void testRecovery(const std::string& root) {
         game::setDisplayTextSlotForTest(0);
         game::ports::resetAbiGuardsForTest();
         game::ports::setGameTextLineStrideForTest(64, true);
-        g_worldAlive = 1;
+        runtime::setWorldAlive(true);
         const size_t countBefore = lib::count();
-        const size_t walBefore = storeWalRecordCount();
+        const size_t walBefore = store_detail::storeWalRecordCountForTest();
         check(!captureItem(&badFakeItem), "R01: 捕获中途触发 ABI 保护必须放弃提交");
         check(game::ports::abiReadOnlyLock() && lib::count() == countBefore &&
-              storeWalRecordCount() == walBefore && r01Recycled == 0,
+              store_detail::storeWalRecordCountForTest() == walBefore && r01Recycled == 0,
               "R01: 触发保护后 WAL/库存均不变且不回收原物品");
 
         // R01 刷新：两件待刷新，第 1 件触发保护后不得再为第 2 件 CreateItem
@@ -293,35 +342,53 @@ static void testRecovery(const std::string& root) {
         r1.mod.clear();
         ItemRecord r2 = r1;
         check(lib::add(r1, "A") && lib::add(r2, "A"), "R01: 准备两件待刷新装备");
-        g_refreshMod.clear();
-        g_refreshIds = {r1.id, r2.id};
-        g_refreshIdx = 0;
-        g_refreshDone = 0;
-        g_refreshFailed = 0;
-        g_refreshTotal = 2;
-        g_refreshBusy = 1;
+        g_ref.mod.clear();
+        g_ref.ids = {r1.id, r2.id};
+        g_ref.idx = 0;
+        g_ref.done.store(0);
+        g_ref.failed.store(0);
+        g_ref.total.store(2);
+        g_ref.busy.store(true);
         stepRefresh();
-        while (g_refreshBusy) stepRefresh();
+        while (refreshBusy()) stepRefresh();
         check(game::ports::abiReadOnlyLock() && r01Created == 1,
               "R01: 刷新第 1 件触发 ABI 保护后立即停批，禁止继续造物");
 
-        // R02：即使模式切换/关仓/离世同时发生，processInserts 必须在任何提前返回前清理残留临时物品
+        // R02：取回满仓失败时当帧 ManagedItem 立即归还 ObjectManager 回收，绝不跨帧/跨世界滞留 Item*
         game::ports::resetAbiGuardsForTest();
-        g_pendingItem = &badFakeItem;
-        g_pendingItemId = r1.id;
-        g_pendingItemPlayer = &engine;
-        g_stashOpen = 0;
-        g_worldAlive = 0;
-        a.getCloudStorage = [](const void*) { return true; };  // 模式变化使 storeModeUnchanged()==false
+        r01Created = 0;
+        r01Recycled = 0;
+        a.getCloudStorage = [](const void*) { return false; };
+        a.getPlayerTransfer = [](void* e) -> MsvcVectorView<void*>* {
+            static void* sacks[2] = {reinterpret_cast<void*>(0x1001), reinterpret_cast<void*>(0x1002)};
+            static MsvcVectorView<void*> vec{sacks, sacks + 2, sacks + 2};
+            (void)e;
+            return &vec;
+        };
+        a.findNextPosition = [](const void*, const void*, void*, bool) { return false; };  // 模拟倒数第二页已满
+        ItemRecord r2Copy;
+        check(lib::read(r2.id, r2Copy), "R02: 读取待取回装备");
+        a.getReplica = [](const void*, Replica* out) {
+            writeMsvcString(out->baseRecord, "records/items/test/xa.dbr");
+            out->stackSize = 1;
+            out->seed = 2;
+        };
+        check(lib::enqueueInsert(r2.id), "R02: 排队取回");
+        runtime::setStashOpen(true);
+        runtime::setWorldAlive(true);
+        g_xfer.insertRetryAtMs = 0;
         processInserts();
-        check(g_pendingItem == nullptr, "R02: 模式变化与离世并存时立即清理未交付临时物品，绝不滞留");
+        check(r01Created == 1 && r01Recycled == 1 && lib::pendingContains(r2.id),
+              "R02: 满仓时当帧立即交还 ObjectManager 回收临时物品且保留队首");
+        lib::cancelAllQueued();
 
         game::setDisplayTextSlotForTest(savedSlot);
         game::ports::resetAbiGuardsForTest();
         a = savedApi;
-        g_worldAlive = 1;
-        g_stashOpen = 1;
-        g_storeIssue.store(nullptr, std::memory_order_release);
+        runtime::setWorldAlive(true);
+        runtime::setStashOpen(true);
+        g_vs.cloudModePaused = false;
+        refreshStoreRecoverySnapshot();
     }
 }
 
@@ -333,13 +400,20 @@ static void testSearchFocus(bool compact) {
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     io.DisplaySize = {compact ? 490.0f : 1600.0f, 950.0f};
     io.Fonts->Build();
+    PanelViewState state(QueryExecMode::SyncInline);
+    auto& host = app::livePanelHost();
+    PanelHostSnapshot snap = host.snapshot();
+    snap.world.hardcore = false;
+    snap.refresh.busy = false;
+    snap.vault.totalCount = 0;
+    snap.vault.maxItems = 500000;
     auto frame = [&] {
-        g_modalOpen = false;
+        state.popups.modalOpen = false;
         ImGui::NewFrame();
         ImGui::SetNextWindowPos({0, 0});
         ImGui::SetNextWindowSize(io.DisplaySize);
         ImGui::Begin("search");
-        drawToolbar(false, false, 0, 500000);
+        panel_detail::drawToolbar(host, snap, state, false);
         ImGui::End();
         ImGui::Render();
     };
@@ -377,8 +451,6 @@ static void testSearchFocus(bool compact) {
     check(ctx.ActiveId == numeric, "转到数值框后属性搜索框不抢回焦点");
     pressCtrlF();
     check(ctx.ActiveId == numeric, "仓库 Ctrl+F 不抢占弹窗焦点");
-    g_statName[0] = '\0';
-    g_modalOpen = false;
     input::resetText();
     ImGui::DestroyContext();
 }
@@ -441,7 +513,7 @@ static void testReopenSearchFocus() {
     io.AddMousePosEvent(5, 6);
     io.AddInputCharacter('x');
     io.AddFocusEvent(false);
-    g_visible = true;
+    runtime::setPanelVisible(true);
     suspendPanel("测试异常挂起");
     check(ctx.InputEventsQueue.Size == 2 && ctx.InputEventsQueue[0].Type == ImGuiInputEventType_MousePos &&
           ctx.InputEventsQueue[1].Type == ImGuiInputEventType_Focus, "挂起清除积压按键和字符，保留鼠标与窗口焦点事件");
@@ -464,7 +536,7 @@ static void testGridTooltip() {
             ImGui::SetNextWindowPos({0, 0});
             ImGui::SetNextWindowSize({150, 150});
             ImGui::Begin("grid", nullptr, ImGuiWindowFlags_NoTitleBar);
-            overlay::drawGridTile({}, row, false, {76, 76});
+            overlay::drawGridTile(app::livePanelHost(), {}, row, false, {76, 76});
             ImGui::End();
             ImGui::Render();
         }
@@ -500,49 +572,56 @@ static void testDelete() {
     unsigned char* pixels;
     int w, h;
     io.Fonts->GetTexDataAsRGBA32(&pixels, &w, &h);
+    auto& host = app::livePanelHost();
+    PanelViewState state(QueryExecMode::SyncInline);
     ItemRecord sel;
     sel.id = lib::ids().front();
     sel.name = "test";
-    syncPanelIdentity(0);
+    panel_detail::syncPanelIdentity(host, host.snapshot(), state);
     DescQueryIdsResult results;
     results.ids = {1, 2, 3};
     panel::GroupedRows groups;
     size_t matched = 0;
-    check(collectMatches(results, {}, false, 0, groups, matched) && matched == 3 && groups.ids.size() == 3,
+    check(collectMatches(host, results, {}, false, 0, groups, matched) && matched == 3 && groups.ids.size() == 3,
           "移动普通列表后保留匹配数量");
-    g_typeFilter = "B";
-    for (auto types : {std::vector<std::string>{"A","B"}, std::vector<std::string>{"A"}}) {
-        g_types = types;
+    state.typeFilter = "B";
+    for (auto types : {std::vector<std::string>{"A", "B"}, std::vector<std::string>{"A"}}) {
+        state.query.mutableTypesForTest() = types;
         ImGui::NewFrame();
         ImGui::Begin("types");
-        drawTypeFilter(140);
+        panel_detail::drawTypeFilter(state, 140);
         ImGui::End();
         ImGui::Render();
-        check(g_typeFilter == (types.size() == 2 ? "B" : ""), "列表重排保持选择，类型消失才重置");
+        check(state.typeFilter == (types.size() == 2 ? "B" : ""), "列表重排保持选择，类型消失才重置");
     }
-    g_grid = g_appliedGrouped = true;
-    g_groups.members[sel.id] = {1,2,3,4,5,6,7,8,9,10,11,12,13};
+    state.grid = true;
+    state.query.setAppliedGroupedForTest(true);
+    state.query.mutableGroupsForTest().members[sel.id] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
+    uint64_t virtualNow = 1000;
     auto frame = [&] {
         ImGui::NewFrame();
         ImGui::Begin("test");
-        g_modalOpen = false;
-        handleDeleteShortcut(&sel, false);
-        drawDeleteConfirmation(false);
+        state.popups.modalOpen = false;
+        const bool inGroup = state.grid && (!state.query.appliedGrouped() ||
+                                            state.query.groups().members.count(sel.id) > 0);
+        handleDeleteShortcut(state.popups, &sel, false, inGroup, virtualNow);
+        drawDeleteConfirmation(host, state.popups, false);
         ImGui::End();
         ImGui::Render();
+        virtualNow += 16;
     };
     frame();
     io.AddKeyEvent(ImGuiKey_Delete, true);
     frame();
-    check(!g_confirmDelete, "跨页同款组禁止删除代表件");
+    check(!state.popups.confirmDelete, "跨页同款组禁止删除代表件");
     io.AddKeyEvent(ImGuiKey_Delete, false);
     frame();
-    g_groups.members.clear();
+    state.query.mutableGroupsForTest().members.clear();
     io.AddKeyEvent(ImGuiKey_Delete, true);
     frame();
     io.AddKeyEvent(ImGuiKey_Delete, false);
     for (int i = 0; i < 5; ++i) frame();
-    check(g_confirmDelete == sel.id && ctx.OpenPopupStack.Size == 1, "单件 Delete 正常开启弹窗");
+    check(state.popups.confirmDelete == sel.id && ctx.OpenPopupStack.Size == 1, "单件 Delete 正常开启弹窗");
     ImGuiWindow* popup = ctx.OpenPopupStack.back().Window;
     check(popup && ctx.NavId == popup->GetID("取消"), "删除确认默认聚焦取消");
     // ImGui 初次打开时可能隐藏键盘导航，实际用左右键移回取消按钮。
@@ -557,25 +636,25 @@ static void testDelete() {
     check(ctx.NavId == popup->GetID("取消") && !ctx.NavDisableHighlight, "方向键聚焦取消");
     io.AddKeyEvent(ImGuiKey_Enter, true);
     frame();
-    check(!g_confirmDelete && !g_deleteRequest.load(), "取消时 Enter 不请求删除");
+    check(!state.popups.confirmDelete && !g_vs.deleteRequest.load(), "取消时 Enter 不请求删除");
     io.AddKeyEvent(ImGuiKey_Enter, false);
     frame();
-    g_confirmDelete = sel.id;
+    state.popups.confirmDelete = sel.id;
     for (int i = 0; i < 5; ++i) frame();
     popup = ctx.OpenPopupStack.back().Window;
     move(ImGuiKey_LeftArrow);
     check(ctx.NavId == popup->GetID("确认删除"), "方向键聚焦确认");
     io.AddKeyEvent(ImGuiKey_Enter, true);
     frame();
-    check(g_deleteRequest.load() == sel.id, "明确聚焦确认按钮后仍可提交删除");
-    g_pinned = g_selected = sel.id;
+    check(g_vs.deleteRequest.load() == sel.id, "明确聚焦确认按钮后仍可提交删除");
+    state.pinned = state.selected = sel.id;
     const auto generation = lib::generation();
     std::string stamp;
     sel.seed = 999;
     lib::replaceAll({sel}, stamp);
     processDelete();
-    syncPanelIdentity(0);
-    check(generation != lib::generation() && !g_selected && !g_pinned && lib::contains(sel.id),
+    panel_detail::syncPanelIdentity(host, host.snapshot(), state);
+    check(generation != lib::generation() && !state.selected && !state.pinned && lib::contains(sel.id),
           "同模式换库解除固定和选中，旧请求不能删除同号新件");
     io.AddKeyEvent(ImGuiKey_Enter, false);
     frame();
@@ -602,7 +681,7 @@ static void testDelete() {
 // 使用 Windows 自带的 WARP 软件设备和不可见的测试窗口。无游戏、无钩子、无需独显。
 static void testGraphics() {
     using namespace gdia::overlay;
-    check(!captureReady() && !canObserveGroundPickup(), "无覆盖层时不捕获");
+    check(!captureReady() && !item_transfer::canObserveGroundPickup(), "无覆盖层时不捕获");
     HWND window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 320, 240,
                                   nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     check(window != nullptr, "创建隐藏测试窗口");
@@ -616,20 +695,20 @@ static void testGraphics() {
     desc.OutputWindow = window;
     desc.Windowed = TRUE;
     check(SUCCEEDED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0,
-          nullptr, 0, D3D11_SDK_VERSION, &desc, &g_swapChain, &g_device, nullptr, &g_context)), "创建 WARP 交换链");
+          nullptr, 0, D3D11_SDK_VERSION, &desc, &g_ov.swapChain, &g_ov.device, nullptr, &g_ov.context)), "创建 WARP 交换链");
     ImGui::CreateContext();
     ImGui::GetIO().IniFilename = nullptr;
-    check(ImGui_ImplDX11_Init(g_device, g_context) && ImGui_ImplDX11_CreateDeviceObjects(), "初始化 ImGui 渲染资源");
-    g_dxObjectsReady = true;
-    check(SUCCEEDED(ensureTarget(g_swapChain)), "建立后缓冲与视图");
+    check(ImGui_ImplDX11_Init(g_ov.device, g_ov.context) && ImGui_ImplDX11_CreateDeviceObjects(), "初始化 ImGui 渲染资源");
+    g_ov.dxObjectsReady = true;
+    check(SUCCEEDED(ensureTarget(g_ov.swapChain)), "建立后缓冲与视图");
     bool heldKey = false;
     check(!f8Pressed(heldKey, true, false) && !f8Pressed(heldKey, true, true) &&
           !f8Pressed(heldKey, false, true) && f8Pressed(heldKey, true, true), "后台按键需重按");
     check(!sameUiThread(1, 2, 1) && !sameUiThread(2, 2, 1) && sameUiThread(1, 1, 1), "线程一致才允许接管");
-    g_ready = true;
-    g_boundHwnd = window;
-    g_boundWinTid = GetCurrentThreadId();
-    g_updateTid = GetCurrentThreadId();
+    runtime::setOverlayReady(true);
+    g_ov.boundHwnd = window;
+    g_ov.boundWinTid = GetCurrentThreadId();
+    runtime::setMainThreadId(GetCurrentThreadId());
     inputGate().markImeStart();
     feedMessage(window, WM_KEYDOWN, VK_ESCAPE, 0);
     check(!imeComposing() && !inputGate().consumeEscape(), "Esc 只取消输入法组合");
@@ -649,64 +728,202 @@ static void testGraphics() {
     ImGui::GetBackgroundDrawList()->AddRectFilled({1, 1}, {30, 30}, IM_COL32_WHITE);
     ImGui::Render();
     D3D11_VIEWPORT views[2] = {{1,2,60,70,0,1},{80,90,100,110,0,1}};
-    g_context->RSSetViewports(2, views);
+    g_ov.context->RSSetViewports(2, views);
     D3D11_TEXTURE2D_DESC td{};
-    g_bb->GetDesc(&td);
+    g_ov.bb->GetDesc(&td);
     td.MiscFlags = 0;
     ID3D11Texture2D* texture = nullptr;
-    ID3D11RenderTargetView* targets[2] = {g_rtv, nullptr};
-    check(SUCCEEDED(g_device->CreateTexture2D(&td, nullptr, &texture)) &&
-          SUCCEEDED(g_device->CreateRenderTargetView(texture, nullptr, &targets[1])), "第二绘制目标");
-    g_context->OMSetRenderTargets(2, targets, nullptr);
+    ID3D11RenderTargetView* targets[2] = {g_ov.rtv, nullptr};
+    check(SUCCEEDED(g_ov.device->CreateTexture2D(&td, nullptr, &texture)) &&
+          SUCCEEDED(g_ov.device->CreateRenderTargetView(texture, nullptr, &targets[1])), "第二绘制目标");
+    g_ov.context->OMSetRenderTargets(2, targets, nullptr);
     renderOverlayDrawData(ImGui::GetDrawData());
     D3D11_VIEWPORT actual[2]{};
     UINT count = 2;
-    g_context->RSGetViewports(&count, actual);
+    g_ov.context->RSGetViewports(&count, actual);
     ID3D11RenderTargetView* returned[2]{};
-    g_context->OMGetRenderTargets(2, returned, nullptr);
+    g_ov.context->OMGetRenderTargets(2, returned, nullptr);
     check(count == 2 && !memcmp(actual, views, sizeof(views)) &&
           returned[0] == targets[0] && returned[1] == targets[1], "双视口和多绘制目标完整恢复");
     for (auto* t : returned) t->Release();
-    g_context->OMSetRenderTargets(0, nullptr, nullptr);
+    g_ov.context->OMSetRenderTargets(0, nullptr, nullptr);
     targets[1]->Release();
     texture->Release();
     afterPresent(true, S_OK, "test");
     check(!captureReady(), "缺少输入入口时不捕获");
-    g_origWndProc = DefWindowProcW;
+    g_ov.origWndProc = DefWindowProcW;
     afterPresent(true, S_OK, "test");
     check(captureReady(), "完整首帧允许捕获");
     afterPresent(false, E_FAIL, "test");
     check(captureReady(), "辅助链不干扰主链");
     afterPresent(true, E_FAIL, "test");
     check(!captureReady(), "呈现失败时停止捕获");
-    o_present = [](IDXGISwapChain*, UINT, UINT) { return S_OK; };
-    check(hkPresent(g_swapChain, 0, DXGI_PRESENT_TEST) == S_OK && !captureReady(), "探测帧不开放捕获");
-    o_resize = [](IDXGISwapChain* sc, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT flags) {
+    g_ov.o_present = [](IDXGISwapChain*, UINT, UINT) { return S_OK; };
+    check(hkPresent(g_ov.swapChain, 0, DXGI_PRESENT_TEST) == S_OK && !captureReady(), "探测帧不开放捕获");
+    g_ov.o_resize = [](IDXGISwapChain* sc, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT flags) {
         return sc->ResizeBuffers(n, w, h, f, flags);
     };
-    ID3D11Texture2D* held = g_bb;
+    ID3D11Texture2D* held = g_ov.bb;
     held->AddRef();  // 模拟外部仍持有引用，强制 ResizeBuffers 失败
-    g_panelBlockInput = g_panelBlockKeyboard = 1;
-    check(FAILED(hkResize(g_swapChain, 1, 640, 240, DXGI_FORMAT_UNKNOWN, 0)) && !g_bb && !g_rtv &&
-          !g_panelBlockInput && !g_panelBlockKeyboard && !g_dxObjectsReady,
+    runtime::setPanelBlockMouse(true);
+    runtime::setPanelBlockKeyboard(true);
+    check(FAILED(hkResize(g_ov.swapChain, 1, 640, 240, DXGI_FORMAT_UNKNOWN, 0)) && !g_ov.bb && !g_ov.rtv &&
+          !runtime::panelBlockMouse() && !runtime::panelBlockKeyboard() && !g_ov.dxObjectsReady,
           "尺寸切换失败仍释放输入、视图和后缓冲");
     held->Release();
     for (UINT w : {640u, 320u}) {
-        check(SUCCEEDED(hkResize(g_swapChain, 1, w, 240, DXGI_FORMAT_UNKNOWN, 0)) &&
-              !g_bb && !g_rtv && !captureReady(), "连续切换尺寸，未持有旧缓冲引用");
-        check(SUCCEEDED(ensureTarget(g_swapChain)) && SUCCEEDED(ensureTarget(g_swapChain)), "重建后可复用视图");
-        check(!g_dxObjectsReady && ImGui_ImplDX11_CreateDeviceObjects(), "有效后缓冲就绪后重建渲染资源");
-        g_dxObjectsReady = true;
+        check(SUCCEEDED(hkResize(g_ov.swapChain, 1, w, 240, DXGI_FORMAT_UNKNOWN, 0)) &&
+              !g_ov.bb && !g_ov.rtv && !captureReady(), "连续切换尺寸，未持有旧缓冲引用");
+        check(SUCCEEDED(ensureTarget(g_ov.swapChain)) && SUCCEEDED(ensureTarget(g_ov.swapChain)), "重建后可复用视图");
+        check(!g_ov.dxObjectsReady && ImGui_ImplDX11_CreateDeviceObjects(), "有效后缓冲就绪后重建渲染资源");
+        g_ov.dxObjectsReady = true;
     }
     afterPresent(true, S_OK, "test");
     check(captureReady(), "下一有效帧恢复捕获");
+
+    // P1 回归：真实 WARP 绑定主链异线程 ResizeBuffers 必须先释放 bb/rtv 使 DXGI 缩放成功，
+    // 下一主线程帧可重建有效后缓冲，且异线程缩放辅助链不干扰主链目标。
+    {
+        g_ov.boundSwapChain.store(g_ov.swapChain, std::memory_order_release);
+        g_ov.watchdog.onValidMainThreadPresent(GetTickCount64());
+        check(g_ov.bb != nullptr && g_ov.rtv != nullptr, "异线程缩放前已持有真实后缓冲与 RTV");
+        std::atomic<bool> resizeDone{false};
+        auto fut = std::async(std::launch::async, [&]() {
+            const HRESULT r = hkResize(g_ov.swapChain, 1, 640, 240, DXGI_FORMAT_UNKNOWN, 0);
+            resizeDone.store(true, std::memory_order_release);
+            return r;
+        });
+        while (!resizeDone.load(std::memory_order_acquire)) {
+            MSG msg{};
+            while (PeekMessageW(&msg, window, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            Sleep(1);
+        }
+        check(SUCCEEDED(fut.get()) && !g_ov.bb && !g_ov.rtv && !captureReady() && isPresentStalled(),
+              "真实 WARP 绑定主链异线程 ResizeBuffers 必须释放后缓冲并成功返回 S_OK");
+        check(SUCCEEDED(ensureTarget(g_ov.swapChain)) && g_ov.bb != nullptr && g_ov.rtv != nullptr,
+              "异线程缩放完成后主线程下一有效帧可重建后缓冲与 RTV");
+        g_ov.watchdog.onValidMainThreadPresent(GetTickCount64());
+
+        // 真实辅助 WARP 交换链异线程缩放不得影响主链目标或误报失联
+        HWND auxWin = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 160, 120,
+                                      nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        check(auxWin != nullptr, "创建辅助 WARP 缩放窗口");
+        DXGI_SWAP_CHAIN_DESC auxDesc = desc;
+        auxDesc.BufferDesc.Width = 160;
+        auxDesc.BufferDesc.Height = 120;
+        auxDesc.OutputWindow = auxWin;
+        IDXGISwapChain* auxSc = nullptr;
+        ID3D11Device* auxDev = nullptr;
+        ID3D11DeviceContext* auxCtx = nullptr;
+        check(SUCCEEDED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0,
+              nullptr, 0, D3D11_SDK_VERSION, &auxDesc, &auxSc, &auxDev, nullptr, &auxCtx)) && auxSc,
+              "创建辅助 WARP 缩放交换链");
+        std::atomic<bool> auxDone{false};
+        auto auxFut = std::async(std::launch::async, [&]() {
+            const HRESULT r = hkResize(auxSc, 1, 200, 120, DXGI_FORMAT_UNKNOWN, 0);
+            auxDone.store(true, std::memory_order_release);
+            return r;
+        });
+        while (!auxDone.load(std::memory_order_acquire)) {
+            MSG msg{};
+            while (PeekMessageW(&msg, auxWin, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            Sleep(1);
+        }
+        check(SUCCEEDED(auxFut.get()) && g_ov.bb != nullptr && g_ov.rtv != nullptr && !isPresentStalled(),
+              "真实辅助 WARP 交换链异线程缩放不得释放主链目标或触发主链失联");
+        auxSc->Release();
+        auxCtx->Release();
+        auxDev->Release();
+        DestroyWindow(auxWin);
+    }
+
+    // P2 回归（08）：异线程已绑定主链 Present / Present1 / ResizeBuffers 返回设备丢失时，
+    // 必须原子锁存并由主线程 tickPresentWatchdog 永久停用覆盖层；辅助链设备丢失绝不干扰主链。
+    {
+        auto resetReadyForOffThreadLoss = [&]() {
+            g_ov.disabled = false;
+            g_ov.pendingDeviceLossHr.store(S_OK, std::memory_order_release);
+            g_ov.pendingDeviceLossWhat.store(nullptr, std::memory_order_release);
+            runtime::setOverlayReady(true);
+            g_ov.boundSwapChain.store(g_ov.swapChain, std::memory_order_release);
+            g_ov.watchdog.onValidMainThreadPresent(GetTickCount64());
+            check(SUCCEEDED(ensureTarget(g_ov.swapChain)), "重建主链后缓冲用于异线程设备丢失测试");
+        };
+
+        auto* fakeAux = reinterpret_cast<IDXGISwapChain*>(static_cast<uintptr_t>(0x12345670u));
+        auto* fakeAux1 = reinterpret_cast<IDXGISwapChain1*>(static_cast<uintptr_t>(0x12345670u));
+        auto* boundSc1 = reinterpret_cast<IDXGISwapChain1*>(g_ov.swapChain);
+
+        // 1) 辅助链异线程 Present / Present1 / ResizeBuffers 返回设备丢失不得停用主链
+        resetReadyForOffThreadLoss();
+        g_ov.o_present = [](IDXGISwapChain*, UINT, UINT) -> HRESULT { return DXGI_ERROR_DEVICE_REMOVED; };
+        g_ov.o_present1 = [](IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*) -> HRESULT {
+            return DXGI_ERROR_DEVICE_RESET;
+        };
+        g_ov.o_resize = [](IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT) -> HRESULT {
+            return DXGI_ERROR_DEVICE_REMOVED;
+        };
+        auto auxLoss = std::async(std::launch::async, [&]() {
+            (void)hkPresent(fakeAux, 0, 0);
+            (void)hkPresent1(fakeAux1, 0, 0, nullptr);
+            (void)hkResize(fakeAux, 1, 320, 240, DXGI_FORMAT_UNKNOWN, 0);
+        });
+        auxLoss.wait();
+        tickPresentWatchdog();
+        check(!g_ov.disabled && runtime::overlayReady(),
+              "异线程辅助链返回设备丢失绝不影响已绑定主链");
+
+        // 2) 已绑定主链异线程 Present 返回 DXGI_ERROR_DEVICE_REMOVED → 主线程消费并永久停用
+        resetReadyForOffThreadLoss();
+        auto pLoss = std::async(std::launch::async, [&]() { return hkPresent(g_ov.swapChain, 0, 0); });
+        check(pLoss.get() == DXGI_ERROR_DEVICE_REMOVED && !g_ov.disabled,
+              "异线程主链 Present 返回设备丢失时不跨线程碰 ImGui/D3D");
+        tickPresentWatchdog();
+        check(g_ov.disabled && !runtime::overlayReady() && !g_ov.bb && !g_ov.rtv,
+              "主线程 tickPresentWatchdog 消费异线程 Present 设备丢失并永久停用覆盖层");
+
+        // 3) 已绑定主链异线程 Present1 返回 DXGI_ERROR_DEVICE_RESET → 主线程消费并永久停用
+        resetReadyForOffThreadLoss();
+        auto p1Loss = std::async(std::launch::async, [&]() {
+            return hkPresent1(boundSc1, 0, 0, nullptr);
+        });
+        check(p1Loss.get() == DXGI_ERROR_DEVICE_RESET && !g_ov.disabled,
+              "异线程主链 Present1 返回设备重置时锁存错误");
+        tickPresentWatchdog();
+        check(g_ov.disabled && !runtime::overlayReady(),
+              "主线程消费异线程 Present1 设备重置并永久停用覆盖层");
+
+        // 4) 已绑定主链异线程 ResizeBuffers 返回 DXGI_ERROR_DEVICE_RESET → 主线程消费并永久停用
+        resetReadyForOffThreadLoss();
+        g_ov.o_resize = [](IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT) -> HRESULT {
+            return DXGI_ERROR_DEVICE_RESET;
+        };
+        auto rLoss = std::async(std::launch::async, [&]() {
+            return hkResize(g_ov.swapChain, 1, 640, 240, DXGI_FORMAT_UNKNOWN, 0);
+        });
+        check(rLoss.get() == DXGI_ERROR_DEVICE_RESET && !g_ov.disabled && !g_ov.bb && !g_ov.rtv,
+              "异线程主链 ResizeBuffers 释放后缓冲并锁存设备重置错误");
+        tickPresentWatchdog();
+        check(g_ov.disabled && !runtime::overlayReady(),
+              "主线程消费异线程 ResizeBuffers 设备重置并永久停用覆盖层");
+
+        // 恢复正常状态供后续 afterPresent 设备移除断言执行
+        resetReadyForOffThreadLoss();
+    }
+
     afterPresent(true, DXGI_ERROR_DEVICE_REMOVED, "test");
-    check(!captureReady() && !g_ready && !g_bb && !g_rtv, "设备移除时停用并清理");
+    check(!captureReady() && !runtime::overlayReady() && !g_ov.bb && !g_ov.rtv, "设备移除时停用并清理");
     ImGui_ImplDX11_Shutdown();
     ImGui::DestroyContext();
-    g_swapChain->Release();
-    g_context->Release();
-    g_device->Release();
+    g_ov.swapChain->Release();
+    g_ov.context->Release();
+    g_ov.device->Release();
     DestroyWindow(window);
 }
 
@@ -799,16 +1016,43 @@ static void testExclusiveFsImePrefs(const char* workDir) {
     check(!shouldSuppressInExclusiveFullscreen(true, true, true, true), "盒子面板打开时不生效（需保留中文搜索）");
     check(!shouldSuppressInExclusiveFullscreen(true, true, false, false), "设置开关关闭时不生效");
 
-    // 2) panel.ini 持久化：缺失默认开、写入 0 关、写入 1 开，且不破坏其他节
-    const std::string dir = std::string(workDir) + "\\ime_prefs_test";
-    CreateDirectoryA(dir.c_str(), nullptr);
-    check(gdia::platform::loadExclusiveFsImeSuppressPref(dir), "缺省 panel.ini 默认开启独占全屏防切出");
-    check(gdia::platform::saveGroundPickupPref(dir, true), "写入地面拾取设置");
-    check(gdia::platform::saveExclusiveFsImeSuppressPref(dir, false), "保存关闭独占全屏防切出");
-    check(!gdia::platform::loadExclusiveFsImeSuppressPref(dir), "读取到显式关闭");
-    check(gdia::platform::loadGroundPickupPref(dir), "不影响已有地面拾取设置");
-    check(gdia::platform::saveExclusiveFsImeSuppressPref(dir, true), "保存重新开启");
-    check(gdia::platform::loadExclusiveFsImeSuppressPref(dir), "读取到重新开启");
+    // 2) panel.ini 持久化：缺失默认开、写入 0 关、写入 1 开，且与布局/拾取互不破坏（全量 UTF-16 W 版）
+    const std::string dir = std::string(workDir) + "\\ime_prefs_test_中文目录";
+    platform::win_utf8::ensureDirUtf8(dir);
+    check(gdia::platform::user_prefs::loadExclusiveFsImeSuppress(dir), "缺省 panel.ini 默认开启独占全屏防切出");
+    check(gdia::platform::user_prefs::saveGroundPickup(dir, true), "写入地面拾取设置");
+    check(gdia::platform::user_prefs::saveExclusiveFsImeSuppress(dir, false), "保存关闭独占全屏防切出");
+    check(!gdia::platform::user_prefs::loadExclusiveFsImeSuppress(dir), "读取到显式关闭");
+    check(gdia::platform::user_prefs::loadGroundPickup(dir), "不影响已有地面拾取设置");
+    check(gdia::platform::user_prefs::saveExclusiveFsImeSuppress(dir, true), "保存重新开启");
+    check(gdia::platform::user_prefs::loadExclusiveFsImeSuppress(dir), "读取到重新开启");
+
+    // 3) 面板布局 UTF-16 路径读写 + 旧版 9 字段自动升级标记
+    PanelLayoutPrefs lay;
+    lay.fullscreen = false;
+    lay.grid = true;
+    lay.sort = 3;
+    lay.split = 420;
+    lay.winX = 80;
+    lay.winY = 60;
+    lay.winW = 1280;
+    lay.winH = 720;
+    check(gdia::platform::user_prefs::savePanelLayout(dir, lay), "中文目录下保存面板布局");
+    bool needUpg = true;
+    const PanelLayoutPrefs loadedLay = gdia::platform::user_prefs::loadPanelLayout(dir, &needUpg);
+    check(loadedLay == lay && !needUpg, "中文目录下读取 v2 面板布局完全一致且无需升级");
+    WritePrivateProfileStringW(L"Panel", L"Layout", L"0 1 2 350 99 10 20 1100 680",
+                               platform::pathToWide(gdia::platform::user_prefs::prefsFilePath(dir)).c_str());
+    const PanelLayoutPrefs legacyLay = gdia::platform::user_prefs::loadPanelLayout(dir, &needUpg);
+    check(needUpg && !legacyLay.fullscreen && legacyLay.grid && legacyLay.sort == 2 &&
+              legacyLay.split == 350 && legacyLay.winX == 10 && legacyLay.winY == 20 &&
+              legacyLay.winW == 1100 && legacyLay.winH == 680,
+          "旧版 9 字段布局正确迁移坐标并标记需升级");
+    gdia::platform::user_prefs::init(dir);
+    check(gdia::platform::user_prefs::initialized() && gdia::platform::user_prefs::groundPickup() &&
+              gdia::platform::user_prefs::exclusiveFsImeSuppress() && gdia::platform::user_prefs::layoutNeedsUpgrade(),
+          "user_prefs::init 一次性加载全部 4 组本机偏好");
+    gdia::platform::user_prefs::resetForTest();
 }
 
 static void writeSyntheticArz(const std::string& path,
@@ -892,7 +1136,7 @@ static void testLootFilterPrefsAndHook(const char* workDir) {
     // 1) panel.ini [LootFilter] 持久化、默认值与边界钳制
     const std::string dir = std::string(workDir) + "\\loot_filter_test";
     CreateDirectoryA(dir.c_str(), nullptr);
-    const auto def = gdia::platform::loadLootFilterPref(dir);
+    const auto def = gdia::platform::user_prefs::loadLootFilter(dir);
     check(!def.enabled && def.maxOwnedToShow == 5 && !def.showMonsterInfrequent &&
               def.showEpic && def.showLegendary &&
               def.miAffixMode == loot_filter::AffixMatchMode::BaseAndAffixes &&
@@ -908,8 +1152,8 @@ static void testLootFilterPrefsAndHook(const char* workDir) {
     custom.miAffixMode = loot_filter::AffixMatchMode::BaseOnly;
     custom.forceShowUniqueAffix = false;
     custom.forceShowAscendant = true;
-    check(gdia::platform::saveLootFilterPref(dir, custom), "保存地面过滤配置");
-    const auto loaded = gdia::platform::loadLootFilterPref(dir);
+    check(gdia::platform::user_prefs::saveLootFilter(dir, custom), "保存地面过滤配置");
+    const auto loaded = gdia::platform::user_prefs::loadLootFilter(dir);
     check(loaded.enabled && loaded.maxOwnedToShow == 12 && loaded.showMonsterInfrequent &&
               !loaded.showEpic && loaded.showLegendary &&
               loaded.miAffixMode == loot_filter::AffixMatchMode::BaseOnly &&
@@ -918,11 +1162,12 @@ static void testLootFilterPrefsAndHook(const char* workDir) {
 
     // 越界值写盘兜底
     WritePrivateProfileStringW(L"LootFilter", L"MaxOwnedToShow", L"999",
-                               platform::pathToWide(platform::panelPrefsPath(dir)).c_str());
-    check(gdia::platform::loadLootFilterPref(dir).maxOwnedToShow == loot_filter::kMaxOwnedThreshold,
+                               platform::pathToWide(gdia::platform::user_prefs::prefsFilePath(dir)).c_str());
+    check(gdia::platform::user_prefs::loadLootFilter(dir).maxOwnedToShow == loot_filter::kMaxOwnedThreshold,
           "超出上界的阈值应钳制到 100");
 
     // 2) 端到端 hkPassLootFilter：OR 语义、ignoreMode 保护、L1-Meta 复用与 ABI 只读透传
+    platform::user_prefs::init(dir);
     const std::string fakeGameDir = dir + "\\game";
     const std::string fakeDbDir = fakeGameDir + "\\database";
     CreateDirectoryA(fakeGameDir.c_str(), nullptr);
@@ -973,10 +1218,10 @@ static void testLootFilterPrefsAndHook(const char* workDir) {
     };
 
     // 仓库放入 1 件 kLeg（当前库已有之前测试数据，但 baseRecord 唯一不冲突）
-    g_storeDir = dir;
-    g_hardcore = 0;
-    g_worldAlive = 1;
-    g_storeInitialized = true;
+    g_vs.storeDir = dir;
+    runtime::setHardcore(false);
+    runtime::setWorldAlive(true);
+    g_vs.storeInitialized.store(true);
     game::ports::resetAbiGuardsForTest();
     ItemRecord ownedLeg;
     ownedLeg.baseRecord = kLeg;
@@ -1026,11 +1271,17 @@ static void testLootFilterPrefsAndHook(const char* workDir) {
     check(hkPassLootFilter(&dAsc, 0), "飞升词缀无视已满阈值 OR 强制显示");
 
     // 切世界清空 L1-Meta，再读才会重新触发 GetItemReplicaInfo
-    onWorldAliveChanged(false);
-    g_worldAlive = 1;
+    loot_filter_service::onWorldAliveChanged(false);
+    runtime::setWorldAlive(true);
     const int beforeReload = s_replicaCalls;
     check(hkPassLootFilter(&dAsc, 0) && s_replicaCalls == beforeReload + 1,
           "切世界后 L1-Meta 应清空并重新解析");
+
+    // world_resources::resourceEpoch() 递增自动失效过滤缓存（零外部硬编码清缓存）
+    const int beforeEpochBump = s_replicaCalls;
+    world_resources::resetForTest();
+    check(hkPassLootFilter(&dAsc, 0) && s_replicaCalls == beforeEpochBump + 1,
+          "资源代次 resourceEpoch 递增后地面过滤缓存应自动失效并重读 Replica");
 
     // 还原全局测试状态
     fcfg.enabled = false;
@@ -1176,22 +1427,13 @@ static void testOverlayChainHook() {
     VirtualFree(roVtbl, 0, MEM_RELEASE);
 
     // 3) 真 WARP IDXGISwapChain / IDXGISwapChain1 槽位归属 + hkPresent ↔ hkPresent1 重入守卫
-    const bool savedStoreInit = g_storeInitialized;
-    const PresentFn savedPresent = o_present;
-    const Present1Fn savedPresent1 = o_present1;
-    g_storeInitialized = false;
-    g_disabled = false;
-    g_ready = false;
-    g_dxObjectsReady = false;
-    g_swapChain = nullptr;
-    g_device = nullptr;
-    g_context = nullptr;
-    g_bb = nullptr;
-    g_rtv = nullptr;
-    g_hwnd = nullptr;
-    g_origWndProc = nullptr;
-    g_visible = false;
-    g_frame = 0;
+    const bool savedStoreInit = g_vs.storeInitialized.load();
+    const PresentFn savedPresent = g_ov.o_present;
+    const Present1Fn savedPresent1 = g_ov.o_present1;
+    g_vs.storeInitialized.store(false);
+    g_ov.resetForTest();
+    runtime::setOverlayReady(false);
+    runtime::setPanelVisible(false);
 
     HWND window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 320, 240,
                                   nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -1206,10 +1448,10 @@ static void testOverlayChainHook() {
     desc.OutputWindow = window;
     desc.Windowed = TRUE;
     check(SUCCEEDED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0,
-          nullptr, 0, D3D11_SDK_VERSION, &desc, &g_swapChain, &g_device, nullptr, &g_context)),
+          nullptr, 0, D3D11_SDK_VERSION, &desc, &g_ov.swapChain, &g_ov.device, nullptr, &g_ov.context)),
           "创建重入测试 WARP 交换链");
 
-    void** realVtbl = *reinterpret_cast<void***>(g_swapChain);
+    void** realVtbl = *reinterpret_cast<void***>(g_ov.swapChain);
     HMODULE dxgi = GetModuleHandleW(L"dxgi.dll");
     check(dxgi != nullptr, "dxgi.dll 已加载");
     SlotOwner pOwner, rOwner, p1Owner;
@@ -1220,7 +1462,7 @@ static void testOverlayChainHook() {
           "WARP 交换链 ResizeBuffers 槽位归属 dxgi.dll");
 
     IDXGISwapChain1* sc1 = nullptr;
-    check(SUCCEEDED(g_swapChain->QueryInterface(IID_IDXGISwapChain1, reinterpret_cast<void**>(&sc1))) && sc1,
+    check(SUCCEEDED(g_ov.swapChain->QueryInterface(IID_IDXGISwapChain1, reinterpret_cast<void**>(&sc1))) && sc1,
           "获取 WARP IDXGISwapChain1");
     check(*reinterpret_cast<void***>(sc1) == realVtbl &&
               slotInLinkableModule(realVtbl, kIdxPresent1, p1Owner) && p1Owner.module == dxgi,
@@ -1228,17 +1470,17 @@ static void testOverlayChainHook() {
 
     ImGui::CreateContext();
     ImGui::GetIO().IniFilename = nullptr;
-    check(ImGui_ImplDX11_Init(g_device, g_context) && ImGui_ImplWin32_Init(window) &&
+    check(ImGui_ImplDX11_Init(g_ov.device, g_ov.context) && ImGui_ImplWin32_Init(window) &&
               ImGui_ImplDX11_CreateDeviceObjects(),
           "初始化重入测试 ImGui 后端");
-    g_dxObjectsReady = true;
-    check(SUCCEEDED(ensureTarget(g_swapChain)), "建立重入测试后缓冲与视图");
-    g_hwnd = window;
-    g_origWndProc = DefWindowProcW;
-    g_boundHwnd.store(window, std::memory_order_release);
-    g_boundWinTid.store(GetCurrentThreadId(), std::memory_order_release);
-    g_updateTid = GetCurrentThreadId();
-    g_ready = true;
+    g_ov.dxObjectsReady = true;
+    check(SUCCEEDED(ensureTarget(g_ov.swapChain)), "建立重入测试后缓冲与视图");
+    g_ov.hwnd = window;
+    g_ov.origWndProc = DefWindowProcW;
+    g_ov.boundHwnd.store(window, std::memory_order_release);
+    g_ov.boundWinTid.store(GetCurrentThreadId(), std::memory_order_release);
+    runtime::setMainThreadId(GetCurrentThreadId());
+    runtime::setOverlayReady(true);
 
     static int s_origPresentCalls = 0;
     static int s_origPresent1Calls = 0;
@@ -1246,17 +1488,17 @@ static void testOverlayChainHook() {
     static IDXGISwapChain1* s_chainSc1 = nullptr;
     static HRESULT s_innerHr = S_OK;
     static HRESULT s_outerHr = S_OK;
-    s_chainSc = g_swapChain;
+    s_chainSc = g_ov.swapChain;
     s_chainSc1 = sc1;
 
     // 3a) Present1 外层经第三方 COM 包装器重入 Present：只绘制 1 帧，双跳板均正常透传
     s_origPresentCalls = 0;
     s_origPresent1Calls = 0;
-    o_present = [](IDXGISwapChain*, UINT, UINT) -> HRESULT {
+    g_ov.o_present = [](IDXGISwapChain*, UINT, UINT) -> HRESULT {
         ++s_origPresentCalls;
         return s_innerHr;
     };
-    o_present1 = [](IDXGISwapChain1*, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS*) -> HRESULT {
+    g_ov.o_present1 = [](IDXGISwapChain1*, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS*) -> HRESULT {
         ++s_origPresent1Calls;
         (void)hkPresent(s_chainSc, sync, flags);
         return s_outerHr;
@@ -1264,7 +1506,7 @@ static void testOverlayChainHook() {
     s_innerHr = S_OK;
     s_outerHr = S_OK;
     check(hkPresent1(sc1, 0, 0, nullptr) == S_OK, "Present1→Present 重入调用返回 S_OK");
-    check(s_origPresent1Calls == 1 && s_origPresentCalls == 1 && g_frame == 1 && captureReady() &&
+    check(s_origPresent1Calls == 1 && s_origPresentCalls == 1 && g_ov.frame == 1 && captureReady() &&
               t_presentState.depth == 0 && !t_presentState.boundHandled &&
               t_presentState.boundDeviceLoss == S_OK,
           "Present1→Present 链式重入只绘制 1 帧且退出后清除嵌套状态");
@@ -1272,38 +1514,38 @@ static void testOverlayChainHook() {
     // 3b) 内层重入返回普通失败但外层吞掉返回 S_OK：内层不得提前触发 afterPresent 暂停捕获
     s_innerHr = E_FAIL;
     s_outerHr = S_OK;
-    check(hkPresent1(sc1, 0, 0, nullptr) == S_OK && g_frame == 2 && captureReady(),
+    check(hkPresent1(sc1, 0, 0, nullptr) == S_OK && g_ov.frame == 2 && captureReady(),
           "内层重入普通失败不干扰外层 S_OK 帧状态");
 
     // 3c) 外层返回失败：外层 afterPresent 正常暂停捕获并释放嵌套状态
     s_innerHr = S_OK;
     s_outerHr = E_FAIL;
-    check(hkPresent1(sc1, 0, 0, nullptr) == E_FAIL && g_frame == 3 && !captureReady() &&
+    check(hkPresent1(sc1, 0, 0, nullptr) == E_FAIL && g_ov.frame == 3 && !captureReady() &&
               t_presentState.depth == 0,
           "外层 Present1 失败正常暂停捕获");
 
     // 3d) Present 外层经包装器重入 Present1：同样只绘制 1 帧并恢复捕获
     s_origPresentCalls = 0;
     s_origPresent1Calls = 0;
-    o_present1 = [](IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*) -> HRESULT {
+    g_ov.o_present1 = [](IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*) -> HRESULT {
         ++s_origPresent1Calls;
         return S_OK;
     };
-    o_present = [](IDXGISwapChain*, UINT sync, UINT flags) -> HRESULT {
+    g_ov.o_present = [](IDXGISwapChain*, UINT sync, UINT flags) -> HRESULT {
         ++s_origPresentCalls;
         return hkPresent1(s_chainSc1, sync, flags, nullptr);
     };
-    check(hkPresent(g_swapChain, 0, 0) == S_OK, "Present→Present1 重入调用返回 S_OK");
-    check(s_origPresentCalls == 1 && s_origPresent1Calls == 1 && g_frame == 4 && captureReady() &&
+    check(hkPresent(g_ov.swapChain, 0, 0) == S_OK, "Present→Present1 重入调用返回 S_OK");
+    check(s_origPresentCalls == 1 && s_origPresent1Calls == 1 && g_ov.frame == 4 && captureReady() &&
               t_presentState.depth == 0,
           "Present→Present1 链式重入只绘制 1 帧并恢复捕获");
 
     // 3e) 重入结束后常规单次 Present 照常逐帧递增
-    o_present = [](IDXGISwapChain*, UINT, UINT) -> HRESULT {
+    g_ov.o_present = [](IDXGISwapChain*, UINT, UINT) -> HRESULT {
         ++s_origPresentCalls;
         return S_OK;
     };
-    check(hkPresent(g_swapChain, 0, 0) == S_OK && g_frame == 5 && captureReady() &&
+    check(hkPresent(g_ov.swapChain, 0, 0) == S_OK && g_ov.frame == 5 && captureReady() &&
               t_presentState.depth == 0,
           "重入帧之后常规 Present 正常工作");
 
@@ -1328,7 +1570,7 @@ static void testOverlayChainHook() {
     // 辅助链外层（S_OK）→ 主链内层（S_OK）：主链必须正常绘制 1 帧
     s_origPresentCalls = 0;
     s_auxInnerHr = S_OK;
-    o_present = [](IDXGISwapChain* sc, UINT sync, UINT flags) -> HRESULT {
+    g_ov.o_present = [](IDXGISwapChain* sc, UINT sync, UINT flags) -> HRESULT {
         if (sc == s_auxSc) {
             (void)hkPresent(s_chainSc, sync, flags);
             return S_OK;
@@ -1336,28 +1578,28 @@ static void testOverlayChainHook() {
         ++s_origPresentCalls;
         return s_auxInnerHr;
     };
-    check(hkPresent(auxSc, 0, 0) == S_OK && s_origPresentCalls == 1 && g_frame == 6 && captureReady(),
+    check(hkPresent(auxSc, 0, 0) == S_OK && s_origPresentCalls == 1 && g_ov.frame == 6 && captureReady(),
           "辅助链在外层时已绑定主链仍正常绘制并保持捕获");
 
     // 辅助链外层（S_OK）→ 主链内层（E_FAIL）：主链失败必须正确暂停捕获
     s_auxInnerHr = E_FAIL;
-    check(hkPresent(auxSc, 0, 0) == S_OK && s_origPresentCalls == 2 && g_frame == 7 && !captureReady(),
+    check(hkPresent(auxSc, 0, 0) == S_OK && s_origPresentCalls == 2 && g_ov.frame == 7 && !captureReady(),
           "辅助链在外层时主链内层 E_FAIL 仍正确暂停捕获");
 
     // 恢复主链有效帧
     s_auxInnerHr = S_OK;
-    check(hkPresent(g_swapChain, 0, 0) == S_OK && g_frame == 8 && captureReady(),
+    check(hkPresent(g_ov.swapChain, 0, 0) == S_OK && g_ov.frame == 8 && captureReady(),
           "主链常规帧恢复捕获");
 
     // 反向：主链外层（S_OK）→ 辅助链内层（DXGI_ERROR_DEVICE_REMOVED）：辅助链故障不得停用主链
-    o_present = [](IDXGISwapChain* sc, UINT sync, UINT flags) -> HRESULT {
+    g_ov.o_present = [](IDXGISwapChain* sc, UINT sync, UINT flags) -> HRESULT {
         if (sc == s_chainSc) {
             (void)hkPresent(s_auxSc, sync, flags);
             return S_OK;
         }
         return DXGI_ERROR_DEVICE_REMOVED;
     };
-    check(hkPresent(g_swapChain, 0, 0) == S_OK && !g_disabled && g_ready && captureReady() && g_frame == 9,
+    check(hkPresent(g_ov.swapChain, 0, 0) == S_OK && !g_ov.disabled && runtime::overlayReady() && captureReady() && g_ov.frame == 9,
           "主链嵌套辅助链返回设备丢失时不得停用主链");
     auxSc->Release();
     auxCtx->Release();
@@ -1365,33 +1607,33 @@ static void testOverlayChainHook() {
     DestroyWindow(auxWin);
 
     // 3g) P1 回归：主链内层返回 DEVICE_REMOVED / DEVICE_RESET 即使被外层吞成 S_OK，也必须永久停用覆盖层并释放后缓冲
-    o_present = [](IDXGISwapChain*, UINT, UINT) -> HRESULT { return DXGI_ERROR_DEVICE_REMOVED; };
-    o_present1 = [](IDXGISwapChain1*, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS*) -> HRESULT {
+    g_ov.o_present = [](IDXGISwapChain*, UINT, UINT) -> HRESULT { return DXGI_ERROR_DEVICE_REMOVED; };
+    g_ov.o_present1 = [](IDXGISwapChain1*, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS*) -> HRESULT {
         (void)hkPresent(s_chainSc, sync, flags);
         return S_OK;  // 模拟第三方包装器吞掉内层设备丢失并返回 S_OK
     };
     check(hkPresent1(sc1, 0, 0, nullptr) == S_OK, "Present1 外层吞掉内层 DEVICE_REMOVED");
-    check(g_disabled && !g_ready && !captureReady() && !g_bb && !g_rtv && t_presentState.depth == 0,
+    check(g_ov.disabled && !runtime::overlayReady() && !captureReady() && !g_ov.bb && !g_ov.rtv && t_presentState.depth == 0,
           "P1: Present1→Present 内层 DEVICE_REMOVED 不可被外层 S_OK 掩盖，必须停用并释放后缓冲");
 
     // 反向验证 Present 外层 S_OK + Present1 内层 DEVICE_RESET
-    g_disabled = false;
-    g_ready = true;
-    g_dxObjectsReady = true;
-    g_hwnd = window;
-    g_origWndProc = DefWindowProcW;
-    g_boundHwnd.store(window, std::memory_order_release);
-    g_boundWinTid.store(GetCurrentThreadId(), std::memory_order_release);
-    check(SUCCEEDED(ensureTarget(g_swapChain)), "重建后缓冲以验证反向嵌套设备重置");
-    o_present1 = [](IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*) -> HRESULT {
+    g_ov.disabled = false;
+    runtime::setOverlayReady(true);
+    g_ov.dxObjectsReady = true;
+    g_ov.hwnd = window;
+    g_ov.origWndProc = DefWindowProcW;
+    g_ov.boundHwnd.store(window, std::memory_order_release);
+    g_ov.boundWinTid.store(GetCurrentThreadId(), std::memory_order_release);
+    check(SUCCEEDED(ensureTarget(g_ov.swapChain)), "重建后缓冲以验证反向嵌套设备重置");
+    g_ov.o_present1 = [](IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*) -> HRESULT {
         return DXGI_ERROR_DEVICE_RESET;
     };
-    o_present = [](IDXGISwapChain*, UINT sync, UINT flags) -> HRESULT {
+    g_ov.o_present = [](IDXGISwapChain*, UINT sync, UINT flags) -> HRESULT {
         (void)hkPresent1(s_chainSc1, sync, flags, nullptr);
         return S_OK;
     };
-    check(hkPresent(g_swapChain, 0, 0) == S_OK, "Present 外层吞掉内层 DEVICE_RESET");
-    check(g_disabled && !g_ready && !captureReady() && !g_bb && !g_rtv && t_presentState.depth == 0,
+    check(hkPresent(g_ov.swapChain, 0, 0) == S_OK, "Present 外层吞掉内层 DEVICE_RESET");
+    check(g_ov.disabled && !runtime::overlayReady() && !captureReady() && !g_ov.bb && !g_ov.rtv && t_presentState.depth == 0,
           "P1: Present→Present1 内层 DEVICE_RESET 不可被外层 S_OK 掩盖，必须停用并释放后缓冲");
 
     // 清理重入测试渲染资源与全局状态
@@ -1400,23 +1642,15 @@ static void testOverlayChainHook() {
     ImGui_ImplDX11_Shutdown();
     ImGui::DestroyContext();
     sc1->Release();
-    g_swapChain->Release();
-    g_context->Release();
-    g_device->Release();
+    g_ov.swapChain->Release();
+    g_ov.context->Release();
+    g_ov.device->Release();
     DestroyWindow(window);
-    g_swapChain = nullptr;
-    g_context = nullptr;
-    g_device = nullptr;
-    g_hwnd = nullptr;
-    g_origWndProc = nullptr;
-    g_boundHwnd.store(nullptr, std::memory_order_release);
-    g_boundWinTid.store(0, std::memory_order_release);
-    g_ready = false;
-    g_disabled = false;
-    g_dxObjectsReady = false;
-    o_present = savedPresent;
-    o_present1 = savedPresent1;
-    g_storeInitialized = savedStoreInit;
+    g_ov.resetForTest();
+    runtime::setOverlayReady(false);
+    g_ov.o_present = savedPresent;
+    g_ov.o_present1 = savedPresent1;
+    g_vs.storeInitialized.store(savedStoreInit);
 }
 
 static void testProcessInstanceGuard() {
@@ -1497,15 +1731,16 @@ static void testCrucibleModCompatibility(const char* workDir) {
     // 5) arz::openAll(dir, "survivalmode") 绝不二次叠顶覆盖本体记录。
     const auto savedApi = game::api();
     const auto savedAddItem = o_addItem;
-    const auto savedEngine = g_engine;
-    const auto savedWorld = g_worldAlive;
-    const auto savedStash = g_stashOpen;
-    const auto savedHc = g_hardcore;
-    const auto savedStoreDir = g_storeDir;
-    const auto savedCloud = g_activeCloudMode;
-    const bool savedStoreInit = g_storeInitialized.load();
+    const auto savedEngine = runtime::gameEngine();
+    const bool savedWorld = runtime::worldAlive();
+    const bool savedStash = runtime::stashOpen();
+    const bool savedHc = runtime::hardcore();
+    const auto savedStoreDir = g_vs.storeDir;
+    const auto savedCloud = g_vs.activeCloudMode;
+    const bool savedStoreInit = g_vs.storeInitialized.load();
 
     static int fakeEngine = 0;
+    static void* fakeEngineSlot = &fakeEngine;
     static MsvcString s_modStr;
     initMsvcString(s_modStr);
     static void* s_sacks[2] = {reinterpret_cast<void*>(0x2001), reinterpret_cast<void*>(0x2002)};
@@ -1516,9 +1751,9 @@ static void testCrucibleModCompatibility(const char* workDir) {
     static uint32_t s_createdStack = 1;
     static int s_fakeItemObj = 0;
 
-    g_engine = &fakeEngine;
+    runtime::setGameEngine(&fakeEngine);
     auto& a = game::api();
-    a.engineInstance = &g_engine;
+    a.engineInstance = &fakeEngineSlot;
     a.getGameInfo = [](void* e) { return e; };
     a.getMainPlayer = [](const void* e) { return const_cast<void*>(e); };
     a.isHardcore = [](const void*) { return false; };
@@ -1574,14 +1809,12 @@ static void testCrucibleModCompatibility(const char* workDir) {
     const std::string dir = std::string(workDir) + "\\crucible_mod_test";
     CreateDirectoryA(dir.c_str(), nullptr);
     storeShutdown();
-    g_storeDir = dir;
-    g_activeCloudMode = GameCloudState::Disabled;
-    check(lib::init(prepareStore(dir, g_activeCloudMode)).storeOk, "初始化竞技场回归测试库");
-    g_storeInitialized = true;
-    g_worldAlive = 1;
-    g_stashOpen = 1;
-    g_hardcore = 0;
-    g_insertRetryAtMs = 0;
+    openTestVault(dir, GameCloudState::Disabled);
+    check(storeWritable(), "初始化竞技场回归测试库");
+    runtime::setWorldAlive(true);
+    runtime::setStashOpen(true);
+    runtime::setHardcore(false);
+    g_xfer.insertRetryAtMs = 0;
     game::ports::resetAbiGuardsForTest();
     game::ports::setGameTextLineStrideForTest(64, true);
 
@@ -1676,20 +1909,20 @@ static void testCrucibleModCompatibility(const char* workDir) {
         return &s_refreshFakeItem;
     };
     game::setDisplayTextSlotForTest(0);
-    g_refreshMod.clear();
-    const auto skippedBefore = g_refreshPerf.skipped;
-    check(refreshOne(customModRec.id) && g_refreshPerf.skipped == skippedBefore + 1,
+    g_ref.mod.clear();
+    const auto skippedBefore = g_ref.perf.skipped;
+    check(refreshOne(customModRec.id) && g_ref.perf.skipped == skippedBefore + 1,
           "原版刷新缓存跳过第三方 Mod 装备");
-    const auto createdBefore = g_refreshPerf.created;
-    const auto skippedMid = g_refreshPerf.skipped;
-    check(refreshOne(refreshLegacy.id) && g_refreshPerf.created == createdBefore + 1 &&
-              g_refreshPerf.skipped == skippedMid,
+    const auto createdBefore = g_ref.perf.created;
+    const auto skippedMid = g_ref.perf.skipped;
+    check(refreshOne(refreshLegacy.id) && g_ref.perf.created == createdBefore + 1 &&
+              g_ref.perf.skipped == skippedMid,
           "原版刷新缓存成功刷新历史 survivalmode 装备并返回 true");
     ItemRecord refreshedBack;
     check(lib::read(refreshLegacy.id, refreshedBack, true) && refreshedBack.lines.size() == 1 &&
               refreshedBack.lines[0].text == "Legacy",
           "刷新后从库存读回历史 survivalmode 装备的新展示文本");
-    freeGameTextVector(g_refreshTextVec, 64);
+    freeGameTextVector(g_ref.textVec, 64);
     game::setDisplayTextSlotForTest(savedDisplaySlot);
     a.createItem = savedCreateItem;
 
@@ -1746,13 +1979,13 @@ static void testCrucibleModCompatibility(const char* workDir) {
 
     // 还原全局测试状态
     storeShutdown();
-    g_storeDir = savedStoreDir;
-    g_activeCloudMode = savedCloud;
-    g_storeInitialized = savedStoreInit;
-    g_worldAlive = savedWorld;
-    g_stashOpen = savedStash;
-    g_hardcore = savedHc;
-    g_engine = savedEngine;
+    g_vs.storeDir = savedStoreDir;
+    g_vs.activeCloudMode = savedCloud;
+    g_vs.storeInitialized.store(savedStoreInit);
+    runtime::setWorldAlive(savedWorld);
+    runtime::setStashOpen(savedStash);
+    runtime::setHardcore(savedHc);
+    runtime::setGameEngine(savedEngine);
     o_addItem = savedAddItem;
     game::api() = savedApi;
 }
@@ -1822,17 +2055,18 @@ static void testPresentWatchdogFailOpen() {
           "前台持续 2000ms 仍无 Present 时被动租约自动 Fail-Open 放行");
 
     // 6) 端到端集成：异线程调用主链 hkPresent 立即释放 hkPeekMessageA ESC 拦截 + 主线程 tickPresentWatchdog 清理全部状态
-    const auto savedPresent = o_present;
+    const auto savedPresent = g_ov.o_present;
+    const auto savedResize = g_ov.o_resize;
     const auto savedPeek = o_peekMessageA;
-    const bool savedReady = g_ready;
-    const bool savedDisabled = g_disabled;
-    const bool savedVisible = g_visible;
-    const HWND savedHwnd = g_hwnd;
-    const HWND savedBoundHwnd = g_boundHwnd.load(std::memory_order_acquire);
-    const DWORD savedBoundTid = g_boundWinTid.load(std::memory_order_acquire);
-    const LONG savedUpdateTid = g_updateTid;
-    IDXGISwapChain* const savedSwap = g_swapChain;
-    IDXGISwapChain* const savedBoundSwap = g_boundSwapChain.load(std::memory_order_acquire);
+    const bool savedReady = runtime::overlayReady();
+    const bool savedDisabled = g_ov.disabled;
+    const bool savedVisible = runtime::panelVisible();
+    const HWND savedHwnd = g_ov.hwnd;
+    const HWND savedBoundHwnd = g_ov.boundHwnd.load(std::memory_order_acquire);
+    const DWORD savedBoundTid = g_ov.boundWinTid.load(std::memory_order_acquire);
+    const uint32_t savedUpdateTid = runtime::mainThreadId();
+    IDXGISwapChain* const savedSwap = g_ov.swapChain;
+    IDXGISwapChain* const savedBoundSwap = g_ov.boundSwapChain.load(std::memory_order_acquire);
 
     HWND fakeWin = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 64, 64,
                                    nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -1840,28 +2074,36 @@ static void testPresentWatchdogFailOpen() {
     auto* fakeMainSc = reinterpret_cast<IDXGISwapChain*>(static_cast<uintptr_t>(0x400010));
     auto* fakeAuxSc = reinterpret_cast<IDXGISwapChain*>(static_cast<uintptr_t>(0x400020));
 
-    g_presentWatchdog.reset();
-    g_presentWatchdog.onValidMainThreadPresent(GetTickCount64());
-    g_ready = true;
-    g_disabled = false;
-    g_visible = true;
-    g_sessionState = {true, true};
-    g_panelVisible = 1;
-    g_panelBlockInput = 1;
-    g_panelBlockKeyboard = 1;
-    g_captureReady.store(true, std::memory_order_release);
-    g_hwnd = fakeWin;
-    g_boundHwnd.store(fakeWin, std::memory_order_release);
-    g_boundWinTid.store(GetCurrentThreadId(), std::memory_order_release);
-    g_updateTid = static_cast<LONG>(GetCurrentThreadId());
-    g_swapChain = fakeMainSc;
-    g_boundSwapChain.store(fakeMainSc, std::memory_order_release);
-    o_present = [](IDXGISwapChain*, UINT, UINT) -> HRESULT { return S_OK; };
+    g_ov.watchdog.reset();
+    g_ov.watchdog.onValidMainThreadPresent(GetTickCount64());
+    runtime::setOverlayReady(true);
+    g_ov.disabled = false;
+    runtime::setPanelVisible(true);
+    g_ov.sessionState = {true, true};
+    runtime::setPanelBlockMouse(true);
+    runtime::setPanelBlockKeyboard(true);
+    g_ov.captureReady.store(true, std::memory_order_release);
+    g_ov.hwnd = fakeWin;
+    g_ov.boundHwnd.store(fakeWin, std::memory_order_release);
+    g_ov.boundWinTid.store(GetCurrentThreadId(), std::memory_order_release);
+    runtime::setMainThreadId(GetCurrentThreadId());
+    g_ov.swapChain = fakeMainSc;
+    g_ov.boundSwapChain.store(fakeMainSc, std::memory_order_release);
+    g_ov.o_present = [](IDXGISwapChain*, UINT, UINT) -> HRESULT { return S_OK; };
+    g_ov.o_resize = [](IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT) -> HRESULT { return S_OK; };
 
     // 6a) 异线程调用辅助链：绝不误触发主链切线程释放
     auto auxFut = std::async(std::launch::async, [&]() { return hkPresent(fakeAuxSc, 0, 0); });
     check(auxFut.get() == S_OK && !isPresentStalled() && isPresentAliveForInput(),
           "异线程调用辅助交换链不得误判主链切线程");
+
+    // 6a-2) 异线程调用主链 hkResize：同样立刻置位切线程失联，且绝不在异线程碰 UI 状态
+    auto resizeOffFut = std::async(std::launch::async, [&]() {
+        return hkResize(fakeMainSc, 1, 640, 480, DXGI_FORMAT_UNKNOWN, 0);
+    });
+    check(resizeOffFut.get() == S_OK && isPresentStalled() && runtime::panelVisible(),
+          "异线程调用主链 hkResize 仅上报失联信号，绝不在异线程修改面板状态");
+    g_ov.watchdog.onValidMainThreadPresent(GetTickCount64());
 
     // 6b) 异线程调用已绑定主链：0 延迟置位失联，hkPeekMessageA 立即放行 ESC 给游戏
     auto mainFut = std::async(std::launch::async, [&]() { return hkPresent(fakeMainSc, 0, 0); });
@@ -1888,25 +2130,26 @@ static void testPresentWatchdogFailOpen() {
 
     // 6c) 主线程 tickPresentWatchdog 静默清理全部面板与输入状态
     tickPresentWatchdog();
-    check(!g_visible && g_panelVisible == 0 && g_panelBlockInput == 0 && g_panelBlockKeyboard == 0 &&
-              !g_sessionState.wanted && !g_sessionState.visible && !captureReady(),
+    check(!runtime::panelVisible() && !runtime::panelBlockMouse() && !runtime::panelBlockKeyboard() &&
+              !g_ov.sessionState.wanted && !g_ov.sessionState.visible && !captureReady(),
           "主线程看门狗收到切线程信号后静默清空面板可见性、会话意图、输入门控与捕获开关");
 
     // 还原全局状态
     DestroyWindow(fakeWin);
-    g_presentWatchdog.reset();
-    o_present = savedPresent;
+    g_ov.watchdog.reset();
+    g_ov.o_present = savedPresent;
+    g_ov.o_resize = savedResize;
     o_peekMessageA = savedPeek;
-    g_ready = savedReady;
-    g_disabled = savedDisabled;
-    g_visible = savedVisible;
-    g_sessionState = {};
-    g_hwnd = savedHwnd;
-    g_boundHwnd.store(savedBoundHwnd, std::memory_order_release);
-    g_boundWinTid.store(savedBoundTid, std::memory_order_release);
-    g_updateTid = savedUpdateTid;
-    g_swapChain = savedSwap;
-    g_boundSwapChain.store(savedBoundSwap, std::memory_order_release);
+    runtime::setOverlayReady(savedReady);
+    g_ov.disabled = savedDisabled;
+    runtime::setPanelVisible(savedVisible);
+    g_ov.sessionState = {};
+    g_ov.hwnd = savedHwnd;
+    g_ov.boundHwnd.store(savedBoundHwnd, std::memory_order_release);
+    g_ov.boundWinTid.store(savedBoundTid, std::memory_order_release);
+    runtime::setMainThreadId(savedUpdateTid);
+    g_ov.swapChain = savedSwap;
+    g_ov.boundSwapChain.store(savedBoundSwap, std::memory_order_release);
 }
 
 static void testFreshUserAndDescRepair(const char* workDir) {
@@ -1914,14 +2157,11 @@ static void testFreshUserAndDescRepair(const char* workDir) {
     const std::string dir = std::string(workDir) + "\\fresh_user_desc_test";
     CreateDirectoryA(dir.c_str(), nullptr);
     storeShutdown();
-    const std::string savedDir = g_storeDir;
-    const GameCloudState savedCloud = g_activeCloudMode;
-    const bool savedInit = g_storeInitialized.load();
-    g_storeDir = dir;
-    g_activeCloudMode = GameCloudState::Disabled;
-    const auto initRes = lib::init(prepareStore(dir, g_activeCloudMode));
-    g_storeInitialized = true;
-    check(initRes.storeOk && initRes.loaded == 0, "全新用户空库初始化成功");
+    const std::string savedDir = g_vs.storeDir;
+    const GameCloudState savedCloud = g_vs.activeCloudMode;
+    const bool savedInit = g_vs.storeInitialized.load();
+    openTestVault(dir, GameCloudState::Disabled);
+    check(storeWritable() && lib::count() == 0, "全新用户空库初始化成功");
 
     DescQueryParams q;
     q.hardcore = false;
@@ -2004,10 +2244,53 @@ static void testFreshUserAndDescRepair(const char* workDir) {
               descQueryIds(q, qr) && qr.ok && qr.modeCount == 2 && qr.ids.size() == 2,
           "解除外部锁定后再次点击重建检索索引成功恢复");
 
+    // 5) P2 回归：删除装备时 items.desc.db 被外部占用 → 本体成功删除，同时累加 descIndexFailedCount 触发 E405，
+    //    解除占用并一键修复后立即归零且 SQL 仅返回剩余 1 件，绝不滞留已删 ID。
+    descCloseQueryConn();
+    HANDLE lockDel = CreateFileW(platform::pathToWide(descFile).c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    check(lockDel != INVALID_HANDLE_VALUE, "独占锁定 items.desc.db 以模拟删除时索引写失败");
+    check(lib::descIndexFailedCount() == 0, "删除前索引未同步计数为 0");
+    check(lib::remove(b.id) && lib::count() == 1 && !lib::contains(b.id) && lib::descIndexFailedCount() == 1,
+          "描述库被占用时本体删除成功且精准累加 descIndexFailedCount 触发 E405");
+    CloseHandle(lockDel);
+    check(descQueryIds(q, qr) && qr.ok && qr.ids.size() == 2,
+          "修复前旧 SQL 索引暂留已删除记录（等待 E405 修复）");
+    requestRepairDescIndex();
+    for (int i = 0; i < 400; ++i) {
+        processDescRepair();
+        if (descRepairStatus() != DescRepairStatus::Running) break;
+        Sleep(5);
+    }
+    check(descRepairStatus() == DescRepairStatus::Succeeded && lib::descIndexFailedCount() == 0 &&
+              descQueryIds(q, qr) && qr.ok && qr.modeCount == 1 && qr.ids.size() == 1 && qr.ids[0] == a.id,
+          "解除占用并一键修复检索索引后清零 E405 计数且 SQL 精确返回剩余 1 件");
+
+    // 6) P2 回归：O(1) countByMode 与缓存 hasItemsInMod 在增/删/切模式/换库后保持精确一致
+    {
+        size_t nNorm = 99, nHard = 99;
+        lib::countByMode(nNorm, nHard);
+        check(nNorm == 1 && nHard == 0 && lib::hasItemsInMod("") && !lib::hasItemsInMod("mod_z"),
+              "O(1) countByMode 与 hasItemsInMod 初始准确");
+        ItemRecord hcMod = a;
+        hcMod.id = 0;
+        hcMod.seed = 99;
+        hcMod.hardcore = true;
+        hcMod.mod = "mod_z";
+        check(lib::add(hcMod, "test"), "写入 1 件专家跨 Mod 装备");
+        lib::countByMode(nNorm, nHard);
+        check(nNorm == 1 && nHard == 1 && lib::hasItemsInMod("mod_z"),
+              "新增专家跨 Mod 装备后 O(1) 计数与 Mod 缓存即时刷新");
+        check(lib::remove(hcMod.id), "删除专家跨 Mod 装备");
+        lib::countByMode(nNorm, nHard);
+        check(nNorm == 1 && nHard == 0 && !lib::hasItemsInMod("mod_z"),
+              "删除后 O(1) 计数与 Mod 缓存即时归位");
+    }
+
     storeShutdown();
-    g_storeDir = savedDir;
-    g_activeCloudMode = savedCloud;
-    g_storeInitialized = savedInit;
+    g_vs.storeDir = savedDir;
+    g_vs.activeCloudMode = savedCloud;
+    g_vs.storeInitialized.store(savedInit);
 }
 
 static void testUxPromptsAndStateRegressions(const char* workDir) {
@@ -2015,23 +2298,24 @@ static void testUxPromptsAndStateRegressions(const char* workDir) {
     CreateDirectoryA(dir.c_str(), nullptr);
     storeShutdown();
 
-    const std::string savedDir = g_storeDir;
-    const GameCloudState savedCloud = g_activeCloudMode;
-    const bool savedInit = g_storeInitialized.load();
+    const std::string savedDir = g_vs.storeDir;
+    const GameCloudState savedCloud = g_vs.activeCloudMode;
+    const bool savedInit = g_vs.storeInitialized.load();
     const auto savedApi = game::api();
-    const LONG savedWorld = g_worldAlive;
-    const std::string savedStampCur = g_dataStampCurrent;
-    const std::string savedStampSaved = g_dataStampSaved;
-    const LONG savedDataChanged = g_dataChanged;
+    const bool savedWorld = runtime::worldAlive();
+    const auto savedEngine = runtime::gameEngine();
+    const std::string savedStampCur = g_vs.dataStampCurrent;
+    const std::string savedStampSaved = g_vs.dataStampSaved;
+    const bool savedDataChanged = g_vs.dataChanged.load();
 
     static int fakeEngine = 0;
     static MsvcString s_modStr;
     initMsvcString(s_modStr);
     auto setWorldMod = [](const std::string& m) {
         writeMsvcString(s_modStr, m);
-        updateCachedWorldMod();
+        world_resources::refreshActiveMod();
     };
-    g_engine = &fakeEngine;
+    runtime::setGameEngine(&fakeEngine);
     auto& a = game::api();
     a.getGameInfo = [](void* e) { return e; };
     a.getMainPlayer = [](const void* e) { return const_cast<void*>(e); };
@@ -2039,21 +2323,18 @@ static void testUxPromptsAndStateRegressions(const char* workDir) {
     a.getCloudStorage = [](const void*) { return false; };
     a.isHardcore = [](const void*) { return false; };
 
-    g_storeDir = dir;
-    g_activeCloudMode = GameCloudState::Disabled;
-    g_worldAlive = 1;
+    runtime::setWorldAlive(true);
     setWorldMod("");
-    const auto initRes = lib::init(prepareStore(dir, g_activeCloudMode));
-    g_storeInitialized = true;
-    check(initRes.storeOk && initRes.loaded == 0, "UX1: 空库初始化成功");
+    openTestVault(dir, GameCloudState::Disabled);
+    check(storeWritable() && lib::count() == 0, "UX1: 空库初始化成功");
 
     // 1) 新用户 0 件装备与首次入库：不误报 dataChanged；只有跨 Mod 装备时 dataChanged=false 且 canRefreshCache=false
-    g_dataStampCurrent = "stamp_v1";
-    g_dataStampSaved.clear();
-    g_dataChanged = 0;
+    g_vs.dataStampCurrent = "stamp_v1";
+    g_vs.dataStampSaved.clear();
+    g_vs.dataChanged.store(false, std::memory_order_release);
     {
         const bool hasCurMod = lib::count() > 0 && lib::hasItemsInMod(activeWorldMod());
-        g_dataChanged = (hasCurMod && g_dataStampCurrent != g_dataStampSaved) ? 1 : 0;
+        g_vs.dataChanged.store(hasCurMod && g_vs.dataStampCurrent != g_vs.dataStampSaved, std::memory_order_release);
     }
     check(!dataChanged() && !canRefreshCache(), "UX1: 空库新用户绝不触发缓存更新提示且禁用刷新按钮");
 
@@ -2066,20 +2347,21 @@ static void testUxPromptsAndStateRegressions(const char* workDir) {
     check(lib::add(modOnly, "old_stamp"), "UX1: 添加仅属于第三方 Mod 的装备");
     check(!lib::hasItemsInMod("") && lib::hasItemsInMod("grim_mod_x") && !canRefreshCache(),
           "UX1: 原版世界下库内仅有跨 Mod 装备时 canRefreshCache 为 false");
-    check(overlay::isCrossModItem(modOnly), "UX1: 面板精准识别第三方 Mod 装备为跨 Mod");
+    const overlay::PanelWorldView worldView = app::livePanelHost().snapshot().world;
+    check(overlay::isCrossModItem(modOnly, worldView), "UX1: 面板精准识别第三方 Mod 装备为跨 Mod");
     ItemRecord crucibleItem = modOnly;
     crucibleItem.mod = "survivalmode";
-    check(!overlay::isCrossModItem(crucibleItem), "UX1: 生存模式（survivalmode）归属原版，不误标为跨 Mod");
+    check(!overlay::isCrossModItem(crucibleItem, worldView), "UX1: 生存模式（survivalmode）归属原版，不误标为跨 Mod");
 
     // 2) 首次空库捕获同步 g_dataStampSaved，且 queuedIds vs nonAvailableIds 区分 + cancelPendingInserts
     storeShutdown();
     const std::string dir2 = std::string(workDir) + "\\ux_queue_state_test";
     CreateDirectoryA(dir2.c_str(), nullptr);
-    g_storeDir = dir2;
-    check(lib::init(prepareStore(dir2, g_activeCloudMode)).storeOk, "UX2: 初始化空库");
-    g_dataStampCurrent = "stamp_fresh_1";
-    g_dataStampSaved.clear();
-    g_dataChanged = 0;
+    openTestVault(dir2, GameCloudState::Disabled);
+    check(storeWritable(), "UX2: 初始化空库");
+    g_vs.dataStampCurrent = "stamp_fresh_1";
+    g_vs.dataStampSaved.clear();
+    g_vs.dataChanged.store(false, std::memory_order_release);
     ItemRecord first;
     first.baseRecord = "records/items/test/ux_first.dbr";
     first.name = "首件装备";
@@ -2087,7 +2369,7 @@ static void testUxPromptsAndStateRegressions(const char* workDir) {
     first.seed = 1;
     first.lines = {{7, "首件装备"}, {0, "+50% 火焰伤害"}};
     check(saveCapturedRecord(first, "测试"), "UX2: 首件入库");
-    check(!dataChanged() && g_dataStampSaved == "stamp_fresh_1", "UX2: 首件入库后自动对齐数据指纹，不弹缓存更新提示");
+    check(!dataChanged() && g_vs.dataStampSaved == "stamp_fresh_1", "UX2: 首件入库后自动对齐数据指纹，不弹缓存更新提示");
 
     ItemRecord second = first;
     second.id = 0;
@@ -2135,87 +2417,79 @@ static void testUxPromptsAndStateRegressions(const char* workDir) {
         game::ports::setGameTextLineStrideForTest(64, true);
         ItemRecord dummyRec;
         const auto st = game::ports::fillDisplayText(&fakeEngine, &badItem, dummyRec);
-        const char* issue = storeIssue();
+        const auto uiAbi = storeRecoveryUiState();
         check(st == game::ports::DisplayTextStatus::LayoutMismatch &&
                   game::ports::abiReadOnlyLock() &&
                   std::string(game::ports::abiLockCode()) == "E108" &&
-                  issue != nullptr && std::string(issue).find("[E108]") != std::string::npos,
-              "UX4: ABI 布局异常精确记录 E108 并透传到面板 storeIssue");
+                  uiAbi.issueText.find("[E108]") != std::string::npos,
+              "UX4: ABI 布局异常精确记录 E108 并实时透传到面板 UI 状态副本 issueText");
         game::setDisplayTextSlotForTest(savedSlot);
         game::ports::resetAbiGuardsForTest();
+        check(storeRecoveryUiState().issueText.empty(), "UX4: 解除 ABI 锁定后正常状态 issueText 为空允许操作");
     }
 
-    // 5) 历史对比弹窗打开期间触发 onPanelHidden() 自动调用 clearHistoryCompare()，避免冲突状态卡死
+    // 5) 面板确认存档操作弹窗打开期间触发 onPanelHidden() 自动清空待确认动作，避免残留误触
     {
-        {
-            std::lock_guard<std::mutex> lk(g_unifiedMu);
-            g_unifiedUiState = {};
-            g_unifiedUiState.report.active = true;
-            g_unifiedUiState.activeHistoryId = "hist_mock_1";
-            g_restoreReportRequested = false;
-        }
-        overlay::g_conflictPopupWasOpen = true;
-        overlay::onPanelHidden();
-        {
-            std::lock_guard<std::mutex> lk(g_unifiedMu);
-            check(!overlay::g_conflictPopupWasOpen && g_unifiedUiState.activeHistoryId.empty() &&
-                      g_restoreReportRequested,
-                  "UX5: 历史对比弹窗期间关闭面板自动还原底层冲突状态");
-            g_restoreReportRequested = false;
-        }
+        overlay::PanelViewState hiddenState(overlay::QueryExecMode::SyncInline);
+        hiddenState.popups.confirmRecoveryAction = StoreRecoveryAction::ResetEmptyVault;
+        hiddenState.popups.confirmRecoveryTitle = "重置为空仓库并继续";
+        hiddenState.popups.confirmRecoveryText = "测试确认文案";
+        overlay::onPanelHidden(hiddenState);
+        check(hiddenState.popups.confirmRecoveryAction == StoreRecoveryAction::None &&
+                  hiddenState.popups.confirmRecoveryTitle.empty() &&
+                  hiddenState.popups.confirmRecoveryText.empty(),
+              "UX5: 面板隐藏时自动清空存档操作二次确认态");
     }
 
-    // 6) Fix #3：启动自愈 g_repairPending 挂起时显示 [E224]，processStoreCheckpoint() 合并成功后自动清零 storeIssue
+    // 6) v3 统一恢复链路回归：双 GSV 同损触发 [E308]，面板请求 ResetEmptyVault 后经 processStoreRecovery 一键恢复可写且重启干净
     {
-        const std::string rpDir = dir + "\\ux6-repair-pending";
+        const std::string rpDir = dir + "\\ux6-v3-recovery";
         storeShutdown();
         CreateDirectoryA(rpDir.c_str(), nullptr);
-        g_storeDir = rpDir;
-        g_activeCloudMode = GameCloudState::Disabled;
-        g_storeInitialized.store(false, std::memory_order_release);
-        prepareStore(rpDir, GameCloudState::Disabled);
-        lib::init(rpDir);
+        openTestVault(rpDir, GameCloudState::Disabled);
+        check(storeWritable(), "UX6: 打开测试库");
+
         ItemRecord rpItem;
         rpItem.baseRecord = "records/items/test/ux6_rp.dbr";
-        rpItem.name = "自愈测试剑";
+        rpItem.name = "恢复测试剑";
         rpItem.stackSize = 1;
         rpItem.seed = 606;
-        check(lib::add(rpItem, ""), "UX6: 写入首件装备生成本地 WAL");
-        const std::string mainFile = storePath();
-        const std::string walFile = walPath();
+        check(lib::add(rpItem, "") && store_detail::storeCheckpointNowForTest(), "UX6: 存入 1 件并切代生成双 GSV");
         storeShutdown();
 
-        // 破坏 WAL 文件头 CRC，并在打开库期间用共享读写句柄阻止替换主档，触发 g_repairPending
-        {
-            std::ifstream in(walFile, std::ios::binary);
-            std::vector<char> buf((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-            in.close();
-            check(buf.size() > 64, "UX6: WAL 非空");
-            buf[12] ^= 1;
-            std::ofstream out(walFile, std::ios::binary | std::ios::trunc);
-            out.write(buf.data(), static_cast<std::streamsize>(buf.size()));
+        // 破坏双 GSV（非空库且无空基线 WAL），模拟极端双毁触发 [E308]
+        for (const char* f : {"vault_1.gsv", "vault_2.gsv"}) {
+            std::ofstream out(rpDir + "\\" + f, std::ios::binary | std::ios::trunc);
+            out << "CORRUPT_GSV_HEADER";
         }
-        HANDLE mainBlocker = CreateFileA(mainFile.c_str(), GENERIC_READ,
-                                         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        check(mainBlocker != INVALID_HANDLE_VALUE, "UX6: 占用主档阻止启动立即自愈");
-        prepareStore(rpDir, GameCloudState::Disabled);
-        lib::init(rpDir);
-        g_storeInitialized.store(true, std::memory_order_release);
-        refreshStoreIssueFromState();
-        check(!storeWritable() && storeNeedsCheckpoint() && storeIssue() != nullptr &&
-                  std::string(storeIssue()).find("[E224]") != std::string::npos,
-              "UX6: 启动自愈未落盘时精准显示 [E224] 并锁定写入");
-        CloseHandle(mainBlocker);
+        for (const char* w : {"vault_1a.wal", "vault_1b.wal", "vault_2a.wal", "vault_2b.wal"}) {
+            DeleteFileA((rpDir + "\\" + w).c_str());
+        }
 
-        g_stashOpen = 0;
-        processStoreCheckpoint();
-        check(storeWritable() && storeIssue() == nullptr,
-              "UX6: processStoreCheckpoint 后台自愈成功后立刻清除 [E224] 并恢复可写");
+        openTestVault(rpDir, GameCloudState::Disabled);
+        const auto stBefore = storeRecoveryUiState();
+        check(!storeWritable() && stBefore.issueText.find("[E308]") != std::string::npos &&
+                  stBefore.status.primaryAction == StoreRecoveryAction::RetryReload &&
+                  stBefore.status.secondaryAction == StoreRecoveryAction::ResetEmptyVault,
+              "UX6: 双 GSV 全损精准暴露 [E308] 与 RetryReload / ResetEmptyVault 恢复动作");
+
+        requestStoreRecovery(StoreRecoveryAction::ResetEmptyVault);
+        processStoreRecovery();
+        check(storeWritable() && storeRecoveryUiState().issueText.empty() && lib::count() == 0,
+              "UX6: ResetEmptyVault 经 processStoreRecovery 一键落盘干净空库并立刻恢复可写");
+
+        // 重启后无需再存入即可干净加载，绝不反复弹 [E308]
+        storeShutdown();
+        openTestVault(rpDir, GameCloudState::Disabled);
+        check(storeWritable() && storeRecoveryUiState().issueText.empty() && lib::count() == 0,
+              "UX6: ResetEmptyVault 后直接重启仍干净可写，不循环报错");
 
         // 7) 删除前置条件不满足精确返回 [E512]
-        g_deleteGeneration = lib::generation() + 99;
-        g_deleteRequest.store(1);
+        ItemRecord delItem = rpItem;
+        delItem.id = 0;
+        check(lib::add(delItem, ""), "UX7: 存入待删测试件");
+        g_vs.deleteGeneration = lib::generation() + 99;
+        g_vs.deleteRequest.store(delItem.id);
         processDelete();
         check(deleteStatus() == DeleteStatus::Failed && deleteFailMessage() != nullptr &&
                   std::string(deleteFailMessage()).find("[E512]") != std::string::npos,
@@ -2224,27 +2498,484 @@ static void testUxPromptsAndStateRegressions(const char* workDir) {
         check(deleteFailMessage() == nullptr, "UX7: clearDeleteFailed 清除失败文案");
     }
 
-    // 8) 编译期 Git Commit ID 已注入（非空且非占位 unknown）
+    // 8) 桥接层恢复完整回归：E207 锁占用 -> RetryReload 转入 E301 情形 B（立即展示只读旧库 1 件且不报恢复正常）
+    //    -> ForceContinueOldBase 恢复可写 -> 验证 g_dataStampSaved 已同步（pollDataStamp 不误报 dataChanged）
+    {
+        const std::string brDir = dir + "\\ux8-bridge-recovery-e301";
+        storeShutdown();
+        CreateDirectoryA(brDir.c_str(), nullptr);
+        openTestVault(brDir, GameCloudState::Disabled);
+        check(storeWritable(), "UX8-R: 初始化测试库");
+
+        ItemRecord baseItem;
+        baseItem.baseRecord = "records/items/test/ux8_base.dbr";
+        baseItem.name = "旧基线神盾";
+        baseItem.stackSize = 1;
+        baseItem.seed = 808;
+        baseItem.lines = {{7, "旧基线神盾"}, {0, "+100 防御"}};
+        const std::string expectedStamp = world_resources::computeCurrentDataStamp();
+        check(!expectedStamp.empty() && lib::add(baseItem, expectedStamp), "UX8-R: 写入 1 件并记录描述指纹");
+        const uint64_t vid = storeVaultId();
+        storeShutdown();
+
+        // 注入不可重建的跨代 WAL（vault_2a.wal gen=5），同时先锁死 library.lock 模拟启动遇 E207（面板 0 件）
+        {
+            const auto futureWal =
+                store_detail::makeEmptyWalV2Bytes(vid, 5, store_detail::generateRandom64(), 0x55667788ULL, 99, 100);
+            std::ofstream wf(brDir + "\\vault_2a.wal", std::ios::binary | std::ios::trunc);
+            wf.write(reinterpret_cast<const char*>(futureWal.data()), static_cast<std::streamsize>(futureWal.size()));
+        }
+        HANDLE lockH = CreateFileW(platform::pathToWide(brDir + "\\library.lock").c_str(),
+                                   GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                   OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(lockH != INVALID_HANDLE_VALUE, "UX8-R: 占用 library.lock 触发启动 E207");
+
+        g_vs.dataStampSaved.clear();
+        g_vs.dataStampCurrent = expectedStamp;
+        g_vs.dataChanged.store(false, std::memory_order_release);
+        openTestVault(brDir, GameCloudState::Disabled);
+        dismissStoreSwitchNotice();
+        check(!storeWritable() && lib::count() == 0 &&
+                  storeRecoveryUiState().status.primaryAction == StoreRecoveryAction::RetryReload,
+              "UX8-R: 锁占用启动处于 E207 且列表为空");
+
+        // 释放锁并点击 RetryReload：应进入 E301 情形 B，面板立即发布 1 件旧库快照，保持只读且不弹“恢复正常”
+        CloseHandle(lockH);
+        requestStoreRecovery(StoreRecoveryAction::RetryReload);
+        processStoreRecovery();
+        const auto stE301 = storeRecoveryUiState();
+        check(!storeWritable() && lib::count() == 1 &&
+                  stE301.status.secondaryAction == StoreRecoveryAction::ForceContinueOldBase &&
+                  stE301.status.blockReason.find("[E301]") != std::string::npos &&
+                  storeSwitchNotice().empty(),
+              "UX8-R: RetryReload 转入 E301 情形 B 时立即把 1 件旧库发布到面板并保持只读");
+
+        // 确认以旧存档继续：恢复可写、保留 1 件，且 g_dataStampSaved 已同步为描述库指纹
+        requestStoreRecovery(StoreRecoveryAction::ForceContinueOldBase);
+        processStoreRecovery();
+        check(storeWritable() && lib::count() == 1 && !storeSwitchNotice().empty(),
+              "UX8-R: ForceContinueOldBase 成功恢复可写");
+        check(g_vs.dataStampSaved == expectedStamp && !dataChanged(),
+              "UX8-R: 恢复成功后 g_dataStampSaved 同步更新，不误报缓存过期");
+        // 验证跨越两次 2 秒轮询周期也不会因旧指纹误报缓存过期
+        g_vs.stampNextMs = 0;
+        pollDataStamp();
+        g_vs.stampNextMs = 0;
+        pollDataStamp();
+        check(!dataChanged(), "UX8-R: 跨越两个轮询周期仍保持 dataChanged=false");
+    }
+
+    // 9) 会话收敛专项回归：
+    //    UX10 同库恢复失败保留原列表与代次；切到被锁目标库清空旧列表且不碰目标目录描述库
+    //    UX11 过期重置确认前好档到位 → 取消覆盖且只发布一次
+    //    UX12 后台索引修复运行期间推迟恢复与切库，防止旧库指纹写串到新库
+    //    UX13 查询线程放锁后重连并按最新筛选条件完成查询，不丢重连标记
+    //    UX14 真实交付后移除写盘失败停批、关仓补删与跨库防误删
+    {
+        // UX10a：同库恢复返回 Failed 时保留原列表与代次
+        const std::string u10a = dir + "\\ux10-same-fail";
+        storeShutdown();
+        CreateDirectoryA(u10a.c_str(), nullptr);
+        openTestVault(u10a, GameCloudState::Disabled);
+        ItemRecord keep;
+        keep.baseRecord = "records/items/test/ux10_keep.dbr";
+        keep.name = "保留旧件";
+        keep.stackSize = 1;
+        keep.seed = 1001;
+        check(lib::add(keep, "stamp10"), "UX10a: 写入 1 件");
+        const uint64_t vid10 = storeVaultId();
+        storeShutdown();
+        // 写入跨代 WAL 进入 E301 情形 B（1 件旧库只读）
+        {
+            const auto fw = store_detail::makeEmptyWalV2Bytes(vid10, 6, store_detail::generateRandom64(), 0x1234ULL, 9, 10);
+            std::ofstream wf(u10a + "\\vault_2a.wal", std::ios::binary | std::ios::trunc);
+            wf.write(reinterpret_cast<const char*>(fw.data()), static_cast<std::streamsize>(fw.size()));
+        }
+        openTestVault(u10a, GameCloudState::Disabled);
+        const uint64_t genBeforeFail = lib::generation();
+        check(!storeWritable() && lib::count() == 1 &&
+                  storeRecoveryUiState().status.primaryAction == StoreRecoveryAction::RetryReload,
+              "UX10a: 进入 E301 情形 B（1 件）");
+        // 锁住 vault_1.gsv 触发同库 RetryReload 返回 Failed（IoError），验证保留原有 1 件和代次
+        HANDLE lockV1 = CreateFileW(platform::pathToWide(u10a + "\\vault_1.gsv").c_str(),
+                                    GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(lockV1 != INVALID_HANDLE_VALUE, "UX10a: 独占锁定 vault_1.gsv");
+        requestStoreRecovery(StoreRecoveryAction::RetryReload);
+        processStoreRecovery();
+        const auto stAfterFail = storeRecoveryUiState();
+        check(stAfterFail.failed && !stAfterFail.pending && lib::count() == 1 &&
+                  lib::generation() == genBeforeFail,
+              "UX10a: 同库恢复返回 Failed 时完整保留原 1 件列表与库存代次");
+        CloseHandle(lockV1);
+
+        // UX10b：切到被锁目标库 → 清空旧列表显示空列表，且不创建目标目录 items.desc.db
+        const std::string u10b = dir + "\\ux10-locked-target";
+        CreateDirectoryA(u10b.c_str(), nullptr);
+        HANDLE lockTarget = CreateFileW(platform::pathToWide(u10b + "\\library.lock").c_str(),
+                                        GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(lockTarget != INVALID_HANDLE_VALUE, "UX10b: 锁定目标库 library.lock");
+        storeShutdown();
+        openTestVault(u10b, GameCloudState::Disabled);
+        check(lib::count() == 0 && !storeWritable() &&
+                  storeRecoveryUiState().issueText.find("[E207]") != std::string::npos &&
+                  GetFileAttributesW(platform::pathToWide(u10b + "\\items.desc.db").c_str()) == INVALID_FILE_ATTRIBUTES,
+              "UX10b: 切到被锁目标库清空上一库列表、报 [E207] 且绝不无锁创建目标目录 items.desc.db");
+        CloseHandle(lockTarget);
+
+        // UX11：过期重置确认前好档到达 → 取消覆盖，只发布一次并提示已取消覆盖
+        const std::string u11Good = dir + "\\ux11-good";
+        const std::string u11Work = dir + "\\ux11-work";
+        CreateDirectoryA(u11Good.c_str(), nullptr);
+        CreateDirectoryA(u11Work.c_str(), nullptr);
+        storeShutdown();
+        openTestVault(u11Good, GameCloudState::Disabled);
+        ItemRecord g11 = keep;
+        g11.id = 0;
+        g11.seed = 1111;
+        check(lib::add(g11, "s11"), "UX11: 准备完好 1 件存档");
+        storeShutdown();
+        // 先让 u11Work 进 E308
+        {
+            std::ofstream out(u11Work + "\\vault_1.gsv", std::ios::binary | std::ios::trunc);
+            out << "BAD";
+        }
+        openTestVault(u11Work, GameCloudState::Disabled);
+        check(storeRecoveryUiState().status.secondaryAction == StoreRecoveryAction::ResetEmptyVault,
+              "UX11: 进入 E308");
+        const uint64_t genBeforeCancel = lib::generation();
+        // 确认前把好档 6 槽拷入 u11Work
+        for (const char* k : {"vault_1.gsv", "vault_2.gsv", "vault_1a.wal", "vault_1b.wal", "vault_2a.wal", "vault_2b.wal"}) {
+            CopyFileW(platform::pathToWide(u11Good + "\\" + k).c_str(),
+                      platform::pathToWide(u11Work + "\\" + k).c_str(), FALSE);
+        }
+        dismissStoreSwitchNotice();
+        requestStoreRecovery(StoreRecoveryAction::ResetEmptyVault);
+        processStoreRecovery();
+        check(storeWritable() && lib::count() == 1 && lib::generation() == genBeforeCancel + 1 &&
+                  storeSwitchNotice().find("已取消覆盖") != std::string::npos,
+              "UX11: 确认前好档到位时取消覆盖、只发布一次、保留 1 件并给出取消覆盖提示");
+
+        // UX12：后台索引修复运行期间推迟恢复与切库，结束后下一帧正常执行且不丢恢复点击
+        const std::string u12 = dir + "\\ux12-repair-defer";
+        CreateDirectoryA(u12.c_str(), nullptr);
+        storeShutdown();
+        {
+            std::ofstream out(u12 + "\\vault_1.gsv", std::ios::binary | std::ios::trunc);
+            out << "BAD";
+        }
+        openTestVault(u12, GameCloudState::Disabled);
+        check(storeRecoveryUiState().status.secondaryAction == StoreRecoveryAction::ResetEmptyVault, "UX12: E308 就绪");
+        g_rep.state.store(static_cast<int>(DescRepairStatus::Running), std::memory_order_release);
+        requestStoreRecovery(StoreRecoveryAction::ResetEmptyVault);
+        processStoreRecovery();
+        check(!storeWritable() && storeRecoveryUiState().pending,
+              "UX12: 索引修复运行中时保留恢复请求不提前执行，避免旧库修复结果写串到新库");
+        g_rep.state.store(static_cast<int>(DescRepairStatus::Idle), std::memory_order_release);
+        processStoreRecovery();
+        check(storeWritable() && !storeRecoveryUiState().pending && lib::count() == 0,
+              "UX12: 索引修复结束后下一帧自动执行已排队的恢复请求");
+
+        // UX13：查询线程在释放锁后执行 descCloseQueryConn，连点重连并改筛选不丢重连标记
+        {
+            ItemRecord qItem = keep;
+            qItem.id = 0;
+            qItem.seed = 1313;
+            qItem.name = "重连测试神剑";
+            qItem.lines = {{7, "重连测试神剑"}};
+            check(lib::add(qItem, "s13"), "UX13: 准备可查装备");
+            overlay::PanelQueryStore asyncQuery(overlay::QueryExecMode::AsyncWorkerJoinable);
+            auto& liveHost = app::livePanelHost();
+            const uint64_t beforeResets = asyncQuery.workerResetCount();
+            asyncQuery.requestReconnect(liveHost);
+            DescQueryParams p1, p2;
+            p1.hardcore = false;
+            p1.search = "不存在的词";
+            p2.hardcore = false;
+            p2.search = "重连测试";
+            const uint64_t verNow = lib::version();
+            (void)asyncQuery.submitForTest(liveHost, p1, verNow, false, false);
+            const uint64_t seq2 = asyncQuery.submitForTest(liveHost, p2, verNow, false, false);
+            bool doneOk = false;
+            size_t matchedLatest = 0;
+            const bool doneLatest = asyncQuery.waitForSeqForTest(seq2, 2000, &doneOk, &matchedLatest);
+            const uint64_t afterResets = asyncQuery.workerResetCount();
+            check(doneLatest && doneOk && afterResets > beforeResets && matchedLatest == 1,
+                  "UX13: 查询线程放锁后重连并按最新筛选条件命中 1 件，不丢失重连标记");
+        }
+
+        // UX14：真实交付后移除写盘失败立即停批、关仓补删、且跨库不误删同号装备
+        {
+            const std::string u14 = dir + "\\ux14-withdraw-fail";
+            CreateDirectoryA(u14.c_str(), nullptr);
+            storeShutdown();
+            openTestVault(u14, GameCloudState::Disabled);
+            ItemRecord w1 = keep;
+            w1.id = 0; w1.seed = 1401;
+            ItemRecord w2 = keep;
+            w2.id = 0; w2.seed = 1402;
+            check(lib::add(w1, "s14") && lib::add(w2, "s14"), "UX14: 存入两件待取回装备");
+            // 锁死对槽 vault_1a.wal（w2 写入了 vault_1b.wal，下一次 remove 要写 vault_1a.wal）
+            HANDLE lockNextWal = CreateFileW(platform::pathToWide(u14 + "\\vault_1a.wal").c_str(),
+                                             GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            check(lockNextWal != INVALID_HANDLE_VALUE, "UX14: 锁定下一次移除目标槽 vault_1a.wal");
+            uint64_t vid14 = 0;
+            check(vault::checkWithdraw(runtime::gameEngine(), w1.id, &vid14) == vault::WithdrawCheck::Ready, "UX14: 交付前预检通过");
+            check(!vault::commitWithdraw(w1.id, vid14, vault::itemContentSignature(w1)) &&
+                      vault::hasPendingRemoval() &&
+                      storeRecoveryUiState().issueText.find("[E505]") != std::string::npos,
+                  "UX14: 交付后移除写盘失败返回 false、登记 E505 补删待办");
+            // 第二件必须立即暂停，绝不放行交付
+            check(vault::checkWithdraw(runtime::gameEngine(), w2.id) == vault::WithdrawCheck::Pause,
+                  "UX14: 存在待补删时第二件预检返回 Pause 立即停批");
+            // 解锁并在关仓状态下补删成功
+            CloseHandle(lockNextWal);
+            g_vs.removalRetryAtMs = 0;
+            check(!vault::retryPendingRemoval(runtime::gameEngine(), false) && !vault::hasPendingRemoval() &&
+                      !lib::contains(w1.id) && lib::contains(w2.id) && storeRecoveryUiState().issueText.empty(),
+                  "UX14: 解锁后补删自动完成并清除 E505，不影响第二件");
+            // 同号异库防误删：把待补删登记为另一个 vaultId，补删必须安全取消而不删除当前库装备
+            g_vs.pendingRemoval = {w2.id, vid14 + 9999ULL, GameCloudState::Disabled, vault::itemContentSignature(w2)};
+            g_vs.removalRetryAtMs = 0;
+            check(!vault::retryPendingRemoval(runtime::gameEngine(), false) && !vault::hasPendingRemoval() && lib::contains(w2.id),
+                  "UX14: 同号异库绝不误删当前库装备");
+        }
+    }
+
+    // 10) 编译期 Git Commit ID 已注入（非空且非占位 unknown）
     {
         const std::string commit = gdia::kBuildGitCommit;
         check(!commit.empty() && commit != "unknown" && commit.size() >= 7,
-              "UX8: 编译期 kBuildGitCommit 已注入有效 Git 短哈希");
+              "UX9: 编译期 kBuildGitCommit 已注入有效 Git 短哈希");
+    }
+
+    // 11) 审计回归 01/04/06/13/14：
+    //     - 01: 后台属性扫描期间并发增删不触发内部 SQLite 锁竞争，0 E405 且 SQL ID 集合与本体完全一致；
+    //     - 04: 异步修复完成与主线程轮询之间发生新删除失败，旧修复绝不误清 E405 并自动重跑收敛；
+    //     - 06: 仅缺失 item_stats 行时 descFill 自动从 item_detail 补算且保留指纹，属性检索零漏件；
+    //     - 13: 同 Mod 首次打开 ARC 失败不锁死 activeMod，文件到位后可正常恢复打开；
+    //     - 14: E202 提示不再误导用户「返回主菜单重试」。
+    {
+        // ---- 01：后台属性扫描与并发增删零冲突
+        const std::string a01Dir = dir + "\\audit01-concurrent-rw";
+        storeShutdown();
+        CreateDirectoryA(a01Dir.c_str(), nullptr);
+        openTestVault(a01Dir, GameCloudState::Disabled);
+        check(storeWritable(), "A01: 打开并发读写测试库");
+        {
+            std::vector<ItemRecord> bulk;
+            bulk.reserve(4000);
+            for (uint32_t i = 1; i <= 4000; ++i) {
+                ItemRecord r;
+                r.id = i;
+                r.baseRecord = "records/items/gearweapons/swords1h/a01_" + std::to_string(i) + ".dbr";
+                r.name = "并发扫描剑 #" + std::to_string(i);
+                r.level = 50 + (i % 45);
+                r.seed = 5000 + i;
+                r.stackSize = 1;
+                r.lines.reserve(24);
+                r.lines.push_back({7, r.name});
+                for (int k = 0; k < 23; ++k) r.lines.push_back({0, "+15% 火焰伤害"});
+                bulk.push_back(std::move(r));
+            }
+            std::string stampA01;
+            ItemList listForRebuild;
+            listForRebuild.reserve(bulk.size());
+            for (const auto& r : bulk) listForRebuild.push_back(std::make_shared<const ItemRecord>(r));
+            check(descRebuild(listForRebuild, "a01_stamp"), "A01: 建立 4000 件×24 行索引库");
+            for (auto& r : bulk) {
+                r.id = 0;
+                check(storeAppend(r) != 0, "A01: 写入主档初始样本");
+            }
+            storeShutdown();
+            openTestVault(a01Dir, GameCloudState::Disabled);
+            check(lib::count() == 4000, "A01: 重开 4000 件库就绪");
+        }
+        std::atomic<bool> scanStop{false};
+        std::atomic<int> scanLoops{0};
+        std::thread scanner([&]() {
+            DescQueryParams qp;
+            qp.statName = "绝对不存在的属性名_A01";
+            while (!scanStop.load(std::memory_order_acquire)) {
+                DescQueryIdsResult qr;
+                (void)descQueryIds(qp, qr);
+                scanLoops.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+        // 等待后台扫描至少进入工作状态，然后并发执行 3 轮新增 + 删除
+        Sleep(15);
+        std::vector<uint32_t> addedIds;
+        std::vector<uint32_t> deletedIds;
+        for (int round = 0; round < 3; ++round) {
+            ItemRecord n;
+            n.baseRecord = "records/items/gearweapons/swords1h/a01_new_" + std::to_string(round) + ".dbr";
+            n.name = "新并发剑" + std::to_string(round);
+            n.level = 94;
+            n.seed = static_cast<uint32_t>(99000 + round);
+            n.stackSize = 1;
+            n.lines = {{7, n.name}, {0, "+88% 冰冷伤害"}};
+            check(lib::add(n, "a01_stamp"), "A01: 扫描期间新增装备成功");
+            addedIds.push_back(n.id);
+            const uint32_t delId = static_cast<uint32_t>(10 + round);
+            check(lib::remove(delId), "A01: 扫描期间删除装备成功");
+            deletedIds.push_back(delId);
+            Sleep(10);
+        }
+        scanStop.store(true, std::memory_order_release);
+        scanner.join();
+        check(scanLoops.load() >= 1 && lib::descIndexFailedCount() == 0,
+              "A01: 盒子内部后台搜索期间增删装备零 E405 错误");
+        {
+            DescQueryParams qAll;
+            DescQueryIdsResult rAll;
+            check(descQueryIds(qAll, rAll) && rAll.ok && rAll.ids.size() == lib::count(),
+                  "A01: 并发读写后无条件查询成功且总数相等");
+            const std::set<uint32_t> sqlSet(rAll.ids.begin(), rAll.ids.end());
+            const auto memIds = lib::ids();
+            const std::set<uint32_t> memSet(memIds.begin(), memIds.end());
+            check(sqlSet == memSet, "A01: SQL 返回 ID 集合与库存本体 ID 集合逐项完全一致");
+            for (uint32_t id : addedIds) check(sqlSet.count(id) == 1, "A01: 新增 ID 全部在 SQL 中可见");
+            for (uint32_t id : deletedIds) check(sqlSet.count(id) == 0, "A01: 已删 ID 全部从 SQL 移除");
+        }
+
+        // ---- 04：旧修复在主线程消费结果前出现新 E405 时绝不误清，自动重跑收敛
+        const std::string a04Dir = dir + "\\audit04-stale-repair";
+        storeShutdown();
+        CreateDirectoryA(a04Dir.c_str(), nullptr);
+        openTestVault(a04Dir, GameCloudState::Disabled);
+        ItemRecord r4a, r4b;
+        r4a.baseRecord = "records/items/test/a04_a.dbr"; r4a.name = "A04甲"; r4a.seed = 401; r4a.stackSize = 1;
+        r4a.lines = {{7, "A04甲"}, {0, "+10% 火焰伤害"}};
+        r4b.baseRecord = "records/items/test/a04_b.dbr"; r4b.name = "A04乙"; r4b.seed = 402; r4b.stackSize = 1;
+        r4b.lines = {{7, "A04乙"}, {0, "+20% 火焰伤害"}};
+        check(lib::add(r4a, "s04") && lib::add(r4b, "s04"), "A04: 准备 2 件装备");
+        requestRepairDescIndex();
+        processDescRepair();  // 启动后台异步修复，暂不轮询
+        Sleep(250);           // 等待后台线程完成临时库替换，但主线程尚未消费结果
+        descCloseQueryConn();
+        const std::string a04Desc = descPath();
+        HANDLE lock04 = CreateFileW(platform::pathToWide(a04Desc).c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(lock04 != INVALID_HANDLE_VALUE, "A04: 在主线程消费修复结果前独占锁住描述库");
+        check(lib::remove(r4b.id) && lib::count() == 1 && lib::descIndexFailedCount() == 1,
+              "A04: 删除第二件触发更新的 E405");
+        CloseHandle(lock04);
+        // 第一次轮询消费旧修复结果：必须识别出 mutationEpoch 已变，不清除 E405 并触发自动重跑
+        processDescRepair();
+        check(lib::descIndexFailedCount() == 1 && descRepairStatus() == DescRepairStatus::Running,
+              "A04: 旧修复完成结果绝不误清更晚产生的 E405，并自动排队重跑");
+        for (int i = 0; i < 400; ++i) {
+            processDescRepair();
+            if (descRepairStatus() != DescRepairStatus::Running) break;
+            Sleep(5);
+        }
+        {
+            DescQueryParams q04;
+            DescQueryIdsResult r04;
+            check(descRepairStatus() == DescRepairStatus::Succeeded && lib::descIndexFailedCount() == 0 &&
+                      descQueryIds(q04, r04) && r04.ok && r04.ids == std::vector<uint32_t>{r4a.id},
+                  "A04: 自动重跑完成后 E405 归零且 SQL 仅包含剩余 1 件");
+        }
+
+        // ---- 06：缺失 item_stats 单行时 descFill 从 item_detail 补算且保留指纹，属性检索零漏件
+        const std::string a06Dir = dir + "\\audit06-missing-stats";
+        storeShutdown();
+        CreateDirectoryA(a06Dir.c_str(), nullptr);
+        openTestVault(a06Dir, GameCloudState::Disabled);
+        ItemRecord r6a, r6b;
+        r6a.baseRecord = "records/items/test/a06_a.dbr"; r6a.name = "A06火一"; r6a.seed = 601; r6a.stackSize = 1;
+        r6a.lines = {{7, "A06火一"}, {0, "+21% Fire"}};
+        r6b.baseRecord = "records/items/test/a06_b.dbr"; r6b.name = "A06火二"; r6b.seed = 602; r6b.stackSize = 1;
+        r6b.lines = {{7, "A06火二"}, {0, "+21% Fire"}};
+        check(lib::add(r6a, "s06") && lib::add(r6b, "s06"), "A06: 准备 2 件含 +21% Fire 装备");
+        const std::string a06Desc = descPath();
+        storeShutdown();
+        {
+            sqlite3* rawDb = nullptr;
+            check(sqlite3_open_v2(platform::win_utf8::pathToUtf8(a06Desc).c_str(), &rawDb, SQLITE_OPEN_READWRITE,
+                                  nullptr) == SQLITE_OK &&
+                      sqlite3_exec(rawDb, "DELETE FROM item_stats WHERE id=1", nullptr, nullptr, nullptr) == SQLITE_OK,
+                  "A06: 人工移除 item_stats 中 id=1 的一行");
+            if (rawDb) sqlite3_close(rawDb);
+        }
+        openTestVault(a06Dir, GameCloudState::Disabled);
+        {
+            DescQueryParams qFire;
+            qFire.statName = "Fire";
+            DescQueryIdsResult rFire;
+            check(descQueryIds(qFire, rFire) && rFire.ok && rFire.ids.size() == 2 &&
+                      g_vs.dataStampSaved == "s06",
+                  "A06: descFill 检测到缺失 item_stats 行并从 item_detail 补算，保留指纹且属性检索命中全部 2 件");
+        }
+        // 再次删除 id=1 的 item_stats 行后走 descRebuild(keepUnrefreshed=true)，也必须保留其健康详情并重建 stats
+        descCloseQueryConn();
+        {
+            sqlite3* rawDb = nullptr;
+            check(sqlite3_open_v2(platform::win_utf8::pathToUtf8(a06Desc).c_str(), &rawDb, SQLITE_OPEN_READWRITE,
+                                  nullptr) == SQLITE_OK &&
+                      sqlite3_exec(rawDb, "DELETE FROM item_stats WHERE id=1", nullptr, nullptr, nullptr) == SQLITE_OK,
+                  "A06: 再次移除 id=1 的 item_stats 以测 descRebuild 保留路径");
+            if (rawDb) sqlite3_close(rawDb);
+        }
+        {
+            const auto snap6 = lib::snapshot(nullptr);
+            DescRebuildInfo rbInfo;
+            DescQueryParams qFire;
+            qFire.statName = "Fire";
+            DescQueryIdsResult rFire;
+            check(descRebuild(*snap6, "", true, &rbInfo) && rbInfo.allDetailsPresent &&
+                      descQueryIds(qFire, rFire) && rFire.ok && rFire.ids.size() == 2,
+                  "A06: descRebuild(keepUnrefreshed=true) 在缺 item_stats 行时仍复用健康 item_detail 并再生属性索引");
+        }
+
+        // ---- 13：同 Mod 首次打开 ARC 失败不污染 activeMod，资源到位后可恢复打开
+        {
+            const std::string a13Root = dir + "\\audit13-arc-recover";
+            CreateDirectoryA(a13Root.c_str(), nullptr);
+            check(!arc::openAll(a13Root, "mymod") && !arc::isOpen() && arc::activeMod().empty(),
+                  "A13: 同 Mod 首次打开 ARC 失败时不记录 activeMod");
+            const std::string modRes = a13Root + "\\mods\\mymod\\resources";
+            CreateDirectoryA((a13Root + "\\mods").c_str(), nullptr);
+            CreateDirectoryA((a13Root + "\\mods\\mymod").c_str(), nullptr);
+            CreateDirectoryA(modRes.c_str(), nullptr);
+            uint8_t emptyArc[28] = {'A', 'R', 'C', 0, 3, 0, 0, 0};  // ARC v3, numFiles=0
+            {
+                std::ofstream f(modRes + "\\Items.arc", std::ios::binary | std::ios::trunc);
+                f.write(reinterpret_cast<const char*>(emptyArc), sizeof(emptyArc));
+            }
+            check(arc::openAll(a13Root, "mymod") && arc::isOpen() && arc::activeMod() == "mymod",
+                  "A13: 同 Mod 资源恢复后再次打开 ARC 成功");
+        }
+
+        // ---- 14：E202 不再给出无效的「返回主菜单重试」指引
+        {
+            const std::string a14Dir = dir + "\\audit14-e202";
+            storeShutdown();
+            CreateDirectoryA(a14Dir.c_str(), nullptr);
+            openTestVault(a14Dir, GameCloudState::Unknown);
+            const auto st14 = storeRecoveryUiState();
+            check(!storeWritable() && st14.issueText.find("[E202]") != std::string::npos &&
+                      st14.issueText.find("返回主菜单重试") == std::string::npos &&
+                      st14.issueText.find("重启游戏") != std::string::npos,
+                  "A14: E202 保持只读保护并提示重启或更新盒子，不再提示无效的返回主菜单重试");
+        }
     }
 
     freeMsvcString(s_modStr);
     storeShutdown();
-    g_storeDir = savedDir;
-    g_activeCloudMode = savedCloud;
-    g_storeInitialized = savedInit;
+    g_vs.storeDir = savedDir;
+    g_vs.activeCloudMode = savedCloud;
+    g_vs.storeInitialized.store(savedInit);
     game::api() = savedApi;
-    g_worldAlive = savedWorld;
-    g_dataStampCurrent = savedStampCur;
-    g_dataStampSaved = savedStampSaved;
-    g_dataChanged = savedDataChanged;
+    runtime::setWorldAlive(savedWorld);
+    runtime::setGameEngine(savedEngine);
+    g_vs.dataStampCurrent = savedStampCur;
+    g_vs.dataStampSaved = savedStampSaved;
+    g_vs.dataChanged.store(savedDataChanged, std::memory_order_release);
 }
 
 int main(int argc, char** argv) {
     check(argc == 2, "必须提供空的临时测试目录");
+    ScopedTestEnv env;
     testStorage(argv[1]);
     testRecovery(argv[1]);
     testSearchFocus(false);

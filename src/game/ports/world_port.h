@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <string>
 
-#include "platform/store_control.h"
+#include "core/store_types.h"
 
 namespace gdia::game::ports {
 

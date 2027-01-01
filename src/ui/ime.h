@@ -4,6 +4,8 @@
 
 #include <string>
 
+#include "ui/panel_host.h"
+
 namespace gdia {
 namespace overlay {
 namespace ime {
@@ -14,12 +16,14 @@ void reset(HWND hwnd);
 // 输入法当前是否存在未提交的组合串或候选列表
 bool active();
 
+// 采集当前 IMM32 组合串、候选列表与输入模式供面板底部栏渲染
+ImeBarView currentBarView();
+
 // 独占全屏防输入法切出保护（仅在 exclusiveFullscreen && inWorld && !panelVisible && enabled 时生效）
 constexpr bool shouldSuppressInExclusiveFullscreen(bool exclusiveFs, bool worldAlive, bool panelVisible,
                                                    bool settingEnabled) {
     return exclusiveFs && worldAlive && !panelVisible && settingEnabled;
 }
-void initExclusiveFsSuppressPref(const std::string& dir);
 bool exclusiveFsSuppressEnabled();
 bool setExclusiveFsSuppressEnabled(bool enabled);
 bool isFullscreenSuppressed();
@@ -36,6 +40,8 @@ float barHeight();
 
 // 在面板底部绘制输入法组合串与候选词（非组合态显示输入法状态）
 void drawBar(float height);
+
+void resetForTest();
 
 }  // namespace ime
 }  // namespace overlay

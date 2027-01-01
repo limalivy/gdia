@@ -1,5 +1,5 @@
 #pragma once
-// 存储端口：core 层只声明“需要什么”，实现全部在平台层（store.cpp）。
+// 存储端口：core 层只声明“需要什么”，实现全部在平台层（store_vault.cpp / store_desc.cpp）。
 // 这里只出现纯类型，不 include 任何平台头。
 #include <cstdint>
 #include <string>
@@ -55,12 +55,9 @@ struct DescQueryIdsResult {
     std::vector<uint32_t> ids;
 };
 
-// ---- items.gsv（本体）
-bool storeInit(const std::string& dir);            // 打开/创建；失败时内存模式仍可跑
-int storeLoadAll(std::vector<ItemRecord>& out);    // 读全部有效块，返回件数
-uint32_t storeAppend(ItemRecord& r);               // 分配 id + 写一块；返回 id（0 = 失败）
+// ---- vault_*.{gsv,wal}（装备本体单条增删，仅由 core/library.cpp 调用）
+uint32_t storeAppend(ItemRecord& r);               // 分配 id + 写一条；返回 id（0 = 失败）
 bool storeRemove(uint32_t id);                     // 释放槽位（取回或删除时调用）
-const std::string& storePath();
 
 enum class DescRebuildFailReason : uint8_t {
     None = 0,

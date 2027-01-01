@@ -27,8 +27,6 @@ bool g_fakeDescUpsertFails = false;
 
 // 库存用内存存储替身，验证状态通知时不打开玩家数据文件。
 namespace gdia {
-bool storeInit(const std::string&) { return true; }
-int storeLoadAll(std::vector<ItemRecord>& out) { out = g_fakeStored; return (int)out.size(); }
 uint32_t storeAppend(ItemRecord& r) { r.id = g_fakeNextId++; g_fakeStored.push_back(r); return r.id; }
 bool storeRemove(uint32_t id) {
     if (g_fakeRemoveFails) return false;
@@ -44,6 +42,12 @@ bool descDelete(uint32_t) { return true; }
 }
 
 namespace {
+
+void reloadFakeLibrary() {
+    std::string stamp;
+    std::vector<gdia::ItemRecord> copy = g_fakeStored;
+    gdia::lib::replaceAll(std::move(copy), stamp);
+}
 
 int g_fail = 0;
 int g_pass = 0;
@@ -144,7 +148,7 @@ void testQuery() {
         g_fakeStored.clear();
         g_fakeNextId = 1;
         g_fakeDescUpsertFails = true;
-        gdia::lib::init("offline-c05");
+        reloadFakeLibrary();
         gdia::ItemRecord item;
         item.baseRecord = "records/items/gearaccessories/rings/c05.dbr";
         CHECK(gdia::lib::add(item, "s1") && gdia::lib::descIndexFailedCount() == 1);
@@ -373,7 +377,7 @@ void testModeSplit() {
 void testLibraryNotifications() {
     g_fakeStored.clear();
     g_fakeRemoveFails = false;
-    gdia::lib::init("offline");
+    reloadFakeLibrary();
     gdia::ItemRecord item;
     item.name = "测试戒指";
     item.level = 94;
@@ -408,7 +412,7 @@ void testLibraryNotifications() {
     CHECK(rows.size() == 1 && rows.front().label.find("[待入仓] ") == 0);
     q.hardcore = true;
     CHECK(gdia::panel::compute(*queuedSnapshot, types, q).empty());
-    gdia::lib::init("offline");
+    reloadFakeLibrary();
     CHECK(gdia::lib::snapshot(nullptr)->empty());   // 重启不把已回填的装备重新加载进来
 
     auto legacyStack = item;
@@ -425,7 +429,7 @@ void testLibraryNotifications() {
     CHECK(gdia::lib::enqueueInsert(item.id) && gdia::lib::pendingCount() == 1);
     gdia::lib::pendingPop();
     CHECK(!gdia::lib::pendingCount() && gdia::lib::enqueueInsert(item.id));
-    gdia::lib::init("offline");   // 未回填的装备仍在本地，重启后恢复可取回
+    reloadFakeLibrary();   // 未回填的装备仍在本地，重启后恢复可取回
     CHECK(gdia::lib::read(item.id, current) && current.returnState == gdia::ReturnState::Available);
     CHECK(gdia::lib::snapshot(nullptr)->size() == 1);
     CHECK(gdia::lib::enqueueInsert(item.id));
@@ -481,7 +485,7 @@ void testLibraryNotifications() {
     std::string stampOut;
     gdia::lib::replaceAll({replacedItem}, stampOut);
     CHECK(gdia::lib::contains(99) && gdia::lib::read(99, current) && current.name == "替换装备");
-    gdia::lib::init("offline");
+    reloadFakeLibrary();
 }
 
 void testLibraryCapacityLimit() {
@@ -491,7 +495,7 @@ void testLibraryCapacityLimit() {
     g_fakeStored.clear();
     g_fakeRemoveFails = false;
     gdia::lib::setMaxItemsForTest(3);
-    gdia::lib::init("offline");
+    reloadFakeLibrary();
     CHECK(gdia::lib::count() == 0 && !gdia::lib::isFull());
 
     gdia::ItemRecord item;
@@ -524,7 +528,7 @@ void testLibraryCapacityLimit() {
     gdia::ItemRecord extra = item;
     extra.id = 1000;
     g_fakeStored.push_back(extra);
-    gdia::lib::init("offline");
+    reloadFakeLibrary();
     CHECK(gdia::lib::count() == 4 && gdia::lib::isFull());
     CHECK(!gdia::lib::add(overflow, "offline"));
     CHECK(gdia::lib::remove(extra.id) && gdia::lib::count() == 3 && gdia::lib::isFull());
@@ -535,7 +539,7 @@ void testLibraryCapacityLimit() {
     gdia::lib::setMaxItemsForTest(0);
     CHECK(gdia::lib::maxItems() == 500000);
     g_fakeStored.clear();
-    gdia::lib::init("offline");
+    reloadFakeLibrary();
 }
 
 void testStatusLabels() {
@@ -822,11 +826,49 @@ static void testComparison() {
     h2.lines = {{36, "赐予技能：火球"}, {19, "+15% 火焰伤害"}};
     const auto hRows = gdia::compare::buildRows({&h1, &h2});
     CHECK(hRows.size() == 2 && hRows[0].isHeader && !hRows[1].isHeader);
+
+    // 冷却缩减方向回归：正数缩减越高越优、负数与实际时长越低越优、语义不明不标最优
+    {
+        gdia::ItemRecord cd1, cd2;
+        cd1.lines = {
+            {19, "10% 冷却时间缩短"},
+            {19, "10% Cooldown Reduction"},
+            {19, "-10% 冷却时间"},
+            {19, "2.0 秒盾牌恢复时间"},
+            {19, "10% 需求降低"},
+            {19, "-12% 目标元素抗性"},
+            {19, "10% 冷却"},
+        };
+        cd2.lines = {
+            {19, "20% 冷却时间缩短"},
+            {19, "20% Cooldown Reduction"},
+            {19, "-20% 冷却时间"},
+            {19, "1.5 秒盾牌恢复时间"},
+            {19, "20% 需求降低"},
+            {19, "-20% 目标元素抗性"},
+            {19, "20% 冷却"},
+        };
+        const auto cdRows = gdia::compare::buildRows({&cd1, &cd2});
+        const auto cdSum = gdia::compare::summarize(cdRows);
+        CHECK(cdRows.size() == 7);
+        CHECK(cdRows[0].best == std::vector<uint8_t>({0, 1}));  // 20% 冷却时间缩短 > 10%
+        CHECK(cdRows[1].best == std::vector<uint8_t>({0, 1}));  // 20% Cooldown Reduction > 10%
+        CHECK(cdRows[2].best == std::vector<uint8_t>({0, 1}));  // -20% 冷却时间 优于 -10%
+        CHECK(cdRows[3].best == std::vector<uint8_t>({0, 1}));  // 1.5 秒恢复时间 优于 2.0 秒
+        CHECK(cdRows[4].best == std::vector<uint8_t>({0, 1}));  // 20% 需求降低 > 10%
+        CHECK(cdRows[5].best == std::vector<uint8_t>({0, 1}));  // -20% 目标抗性 优于 -12%
+        CHECK(cdRows[6].best == std::vector<uint8_t>({0, 0}));  // 语义不明的「10% 冷却」不标最优
+        CHECK(cdSum.ranked == 6 && cdSum.candidate == 1);
+    }
 }
 
 static void testPinyin() {
     using gdia::py::matches;
-    // 多音字与 ü(v/u) 兼容
+    // 多音字与 ü(v/u) 兼容（含 0x6CC4 泄 / 0x6CCA 泊 严格升序表回归）
+    CHECK(matches("泊船", "bo"));
+    CHECK(matches("泊船", "po"));
+    CHECK(matches("泄漏", "xie"));
+    CHECK(matches("泄漏", "yi"));
     CHECK(matches("长剑", "changjian"));
     CHECK(matches("长剑", "cj"));
     CHECK(matches("长老", "zhanglao"));

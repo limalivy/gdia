@@ -1,14 +1,13 @@
 #pragma once
-// ui 层内部共享状态：Present/输入/输入法之间只通过这里交换，不互相 include 实现细节。
+// ui 层内部共享接口：Present/输入/输入法之间只通过访问器交换，禁止裸 extern 全局变量。
+// 面板可见态与初始化就绪态已统一收敛至 app/runtime_state.h（单一事实源）。
 #include <windows.h>
 
 namespace gdia {
 namespace overlay {
 
-extern bool g_ready;      // ImGui + D3D 初始化完成
-extern bool g_visible;    // 面板实际可见（由 session 状态机决定）
-extern HWND g_hwnd;
-extern WNDPROC g_origWndProc;
+HWND boundHwnd();
+WNDPROC origWndProc();
 
 // 客户区坐标是否落在面板矩形内（input.cpp）
 bool pointInPanel(int x, int y);
