@@ -14,6 +14,8 @@
 #include "core/pinyin.h"
 #include "core/query.h"
 #include "core/session.h"
+#include "../tools/memory_query.h"
+#include "core/query_port.h"
 #include "core/store_port.h"
 #include "core/text.h"
 #include "game/abi/msvc_abi.h"
@@ -216,15 +218,15 @@ void testCurrentGameTextClasses() {
     std::vector<gdia::ItemRecord> items = {ring};
     std::vector<std::string> types;
     gdia::panel::buildTypes(items, false, types);
-    gdia::panel::Query q;
+    gdia::DescQueryParams q;
     for (bool& enabled : q.rar) enabled = false;
     q.rar[4] = true;   // 仅显示传奇时，这枚戒指仍应出现
-    const auto rows = gdia::panel::compute(items, types, q);
+    const auto rows = gdia::panel::compute(items, q);
     CHECK(rows.size() == 1 && rows[0].rarityClass == 7);
     CHECK(rows.size() == 1 && rows[0].label.find("拜斯迈之权威") != std::string::npos);
     q.rar[4] = false;
     q.rar[0] = true;
-    CHECK(gdia::panel::compute(items, types, q).empty());   // 不再误归类为普通
+    CHECK(gdia::panel::compute(items, q).empty());   // 不再误归类为普通
 }
 
 void testPanelModel() {
@@ -249,56 +251,56 @@ void testPanelModel() {
     gdia::panel::buildTypes(items, false, types);
     CHECK(types.size() == 2 && types[0] == "单手剑" && types[1] == "胸甲");
 
-    gdia::panel::Query q;
-    auto rows = gdia::panel::compute(items, types, q);
+    gdia::DescQueryParams q;
+    auto rows = gdia::panel::compute(items, q);
     CHECK(rows.size() == 3);
     CHECK(rows[0].it->id == 1 && rows[1].it->id == 3 && rows[2].it->id == 2);   // 等级降序
     CHECK(rows[0].label == "Lv100 剑");
     CHECK(rows[0].rarityClass == 7);
 
     q.search = "SWORD";   // 大小写不敏感；命中 name 与 baseRecord（swords1h 也算）
-    rows = gdia::panel::compute(items, types, q);
+    rows = gdia::panel::compute(items, q);
     CHECK(rows.size() == 2 && rows[0].it->id == 1 && rows[1].it->id == 3);
 
     q.search = "";
     q.levelMin = 40;
     q.levelMax = 100;
-    rows = gdia::panel::compute(items, types, q);
+    rows = gdia::panel::compute(items, q);
     CHECK(rows.size() == 2);
 
     q.levelMin = 1;
     q.levelMax = 100;
     q.rar[4] = false;   // 排除传奇
-    rows = gdia::panel::compute(items, types, q);
+    rows = gdia::panel::compute(items, q);
     CHECK(rows.size() == 2);
 
     q.rar[4] = true;
-    q.type = 1;   // "全部" 是 0，>0 才是 types 下标+1
-    rows = gdia::panel::compute(items, types, q);
+    q.typeLabel = types.front();
+    rows = gdia::panel::compute(items, q);
     CHECK(rows.size() == 2);
 
-    q.type = 0;
+    q.typeLabel.clear();
     q.statName = "物理伤害";
     q.statMin = 100;
     q.statMax = gdia::panel::kStatMaxDefault;
-    rows = gdia::panel::compute(items, types, q);
+    rows = gdia::panel::compute(items, q);
     CHECK(rows.size() == 1 && rows[0].it->id == 1);   // 69-113 与 100+ 有交集
 
     q.statMin = 200;
-    rows = gdia::panel::compute(items, types, q);
+    rows = gdia::panel::compute(items, q);
     CHECK(rows.empty());
 
     q.statName = "火焰抗性";
     q.statMin = gdia::panel::kStatMinDefault;
     q.statMax = -15;
-    rows = gdia::panel::compute(items, types, q);
+    rows = gdia::panel::compute(items, q);
     CHECK(rows.size() == 1 && rows[0].it->id == 2);   // -20 落在 (-inf, -15]
 
     q.sort = 2;   // 名称升序：Sword / 剑 / 甲（UTF-8 字节序）
     q.statName = "";
     q.statMin = gdia::panel::kStatMinDefault;
     q.statMax = gdia::panel::kStatMaxDefault;
-    rows = gdia::panel::compute(items, types, q);
+    rows = gdia::panel::compute(items, q);
     CHECK(rows.size() == 3 && rows[0].it->id == 3);
 }
 
@@ -315,33 +317,33 @@ void testEquipmentPropertyFilters() {
     items[3].materiaRecord = "component.dbr";
     items[3].ascendant2 = "ascendant2h.dbr";
 
-    gdia::panel::Query q;
-    CHECK(gdia::panel::compute(items, {}, q).size() == 4);
+    gdia::DescQueryParams q;
+    CHECK(gdia::panel::compute(items, q).size() == 4);
 
     q.socketedOnly = true;
-    auto rows = gdia::panel::compute(items, {}, q);
+    auto rows = gdia::panel::compute(items, q);
     CHECK(rows.size() == 2 && rows[0].it->id == 4 && rows[1].it->id == 2);
 
     q.socketedOnly = false;
     q.ascendedOnly = true;
-    rows = gdia::panel::compute(items, {}, q);
+    rows = gdia::panel::compute(items, q);
     CHECK(rows.size() == 2 && rows[0].it->id == 4 && rows[1].it->id == 3);
 
     q.socketedOnly = true;
-    rows = gdia::panel::compute(items, {}, q);
+    rows = gdia::panel::compute(items, q);
     CHECK(rows.size() == 1 && rows[0].it->id == 4);   // 两项都勾选时同时满足
 
     q.pinnedId = 1;
-    rows = gdia::panel::compute(items, {}, q);
+    rows = gdia::panel::compute(items, q);
     CHECK(rows.size() == 2 && rows[0].it->id == 4 && rows[1].it->id == 1);
 
     q.levelMin = 2;
-    rows = gdia::panel::compute(items, {}, q);
+    rows = gdia::panel::compute(items, q);
     CHECK(rows.size() == 1 && rows[0].it->id == 4);   // 固定件继续参与等级筛选
 
     q.levelMin = 1;
     q.pinnedId = 0;
-    rows = gdia::panel::compute(items, {}, q);
+    rows = gdia::panel::compute(items, q);
     CHECK(rows.size() == 1 && rows[0].it->id == 4);   // 取消固定后重新参与两项筛选
 }
 
@@ -363,14 +365,14 @@ void testModeSplit() {
     gdia::panel::buildTypes(items, true, types);
     CHECK(types.size() == 1 && types[0] == "胸甲");
 
-    gdia::panel::Query q;
+    gdia::DescQueryParams q;
     q.hardcore = true;
-    auto rows = gdia::panel::compute(items, types, q);
+    auto rows = gdia::panel::compute(items, q);
     CHECK(rows.size() == 1 && rows[0].it->id == 2);   // 专家模式只看专家件
 
     q.hardcore = false;
     gdia::panel::buildTypes(items, false, types);
-    rows = gdia::panel::compute(items, types, q);
+    rows = gdia::panel::compute(items, q);
     CHECK(rows.size() == 1 && rows[0].it->id == 1);   // 普通模式只看普通件
 }
 
@@ -407,11 +409,11 @@ void testLibraryNotifications() {
     CHECK(!gdia::lib::enqueueInsert(item.id));
     std::vector<std::string> types;
     gdia::panel::buildTypes(*queuedSnapshot, false, types);
-    gdia::panel::Query q;
-    auto rows = gdia::panel::compute(*queuedSnapshot, types, q);
+    gdia::DescQueryParams q;
+    auto rows = gdia::panel::compute(*queuedSnapshot, q);
     CHECK(rows.size() == 1 && rows.front().label.find("[待入仓] ") == 0);
     q.hardcore = true;
-    CHECK(gdia::panel::compute(*queuedSnapshot, types, q).empty());
+    CHECK(gdia::panel::compute(*queuedSnapshot, q).empty());
     reloadFakeLibrary();
     CHECK(gdia::lib::snapshot(nullptr)->empty());   // 重启不把已回填的装备重新加载进来
 
@@ -565,13 +567,13 @@ void testStatusLabels() {
     rare.name = "旧缓存名称";
     rare.lines = {{3, ""}, {5, coloredName}, {66, "稀有匕首"}};
     const std::vector<gdia::ItemRecord> items = {rare};
-    const auto rows = gdia::panel::compute(items, {}, {});
+    const auto rows = gdia::panel::compute(items, {});
     CHECK(rows.size() == 1 && rows[0].label == "Lv94  " + coloredName);
     CHECK(rows.size() == 1 && rows[0].rarityClass == 5);
     CHECK(gdia::panel::itemLabel(rare, true) == "[已固定] Lv94  " + coloredName);
     rare.lines[1].text += "{^n}☆";
     const std::vector<gdia::ItemRecord> multiline = {rare};
-    const auto splitRows = gdia::panel::compute(multiline, {}, {});
+    const auto splitRows = gdia::panel::compute(multiline, {});
     CHECK(splitRows.size() == 1 && splitRows[0].labelLines == 2);
 }
 

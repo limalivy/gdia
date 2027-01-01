@@ -15,7 +15,7 @@
 
 #include "core/item.h"
 #include "core/panel_model.h"
-#include "core/store_port.h"
+#include "core/query_types.h"
 #include "ui/panel_host.h"
 
 namespace gdia {
@@ -25,42 +25,6 @@ enum class QueryExecMode : uint8_t {
     AsyncWorkerDetached,  // 生产 DLL 模式：后台只读线程分离运行，避免 DllMain 卸载死锁
     AsyncWorkerJoinable,  // 离线异步并发测试：析构时优雅停机 join，零泄漏
     SyncInline,           // 离线 UI 模拟测试：帧内同步直跑，零线程竞态、零 Sleep
-};
-
-struct FilterKey {
-    char search[160] = {};
-    char stat[80] = {};
-    int lmin = 0;
-    int lmax = 100;
-    int smin = panel::kStatMinDefault;
-    int smax = panel::kStatMaxDefault;
-    int sort = 0;
-    std::string type;
-    bool rar[5] = {true, true, true, true, true};
-    bool socketedOnly = false;
-    bool ascendedOnly = false;
-    bool grouped = false;
-    bool restrictToSnapshot = false;
-    uint32_t pinnedId = 0;
-    int hc = 0;  // 0=普通 1=专家
-
-    bool operator==(const FilterKey& o) const {
-        return lmin == o.lmin && lmax == o.lmax && smin == o.smin && smax == o.smax &&
-               type == o.type && sort == o.sort && hc == o.hc &&
-               socketedOnly == o.socketedOnly && ascendedOnly == o.ascendedOnly && grouped == o.grouped &&
-               restrictToSnapshot == o.restrictToSnapshot && pinnedId == o.pinnedId &&
-               std::memcmp(search, o.search, sizeof(search)) == 0 &&
-               std::memcmp(stat, o.stat, sizeof(stat)) == 0 && std::memcmp(rar, o.rar, sizeof(rar)) == 0;
-    }
-
-    bool textOnlyChanged(const FilterKey& o) const {
-        return lmin == o.lmin && lmax == o.lmax && type == o.type && sort == o.sort && hc == o.hc &&
-               socketedOnly == o.socketedOnly && ascendedOnly == o.ascendedOnly && grouped == o.grouped &&
-               restrictToSnapshot == o.restrictToSnapshot && pinnedId == o.pinnedId &&
-               std::memcmp(rar, o.rar, sizeof(rar)) == 0 &&
-               (smin != o.smin || smax != o.smax || std::memcmp(search, o.search, sizeof(search)) != 0 ||
-                std::memcmp(stat, o.stat, sizeof(stat)) != 0);
-    }
 };
 
 struct ListPageCache {
@@ -118,7 +82,7 @@ public:
     void resetForEmptyVault(int modeKey, uint64_t curVer, uint32_t& selectedId, bool& selectedInMatches);
 
     // 筛选或数据版本变化时派发查询（文本字段支持 120ms 防抖；SyncInline 模式当帧同步生效）
-    void updateAndDispatch(const IPanelHost& host, const FilterKey& cur, uint64_t curVer, uint64_t nowMs,
+    void updateAndDispatch(const IPanelHost& host, const DescQueryParams& cur, uint64_t curVer, uint64_t nowMs,
                            size_t totalCount, bool busy, bool repairingIndex, bool versionChanged,
                            uint32_t& selectedId, bool& selectedInMatches);
 
@@ -175,8 +139,6 @@ private:
         uint64_t reqSeq = 0;
         uint64_t reqVer = 0;
         bool reqNeedTypes = false;
-        bool reqGrouped = false;
-        bool reqRestrictToSnapshot = false;
         bool reqResetConn = false;
         DescQueryParams reqParams;
 
@@ -197,10 +159,9 @@ private:
 
     void ensureWorkerStarted(const IPanelHost& host);
     void stopJoinableWorker();
-    void submitQuery(const IPanelHost& host, const DescQueryParams& params, uint64_t ver,
-                     bool needTypes, bool grouped, bool restrictToSnapshot);
-    void runQueryInline(const IPanelHost& host, uint64_t seq, uint64_t ver, bool needTypes, bool grouped,
-                        bool restrictToSnapshot, const DescQueryParams& params);
+    void submitQuery(const IPanelHost& host, const DescQueryParams& params, uint64_t ver, bool needTypes);
+    static bool executeQuery(WorkerState& state, const IPanelHost& host, uint64_t seq, uint64_t ver,
+                             bool needTypes, const DescQueryParams& params);
 
     QueryExecMode mode_ = QueryExecMode::AsyncWorkerDetached;
     std::shared_ptr<WorkerState> worker_;
@@ -216,7 +177,7 @@ private:
     std::unordered_set<uint32_t> queuedIds_;
     std::unordered_set<uint32_t> returnedIds_;
 
-    FilterKey lastFilter_{};
+    DescQueryParams lastFilter_{};
     bool hasLastFilter_ = false;
     bool queryFailed_ = false;
     DescQueryError queryError_ = DescQueryError::None;

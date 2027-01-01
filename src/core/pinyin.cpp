@@ -235,23 +235,12 @@ Readings readingsOf(unsigned cp) {
 // UTF-8 解码：返回码点，非法字节返回 0xFFFD 并丢弃（advance 至少 1）
 unsigned decode(std::string_view s, size_t& i) {
     const unsigned char c = (unsigned char)s[i];
-    size_t n = 1;
-    unsigned cp = 0xFFFD;
-    if (c < 0x80) {
-        cp = c;
-    } else if ((c & 0xE0) == 0xC0) {
-        n = 2;
-        cp = c & 0x1F;
-    } else if ((c & 0xF0) == 0xE0) {
-        n = 3;
-        cp = c & 0x0F;
-    } else if ((c & 0xF8) == 0xF0) {
-        n = 4;
-        cp = c & 0x07;
-    } else {
+    const size_t n = text::utf8Length(c);
+    if (n == 1) {
         ++i;
-        return 0xFFFD;
+        return c < 0x80 ? c : 0xFFFD;
     }
+    unsigned cp = c & (0x7Fu >> n);
     if (i + n > s.size()) {
         i = s.size();
         return 0xFFFD;

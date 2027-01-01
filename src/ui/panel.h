@@ -122,8 +122,6 @@ void onPanelHidden();
 
 // 仅用于精准单组件回归测试的细粒度绘制辅助
 namespace panel_detail {
-void drawToolbar(IPanelHost& host, const PanelHostSnapshot& snap, PanelViewState& state, bool storeBlocked);
-void drawTypeFilter(PanelViewState& state, float width);
 void syncPanelIdentity(IPanelHost& host, const PanelHostSnapshot& snap, PanelViewState& state);
 }  // namespace panel_detail
 

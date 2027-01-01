@@ -1,3 +1,4 @@
+#include "core/characters.h"
 #include "core/loot_filter.h"
 
 #include <algorithm>
@@ -28,7 +29,7 @@ std::string normalizeRecord(std::string_view raw) {
     out.reserve(raw.size());
     for (char c : raw) {
         if (c == '\\') c = '/';
-        else if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        else c = text::lowerAscii(c);
         out.push_back(c);
     }
     return out;

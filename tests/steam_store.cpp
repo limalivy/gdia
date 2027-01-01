@@ -3,6 +3,7 @@
 // 延迟首提交、Ping-Pong 轮写、连续两代切代、单坏无损自愈、双 WAL 降级 [W114]、
 // 三大一键脱困动作、64 组合半同步穷举、一次性旧档升级、Steam 隔离与 [W113]、以及 IAGD 直写导入。
 #include "core/item.h"
+#include "core/query_port.h"
 #include "core/store_port.h"
 #include "platform/log.h"
 #include "platform/steam_cloud.h"

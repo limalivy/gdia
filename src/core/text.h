@@ -20,6 +20,8 @@ std::string composeName(const ItemRecord& r);
 std::string displayName(const ItemRecord& r);
 
 // GAME::GameTextClass 里哪些算“名称行”（稀有度也取自它）
+constexpr uint32_t kNormalClass = 3;
+constexpr uint32_t kLegendaryClass = 7;
 bool isNameClass(uint32_t cls);
 
 // 名称行的 textClass；没有就按普通（3，GD 1.3.1.2）

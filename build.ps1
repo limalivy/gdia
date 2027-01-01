@@ -46,12 +46,13 @@ function Get-SourcePaths([string[]]$Names) {
     foreach ($name in $Names) { Join-Path $root "src\$name.cpp" }
 }
 
+$memoryQuery = Join-Path $root 'tools\memory_query.cpp'
 $searchSources = @(Get-SourcePaths 'core\text','core\query','core\pinyin','core\pinyin_data')
 $coreSources = $searchSources + @(Get-SourcePaths 'core\panel_model','core\compare','core\library','core\loot_filter','core\session')
 $portSources = @(Get-SourcePaths 'game\ports\object_lifecycle','game\ports\world_port','game\ports\stash_port')
 $resourceSources = @(Get-SourcePaths 'platform\arz','platform\arc','platform\paths')
 $storeSources = @(Get-SourcePaths 'platform\store_codec','platform\store_backend','platform\store_vault','platform\store_desc')
-$panelSources = @(Get-SourcePaths 'ui\panel','ui\panel_query','ui\panel_popups','ui\toast')
+$panelSources = @(Get-SourcePaths 'app\panel_reader','ui\panel','ui\panel_query','ui\panel_banners','ui\panel_filters','ui\panel_widgets','ui\panel_popups','ui\toast')
 $bizFiles = @(Get-SourcePaths 'game\world_resources','game\vault_session','game\item_transfer','game\desc_refresh','game\loot_filter_service','app\frame')
 $gameSources = $portSources + $bizFiles + @(Get-SourcePaths 'app\live_panel_host','app\state','game\hooks','game\symbols',
     'ui\present','ui\ime','ui\input','ui\dinput_hook','platform\icons','platform\arz','platform\arc')
@@ -218,7 +219,7 @@ if ($pqImguiLeak) {
 }
 
 $panelDecoupledFiles = Get-ChildItem -LiteralPath (Join-Path $root 'src\ui') -File -Filter 'panel*'
-$panelHostLeak = $panelDecoupledFiles | Select-String -Pattern '#\s*include\s*[<"](windows|d3d11|dxgi|gdia\.h|game/|platform/|app/|ui/ime\.h|ui/input_gate\.h)'
+$panelHostLeak = $panelDecoupledFiles | Select-String -Pattern '#\s*include\s*[<"](windows|d3d11|dxgi|gdia\.h|game/|platform/|app/|core/store_port|ui/ime\.h|ui/input_gate\.h)'
 if ($panelHostLeak) {
     $panelHostLeak | ForEach-Object { Write-Host "面板层反向依赖宿主/平台/游戏头：$($_.Path):$($_.LineNumber) $($_.Line.Trim())" }
     throw 'panel*.{h,cpp} 必须通过 IPanelHost 解耦，禁止引入 Win32/D3D11/gdia/game/platform/app 头'
@@ -236,9 +237,32 @@ if ($uiAppHostLeak) {
     throw 'src/ui/ 禁止反向包含 app/live_panel_host.h（避免 ui <-> app 环依赖）'
 }
 
+# 同一次构建只编译一次相同配置的源文件。界面模拟带 ImGui 测试宏，单独编译。
+function Build-Objects([string[]]$Files, [string]$Flavor, [string[]]$ExtraFlags = @()) {
+    $options = $flags + $ExtraFlags
+    $objects = $Files | ForEach-Object -ThrottleLimit 6 -Parallel {
+        $name = [IO.Path]::GetRelativePath($using:root, $_) -replace '[\\/]', '_'
+        $target = Join-Path $using:objDir "$using:Flavor-$name.o"
+        $compileFlags = $using:options
+        & $using:Compiler @compileFlags -c $_ -o $target
+        $result = $LASTEXITCODE
+        if ($result -eq 0) { $target }
+    }
+    if ($objects.Count -ne $Files.Count) { throw "$Flavor 编译失败" }
+    return $objects
+}
+
+$dllObjects = @(Build-Objects $sources 'gdib')
+function Get-Objects([string[]]$Files) {
+    foreach ($file in $Files) {
+        $name = [IO.Path]::GetRelativePath($root, $file) -replace '[\\/]', '_'
+        Join-Path $objDir "gdib-$name.o"
+    }
+}
+
 Write-Host "== 编译 GDIB.dll (commit=$gitCommit) =="
 & $Compiler @flags -shared -static -static-libgcc -static-libstdc++ `
-    -o (Join-Path $build 'GDIB.dll') @sources @mhObjs $sqliteObj `
+    -o (Join-Path $build 'GDIB.dll') @dllObjects @mhObjs $sqliteObj `
     -ld3d11 -ldxgi -ld3dcompiler -lole32 -loleaut32 -luuid -lgdi32 -luser32 -ldwmapi -limm32 -lshell32
 if ($LASTEXITCODE -ne 0) { throw "GDIB.dll 编译失败" }
 
@@ -261,7 +285,7 @@ if ($Test) {
     $testExe = Join-Path $build 'gdib_tests.exe'
     & $Compiler @flags -static -static-libgcc -static-libstdc++ `
         -o $testExe (Join-Path $root 'tests\main.cpp') `
-        @coreSources
+        (Get-Objects $coreSources) $memoryQuery
     if ($LASTEXITCODE -ne 0) { throw "单测编译失败" }
     & $testExe
     if ($LASTEXITCODE -ne 0) { throw "单测未通过" }
@@ -270,8 +294,7 @@ if ($Test) {
     $abiTestExe = Join-Path $build 'gdib_game_abi_tests.exe'
     & $Compiler @flags -static -static-libgcc -static-libstdc++ `
         -o $abiTestExe (Join-Path $root 'tests\game_abi_test.cpp') `
-        @portSources @resourceSources (Join-Path $root 'src\game\symbols.cpp') (Join-Path $root 'src\app\state.cpp') `
-        (Join-Path $root 'src\core\text.cpp') -lshell32
+        (Get-Objects ($portSources + $resourceSources + (Get-SourcePaths 'game\symbols','app\state','core\text'))) -lshell32
     if ($LASTEXITCODE -ne 0) { throw "游戏 ABI 离线测试编译失败" }
     & $abiTestExe
     if ($LASTEXITCODE -ne 0) { throw "游戏 ABI 离线测试未通过" }
@@ -290,7 +313,7 @@ if ($Test) {
 
     Write-Host "== 运行双槽存储引擎离线测试（2 GSV + 4 WAL / 内存+本地+Steam 等价 / 故障注入与升级） =="
     $steamTestExe = Join-Path $build 'gdib_steam_store_tests.exe'
-    $steamTestSources = @((Join-Path $root 'tests\steam_store.cpp')) + $storeSources + $searchSources
+    $steamTestSources = @((Join-Path $root 'tests\steam_store.cpp')) + (Get-Objects ($storeSources + $searchSources))
     & $Compiler @flags -static -static-libgcc -static-libstdc++ -o $steamTestExe @steamTestSources $sqliteObj
     if ($LASTEXITCODE -ne 0) { throw "双槽存储测试编译失败" }
     $testWork = Join-Path $env:TEMP ("gdib-build-test-" + $PID)
@@ -304,7 +327,8 @@ if ($Test) {
 
     Write-Host "== 运行 SQLite 查询等价性与异步落盘离线测试 =="
     $sqlTestExe = Join-Path $build 'gdib_sqlite_query_tests.exe'
-    $sqlTestSources = @((Join-Path $root 'tests\sqlite_query_test.cpp'), (Join-Path $root 'src\core\panel_model.cpp')) + $storeSources + $searchSources
+    $sqlTestSources = @($memoryQuery, (Join-Path $root 'tests\sqlite_query_test.cpp')) +
+        (Get-Objects ($storeSources + $searchSources + (Get-SourcePaths 'core\panel_model')))
     & $Compiler @flags -static -static-libgcc -static-libstdc++ -o $sqlTestExe @sqlTestSources $sqliteObj -lpsapi
     if ($LASTEXITCODE -ne 0) { throw "SQLite 查询测试编译失败" }
     $sqlWork = Join-Path $env:TEMP ("gdib-sql-test-" + $PID)
@@ -321,7 +345,7 @@ if ($Test) {
     $included = @('src\app\main.cpp', 'src\game\world_resources.cpp', 'src\game\vault_session.cpp',
                   'src\game\item_transfer.cpp', 'src\game\desc_refresh.cpp', 'src\game\loot_filter_service.cpp',
                   'src\game\hooks.cpp', 'src\ui\present.cpp') | ForEach-Object { Join-Path $root $_ }
-    $integrationSources = @($sources | Where-Object { $_ -notin $included }) +
+    $integrationSources = @(Get-Objects ($sources | Where-Object { $_ -notin $included })) +
         @((Join-Path $root 'tests\p1_regression.cpp'), (Join-Path $root 'tests\p1_storage.cpp'))
     $integrationExe = Join-Path $build 'gdib_p1_tests.exe'
     & $Compiler @flags -O1 -static -static-libgcc -static-libstdc++ `
@@ -340,10 +364,11 @@ if ($Test) {
     }
 
     Write-Host "== 运行脱离游戏宿主的 UI 模拟自动化测试（10 条用户旅程 + 安全存档副本闭环 + WARP 渲染） =="
-    $uiSimSources = @((Join-Path $root 'tests\ui_sim_test.cpp')) + $uiCommonSources
+    $uiSimSources = @($memoryQuery, (Join-Path $root 'tests\ui_sim_test.cpp')) + $uiCommonSources
+    $uiSimObjects = @(Build-Objects $uiSimSources 'ui-test' @('-DIMGUI_ENABLE_TEST_ENGINE','-O1'))
     $uiSimExe = Join-Path $build 'gdib_ui_sim_tests.exe'
     & $Compiler @flags -DIMGUI_ENABLE_TEST_ENGINE -O1 -static -static-libgcc -static-libstdc++ `
-        -o $uiSimExe @uiSimSources $sqliteObj `
+        -o $uiSimExe @uiSimObjects $sqliteObj `
         -ld3d11 -ldxgi -ld3dcompiler -lole32 -luuid -lgdi32 -luser32 -lshell32
     if ($LASTEXITCODE -ne 0) { throw 'UI 模拟测试编译失败' }
     $uiWork = [System.IO.Directory]::CreateTempSubdirectory('gdib-ui-sim-')
@@ -360,7 +385,7 @@ if ($Test) {
 
 if ($Sandbox) {
     Write-Host "== 编译独立 UI 沙盒（build/gdib_ui_sandbox.exe） =="
-    $sandboxSources = @((Join-Path $root 'tools\ui_sandbox.cpp'), $win32Backend) + $uiCommonSources
+    $sandboxSources = @($memoryQuery, (Join-Path $root 'tools\ui_sandbox.cpp')) + (Get-Objects ($uiCommonSources + $win32Backend))
     $sandboxExe = Join-Path $build 'gdib_ui_sandbox.exe'
     & $Compiler @flags -O2 -static -static-libgcc -static-libstdc++ `
         -o $sandboxExe @sandboxSources $sqliteObj `

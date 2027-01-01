@@ -184,13 +184,8 @@ bool parseLineValue(const std::string& s, double& lo, double& hi) {
 }
 
 int rarityIndex(const ItemRecord& it) {
-    switch (text::rarityOf(it)) {
-        case 4: return 1;
-        case 5: return 2;
-        case 6: return 3;
-        case 7: return 4;
-        default: return 0;
-    }
+    const auto cls = text::rarityOf(it);
+    return cls >= text::kNormalClass && cls <= text::kLegendaryClass ? int(cls - text::kNormalClass) : 0;
 }
 
 }  // namespace query

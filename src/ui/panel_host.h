@@ -10,7 +10,7 @@
 
 #include "core/item.h"
 #include "core/loot_filter.h"
-#include "core/store_port.h"
+#include "core/query_types.h"
 #include "core/store_types.h"
 #include "core/text.h"
 #include "core/user_prefs.h"
@@ -88,6 +88,31 @@ struct PanelHostSnapshot {
     ImeBarView ime;
 };
 
+class IPanelReader {
+public:
+    virtual ~IPanelReader() = default;
+    // ---- 只读库存与 SQLite 检索后端（供 PanelQueryStore 及详情卡片使用）
+    virtual bool readItem(uint32_t id, ItemRecord& out, bool withLines = true) const = 0;
+    virtual std::shared_ptr<const ItemList> readSnapshot(uint64_t* versionOut = nullptr) const = 0;
+    virtual std::vector<uint32_t> readQueuedIds() const = 0;
+    virtual std::vector<uint32_t> readNonAvailableIds() const = 0;
+    virtual bool queryIds(const DescQueryParams& params, DescQueryIdsResult& out) const = 0;
+    virtual bool listTypes(bool hardcore, std::vector<std::string>& outTypes,
+                           size_t* modeCount = nullptr) const = 0;
+    virtual bool fetchRows(const std::vector<uint32_t>& ids, std::vector<DescQueryRow>& outRows) const = 0;
+    virtual bool loadLines(uint32_t id, std::vector<TextLine>& outLines) const = 0;
+    virtual void interruptQuery() const = 0;
+    virtual void closeQueryConn() const = 0;
+};
+
+// 一帧内复用同一份只读快照。调用方持有快照期间返回的指针有效。
+inline const ItemRecord* findPanelItem(const std::shared_ptr<const ItemList>& items, uint32_t id) {
+    if (!items) return nullptr;
+    auto it = std::lower_bound(items->begin(), items->end(), id,
+                               [](const ItemPtr& p, uint32_t key) { return p->id < key; });
+    return it != items->end() && (*it)->id == id ? it->get() : nullptr;
+}
+
 class IPanelHost {
 public:
     virtual ~IPanelHost() = default;
@@ -122,18 +147,7 @@ public:
     virtual uintptr_t itemIconTexture(const ItemRecord& item, uint32_t* w, uint32_t* h) = 0;
     virtual uintptr_t overlayIconTexture(const ItemRecord& item, uint32_t* w, uint32_t* h) = 0;
 
-    // ---- 只读库存与 SQLite 检索后端（供 PanelQueryStore 及详情卡片使用）
-    virtual bool readItem(uint32_t id, ItemRecord& out, bool withLines = true) const = 0;
-    virtual std::shared_ptr<const ItemList> readSnapshot(uint64_t* versionOut = nullptr) const = 0;
-    virtual std::vector<uint32_t> readQueuedIds() const = 0;
-    virtual std::vector<uint32_t> readNonAvailableIds() const = 0;
-    virtual bool queryIds(const DescQueryParams& params, DescQueryIdsResult& out) const = 0;
-    virtual bool listTypes(bool hardcore, std::vector<std::string>& outTypes,
-                           size_t* modeCount = nullptr) const = 0;
-    virtual bool fetchRows(const std::vector<uint32_t>& ids, std::vector<DescQueryRow>& outRows) const = 0;
-    virtual bool loadLines(uint32_t id, std::vector<TextLine>& outLines) const = 0;
-    virtual void interruptQuery() const = 0;
-    virtual void closeQueryConn() const = 0;
+    virtual const IPanelReader& reader() const = 0;
 
     // ---- 可选慢查询性能日志（离线模拟默认空操作）
     virtual void logQueryPerf(uint64_t ver, uint64_t seq, size_t matchedRows, size_t modeCount,

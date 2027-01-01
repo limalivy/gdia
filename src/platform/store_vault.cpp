@@ -1,6 +1,7 @@
 // 通用双槽存储引擎（2 GSV + 4 WAL）：100% 后端无关，本地磁盘与 Steam 云走完全一致的状态机与恢复路径。
 // 规范见 docs/store-v3-design.md。
 #include "platform/store_internal.h"
+#include "core/query_port.h"
 #include "platform/store_control.h"
 
 #include <windows.h>

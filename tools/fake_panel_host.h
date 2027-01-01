@@ -1,4 +1,5 @@
 #pragma once
+#include "memory_query.h"
 // 脱离游戏宿主的内存面板替身（供 tests/ui_sim_test.cpp 与 tools/ui_sandbox.cpp 共用）：
 // 复用 core/query 与 core/panel_model 实现真实筛选/拼音/属性/分组/排序语义，支持虚拟时钟与故障注入。
 
@@ -46,7 +47,9 @@ struct HostCommand {
     PanelLayoutPrefs layout{};
 };
 
-class FakePanelHost final : public overlay::IPanelHost {
+class FakePanelHost final : public overlay::IPanelHost, public overlay::IPanelReader {
+public:
+    const overlay::IPanelReader& reader() const override { return *this; }
 public:
     FakePanelHost() {
         snap_.nowMs = 10000;
@@ -458,35 +461,7 @@ public:
         size_t modeCnt = 0;
         listTypes(params.hardcore, types, &modeCnt);
 
-        panel::Query q;
-        q.search = params.search;
-        q.statName = params.statName;
-        q.statMin = params.statMin;
-        q.statMax = params.statMax;
-        q.type = 0;
-        if (!params.typeLabel.empty()) {
-            for (size_t i = 0; i < types.size(); ++i) {
-                if (types[i] == params.typeLabel) {
-                    q.type = static_cast<int>(i) + 1;
-                    break;
-                }
-            }
-            if (q.type == 0) {
-                out.ok = true;
-                out.modeCount = modeCnt;
-                return true;
-            }
-        }
-        for (int i = 0; i < 5; ++i) q.rar[i] = params.rar[i];
-        q.socketedOnly = params.socketedOnly;
-        q.ascendedOnly = params.ascendedOnly;
-        q.pinnedId = params.pinnedId;
-        q.levelMin = params.levelMin;
-        q.levelMax = params.levelMax;
-        q.hardcore = params.hardcore;
-        q.sort = (params.sort == 4) ? 0 : params.sort;
-
-        const auto rows = panel::compute(*items_, types, q);
+        const auto rows = panel::compute(*items_, params);
         out.ok = true;
         out.modeCount = modeCnt;
         out.ids.reserve(rows.size());

@@ -1,6 +1,7 @@
 // 描述缓存与 SQLite schema v2 查询引擎（纯本机派生可重建，与底层本地/Steam 存储完全解耦）。
 #include "core/pinyin.h"
 #include "core/query.h"
+#include "core/query_port.h"
 #include "core/store_port.h"
 #include "core/text.h"
 
@@ -149,12 +150,10 @@ DescQueryError classifyDescSqliteError(int rc, const std::string& path) {
     return DescQueryError::IoOrOther;
 }
 
-char descLowerAscii(char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c; }
-
 std::string descToLowerAscii(std::string_view sv) {
     std::string out;
     out.resize(sv.size());
-    for (size_t i = 0; i < sv.size(); ++i) out[i] = descLowerAscii(sv[i]);
+    for (size_t i = 0; i < sv.size(); ++i) out[i] = text::lowerAscii(sv[i]);
     return out;
 }
 
@@ -290,7 +289,7 @@ void descBuildSearchText(const ItemRecord& r, const std::string& dispName, std::
     for (const auto& l : r.lines) est += l.text.size() + 1;
     out.reserve(est);
     auto appendLower = [&](const std::string& s) {
-        for (char c : s) out.push_back(descLowerAscii(c));
+        for (char c : s) out.push_back(text::lowerAscii(c));
         out.push_back('\n');
     };
     appendLower(dispName);
@@ -1799,7 +1798,7 @@ bool descQueryIds(const DescQueryParams& params, DescQueryIdsResult& out) {
     }
     const std::string statLc = descToLowerAscii(params.statName);
     const bool hasStat = !statLc.empty();
-    const bool rangeActive = (params.statMin != -999999) || (params.statMax != 999999);
+    const bool rangeActive = (params.statMin != panel::kStatMinDefault) || (params.statMax != panel::kStatMaxDefault);
     const bool hasTextScan = !tokens.empty() || hasStat;
 
     const bool forceSeqScan = hasTextScan;

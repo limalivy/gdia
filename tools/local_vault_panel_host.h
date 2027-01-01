@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "app/panel_reader.h"
 #include "core/library.h"
 #include "core/store_port.h"
 #include "platform/store_control.h"
@@ -20,7 +21,7 @@
 
 namespace gdia::tools {
 
-class LocalVaultPanelHost final : public overlay::IPanelHost {
+class LocalVaultPanelHost : public overlay::IPanelHost {
 public:
     LocalVaultPanelHost(const std::string& tempCopyDir, bool useVirtualClock = false,
                         const char* commitTag = "sandbox")
@@ -128,26 +129,7 @@ public:
     uintptr_t itemIconTexture(const ItemRecord&, uint32_t*, uint32_t*) override { return 0; }
     uintptr_t overlayIconTexture(const ItemRecord&, uint32_t*, uint32_t*) override { return 0; }
 
-    bool readItem(uint32_t id, ItemRecord& out, bool withLines) const override { return lib::read(id, out, withLines); }
-    std::shared_ptr<const ItemList> readSnapshot(uint64_t* versionOut) const override {
-        return lib::snapshot(versionOut);
-    }
-    std::vector<uint32_t> readQueuedIds() const override { return lib::queuedIds(); }
-    std::vector<uint32_t> readNonAvailableIds() const override { return lib::nonAvailableIds(); }
-    bool queryIds(const DescQueryParams& params, DescQueryIdsResult& out) const override {
-        return descQueryIds(params, out);
-    }
-    bool listTypes(bool hc, std::vector<std::string>& outTypes, size_t* modeCount) const override {
-        return descListTypes(hc, outTypes, modeCount);
-    }
-    bool fetchRows(const std::vector<uint32_t>& ids, std::vector<DescQueryRow>& outRows) const override {
-        return descFetchRows(ids, outRows);
-    }
-    bool loadLines(uint32_t id, std::vector<TextLine>& outLines) const override {
-        return descLoadLines(id, outLines);
-    }
-    void interruptQuery() const override { descInterruptQuery(); }
-    void closeQueryConn() const override { descCloseQueryConn(); }
+    const overlay::IPanelReader& reader() const override { return app::panelReader(); }
 
 private:
     std::string dir_;

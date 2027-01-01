@@ -21,7 +21,9 @@
 #include <sqlite3.h>
 
 #include "core/library.h"
+#include "core/query_port.h"
 #include "core/store_port.h"
+#include "panel_host_delegate.h"
 #include "platform/store_control.h"
 #include "platform/user_prefs.h"
 #include "platform/win_utf8.h"
@@ -302,6 +304,11 @@ void testJourney2_SearchDebounceFiltersAndPaging() {
 
     // 虚拟时钟验证 120ms 文本防抖：改动关键词后 +50ms 不发查，+120ms 精确触发一次查询
     const int callsBefore = host.queryCalls;
+    // 清空后的缓冲区可能仍有旧文字，实际条件没有改变，不应触发查询。
+    state.search[1] = 'x';
+    state.statName[3] = 'y';
+    drv.stepFake(host, state, 2);
+    check(!state.query.debouncePending() && host.queryCalls == callsBefore, "空筛选忽略末尾残留字节");
     std::snprintf(state.search, sizeof(state.search), "%s", "烈焰断钢剑");
     drv.step(host, state, 1);  // t = nowMs，登记防抖截止 nowMs + 120
     check(state.query.debouncePending() && host.queryCalls == callsBefore,
@@ -1193,9 +1200,9 @@ void testAuditUiRegressions(const std::string& workRoot) {
         LocalVaultPanelHost baseHost(e301Dir, /*useVirtualClock=*/true, "a02");
         check(baseHost.opened() && lib::count() == 3, "A02: 打开 3 件本地库");
 
-        class E301PreviewHost final : public IPanelHost {
+        class E301PreviewHost final : public PanelHostDelegate {
         public:
-            explicit E301PreviewHost(LocalVaultPanelHost& inner) : inner_(inner) {}
+            using PanelHostDelegate::PanelHostDelegate;
             bool e301ReadOnly = true;
             uint64_t verOverride = 1;
             uint64_t genOverride = 1;
@@ -1212,32 +1219,13 @@ void testAuditUiRegressions(const std::string& workRoot) {
                 }
                 return s;
             }
-            void setPanelRect(int32_t l, int32_t t, int32_t r, int32_t b) override { inner_.setPanelRect(l, t, r, b); }
-            void requestClosePanel() override { inner_.requestClosePanel(); }
-            void requestInsert(uint32_t id) override { inner_.requestInsert(id); }
-            void cancelPendingInserts() override { inner_.cancelPendingInserts(); }
-            void requestDelete(uint32_t id) override { inner_.requestDelete(id); }
-            void clearDeleteFailed() override { inner_.clearDeleteFailed(); }
-            void requestStoreRecovery(StoreRecoveryAction a) override { inner_.requestStoreRecovery(a); }
-            void dismissStoreNotice() override { inner_.dismissStoreNotice(); }
-            void dismissStoreSwitchNotice() override { inner_.dismissStoreSwitchNotice(); }
-            void requestRefresh() override { inner_.requestRefresh(); }
-            void clearRefreshFailed() override { inner_.clearRefreshFailed(); }
-            void requestRepairDescIndex() override { inner_.requestRepairDescIndex(); }
-            bool setGroundPickupEnabled(bool v) override { return inner_.setGroundPickupEnabled(v); }
-            bool setExclusiveFsImeSuppress(bool v) override { return inner_.setExclusiveFsImeSuppress(v); }
-            bool setLootFilterConfig(const loot_filter::Config& c) override { return inner_.setLootFilterConfig(c); }
-            bool savePanelLayout(const PanelLayoutPrefs& p) override { return inner_.savePanelLayout(p); }
-            const text::Color* textStyleColor(uint32_t c) const override { return inner_.textStyleColor(c); }
-            uintptr_t itemIconTexture(const ItemRecord& i, uint32_t* w, uint32_t* h) override { return inner_.itemIconTexture(i, w, h); }
-            uintptr_t overlayIconTexture(const ItemRecord& i, uint32_t* w, uint32_t* h) override { return inner_.overlayIconTexture(i, w, h); }
             bool readItem(uint32_t id, ItemRecord& out, bool wl) const override {
                 if (e301ReadOnly && id != 1) return false;
-                return inner_.readItem(id, out, wl);
+                return inner_.reader().readItem(id, out, wl);
             }
             std::shared_ptr<const ItemList> readSnapshot(uint64_t* vo) const override {
                 if (vo) *vo = verOverride;
-                auto full = inner_.readSnapshot(nullptr);
+                auto full = inner_.reader().readSnapshot(nullptr);
                 if (!e301ReadOnly || !full) return full;
                 auto partial = std::make_shared<ItemList>();
                 for (const auto& it : *full) {
@@ -1245,16 +1233,6 @@ void testAuditUiRegressions(const std::string& workRoot) {
                 }
                 return partial;
             }
-            std::vector<uint32_t> readQueuedIds() const override { return inner_.readQueuedIds(); }
-            std::vector<uint32_t> readNonAvailableIds() const override { return inner_.readNonAvailableIds(); }
-            bool queryIds(const DescQueryParams& p, DescQueryIdsResult& o) const override { return inner_.queryIds(p, o); }
-            bool listTypes(bool hc, std::vector<std::string>& t, size_t* mc) const override { return inner_.listTypes(hc, t, mc); }
-            bool fetchRows(const std::vector<uint32_t>& ids, std::vector<DescQueryRow>& rows) const override { return inner_.fetchRows(ids, rows); }
-            bool loadLines(uint32_t id, std::vector<TextLine>& lines) const override { return inner_.loadLines(id, lines); }
-            void interruptQuery() const override { inner_.interruptQuery(); }
-            void closeQueryConn() const override { inner_.closeQueryConn(); }
-        private:
-            LocalVaultPanelHost& inner_;
         };
 
         E301PreviewHost previewHost(baseHost);

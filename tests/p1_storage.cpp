@@ -1,3 +1,4 @@
+#include "core/query_port.h"
 // 只在独立测试进程中验证 SQLite 并发点查、无 return.pending 与 50 万件 / 100 MiB 主档体积上限，不向 DLL 增加测试入口。
 #include "core/library.h"
 #include "platform/steam_cloud.h"

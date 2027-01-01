@@ -13,24 +13,6 @@ double elapsedMs(SteadyClock::duration d) {
     return std::chrono::duration<double, std::milli>(d).count();
 }
 
-DescQueryParams paramsFromFilterKey(const FilterKey& cur) {
-    DescQueryParams params;
-    params.search = cur.search;
-    params.statName = cur.stat;
-    params.statMin = cur.smin;
-    params.statMax = cur.smax;
-    params.typeLabel = cur.type;
-    for (int i = 0; i < 5; ++i) params.rar[i] = cur.rar[i];
-    params.socketedOnly = cur.socketedOnly;
-    params.ascendedOnly = cur.ascendedOnly;
-    params.pinnedId = cur.pinnedId;
-    params.levelMin = cur.lmin;
-    params.levelMax = cur.lmax;
-    params.hardcore = (cur.hc != 0);
-    params.sort = cur.sort;
-    return params;
-}
-
 }  // namespace
 
 bool collectMatches(const IPanelHost& host, DescQueryIdsResult& res, const DescQueryParams& params,
@@ -40,15 +22,14 @@ bool collectMatches(const IPanelHost& host, DescQueryIdsResult& res, const DescQ
     std::shared_ptr<const ItemList> items;
     if (needSnapshot) {
         uint64_t snapshotVer = 0;
-        items = host.readSnapshot(&snapshotVer);
+        items = host.reader().readSnapshot(&snapshotVer);
         if (!items || snapshotVer != ver) return false;
         if (restrictToSnapshot) {
             std::vector<uint32_t> filtered;
             filtered.reserve(res.ids.size());
             for (uint32_t id : res.ids) {
-                const auto found = std::lower_bound(items->begin(), items->end(), id,
-                                                    [](const ItemPtr& r, uint32_t key) { return r->id < key; });
-                if (found != items->end() && (*found)->id == id && (*found)->hardcore == params.hardcore) {
+                const auto* item = findPanelItem(items, id);
+                if (item && item->hardcore == params.hardcore) {
                     filtered.push_back(id);
                 }
             }
@@ -85,7 +66,7 @@ void PanelQueryStore::stopJoinableWorker() {
         {
             std::lock_guard<std::mutex> lk(worker_->mu);
             worker_->stopRequested = true;
-            if (worker_->host) worker_->host->interruptQuery();
+            if (worker_->host) worker_->host->reader().interruptQuery();
         }
         worker_->cv.notify_all();
         joinableThread_.join();
@@ -160,8 +141,8 @@ bool PanelQueryStore::syncDataVersion(const IPanelHost& host, uint64_t curVer, s
     nonAvailLoaded_ = true;
     queuedIds_.clear();
     returnedIds_.clear();
-    for (uint32_t id : host.readQueuedIds()) queuedIds_.insert(id);
-    for (uint32_t id : host.readNonAvailableIds()) {
+    for (uint32_t id : host.reader().readQueuedIds()) queuedIds_.insert(id);
+    for (uint32_t id : host.reader().readNonAvailableIds()) {
         if (queuedIds_.find(id) == queuedIds_.end()) returnedIds_.insert(id);
     }
     pageCache_.invalidate();
@@ -261,8 +242,6 @@ void PanelQueryStore::ensureWorkerStarted(const IPanelHost& host) {
             uint64_t seq = 0;
             uint64_t ver = 0;
             bool needTypes = false;
-            bool grouped = false;
-            bool restrictToSnapshot = false;
             bool resetConn = false;
             const IPanelHost* runHost = nullptr;
             DescQueryParams params;
@@ -275,8 +254,6 @@ void PanelQueryStore::ensureWorkerStarted(const IPanelHost& host) {
                 seq = st->reqSeq;
                 ver = st->reqVer;
                 needTypes = st->reqNeedTypes;
-                grouped = st->reqGrouped;
-                restrictToSnapshot = st->reqRestrictToSnapshot;
                 params = st->reqParams;
                 resetConn = st->reqResetConn;
                 runHost = st->host;
@@ -285,47 +262,16 @@ void PanelQueryStore::ensureWorkerStarted(const IPanelHost& host) {
             if (!runHost) continue;
             // 释放锁后再关闭旧查询连接，避免渲染线程拉取结果时卡在队列锁上
             if (resetConn) {
-                runHost->closeQueryConn();
+                runHost->reader().closeQueryConn();
                 std::lock_guard<std::mutex> lk(st->mu);
                 ++st->doneResetCount;
             }
             if (seq == 0 || (seq == lastRunSeq && !resetConn)) continue;
             lastRunSeq = seq;
-            const auto started = SteadyClock::now();
-            std::vector<std::string> types;
-            bool gotTypes = false;
-            if (needTypes) gotTypes = runHost->listTypes(params.hardcore, types, nullptr);
-
-            DescQueryIdsResult res;
-            const bool ok = runHost->queryIds(params, res);
-            if (!ok && res.interrupted) {
-                // 热切库、增量写或重建缓存也可打断查询。若尚无更新请求，重试本次序号。
+            if (!executeQuery(*st, *runHost, seq, ver, needTypes, params)) {
+                // 切库或写入打断了查询。仅在没有新请求时重试。
                 std::lock_guard<std::mutex> lk(st->mu);
-                if (st->stopRequested) break;
                 if (seq == st->reqSeq) lastRunSeq = 0;
-                continue;
-            }
-            size_t matchedCount = 0;
-            panel::GroupedRows groups;
-            if (ok && !collectMatches(*runHost, res, params, grouped, ver, groups, matchedCount, restrictToSnapshot))
-                continue;
-
-            const double ms = elapsedMs(SteadyClock::now() - started);
-            std::lock_guard<std::mutex> lk(st->mu);
-            if (seq != st->reqSeq) continue;  // 已有更新请求排队，丢弃过时结果
-            st->doneSeq = seq;
-            st->doneVer = ver;
-            st->hasDone = true;
-            st->doneOk = ok;
-            st->doneError = ok ? DescQueryError::None : res.error;
-            st->doneHasTypes = gotTypes;
-            st->doneGrouped = grouped;
-            st->doneMode = params.hardcore ? 1 : 0;
-            st->doneMs = ms;
-            if (gotTypes) st->doneTypes = std::move(types);
-            if (ok) {
-                st->doneMatchedCount = matchedCount;
-                st->doneGroups = std::move(groups);
             }
         }
     };
@@ -336,78 +282,64 @@ void PanelQueryStore::ensureWorkerStarted(const IPanelHost& host) {
     }
 }
 
-void PanelQueryStore::runQueryInline(const IPanelHost& host, uint64_t seq, uint64_t ver, bool needTypes,
-                                     bool grouped, bool restrictToSnapshot, const DescQueryParams& params) {
+bool PanelQueryStore::executeQuery(WorkerState& state, const IPanelHost& host, uint64_t seq, uint64_t ver,
+                                   bool needTypes, const DescQueryParams& params) {
     const auto started = SteadyClock::now();
     std::vector<std::string> types;
     bool gotTypes = false;
-    if (needTypes) gotTypes = host.listTypes(params.hardcore, types, nullptr);
+    if (needTypes) gotTypes = host.reader().listTypes(params.hardcore, types, nullptr);
 
     DescQueryIdsResult res;
-    const bool ok = host.queryIds(params, res);
-    if (!ok && res.interrupted) return;
+    const bool ok = host.reader().queryIds(params, res);
+    if (!ok && res.interrupted) return false;
 
     size_t matchedCount = 0;
     panel::GroupedRows groups;
-    if (ok && !collectMatches(host, res, params, grouped, ver, groups, matchedCount, restrictToSnapshot)) return;
+    if (ok && !collectMatches(host, res, params, params.grouped, ver, groups, matchedCount,
+                              params.restrictToSnapshot)) return true;
 
     const double ms = elapsedMs(SteadyClock::now() - started);
-    std::lock_guard<std::mutex> lk(worker_->mu);
-    worker_->doneSeq = seq;
-    worker_->doneVer = ver;
-    worker_->hasDone = true;
-    worker_->doneOk = ok;
-    worker_->doneError = ok ? DescQueryError::None : res.error;
-    worker_->doneHasTypes = gotTypes;
-    worker_->doneGrouped = grouped;
-    worker_->doneMode = params.hardcore ? 1 : 0;
-    worker_->doneMs = ms;
-    if (gotTypes) worker_->doneTypes = std::move(types);
+    std::lock_guard<std::mutex> lk(state.mu);
+    if (seq != state.reqSeq) return true;
+    state.doneSeq = seq;
+    state.doneVer = ver;
+    state.hasDone = true;
+    state.doneOk = ok;
+    state.doneError = ok ? DescQueryError::None : res.error;
+    state.doneHasTypes = gotTypes;
+    state.doneGrouped = params.grouped;
+    state.doneMode = params.hardcore ? 1 : 0;
+    state.doneMs = ms;
+    if (gotTypes) state.doneTypes = std::move(types);
     if (ok) {
-        worker_->doneMatchedCount = matchedCount;
-        worker_->doneGroups = std::move(groups);
+        state.doneMatchedCount = matchedCount;
+        state.doneGroups = std::move(groups);
     }
+    return true;
 }
 
 void PanelQueryStore::submitQuery(const IPanelHost& host, const DescQueryParams& params, uint64_t ver,
-                                  bool needTypes, bool grouped, bool restrictToSnapshot) {
-    if (mode_ == QueryExecMode::SyncInline) {
-        uint64_t seq = 0;
-        {
-            std::lock_guard<std::mutex> lk(worker_->mu);
-            seq = ++worker_->reqSeq;
-            worker_->reqVer = ver;
-            worker_->reqNeedTypes = needTypes;
-            worker_->reqGrouped = grouped;
-            worker_->reqRestrictToSnapshot = restrictToSnapshot;
-            worker_->reqParams = params;
-        }
-        submittedSeq_ = seq;
-        submittedVer_ = ver;
-        runQueryInline(host, seq, ver, needTypes, grouped, restrictToSnapshot, params);
-        return;
-    }
-
-    ensureWorkerStarted(host);
+                                 bool needTypes) {
+    const bool async = mode_ != QueryExecMode::SyncInline;
+    if (async) ensureWorkerStarted(host);
     {
         std::lock_guard<std::mutex> lk(worker_->mu);
         submittedSeq_ = ++worker_->reqSeq;
         worker_->reqVer = ver;
         worker_->reqNeedTypes = needTypes;
-        worker_->reqGrouped = grouped;
-        worker_->reqRestrictToSnapshot = restrictToSnapshot;
         worker_->reqParams = params;
-        host.interruptQuery();  // 发布请求和中断旧查询互斥，新查询不会吃到旧中断
+        if (async) host.reader().interruptQuery();
     }
     submittedVer_ = ver;
-    worker_->cv.notify_one();
+    if (async) worker_->cv.notify_one();
+    else executeQuery(*worker_, host, submittedSeq_, ver, needTypes, params);
 }
 
-void PanelQueryStore::updateAndDispatch(const IPanelHost& host, const FilterKey& cur, uint64_t curVer,
+void PanelQueryStore::updateAndDispatch(const IPanelHost& host, const DescQueryParams& cur, uint64_t curVer,
                                         uint64_t nowMs, size_t totalCount, bool busy, bool repairingIndex,
                                         bool versionChanged, uint32_t& selectedId, bool& selectedInMatches) {
     if (totalCount == 0 || busy || repairingIndex) return;
-    const bool needTypes = !typesLoaded_ || typesMode_ != cur.hc || typesVer_ != curVer;
+    const bool needTypes = !typesLoaded_ || typesMode_ != cur.hardcore || typesVer_ != curVer;
     const bool filterChanged = !hasLastFilter_ || !(cur == lastFilter_);
     bool dispatched = false;
     if (submittedVer_ != curVer || filterChanged) {
@@ -419,23 +351,23 @@ void PanelQueryStore::updateAndDispatch(const IPanelHost& host, const FilterKey&
             debounceDueMs_ = nowMs + 120;  // 防抖结束、提交新请求时再中断旧查询
         } else {
             debouncePending_ = false;
-            submitQuery(host, paramsFromFilterKey(cur), curVer, needTypes, cur.grouped, cur.restrictToSnapshot);
+            submitQuery(host, cur, curVer, needTypes);
             dispatched = true;
         }
     } else if (debouncePending_ && nowMs >= debounceDueMs_) {
         debouncePending_ = false;
-        submitQuery(host, paramsFromFilterKey(cur), curVer, needTypes, cur.grouped, cur.restrictToSnapshot);
+        submitQuery(host, cur, curVer, needTypes);
         dispatched = true;
     }
 
     if (dispatched && mode_ == QueryExecMode::SyncInline) {
-        pollCompleted(host, cur.hc, curVer, versionChanged, selectedId, selectedInMatches);
+        pollCompleted(host, cur.hardcore, curVer, versionChanged, selectedId, selectedInMatches);
     }
 }
 
 void PanelQueryStore::requestReconnect(const IPanelHost& host) {
     if (mode_ == QueryExecMode::SyncInline) {
-        host.closeQueryConn();
+        host.reader().closeQueryConn();
         std::lock_guard<std::mutex> lk(worker_->mu);
         ++worker_->doneResetCount;
         return;
@@ -444,7 +376,7 @@ void PanelQueryStore::requestReconnect(const IPanelHost& host) {
     {
         std::lock_guard<std::mutex> lk(worker_->mu);
         worker_->reqResetConn = true;
-        host.interruptQuery();
+        host.reader().interruptQuery();
     }
     worker_->cv.notify_one();
 }
@@ -469,7 +401,7 @@ const DescQueryRow* PanelQueryStore::listRow(const IPanelHost& host, size_t inde
         const size_t end = std::min(ids.size(), start + kWindowSize);
         std::vector<uint32_t> slice(ids.begin() + start, ids.begin() + end);
         std::vector<DescQueryRow> fetched;
-        if (!host.fetchRows(slice, fetched)) {
+        if (!host.reader().fetchRows(slice, fetched)) {
             pageCache_.retryAfterMs = nowMs > 0 ? (nowMs + kPointRetryBackoffMs) : 0;
             return nullptr;
         }
@@ -508,7 +440,7 @@ const ItemRecord* PanelQueryStore::loadDetailSlot(const IPanelHost& host, int sl
     if (slot.valid && slot.id == id && slot.ver == ver) {
         if (slot.record.hardcore != hardcore) return nullptr;
         if (!slot.linesLoaded && (nowMs == 0 || slot.retryAfterMs == 0 || nowMs >= slot.retryAfterMs)) {
-            if (host.loadLines(id, slot.record.lines)) {
+            if (host.reader().loadLines(id, slot.record.lines)) {
                 slot.linesLoaded = true;
                 slot.retryAfterMs = 0;
             } else {
@@ -518,13 +450,13 @@ const ItemRecord* PanelQueryStore::loadDetailSlot(const IPanelHost& host, int sl
         return &slot.record;
     }
     ItemRecord rec;
-    if (!host.readItem(id, rec, true) || rec.hardcore != hardcore) {
+    if (!host.reader().readItem(id, rec, true) || rec.hardcore != hardcore) {
         slot.valid = false;
         slot.linesLoaded = false;
         slot.retryAfterMs = 0;
         return nullptr;
     }
-    const bool linesOk = !rec.lines.empty() || host.loadLines(id, rec.lines);
+    const bool linesOk = !rec.lines.empty() || host.reader().loadLines(id, rec.lines);
     if (!linesOk && slot.valid && slot.id == id && slot.linesLoaded && slot.record.hardcore == hardcore) {
         // 已有同件有效详情时保留旧展示，退避后重拉新版本，避免瞬态锁库导致详情闪空
         slot.retryAfterMs = nowMs > 0 ? (nowMs + kPointRetryBackoffMs) : 0;
@@ -541,7 +473,10 @@ const ItemRecord* PanelQueryStore::loadDetailSlot(const IPanelHost& host, int sl
 
 uint64_t PanelQueryStore::submitForTest(const IPanelHost& host, const DescQueryParams& params, uint64_t ver,
                                         bool needTypes, bool grouped, bool restrictToSnapshot) {
-    submitQuery(host, params, ver, needTypes, grouped, restrictToSnapshot);
+    auto request = params;
+    request.grouped = grouped;
+    request.restrictToSnapshot = restrictToSnapshot;
+    submitQuery(host, request, ver, needTypes);
     return submittedSeq_;
 }
 

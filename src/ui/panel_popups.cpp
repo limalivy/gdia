@@ -102,7 +102,6 @@ void drawLootFilterOption(IPanelHost& host, const PanelHostSnapshot& snap, Panel
     std::snprintf(thresholdPreview, sizeof(thresholdPreview), "%d", cfg.maxOwnedToShow);
     ImGui::SetNextItemWidth(84.0f);
     if (ImGui::BeginCombo("##loot_filter_max", thresholdPreview)) {
-        popups.modalOpen = true;
         for (int n = loot_filter::kMinOwnedThreshold; n <= loot_filter::kMaxOwnedThreshold; ++n) {
             char label[16];
             std::snprintf(label, sizeof(label), "%d", n);
@@ -133,7 +132,6 @@ void drawLootFilterOption(IPanelHost& host, const PanelHostSnapshot& snap, Panel
     ImGui::SameLine();
     ImGui::SetNextItemWidth(176.0f);
     if (ImGui::BeginCombo("##loot_filter_rarities", rarityPreview.c_str())) {
-        popups.modalOpen = true;
         ImGui::PushStyleColor(ImGuiCol_CheckMark, colorForClass(host, 5));
         if (ImGui::Checkbox("特绿", &cfg.showMonsterInfrequent)) changed = true;
         ImGui::PopStyleColor();
@@ -341,7 +339,6 @@ void drawGroupComparison(IPanelHost& host, const PanelHostSnapshot& snap, PanelP
         return;
     }
 
-    popups.modalOpen = true;
     if (!open || ImGui::IsKeyPressed(ImGuiKey_Escape) ||
         comparison.session != panelSession || comparison.hardcore != hardcore) {
         ImGui::CloseCurrentPopup();
@@ -392,6 +389,7 @@ void drawGroupComparison(IPanelHost& host, const PanelHostSnapshot& snap, PanelP
         ImGui::TableNextRow(ImGuiTableRowFlags_Headers);
         ImGui::TableNextColumn();
         ImGui::TextUnformatted("属性");
+        const auto items = host.reader().readSnapshot();
         for (int index : comparison.order) {
             if (!ImGui::TableNextColumn()) continue;
             const auto& column = comparison.columns[index];
@@ -402,13 +400,13 @@ void drawGroupComparison(IPanelHost& host, const PanelHostSnapshot& snap, PanelP
                 ImGui::Text("#%zu", number);
             drawGameText(column.name, colorForClass(host, column.rarityClass));
             ImGui::TextDisabled("Lv %u", column.level);
-            ItemRecord current;
-            if (!host.readItem(column.id, current, false) || current.hardcore != hardcore) {
+            const auto* current = findPanelItem(items, column.id);
+            if (!current || current->hardcore != hardcore) {
                 ImGui::TextDisabled("已离库");
                 continue;
             }
             ImGui::PushID(static_cast<int>(column.id));
-            drawReturnButton(host, snap.world, current, blocked || panning, false, refreshing);
+            drawReturnButton(host, snap.world, *current, blocked || panning, false, refreshing);
             ImGui::PopID();
         }
 
@@ -527,8 +525,8 @@ bool drawGroupPane(IPanelHost& host, const PanelHostSnapshot& snap, PanelPopupSt
         const size_t first = cache.page * kComparisonPageSize;
         for (size_t i = first; i < std::min(members.size(), first + kComparisonPageSize); ++i) {
             ItemRecord item;
-            if (!host.readItem(members[i], item, true) || item.hardcore != hardcore) continue;
-            if (item.lines.empty() && !host.loadLines(item.id, item.lines)) {
+            if (!host.reader().readItem(members[i], item, true) || item.hardcore != hardcore) continue;
+            if (item.lines.empty() && !host.reader().loadLines(item.id, item.lines)) {
                 cache.linesIncomplete = true;
             }
             cache.records.push_back(std::move(item));
@@ -538,7 +536,7 @@ bool drawGroupPane(IPanelHost& host, const PanelHostSnapshot& snap, PanelPopupSt
                (snap.nowMs == 0 || cache.retryAfterMs == 0 || snap.nowMs >= cache.retryAfterMs)) {
         bool anyFailed = false;
         for (auto& item : cache.records) {
-            if (item.lines.empty() && !host.loadLines(item.id, item.lines)) {
+            if (item.lines.empty() && !host.reader().loadLines(item.id, item.lines)) {
                 anyFailed = true;
             }
         }
@@ -597,7 +595,7 @@ void handleDeleteShortcut(PanelPopupState& popups, const ItemRecord* sel, bool b
                           bool inGridGroupedItem, uint64_t nowMs) {
     // 同款组没有单件焦点，翻页后代表件甚至不可见。只能用具体卡片的删除按钮。
     if (blocked || !sel || inGridGroupedItem) return;
-    if (!popups.modalOpen && !popups.confirmDelete &&
+    if (!ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup) && !popups.confirmDelete &&
         sel->returnState == ReturnState::Available &&
         !ImGui::GetIO().WantTextInput && ImGui::IsKeyPressed(ImGuiKey_Delete)) {
         if (nowMs >= popups.deleteEnabledAt) {
@@ -619,7 +617,6 @@ void drawDeleteConfirmation(IPanelHost& host, PanelPopupState& popups, bool bloc
         }
     }
     if (ImGui::BeginPopupModal("确认删除装备", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-        popups.modalOpen = true;
         if (!popups.confirmDelete || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
             popups.confirmDelete = 0;
             ImGui::CloseCurrentPopup();
@@ -648,134 +645,9 @@ void drawDeleteConfirmation(IPanelHost& host, PanelPopupState& popups, bool bloc
     }
 }
 
-void drawImportNotice(const PanelVaultView& vault, PanelPopupState& popups) {
-    // 每次启动只检查一批。关闭只影响当前提示，不取消导入也不干预存档保护；热切换库或消息更新时重新展示。
-    if (!vault.storeInitialized) return;
-    const std::string& message = vault.storeUi.importMessage;
-    if (message.empty()) return;
-    const uint64_t gen = vault.generation;
-    if (popups.dismissedImportGen == gen && popups.dismissedImportMessage == message) return;
-
-    const bool isFailure = message.rfind("导入失败", 0) == 0;
-    const bool hasWarnCode = message.find("[E6") != std::string::npos;
-    const ImVec4 msgColor = isFailure ? panelStyle::color(panelStyle::danger)
-                                      : hasWarnCode ? panelStyle::color(panelStyle::goldHot)
-                                                    : ImVec4(0.42f, 0.82f, 0.56f, 1.0f);
-
-    if (ImGui::BeginTable("##importNotice", 2, ImGuiTableFlags_NoSavedSettings)) {
-        const float width = ImGui::CalcTextSize("关闭").x + 2 * ImGui::GetStyle().FramePadding.x;
-        ImGui::TableSetupColumn("##message", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("##dismiss", ImGuiTableColumnFlags_WidthFixed, width);
-        ImGui::TableNextColumn();
-        ImGui::AlignTextToFramePadding();
-        ImGui::PushStyleColor(ImGuiCol_Text, msgColor);
-        ImGui::TextWrapped("%s", message.c_str());
-        ImGui::PopStyleColor();
-        ImGui::TableNextColumn();
-        if (textButton("关闭##dismissImport", panelStyle::goldHot)) {
-            popups.dismissedImportGen = gen;
-            popups.dismissedImportMessage = message;
-        }
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("仅隐藏此提示，不会影响导入结果。");
-        ImGui::EndTable();
-    }
-}
-
-void drawStoreRecoveryBanner(IPanelHost& host, PanelPopupState& popups, bool busy,
-                             const StoreRecoveryUiState& ui) {
-    const StoreStatus& st = ui.status;
-    const bool lockActions = busy || ui.pending;
-
-    if (st.primaryAction != StoreRecoveryAction::None || st.secondaryAction != StoreRecoveryAction::None) {
-        bool drewFirst = false;
-        if (st.primaryAction != StoreRecoveryAction::None && st.primaryLabel && st.primaryLabel[0]) {
-            ImGui::BeginDisabled(lockActions);
-            if (ImGui::Button(ui.pending ? "正在处理..." : st.primaryLabel)) {
-                host.requestStoreRecovery(st.primaryAction);
-            }
-            ImGui::EndDisabled();
-            drewFirst = true;
-        }
-        if (st.secondaryAction != StoreRecoveryAction::None && st.secondaryLabel && st.secondaryLabel[0]) {
-            if (drewFirst) ImGui::SameLine();
-            ImGui::BeginDisabled(lockActions);
-            if (ImGui::Button(st.secondaryLabel)) {
-                if (st.secondaryConfirmText && st.secondaryConfirmText[0]) {
-                    popups.confirmRecoveryAction = st.secondaryAction;
-                    popups.confirmRecoveryTitle = st.secondaryLabel;
-                    popups.confirmRecoveryText = st.secondaryConfirmText;
-                    ImGui::OpenPopup("确认存档操作");
-                } else {
-                    host.requestStoreRecovery(st.secondaryAction);
-                }
-            }
-            ImGui::EndDisabled();
-        }
-        if (ui.pending) {
-            ImGui::SameLine();
-            ImGui::TextColored(panelStyle::color(panelStyle::goldHot), "正在处理，请稍候...");
-        }
-        if (ui.failed && !ui.failReason.empty()) {
-            ImGui::PushTextWrapPos();
-            ImGui::TextColored(panelStyle::color(panelStyle::danger), "%s", ui.failReason.c_str());
-            ImGui::PopTextWrapPos();
-        }
-    }
-
-    // 破坏性次级恢复操作的二次确认弹窗（文案完全由 StoreStatus 驱动）
-    const float fs = ImGui::GetFontSize();
-    if (ImGui::IsPopupOpen("确认存档操作")) {
-        ImGui::SetNextWindowSizeConstraints(ImVec2(std::max(380.0f, fs * 22.0f), 0.0f),
-                                            ImVec2(std::max(540.0f, fs * 32.0f), FLT_MAX));
-        if (const auto* vp = ImGui::GetMainViewport()) {
-            ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-        }
-    }
-    if (ImGui::BeginPopupModal("确认存档操作", nullptr,
-                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
-        popups.modalOpen = true;
-        if (popups.confirmRecoveryAction == StoreRecoveryAction::None || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
-            popups.confirmRecoveryAction = StoreRecoveryAction::None;
-            ImGui::CloseCurrentPopup();
-            ImGui::EndPopup();
-        } else {
-            ImGui::TextColored(panelStyle::color(panelStyle::goldHot), "%s", popups.confirmRecoveryTitle.c_str());
-            ImGui::Spacing();
-            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::max(340.0f, fs * 20.0f));
-            ImGui::TextWrapped("%s", popups.confirmRecoveryText.c_str());
-            ImGui::PopTextWrapPos();
-            ImGui::Spacing();
-            ImGui::BeginDisabled(lockActions);
-            if (ImGui::Button("确认继续")) {
-                const auto act = popups.confirmRecoveryAction;
-                popups.confirmRecoveryAction = StoreRecoveryAction::None;
-                host.requestStoreRecovery(act);
-                ImGui::CloseCurrentPopup();
-            }
-            ImGui::EndDisabled();
-            ImGui::SameLine();
-            if (ImGui::Button("取消")) {
-                popups.confirmRecoveryAction = StoreRecoveryAction::None;
-                ImGui::CloseCurrentPopup();
-            }
-            ImGui::SetItemDefaultFocus();
-            ImGui::EndPopup();
-        }
-    }
-
-    if (!st.notice.empty()) {
-        ImGui::AlignTextToFramePadding();
-        ImGui::PushTextWrapPos();
-        ImGui::TextColored(panelStyle::color(panelStyle::goldHot), "%s", st.notice.c_str());
-        ImGui::PopTextWrapPos();
-        if (ImGui::SmallButton("知道了##storeNotice")) host.dismissStoreNotice();
-    }
-}
-
 void drawSettingsPopup(IPanelHost& host, const PanelHostSnapshot& snap, PanelPopupState& popups,
                        bool storeBlocked, bool& fullscreen) {
     if (!ImGui::BeginPopup("设置##toolbar")) return;
-    popups.modalOpen = true;
     const bool appearing = ImGui::IsWindowAppearing();
     ImGui::Text("总库存 %zu / %zu 件", snap.vault.totalCount, snap.vault.maxItems);
     ImGui::TextDisabled("存储模式：%s", snap.vault.storeModeLabel.c_str());

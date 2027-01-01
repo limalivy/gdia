@@ -21,7 +21,7 @@ std::string composeName(const ItemRecord& r) {
 
 bool isNameClass(uint32_t cls) {
     // GD 1.3.1.2：普通到传奇为 3..7，圣物为 10，神器为 14。
-    return (cls >= 3 && cls <= 7) || cls == 10 || cls == 14;
+    return (cls >= kNormalClass && cls <= kLegendaryClass) || cls == 10 || cls == 14;
 }
 
 namespace {
@@ -31,8 +31,6 @@ const TextLine* findNameLine(const ItemRecord& r) {
         if (isNameClass(l.cls) && !l.text.empty()) return &l;
     return nullptr;
 }
-
-char lowerAscii(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c; }
 
 // Grim Dawn 1.3.1.2 x64，Engine.dll 的 GraphicsFont2::ProcessCharacter。
 // A–Z 和 a–z 使用同一张表。值为负表示此码只被消耗，不改变颜色。

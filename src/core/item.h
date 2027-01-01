@@ -1,4 +1,5 @@
 #pragma once
+#include "core/characters.h"
 // 领域数据：一件装备的“身份”（还原所需）+“描述”（可重建的文本）。
 // core 层只放纯数据/纯函数：这里**禁止** include windows.h / d3d11.h / imgui.h，
 // 也不允许出现任何游戏 ABI 类型（build.ps1 会做 include 检查）。
@@ -73,9 +74,7 @@ inline std::string normalizeModName(std::string_view raw) {
     if (raw.size() == kCrucible.size()) {
         bool isCrucible = true;
         for (size_t i = 0; i < kCrucible.size(); ++i) {
-            const char c = (raw[i] >= 'A' && raw[i] <= 'Z')
-                               ? static_cast<char>(raw[i] - 'A' + 'a')
-                               : raw[i];
+            const char c = text::lowerAscii(raw[i]);
             if (c != kCrucible[i]) {
                 isCrucible = false;
                 break;

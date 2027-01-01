@@ -1,5 +1,5 @@
 #pragma once
-// 存储端口：core 层只声明“需要什么”，实现全部在平台层（store_vault.cpp / store_desc.cpp）。
+// 存储端口：core 层只声明“需要什么”，实现全部在平台层（store_vault.cpp / index/）。
 // 这里只出现纯类型，不 include 任何平台头。
 #include <cstdint>
 #include <string>
@@ -10,48 +10,8 @@
 
 namespace gdia {
 
-// 装备类型标签解析回调（运行期由 bridge 注入 ARZ Class 解析，离线默认按路径目录）
+// 装备类型标签解析回调（运行期由 world_resources 注入 ARZ Class 解析，离线默认按路径目录）
 using DescTypeResolver = std::string_view (*)(const ItemRecord&);
-
-struct DescQueryParams {
-    std::string search;
-    std::string statName;
-    int statMin = -999999;
-    int statMax = 999999;
-    std::string typeLabel;   // 空 = 全部
-    bool rar[5] = {true, true, true, true, true};
-    bool socketedOnly = false;
-    bool ascendedOnly = false;
-    uint32_t pinnedId = 0;
-    int levelMin = 0;
-    int levelMax = 100;
-    bool hardcore = false;
-    int sort = 0;            // 0=等级降序 1=等级升序 2=名称 3=最近入库
-};
-
-struct DescQueryRow {
-    uint32_t id = 0;
-    uint32_t level = 0;
-    uint32_t rarityClass = 3;
-    std::string name;
-};
-
-enum class DescQueryError : uint8_t {
-    None = 0,
-    Missing,         // 缓存文件缺失（例如被手动删除）
-    BusyOrLocked,    // 缓存文件被外部程序占用或锁定
-    CorruptOrBad,    // 缓存文件损坏或 schema 不合法
-    IdentityBlocked, // 启动时缓存身份同步与自动重建均失败
-    IoOrOther,       // 其他读写/权限错误
-};
-
-struct DescQueryIdsResult {
-    bool ok = false;
-    bool interrupted = false;
-    DescQueryError error = DescQueryError::None;
-    size_t modeCount = 0;
-    std::vector<uint32_t> ids;
-};
 
 // ---- vault_*.{gsv,wal}（装备本体单条增删，仅由 core/library.cpp 调用）
 uint32_t storeAppend(ItemRecord& r);               // 分配 id + 写一条；返回 id（0 = 失败）
@@ -81,12 +41,6 @@ bool descRebuildStartAsync(std::shared_ptr<const ItemList> items, const std::str
 bool descRebuildPoll(bool& running, bool& ok, double* elapsedMs = nullptr, DescRebuildInfo* infoOut = nullptr);
 bool descUpsert(const ItemRecord& r, const std::string& stamp);      // 增量写一条（捕获时）
 bool descDelete(uint32_t id);                                        // 删一条（取回或删除时）
-bool descListTypes(bool hardcore, std::vector<std::string>& outTypes, size_t* modeCount = nullptr);
-bool descQueryIds(const DescQueryParams& params, DescQueryIdsResult& out);
-bool descFetchRows(const std::vector<uint32_t>& ids, std::vector<DescQueryRow>& outRows);
-bool descLoadLines(uint32_t id, std::vector<TextLine>& outLines);
-void descInterruptQuery();
-void descCloseQueryConn();
 const std::string& descPath();
 
 }  // namespace gdia

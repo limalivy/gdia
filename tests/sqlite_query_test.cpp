@@ -2,6 +2,8 @@
 // 核心目标：逐条比对 SQLite 查询结果与纯内存 panel::compute 参考实现，验证 0 漏查、0 误查、排序一致。
 #include "core/panel_model.h"
 #include "core/query.h"
+#include "../tools/memory_query.h"
+#include "core/query_port.h"
 #include "core/store_port.h"
 #include "core/text.h"
 #include "platform/log.h"
@@ -180,37 +182,19 @@ std::vector<gdia::ItemRecord> buildAdversarialDataset() {
         }
         items.push_back(makeItem(id++, hc, lv, base, "", "", mat, asc1, asc2, std::move(lines)));
     }
+    for (int k = 0; k < 3; ++k) {
+        auto twin = items.front();
+        twin.id = id++;
+        twin.level = 80 + k;
+        items.push_back(std::move(twin));
+    }
     return items;
 }
 
 void assertQueryEquivalent(const std::vector<gdia::ItemRecord>& refItems,
-                           const std::vector<std::string>& types,
                            const gdia::DescQueryParams& sqlParams,
                            const char* label) {
-    gdia::panel::Query mq;
-    mq.search = sqlParams.search;
-    mq.statName = sqlParams.statName;
-    mq.statMin = sqlParams.statMin;
-    mq.statMax = sqlParams.statMax;
-    mq.type = 0;
-    if (!sqlParams.typeLabel.empty()) {
-        for (size_t i = 0; i < types.size(); ++i) {
-            if (types[i] == sqlParams.typeLabel) {
-                mq.type = static_cast<int>(i + 1);
-                break;
-            }
-        }
-    }
-    for (int i = 0; i < 5; ++i) mq.rar[i] = sqlParams.rar[i];
-    mq.socketedOnly = sqlParams.socketedOnly;
-    mq.ascendedOnly = sqlParams.ascendedOnly;
-    mq.pinnedId = sqlParams.pinnedId;
-    mq.levelMin = sqlParams.levelMin;
-    mq.levelMax = sqlParams.levelMax;
-    mq.hardcore = sqlParams.hardcore;
-    mq.sort = sqlParams.sort;
-
-    const auto memRows = gdia::panel::compute(refItems, types, mq);
+    const auto memRows = gdia::panel::compute(refItems, sqlParams);
     gdia::DescQueryIdsResult sqlRes;
     require(gdia::descQueryIds(sqlParams, sqlRes) && sqlRes.ok, label);
 
@@ -226,24 +210,11 @@ void assertQueryEquivalent(const std::vector<gdia::ItemRecord>& refItems,
         exit(1);
     }
 
-    if (sqlParams.sort == 2) {
-        // 名称排序允许同名称项在 std::sort 下相对顺序不同，校验集合一致 + 名称非降序
-        std::unordered_map<uint32_t, const gdia::ItemRecord*> byId;
-        for (const auto& r : refItems) byId[r.id] = &r;
-        std::set<uint32_t> sSet(sqlRes.ids.begin(), sqlRes.ids.end());
-        std::set<uint32_t> mSet;
-        for (const auto& r : memRows) mSet.insert(r.it->id);
-        require(sSet == mSet, label);
-        for (size_t i = 1; i < sqlRes.ids.size(); ++i) {
-            require(byId[sqlRes.ids[i - 1]]->name <= byId[sqlRes.ids[i]]->name, "名称排序必须非降序");
-        }
-    } else {
-        for (size_t i = 0; i < sqlRes.ids.size(); ++i) {
-            if (sqlRes.ids[i] != memRows[i].it->id) {
-                fprintf(stderr, "MISMATCH ORDER [%s] at %zu: sql=%u mem=%u\n",
-                        label, i, sqlRes.ids[i], memRows[i].it->id);
-                exit(1);
-            }
+    for (size_t i = 0; i < sqlRes.ids.size(); ++i) {
+        if (sqlRes.ids[i] != memRows[i].it->id) {
+            fprintf(stderr, "MISMATCH ORDER [%s] at %zu: sql=%u mem=%u\n",
+                    label, i, sqlRes.ids[i], memRows[i].it->id);
+            exit(1);
         }
     }
 }
@@ -282,24 +253,29 @@ void testEquivalenceSuite(const std::string& workDir) {
         require(sqlModeCount == memModeCount, "模式总数与内存版完全一致");
     }
 
-    std::vector<std::string> normTypes, hcTypes;
+    std::vector<std::string> normTypes;
     gdia::panel::buildTypes(items, false, normTypes);
-    gdia::panel::buildTypes(items, true, hcTypes);
 
     int casesRun = 0;
     auto runCase = [&](const gdia::DescQueryParams& p, const char* label) {
-        assertQueryEquivalent(items, p.hardcore ? hcTypes : normTypes, p, label);
+        assertQueryEquivalent(items, p, label);
         ++casesRun;
     };
 
-    // 1) 普通 & 专家 × 4 种排序
+    // 1) 普通 & 专家 × 5 种排序
     for (bool hc : {false, true}) {
-        for (int sort = 0; sort < 4; ++sort) {
+        for (int sort = 0; sort < 5; ++sort) {
             gdia::DescQueryParams p;
             p.hardcore = hc;
             p.sort = sort;
             runCase(p, "全量排序");
         }
+    }
+
+    {
+        gdia::DescQueryParams missing;
+        missing.typeLabel = "不存在的装备类型";
+        runCase(missing, "未知类型没有结果");
     }
 
     // 2) 等级区间（含 0 级骨架件、反转区间、单等级）

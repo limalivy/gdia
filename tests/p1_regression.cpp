@@ -1,3 +1,4 @@
+#include "core/query_port.h"
 // 离线集成回归。直接编译业务实现以驱动帧内状态，测试替身和故障注入均不进入正式 DLL。
 #include "game/world_resources.cpp"
 #include "game/vault_session.cpp"
@@ -11,6 +12,7 @@
 #include "platform/store_internal.h"
 #include "ui/dinput_filter.h"
 #include "ui/panel.h"
+#include "ui/panel_filters.h"
 #include "ui/panel_widgets.h"
 #include "ui/present.cpp"
 #include "game/api.h"
@@ -408,7 +410,6 @@ static void testSearchFocus(bool compact) {
     snap.vault.totalCount = 0;
     snap.vault.maxItems = 500000;
     auto frame = [&] {
-        state.popups.modalOpen = false;
         ImGui::NewFrame();
         ImGui::SetNextWindowPos({0, 0});
         ImGui::SetNextWindowSize(io.DisplaySize);
@@ -601,7 +602,6 @@ static void testDelete() {
     auto frame = [&] {
         ImGui::NewFrame();
         ImGui::Begin("test");
-        state.popups.modalOpen = false;
         const bool inGroup = state.grid && (!state.query.appliedGrouped() ||
                                             state.query.groups().members.count(sel.id) > 0);
         handleDeleteShortcut(state.popups, &sel, false, inGroup, virtualNow);

@@ -22,7 +22,7 @@ enum class ComparisonDrag : uint8_t { Idle, Pressed, Panning };
 struct ComparisonColumn {
     uint32_t id = 0;
     uint32_t level = 0;
-    uint32_t rarityClass = 3;
+    uint32_t rarityClass = text::kNormalClass;
     std::string name;
 };
 
@@ -82,7 +82,6 @@ struct PanelPopupState {
     bool imeSaveFailed = false;
     bool lootFilterSaveFailed = false;
 
-    bool modalOpen = false;
 
     void clearGroupComparison() { groupComparison = {}; }
 
@@ -133,10 +132,6 @@ void handleDeleteShortcut(PanelPopupState& popups, const ItemRecord* sel, bool b
 
 void drawDeleteConfirmation(IPanelHost& host, PanelPopupState& popups, bool blocked);
 
-void drawImportNotice(const PanelVaultView& vault, PanelPopupState& popups);
-
-void drawStoreRecoveryBanner(IPanelHost& host, PanelPopupState& popups, bool busy,
-                             const StoreRecoveryUiState& ui);
 
 void drawSettingsPopup(IPanelHost& host, const PanelHostSnapshot& snap, PanelPopupState& popups,
                        bool storeBlocked, bool& fullscreen);
