@@ -74,22 +74,30 @@ public:
     ReadStatus readKey(const char* key, std::vector<uint8_t>& out) override {
         out.clear();
         if (!key || !key[0]) return ReadStatus::IoError;
+#if GDIB_DEBUG_TRACE
+        const auto t0 = PerfClock::now();
+#endif
         const std::wstring wpath = toWidePath(dir_ + "\\" + key);
         if (wpath.empty()) return ReadStatus::IoError;
         HANDLE file = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file == INVALID_HANDLE_VALUE) {
-            return isMissingWinError(GetLastError()) ? ReadStatus::Missing : ReadStatus::IoError;
+            const ReadStatus st = isMissingWinError(GetLastError()) ? ReadStatus::Missing : ReadStatus::IoError;
+            GDIB_TRACE("BACKEND", "Local readKey key=%s status=%d err=%lu (%.3fms)",
+                       key, static_cast<int>(st), GetLastError(), perfMs(PerfClock::now() - t0));
+            return st;
         }
         LARGE_INTEGER size{};
         if (!GetFileSizeEx(file, &size) || size.QuadPart < 0 ||
             static_cast<uint64_t>(size.QuadPart) > kMaxVaultFileBytes) {
             CloseHandle(file);
+            GDIB_TRACE("BACKEND", "Local readKey key=%s invalidSize (%.3fms)", key, perfMs(PerfClock::now() - t0));
             return ReadStatus::IoError;
         }
         // 0 字节存在文件返回 Ok(空)，交由上层按单个损坏槽静默回退，避免误判整库只读。
         if (size.QuadPart == 0) {
             CloseHandle(file);
+            GDIB_TRACE("BACKEND", "Local readKey key=%s size=0 (%.3fms)", key, perfMs(PerfClock::now() - t0));
             return ReadStatus::Ok;
         }
         out.resize(static_cast<size_t>(size.QuadPart));
@@ -99,13 +107,19 @@ public:
         CloseHandle(file);
         if (!ok) {
             out.clear();
+            GDIB_TRACE("BACKEND", "Local readKey key=%s readFailed (%.3fms)", key, perfMs(PerfClock::now() - t0));
             return ReadStatus::IoError;
         }
+        GDIB_TRACE("BACKEND", "Local readKey key=%s bytes=%zu (%.3fms)", key, out.size(),
+                   perfMs(PerfClock::now() - t0));
         return ReadStatus::Ok;
     }
 
     bool writeKey(const char* key, const std::vector<uint8_t>& bytes) override {
         if (!key || !key[0] || bytes.empty() || bytes.size() > kMaxVaultFileBytes) return false;
+#if GDIB_DEBUG_TRACE
+        const auto t0 = PerfClock::now();
+#endif
         const std::wstring wpath = toWidePath(dir_ + "\\" + key);
         const std::wstring wtmp = toWidePath(dir_ + "\\" + key + ".tmp");
         if (wpath.empty() || wtmp.empty()) return false;
@@ -116,20 +130,30 @@ public:
             file = CreateFileW(wtmp.c_str(), GENERIC_WRITE, 0, nullptr,
                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         }
-        if (file == INVALID_HANDLE_VALUE) return false;
+        if (file == INVALID_HANDLE_VALUE) {
+            GDIB_TRACE("BACKEND", "Local writeKey key=%s openTmpFailed err=%lu (%.3fms)",
+                       key, GetLastError(), perfMs(PerfClock::now() - t0));
+            return false;
+        }
         DWORD put = 0;
         const bool written = WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &put, nullptr) &&
                              put == bytes.size() && FlushFileBuffers(file) != 0;
         CloseHandle(file);
         if (!written) {
             DeleteFileW(wtmp.c_str());
+            GDIB_TRACE("BACKEND", "Local writeKey key=%s writeOrFlushFailed bytes=%zu (%.3fms)",
+                       key, bytes.size(), perfMs(PerfClock::now() - t0));
             return false;
         }
         const bool moved = replaceDiskFile(wtmp, wpath);
         if (!moved) {
             DeleteFileW(wtmp.c_str());
+            GDIB_TRACE("BACKEND", "Local writeKey key=%s replaceFailed err=%lu (%.3fms)",
+                       key, GetLastError(), perfMs(PerfClock::now() - t0));
             return false;
         }
+        GDIB_TRACE("BACKEND", "Local writeKey key=%s bytes=%zu ok (%.3fms)", key, bytes.size(),
+                   perfMs(PerfClock::now() - t0));
         return true;
     }
 
@@ -159,8 +183,13 @@ public:
     ReadStatus readKey(const char* key, std::vector<uint8_t>& out) override {
         out.clear();
         if (!key || !key[0]) return ReadStatus::IoError;
+#if GDIB_DEBUG_TRACE
+        const auto t0 = PerfClock::now();
+#endif
         const std::string full = std::string("gdib/") + key;
         const auto rc = steam_cloud::readFile(full.c_str(), out);
+        GDIB_TRACE("BACKEND", "Steam readKey key=%s rc=%d bytes=%zu (%.3fms)",
+                   full.c_str(), static_cast<int>(rc), out.size(), perfMs(PerfClock::now() - t0));
         if (rc == steam_cloud::ReadResult::Ok) return ReadStatus::Ok;
         if (rc == steam_cloud::ReadResult::Missing) return ReadStatus::Missing;
         return ReadStatus::IoError;
@@ -168,8 +197,13 @@ public:
 
     bool writeKey(const char* key, const std::vector<uint8_t>& bytes) override {
         if (!key || !key[0] || bytes.empty() || bytes.size() > kMaxVaultFileBytes) return false;
+#if GDIB_DEBUG_TRACE
+        const auto t0 = PerfClock::now();
+#endif
         const std::string full = std::string("gdib/") + key;
         const bool ok = steam_cloud::writeFile(full.c_str(), bytes);
+        GDIB_TRACE("BACKEND", "Steam writeKey key=%s bytes=%zu ok=%d (%.3fms)",
+                   full.c_str(), bytes.size(), ok ? 1 : 0, perfMs(PerfClock::now() - t0));
         if (!ok) {
             uint64_t total = 0, avail = 0;
             if (steam_cloud::getQuota(total, avail)) {

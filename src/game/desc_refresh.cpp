@@ -26,6 +26,7 @@
 namespace gdia {
 namespace desc_refresh_detail {
 
+#if GDIB_DEBUG_TRACE
 struct RefreshPerf {
     PerfClock::duration read{}, create{}, text{}, recycle{}, update{}, longestFrame{};
     unsigned long long nextSampleMs = 0;
@@ -35,6 +36,7 @@ struct RefreshPerf {
     size_t lines = 0;
     size_t skipped = 0;
 };
+#endif
 
 struct RefreshedEntry {
     uint32_t id = 0;
@@ -108,7 +110,9 @@ struct RefreshState {
     std::string mod;
     std::string sourceStamp;
     game::ports::DisplayTextBuffer textVec;
+#if GDIB_DEBUG_TRACE
     RefreshPerf perf;
+#endif
 
     void reset() {
         req.store(false, std::memory_order_release);
@@ -132,7 +136,9 @@ struct RefreshState {
         mod.clear();
         sourceStamp.clear();
         textVec.reset();
+#if GDIB_DEBUG_TRACE
         perf = {};
+#endif
     }
 };
 
@@ -196,24 +202,26 @@ RebuildTask rebuild;
 RefreshState g_ref;
 DescRepairState g_rep;
 
+#if GDIB_DEBUG_TRACE
 void logRefreshMemory(const char* phase) {
     ProcessMemSample mem{};
     if (!sampleProcessMemory(mem)) return;
-    logf("PERF REFRESH 内存 %s 进度=%ld/%ld 用时=%llums 私有=%.1fMiB 工作集=%.1fMiB",
-         phase, g_ref.done.load(), g_ref.total.load(),
-         GetTickCount64() - g_ref.startMs, mem.privateMiB, mem.workingSetMiB);
+    GDIB_DBG_LOG("PERF REFRESH 内存 %s 进度=%ld/%ld 用时=%llums 私有=%.1fMiB 工作集=%.1fMiB",
+                 phase, g_ref.done.load(), g_ref.total.load(),
+                 GetTickCount64() - g_ref.startMs, mem.privateMiB, mem.workingSetMiB);
 }
 
 void logRefreshProgress(const char* phase) {
     const auto& p = g_ref.perf;
-    logf("PERF REFRESH %s 进度=%ld/%ld 已创建=%zu 已交还=%zu 文本行=%zu 失败=%ld 跳过=%zu "
-         "帧数=%zu 最慢批次=%.3fms 累计读取=%.3fms 造物=%.3fms 文本=%.3fms 交还=%.3fms 更新记录=%.3fms",
-         phase, g_ref.done.load(std::memory_order_relaxed), g_ref.total.load(std::memory_order_relaxed),
-         p.created, p.recycled, p.lines, g_ref.failed.load(std::memory_order_relaxed), p.skipped,
-         p.frames, perfMs(p.longestFrame), perfMs(p.read), perfMs(p.create),
-         perfMs(p.text), perfMs(p.recycle), perfMs(p.update));
+    GDIB_DBG_LOG("PERF REFRESH %s 进度=%ld/%ld 已创建=%zu 已交还=%zu 文本行=%zu 失败=%ld 跳过=%zu "
+                 "帧数=%zu 最慢批次=%.3fms 累计读取=%.3fms 造物=%.3fms 文本=%.3fms 交还=%.3fms 更新记录=%.3fms",
+                 phase, g_ref.done.load(std::memory_order_relaxed), g_ref.total.load(std::memory_order_relaxed),
+                 p.created, p.recycled, p.lines, g_ref.failed.load(std::memory_order_relaxed), p.skipped,
+                 p.frames, perfMs(p.longestFrame), perfMs(p.read), perfMs(p.create),
+                 perfMs(p.text), perfMs(p.recycle), perfMs(p.update));
     logRefreshMemory(phase);
 }
+#endif
 
 void finishRefreshState(bool stampUpdated) {
     discardStagedAsync(g_ref.staged);
@@ -230,59 +238,85 @@ void finishRefreshState(bool stampUpdated) {
          GetTickCount64() - g_ref.startMs, stampUpdated ? "指纹已更新" : "指纹未更新");
     g_ref.ids.clear();
     g_ref.idx = 0;
+#if GDIB_DEBUG_TRACE
     logRefreshMemory("结束");
+#endif
 }
 
 bool refreshOne(uint32_t id) {
+#if GDIB_DEBUG_TRACE
     const auto started = PerfClock::now();
+#endif
     ItemRecord record;
     const bool found = lib::read(id, record, false);
+#if GDIB_DEBUG_TRACE
     const auto read = PerfClock::now();
     g_ref.perf.read += read - started;
+#endif
     if (!found || !sameModName(record.mod, g_ref.mod)) {
+#if GDIB_DEBUG_TRACE
         ++g_ref.perf.skipped;
+#endif
         return true;
     }
 
     game::ports::ManagedItem item = game::ports::createTempItem(record);
+#if GDIB_DEBUG_TRACE
     const auto created = PerfClock::now();
     g_ref.perf.create += created - read;
+#endif
     if (!item) {
         if (g_ref.failed.load(std::memory_order_relaxed) < 5)
             logf("REFRESH 失败 id=%u base=%s：CreateItem 返回空", id, record.baseRecord.c_str());
         return false;
     }
+#if GDIB_DEBUG_TRACE
     ++g_ref.perf.created;
     const auto textStarted = PerfClock::now();
+#endif
     const auto dtStatus =
         game::ports::fillDisplayText(runtime::gameEngine(), item.get(), record, true, &g_ref.textVec);
+#if GDIB_DEBUG_TRACE
     const auto textDone = PerfClock::now();
     g_ref.perf.text += textDone - textStarted;
+#endif
     if (dtStatus == game::ports::DisplayTextStatus::LayoutMismatch || game::ports::abiReadOnlyLock()) {
+#if GDIB_DEBUG_TRACE
         const auto recycleStarted = PerfClock::now();
         if (item.reset()) ++g_ref.perf.recycled;
         g_ref.perf.recycle += PerfClock::now() - recycleStarted;
+#else
+        item.reset();
+#endif
         return false;
     }
     record.level = game::ports::readItemLevel(item.get());
     record.bitmapName = world_resources::offlineBitmapName(record);
 
+#if GDIB_DEBUG_TRACE
     const auto recycleStarted = PerfClock::now();
     if (item.reset()) ++g_ref.perf.recycled;
     const auto recycleDone = PerfClock::now();
     g_ref.perf.recycle += recycleDone - recycleStarted;
+#else
+    item.reset();
+#endif
 
     if (record.lines.empty()) {
         if (g_ref.failed.load(std::memory_order_relaxed) < 5)
             logf("REFRESH 失败 id=%u base=%s：游戏没给文本", id, record.baseRecord.c_str());
         return false;
     }
+#if GDIB_DEBUG_TRACE
     g_ref.perf.lines += record.lines.size();
+#endif
     record.name = text::displayName(record);
     // 写入模块私有暂存区，不触碰 lib:: 主库存：避免逐件重置只读快照引发缩略图视图 COW，也无需结束时主线程 clearAllLines。
     g_ref.staged.push_back(
         {id, record.level, std::move(record.name), std::move(record.bitmapName), std::move(record.lines)});
+#if GDIB_DEBUG_TRACE
     g_ref.perf.update += PerfClock::now() - recycleDone;
+#endif
     return true;
 }
 
@@ -407,7 +441,9 @@ void startRefresh() {
     }
     if (!world_resources::gameDataLoaded()) return;
 
+#if GDIB_DEBUG_TRACE
     const auto started = PerfClock::now();
+#endif
     if (!game::ports::queryActiveModName(g_ref.mod)) return;
     g_ref.sourceStamp = world_resources::computeCurrentDataStamp();
     if (g_ref.sourceStamp.empty()) return;
@@ -419,7 +455,9 @@ void startRefresh() {
         if (item && sameModName(item->mod, g_ref.mod)) g_ref.ids.push_back(item->id);
     if (g_ref.ids.empty()) return;
     g_ref.staged.reserve(g_ref.ids.size());
+#if GDIB_DEBUG_TRACE
     const auto idsReady = PerfClock::now();
+#endif
     g_ref.activeForceFresh = forceFresh;
     g_ref.idx = 0;
     g_ref.done.store(0, std::memory_order_release);
@@ -427,13 +465,18 @@ void startRefresh() {
     clearFailed();
     g_ref.total.store(static_cast<long>(g_ref.ids.size()), std::memory_order_release);
     g_ref.startMs = GetTickCount64();
+#if GDIB_DEBUG_TRACE
     g_ref.perf = {};
     g_ref.perf.nextSampleMs = g_ref.startMs + 1000;
+#endif
     g_ref.busy.store(true, std::memory_order_release);
     runtime::setRefreshBusy(true);
-    logf("REFRESH 开始：%ld 件，收集 ID=%.3fms", g_ref.total.load(std::memory_order_relaxed),
-         perfMs(idsReady - started));
+    logf("REFRESH 开始：%ld 件", g_ref.total.load(std::memory_order_relaxed));
+#if GDIB_DEBUG_TRACE
+    GDIB_TRACE("REFRESH", "startRefresh forceFresh=%d skipReload=%d collectIds=%.3fms",
+               forceFresh ? 1 : 0, skipReload ? 1 : 0, perfMs(idsReady - started));
     logRefreshMemory("开始");
+#endif
 }
 
 static void writeRefresh() {
@@ -498,19 +541,25 @@ void stepRefresh() {
         duration = PerfClock::now() - started;
         if (duration >= kFrameBudget) break;
     }
+#if GDIB_DEBUG_TRACE
     ++g_ref.perf.frames;
     g_ref.perf.longestFrame = (std::max)(g_ref.perf.longestFrame, duration);
+#endif
     if (g_ref.idx < g_ref.ids.size()) {
+#if GDIB_DEBUG_TRACE
         const auto now = GetTickCount64();
         if (now >= g_ref.perf.nextSampleMs) {
             g_ref.perf.nextSampleMs = now + 1000;
             logRefreshProgress("分帧");
         }
+#endif
         return;
     }
 
     g_ref.textVec.reset();
+#if GDIB_DEBUG_TRACE
     logRefreshProgress("文本生成结束");
+#endif
 
     const long failedCnt = g_ref.failed.load(std::memory_order_relaxed);
     const long totalCnt = g_ref.total.load(std::memory_order_relaxed);

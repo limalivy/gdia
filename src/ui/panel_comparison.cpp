@@ -201,7 +201,7 @@ void drawGroupComparison(IPanelHost& host, const PanelHostSnapshot& snap, PanelP
 bool drawGroupPane(IPanelHost& host, const PanelHostSnapshot& snap, PanelPopupState& popups,
                    const DetailPaneBinding& binding, uint32_t id, const std::vector<uint32_t>& members,
                    uint64_t appliedSeq, uint64_t panelSession, bool returnBlocked, bool deleteBlocked,
-                   bool refreshing) {
+                   bool refreshing, size_t queuedCount) {
     auto& cache = popups.groupPane;
     const bool hardcore = snap.world.hardcore;
     const uint64_t ver = snap.vault.dataVersion;
@@ -214,7 +214,12 @@ bool drawGroupPane(IPanelHost& host, const PanelHostSnapshot& snap, PanelPopupSt
     const float headerWidth = ImGui::GetContentRegionAvail().x;
     const float twoColW = twoDetailColumnsWidth();
     ImGui::AlignTextToFramePadding();
-    ImGui::TextColored(panelStyle::color(panelStyle::goldHot), "同款 %zu 件", members.size());
+    if (queuedCount > 0) {
+        ImGui::TextColored(panelStyle::color(panelStyle::goldHot), "同款 %zu 件（待入仓 %zu）",
+                           members.size(), queuedCount);
+    } else {
+        ImGui::TextColored(panelStyle::color(panelStyle::goldHot), "同款 %zu 件", members.size());
+    }
     bool pageChanged = false;
     if (pages > 1) {
         if (headerWidth >= twoColW) ImGui::SameLine();

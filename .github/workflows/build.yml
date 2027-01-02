@@ -55,7 +55,7 @@ jobs:
           $gdiaBin = Join-Path $gdiaToolchain 'mingw64/bin'
           $gdiaCompiler = Join-Path $gdiaBin 'g++.exe'
           $gdiaGcc = Join-Path $gdiaBin 'gcc.exe'
-          .\build.ps1 -Test -Compiler $gdiaCompiler -Gcc $gdiaGcc
+          .\build.ps1 -Configuration Release -Test -Compiler $gdiaCompiler -Gcc $gdiaGcc
 
       - name: 打包 GDIB
         id: package

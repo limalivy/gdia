@@ -59,26 +59,37 @@ static void hkExecutePickup(void* command) {
     g_groundPickup = scope.player ? &scope : nullptr;
     o_executePickup(command);
     g_groundPickup = previous;
-    if (scope.capturedItem) game::ports::recycleObject(scope.capturedItem);
+    if (scope.capturedItem) {
+        const bool recycled = game::ports::recycleObject(scope.capturedItem);
+        GDIB_TRACE("HOOK", "ExecutePickup captured=%p recycled=%d", scope.capturedItem, recycled ? 1 : 0);
+        (void)recycled;
+    }
 }
 
 static void hkGiveItemToCharacter(void* player, void* item, bool skipSound, bool flag) {
     if (g_groundPickup && !g_groundPickup->capturedItem && player && item &&
         player == g_groundPickup->player && item_transfer::tryCaptureGroundPickup(player, item)) {
         g_groundPickup->capturedItem = item;
+        GDIB_TRACE("HOOK", "GiveItemToCharacter intercepted item=%p player=%p", item, player);
         return;
     }
     o_giveItemToCharacter(player, item, skipSound, flag);
 }
 
 static bool hkAddItem(void* sack, const void* pos, void* item, bool skipSound) {
-    if (item_transfer::tryCapture(sack, item)) return true;
+    if (item_transfer::tryCapture(sack, item)) {
+        GDIB_TRACE("HOOK", "AddItem captured item=%p sack=%p", item, sack);
+        return true;
+    }
     return o_addItem(sack, pos, item, skipSound);
 }
 
 // 另一个重载：AddItem(Item*, bool findPosition, bool skipSound) —— 拖放/未指定坐标时走这里
 static bool hkAddItemDrop(void* sack, void* item, bool findPosition, bool skipSound) {
-    if (item_transfer::tryCapture(sack, item)) return true;
+    if (item_transfer::tryCapture(sack, item)) {
+        GDIB_TRACE("HOOK", "AddItemDrop captured item=%p sack=%p", item, sack);
+        return true;
+    }
     return o_addItemDrop(sack, item, findPosition, skipSound);
 }
 

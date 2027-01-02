@@ -106,15 +106,34 @@ bool isItemSoulbound(const void* item) {
     return item && a.isSoulbound && a.isSoulbound(item);
 }
 
-bool readArchivableItem(const void* item, ItemRecord& probe) {
+bool readArchivableItem(const void* item, ItemRecord& probe, ArchiveCheckDetail* detailOut) {
+    auto reject = [&](ArchiveRejectReason reason, std::string cls = {}) {
+        if (detailOut) {
+            detailOut->reason = reason;
+            detailOut->recordClass = std::move(cls);
+        }
+        return false;
+    };
     const auto& a = game::api();
-    if (!item || !a.isSoulbound || !a.getReplica) return false;
-    if (abiReadOnlyLock() || !arz::isOpen()) return false;
-    if (a.isSoulbound(item)) return false;
-    if (!readItemReplica(item, probe)) return false;
-    if (probe.stackSize > 1) return false;
-    if (arz::isSoulboundInDbr(probe.baseRecord)) return false;
-    return arz::isEquipmentClass(arz::classOf(probe.baseRecord));
+    if (!item || !a.isSoulbound || !a.getReplica) return reject(ArchiveRejectReason::MissingApiOrItem);
+    if (abiReadOnlyLock()) return reject(ArchiveRejectReason::AbiReadOnlyLock);
+    if (!arz::isOpen()) return reject(ArchiveRejectReason::ArzNotOpen);
+    if (a.isSoulbound(item)) {
+        // 共享仓库路径传入 detailOut 时补读副本身份字段，便于在日志中精确定位绑定来源（附魔/专属装备等）
+        if (detailOut) (void)readItemReplica(item, probe);
+        return reject(ArchiveRejectReason::RuntimeSoulbound,
+                      probe.baseRecord.empty() ? std::string{} : arz::classOf(probe.baseRecord));
+    }
+    if (!readItemReplica(item, probe)) return reject(ArchiveRejectReason::ReplicaReadFailed);
+    if (probe.stackSize > 1) return reject(ArchiveRejectReason::Stacked, arz::classOf(probe.baseRecord));
+    const std::string cls = arz::classOf(probe.baseRecord);
+    if (arz::isSoulboundInDbr(probe.baseRecord)) return reject(ArchiveRejectReason::DbrSoulbound, cls);
+    if (!arz::isEquipmentClass(cls)) return reject(ArchiveRejectReason::NotEquipmentClass, cls);
+    if (detailOut) {
+        detailOut->reason = ArchiveRejectReason::None;
+        detailOut->recordClass = cls;
+    }
+    return true;
 }
 
 uint32_t readItemLevel(const void* item) {
@@ -227,7 +246,7 @@ DisplayTextStatus fillDisplayText(void* engine, void* item, ItemRecord& r, bool 
     for (auto& pl : parsed) r.lines.push_back(std::move(pl));
     if (scratchVec) clearGameTextVector(*vec, stride);
     else freeGameTextVector(*vec, stride);
-    if (!quiet) logf("display-text: 生成 %zu 行", r.lines.size());
+    if (!quiet) GDIB_TRACE("ITEM", "display-text: 生成 %zu 行", r.lines.size());
     return DisplayTextStatus::Ok;
 }
 

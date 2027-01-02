@@ -721,6 +721,23 @@ static void testGroupedView() {
     CHECK(uByCount.ids == std::vector<uint32_t>({4, 2, 1, 5}));
     CHECK(uByCount.members.empty());
 
+    // 同款装备进入 Queued（待入仓）后仍保留在原分组内，不拆组、不改变代表件与数量排序；
+    // 仅 Returned（[E505] 补删中）独立显示，避免已物理入仓的残留混入同款组。
+    gdia::ItemRecord queuedCopy = first;
+    queuedCopy.id = 6;
+    queuedCopy.returnState = gdia::ReturnState::Queued;
+    gdia::ItemRecord returnedCopy = first;
+    returnedCopy.id = 7;
+    returnedCopy.returnState = gdia::ReturnState::Returned;
+    gdia::ItemList stateItems;
+    for (const auto* r : {&first, &second, &queuedCopy, &returnedCopy})
+        stateItems.push_back(std::make_shared<const gdia::ItemRecord>(*r));
+    const auto gQueued = gdia::panel::groupMatches(stateItems, {6, 2, 1, 7}, 0, true);
+    CHECK(gQueued.ids == std::vector<uint32_t>({6, 7}));
+    CHECK(gQueued.members.size() == 1 && gQueued.members.at(6) == std::vector<uint32_t>({6, 2, 1}));
+    const auto uQueuedByCount = gdia::panel::ungroupedMatches(stateItems, {6, 2, 1, 7}, true);
+    CHECK(uQueuedByCount.ids == std::vector<uint32_t>({6, 2, 1, 7}));
+
     const auto rows = gdia::compare::buildRows({&first, &second});
     CHECK(rows.size() == 3);
     if (rows.size() == 3) {

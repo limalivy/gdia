@@ -156,7 +156,7 @@ void syncFullscreenSuppression(HWND hwnd, bool shouldSuppress) {
         g_ime.savedImc = ::ImmAssociateContext(hwnd, nullptr);
         g_ime.fsSuppressed = true;
         g_ime.fsSuppressedHwnd = hwnd;
-        logf("IME 独占全屏防切出保护已生效（已暂挂窗口输入法上下文 himc=%p）", (void*)g_ime.savedImc);
+        GDIB_TRACE("IME", "fullscreen suppression enabled himc=%p", static_cast<void*>(g_ime.savedImc));
         return;
     }
     if (!g_ime.fsSuppressed) return;
@@ -165,7 +165,7 @@ void syncFullscreenSuppression(HWND hwnd, bool shouldSuppress) {
     g_ime.fsSuppressed = false;
     g_ime.fsSuppressedHwnd = nullptr;
     g_ime.savedImc = nullptr;
-    logf("IME 独占全屏防切出保护已解除（已恢复窗口输入法上下文）");
+    GDIB_TRACE("IME", "fullscreen suppression disabled");
 }
 
 bool handleSuppressedMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, WNDPROC orig, LRESULT& out) {
@@ -193,6 +193,7 @@ bool handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, WNDPROC orig, LRES
         input::resetText();
         inputGate().markImeStart();
         g_ime.clearComposition();
+        GDIB_TRACE("IME", "startComposition hwnd=%p", static_cast<void*>(hwnd));
         out = 1;  // 拦住：Windows 清标志后仍可能弹组合对话框
         return true;
     }
@@ -201,6 +202,7 @@ bool handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, WNDPROC orig, LRES
         if (ctx) {
             if (lp & GCS_RESULTSTR) {
                 const std::wstring done = imeStr(ctx, GCS_RESULTSTR);
+                GDIB_TRACE("IME", "commitResult chars=%zu", done.size());
                 input::commitImeResult(done);
                 g_ime.clearComposition();
             }
@@ -221,6 +223,7 @@ bool handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, WNDPROC orig, LRES
     if (msg == WM_IME_ENDCOMPOSITION) {
         inputGate().markImeEnd();
         g_ime.clearComposition();
+        GDIB_TRACE("IME", "endComposition hwnd=%p", static_cast<void*>(hwnd));
         out = 1;
         return true;
     }

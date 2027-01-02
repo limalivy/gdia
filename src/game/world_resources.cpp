@@ -58,6 +58,8 @@ bool refreshActiveMod(std::string* outMod) {
         std::lock_guard<std::mutex> lk(g_res.modMu);
         g_res.modKnown = ok;
         if (ok && g_res.activeMod != mod) {
+            GDIB_TRACE("RESOURCES", "activeMod changed \"%s\" -> \"%s\"",
+                       g_res.activeMod.c_str(), mod.c_str());
             g_res.activeMod = mod;
             g_res.reloadDatabase = true;
         }
@@ -116,7 +118,9 @@ static void loadDatabase(const std::string& mod) {
     if (!g_res.reloadDatabase && arz::isOpen()) return;
     const auto& root = platform::gameRoot();
     if (root.empty()) return;
+#if GDIB_DEBUG_TRACE
     const auto started = PerfClock::now();
+#endif
     if (arz::openAll(root, mod)) {
         g_res.reloadDatabase = false;
         logf("ARZ 已打开（%zu 条记录，mod=%s）", arz::recordCount(), mod.c_str());
@@ -125,7 +129,9 @@ static void loadDatabase(const std::string& mod) {
         logf("ARZ 新来源加载失败，已停用旧来源并等待重试");
     }
     bumpEpoch();
-    logPerfMem("initStore.arzOpenAll", perfMs(PerfClock::now() - started));
+#if GDIB_DEBUG_TRACE
+    GDIB_PERF_MEM("initStore.arzOpenAll", perfMs(PerfClock::now() - started));
+#endif
 }
 
 std::string initForStartup() {
@@ -168,14 +174,18 @@ void pumpIconsForDevice(ID3D11Device* device) {
     const auto epoch = resourceEpoch();
     const bool retry = g_res.retryArc.exchange(false);
     if (g_res.iconsEpoch != epoch || retry) {
+#if GDIB_DEBUG_TRACE
         const auto started = PerfClock::now();
+#endif
         const auto mod = activeMod();
         const bool ready = arc::openAll(platform::gameRoot(), mod);
         icons::shutdown();
         icons::prepare(device);
         g_res.iconsEpoch = epoch;
         logf("ARC %s（%zu 个条目，mod=%s）", ready ? "已打开" : "打开失败", arc::entryCount(), mod.c_str());
-        logPerfMem("overlay.arcOpenAll", perfMs(PerfClock::now() - started));
+#if GDIB_DEBUG_TRACE
+        GDIB_PERF_MEM("overlay.arcOpenAll", perfMs(PerfClock::now() - started));
+#endif
     }
     icons::pump(device);
 }

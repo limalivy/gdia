@@ -284,11 +284,15 @@ void compactDescriptions(sqlite3* db) {
 
 bool descFill(std::vector<ItemRecord>& items, std::string& stamp) {
     using namespace store_detail;
+#if GDIB_DEBUG_TRACE
     const auto fillStarted = PerfClock::now();
+#endif
     stamp.clear();
     descCloseQueryConn();
 
+#if GDIB_DEBUG_TRACE
     const auto tIdx = PerfClock::now();
+#endif
     bool sortedById = true;
     for (size_t i = 1; i < items.size(); ++i) {
         if (items[i].id < items[i - 1].id) {
@@ -310,15 +314,21 @@ bool descFill(std::vector<ItemRecord>& items, std::string& stamp) {
         auto it = idxMap.find(id);
         return (it != idxMap.end()) ? it->second : items.size();
     };
-    logPerfMem("desc.buildIndex", perfMs(PerfClock::now() - tIdx));
+#if GDIB_DEBUG_TRACE
+    GDIB_PERF_MEM("desc.buildIndex", perfMs(PerfClock::now() - tIdx));
+#endif
 
     if (indexDb.scope.complete && !indexDb.scope.path.empty()) {
+#if GDIB_DEBUG_TRACE
         const auto tPrune = PerfClock::now();
+#endif
         if (sqlite3* writable = openDescDb(indexDb.scope.path, SQLITE_OPEN_READWRITE)) {
             if (pruneDescriptions(writable, [&](uint32_t id) { return findIndexById(id) < items.size(); })) compactDescriptions(writable);
             sqlite3_close(writable);
         }
-        logPerfMem("desc.prune", perfMs(PerfClock::now() - tPrune));
+#if GDIB_DEBUG_TRACE
+        GDIB_PERF_MEM("desc.prune", perfMs(PerfClock::now() - tPrune));
+#endif
     }
     if (items.empty()) {
         bool ready = false;
@@ -348,7 +358,9 @@ bool descFill(std::vector<ItemRecord>& items, std::string& stamp) {
         std::vector<uint32_t> missingStatsIds;
         size_t descRows = 0;
         size_t withoutDetails = 0;
+#if GDIB_DEBUG_TRACE
         const auto tDesc = PerfClock::now();
+#endif
         if (ok) {
             sqlite3_stmt* st = nullptr;
             if (sqlite3_prepare_v2(db,
@@ -400,12 +412,14 @@ bool descFill(std::vector<ItemRecord>& items, std::string& stamp) {
         db = nullptr;
 
         if (ok) {
+#if GDIB_DEBUG_TRACE
             {
                 char extra[128] = {};
                 snprintf(extra, sizeof(extra), "schema=2 rows=%zu drifted=%zu missingStats=%zu",
                          descRows, drifted.size(), missingStatsIds.size());
-                logPerfMem("desc.itemDesc", perfMs(PerfClock::now() - tDesc), extra);
+                GDIB_PERF_MEM("desc.itemDesc", perfMs(PerfClock::now() - tDesc), extra);
             }
+#endif
             std::vector<size_t> missing;
             for (size_t i = 0; i < items.size(); ++i) {
                 if (!seen[i]) {
@@ -545,10 +559,12 @@ bool descFill(std::vector<ItemRecord>& items, std::string& stamp) {
                 return false;
             }
             indexDb.identityBlocked.store(false);
+#if GDIB_DEBUG_TRACE
             char extra[128] = {};
             snprintf(extra, sizeof(extra), "schema=2 matched=%zu/%zu missing=%zu",
                      descRows, items.size(), missing.size());
-            logPerfMem("desc.total", perfMs(PerfClock::now() - fillStarted), extra);
+            GDIB_PERF_MEM("desc.total", perfMs(PerfClock::now() - fillStarted), extra);
+#endif
             if (withoutDetails || !missing.empty()) {
                 stamp.clear();
                 logf("DESC v2 有 %zu/%zu 件缺少属性文本，保留列表索引并提示刷新缓存",
@@ -619,7 +635,9 @@ bool descFill(std::vector<ItemRecord>& items, std::string& stamp) {
             for (auto& r : items) std::vector<TextLine>().swap(r.lines);
             logf("DESC 自动升级 schema=1 → schema=2：%zu 件 成功=%d 用时=%.3fms",
                  items.size(), upgraded ? 1 : 0, perfMs(PerfClock::now() - tUpgrade));
-            logPerfMem("desc.total", perfMs(PerfClock::now() - fillStarted), "upgraded=1->2");
+#if GDIB_DEBUG_TRACE
+            GDIB_PERF_MEM("desc.total", perfMs(PerfClock::now() - fillStarted), "upgraded=1->2");
+#endif
             if (!upgraded) stamp.clear();
             return !stamp.empty();
         }
@@ -644,13 +662,17 @@ bool descFill(std::vector<ItemRecord>& items, std::string& stamp) {
         writeSchemaV2TempAndReplace(
             indexDb.scope.path, items.size(), [&](size_t i) { return &items[i]; }, "");
     }
-    logPerfMem("desc.total", perfMs(PerfClock::now() - fillStarted), "skeleton=1");
+#if GDIB_DEBUG_TRACE
+    GDIB_PERF_MEM("desc.total", perfMs(PerfClock::now() - fillStarted), "skeleton=1");
+#endif
     return false;
 }
 
 bool descUpsert(const ItemRecord& r, const std::string& stamp) {
     using namespace store_detail;
+#if GDIB_DEBUG_TRACE
     const auto started = PerfClock::now();
+#endif
     std::lock_guard<std::mutex> fileLock(indexDb.fileMu);
     if (indexDb.scope.path.empty()) return false;
     // 协调内部后台搜索与点查：立即打断长扫描并串行写入，避免盒子内部读写锁互卡；
@@ -692,7 +714,9 @@ bool descUpsert(const ItemRecord& r, const std::string& stamp) {
         sqlite3_table_column_metadata(db, nullptr, "item_desc", "content_key", nullptr, nullptr, nullptr,
                                       nullptr, nullptr) != SQLITE_OK)
         ok = execSql(db, "ALTER TABLE item_desc ADD COLUMN content_key BLOB");
+#if GDIB_DEBUG_TRACE
     const auto schemaReady = PerfClock::now();
+#endif
     if (ok && schema != kDescSchemaVersionInt) ok = false;
     if (ok) ok = execSql(db, "BEGIN");
 
@@ -730,21 +754,27 @@ bool descUpsert(const ItemRecord& r, const std::string& stamp) {
         }
     }
 
+#if GDIB_DEBUG_TRACE
     const auto rowsWritten = PerfClock::now();
+#endif
     if (sqlite3_get_autocommit(db) == 0) ok = execSql(db, ok ? "COMMIT" : "ROLLBACK") && ok;
     // 无论成败都推进变更纪元，确保基于旧快照的并发后台重建拒绝覆盖
     ++indexDb.epoch;
     sqlite3_close(db);
-    logf("PERF DESC 增量写 id=%u 行=%zu 成功=%d 打开和建表=%.3fms 写行=%.3fms 事务和关闭=%.3fms",
-         r.id, r.lines.size(), ok, perfMs(schemaReady - started), perfMs(rowsWritten - schemaReady),
-         perfMs(PerfClock::now() - rowsWritten));
+#if GDIB_DEBUG_TRACE
+    GDIB_DBG_LOG("PERF DESC 增量写 id=%u 行=%zu 成功=%d 打开和建表=%.3fms 写行=%.3fms 事务和关闭=%.3fms",
+                 r.id, r.lines.size(), ok, perfMs(schemaReady - started), perfMs(rowsWritten - schemaReady),
+                 perfMs(PerfClock::now() - rowsWritten));
+#endif
     if (!ok) logf("DESC 增量写失败 id=%u（装备本体已存，刷新缓存可重建）", r.id);
     return ok;
 }
 
 bool descDelete(uint32_t id) {
     using namespace store_detail;
+#if GDIB_DEBUG_TRACE
     const auto started = PerfClock::now();
+#endif
     std::lock_guard<std::mutex> fileLock(indexDb.fileMu);
     if (indexDb.scope.path.empty()) return true;
     WriterWaitGuard writerGuard;
@@ -756,7 +786,7 @@ bool descDelete(uint32_t id) {
         const DWORD attrs = wdesc.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(wdesc.c_str());
         if (attrs == INVALID_FILE_ATTRIBUTES && isMissingWinError(GetLastError())) return true;
         ++indexDb.epoch;
-        logf("DESC 删除打不开 id=%u 用时=%.3fms", id, perfMs(PerfClock::now() - started));
+        logf("DESC 删除打不开 id=%u", id);
         return false;
     }
     const int schema = readDescSchemaVersion(db);
@@ -769,7 +799,9 @@ bool descDelete(uint32_t id) {
     if (sqlite3_get_autocommit(db) == 0) ok = execSql(db, ok ? "COMMIT" : "ROLLBACK") && ok;
     ++indexDb.epoch;
     sqlite3_close(db);
-    logf("PERF DESC 删除 id=%u 成功=%d 用时=%.3fms", id, ok ? 1 : 0, perfMs(PerfClock::now() - started));
+#if GDIB_DEBUG_TRACE
+    GDIB_DBG_LOG("PERF DESC 删除 id=%u 成功=%d 用时=%.3fms", id, ok ? 1 : 0, perfMs(PerfClock::now() - started));
+#endif
     if (!ok) {
         logf("DESC 删除失败 id=%u，下次打开缓存时补清", id);
     }

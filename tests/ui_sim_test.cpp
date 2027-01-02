@@ -473,6 +473,46 @@ void testJourney3_PinCompareGridAndGroupComparison() {
     drv.pressKey(ImGuiKey_Escape, host, state, 2);
     check(state.popups.groupComparison.title.empty() && drv.openPopupCount() == 0,
           "J3: 按 ESC 关闭属性对比弹窗并清理状态");
+
+    // 缩略图同组连续取回：依次取回代表件（第 1 件）与第 2 件，必须留在原组不拆组、不丢选中态、不裂新格子
+    const size_t gridCountBefore = state.query.matchedIds().size();
+    check(state.popups.groupPane.records.size() == 12, "J3: 关闭对比后同款页仍显示 12 件");
+    const uint32_t firstMemberId = state.popups.groupPane.records[0].id;
+    const uint32_t secondMemberId = state.popups.groupPane.records[1].id;
+    check(firstMemberId == groupRepId && secondMemberId != groupRepId,
+          "J3: 第 1 张卡片即为当前分组代表件");
+
+    host.setReturnState(firstMemberId, ReturnState::Queued);
+    drv.stepFake(host, state, 2);
+    check(state.selected == groupRepId && state.selectedInMatches &&
+              state.query.matchedIds().size() == gridCountBefore &&
+              state.query.groups().members.count(groupRepId) == 1 &&
+              state.query.groups().members.at(groupRepId).size() == 15,
+          "J3: 取回同组代表件后仍留在原 15 件同款组且网格不裂出新格子");
+    check(state.popups.groupPane.records.size() == 12 &&
+              state.popups.groupPane.records[0].returnState == ReturnState::Queued &&
+              state.popups.groupPane.records[1].returnState == ReturnState::Available,
+          "J3: 同款页就地更新第 1 件为待入仓且可直接继续取回第 2 件");
+
+    host.setReturnState(secondMemberId, ReturnState::Queued);
+    drv.stepFake(host, state, 2);
+    check(state.selected == groupRepId &&
+              state.query.matchedIds().size() == gridCountBefore &&
+              state.query.groups().members.at(groupRepId).size() == 15 &&
+              state.popups.groupPane.records[0].returnState == ReturnState::Queued &&
+              state.popups.groupPane.records[1].returnState == ReturnState::Queued,
+          "J3: 连续取回同组第 2 件后两件均保留在原 15 件分组内");
+
+    // 取消排队后原地恢复为可用，分组与选中态不跳动
+    host.setReturnState(firstMemberId, ReturnState::Available);
+    host.setReturnState(secondMemberId, ReturnState::Available);
+    drv.stepFake(host, state, 2);
+    check(state.selected == groupRepId &&
+              state.query.matchedIds().size() == gridCountBefore &&
+              state.query.groups().members.at(groupRepId).size() == 15 &&
+              state.popups.groupPane.records[0].returnState == ReturnState::Available &&
+              state.popups.groupPane.records[1].returnState == ReturnState::Available,
+          "J3: 取消排队后同组装备原地恢复可用且不改变网格分组");
 }
 
 // ---------------------------------------------------------------- 旅程 4：取回、取消排队、跨 Mod/堆叠禁用与满库 [W108]

@@ -70,6 +70,7 @@ bool sampleProcessMemory(ProcessMemSample& out) {
 }
 
 void logPerfMem(const char* phase, double elapsedMs, const char* extra) {
+#if GDIB_DEBUG_TRACE
     ProcessMemSample mem{};
     const bool ok = sampleProcessMemory(mem);
     if (ok) {
@@ -84,6 +85,11 @@ void logPerfMem(const char* phase, double elapsedMs, const char* extra) {
         logf("PERF STARTUP [%s] 用时=%.3fms 内存采样失败%s%s",
              phase, elapsedMs, (extra && extra[0]) ? " " : "", (extra && extra[0]) ? extra : "");
     }
+#else
+    (void)phase;
+    (void)elapsedMs;
+    (void)extra;
+#endif
 }
 
 }  // namespace gdia

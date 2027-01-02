@@ -281,29 +281,35 @@ void setVaultChangedHandler(void (*handler)()) { vault_detail::onVaultChanged = 
 
 void openVault(const std::string& root, GameCloudState cloudState, const std::string& activeMod) {
     using namespace vault_detail;
+    GDIB_TRACE_SCOPE("VAULT", "openVault");
     g_vs.storeDir = root;
     g_vs.activeCloudMode = cloudState;
     g_vs.pause = Pause::None;
     g_vs.readonlyToastShown = false;
     g_vs.checkpointNextRetryMs = 0;
 
+#if GDIB_DEBUG_TRACE
     const auto tOpen = PerfClock::now();
+#endif
     std::vector<ItemRecord> loadedItems;
     storeOpenAndLoad(root, cloudState, loadedItems);
-    logPerfMem("initStore.storeOpenAndLoad", perfMs(PerfClock::now() - tOpen));
-
+#if GDIB_DEBUG_TRACE
+    GDIB_PERF_MEM("initStore.storeOpenAndLoad", perfMs(PerfClock::now() - tOpen));
     const auto tPublish = PerfClock::now();
+#endif
     const size_t loadedCount = loadedItems.size();
     std::string descStamp;
     if (!platform::gameRoot().empty()) {
         g_vs.dataStampCurrent = world_resources::computeCurrentDataStamp();
     }
     publishVaultSnapshot(std::move(loadedItems), activeMod, /*logStampStatus=*/true, false, {}, &descStamp);
+#if GDIB_DEBUG_TRACE
     {
         char extra[128] = {};
         std::snprintf(extra, sizeof(extra), "loaded=%zu writable=%d", loadedCount, storeWritable() ? 1 : 0);
-        logPerfMem("initStore.publishSnapshot", perfMs(PerfClock::now() - tPublish), extra);
+        GDIB_PERF_MEM("initStore.publishSnapshot", perfMs(PerfClock::now() - tPublish), extra);
     }
+#endif
 
     size_t nNormal = 0, nHard = 0;
     lib::countByMode(nNormal, nHard);
@@ -328,23 +334,30 @@ bool depositItem(void* engine, bool isRefreshBusy, ItemRecord& r,
     using namespace vault_detail;
     if (!canDeposit(engine, isRefreshBusy) || lib::isFull()) return false;
 
+#if GDIB_DEBUG_TRACE
     const auto started = PerfClock::now();
+#endif
     if (g_vs.dataStampCurrent.empty() && !platform::gameRoot().empty())
         g_vs.dataStampCurrent = world_resources::computeCurrentDataStamp();
     const std::string& stamp = g_vs.dataStampCurrent;
+#if GDIB_DEBUG_TRACE
     const auto stamped = PerfClock::now();
-    const bool wasEmpty = (lib::count() == 0);
-    logf("PERF CAPTURE 开始写入 来源=%s itemId=%u 指纹=%.3fms", source, r.itemId, perfMs(stamped - started));
-
+    GDIB_DBG_LOG("PERF CAPTURE 开始写入 来源=%s itemId=%u 指纹=%.3fms", source, r.itemId, perfMs(stamped - started));
     const auto writing = PerfClock::now();
+#else
+    (void)source;
+#endif
+    const bool wasEmpty = (lib::count() == 0);
     const bool ok = lib::add(r, stamp);
     if (ok && wasEmpty && !stamp.empty() && lib::descIndexFailedCount() == 0) {
         g_vs.dataStampSaved = stamp;
         g_vs.dataChanged.store(false, std::memory_order_release);
         g_vs.dataStampMissing.store(false, std::memory_order_release);
     }
-    logf("PERF CAPTURE 写入结束 来源=%s itemId=%u id=%u 成功=%d 库存写入=%.3fms",
-         source, r.itemId, r.id, ok ? 1 : 0, perfMs(PerfClock::now() - writing));
+#if GDIB_DEBUG_TRACE
+    GDIB_DBG_LOG("PERF CAPTURE 写入结束 来源=%s itemId=%u id=%u 成功=%d 库存写入=%.3fms",
+                 source, r.itemId, r.id, ok ? 1 : 0, perfMs(PerfClock::now() - writing));
+#endif
     return ok;
 }
 
@@ -553,6 +566,7 @@ void processStoreRecovery(bool isRefreshBusy) {
     }
 
     if (!runAction) return;
+    GDIB_TRACE("VAULT", "processStoreRecovery action=%d", static_cast<int>(action));
 
     if (game::ports::abiReadOnlyLock()) {
         syncStoreRecoverySnapshot(true, storeRecoveryUiState().issueText);

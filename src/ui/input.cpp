@@ -114,8 +114,10 @@ bool pointInPanel(int x, int y) {
 void feedMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (!runtime::overlayReady() || !isGameMessageContext(hwnd)) return;
     if (msg == WM_KILLFOCUS) {
-        if (ImGui::GetIO().WantTextInput || ime::active() || inputGate().imeComposing())
-            logf("FOCUS 帧=%d 输入期间窗口失焦 输入法组合=%d", ImGui::GetFrameCount(), inputGate().imeComposing());
+        if (ImGui::GetIO().WantTextInput || ime::active() || inputGate().imeComposing()) {
+            GDIB_TRACE("INPUT", "WM_KILLFOCUS during text input frame=%d imeComposing=%d",
+                       ImGui::GetFrameCount(), inputGate().imeComposing() ? 1 : 0);
+        }
         ime::reset(hwnd);
     }
     if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
@@ -245,9 +247,10 @@ void resetPanel(HWND hwnd, const char* reason) {
     }
     const int dropped = queue.Size - kept;
     queue.resize(kept);
-    if (escapeDown || dropped)
-        logf("FOCUS 帧=%d 面板键盘重置 原因=%s 重置前ESC按下=%d 清除待处理键盘和文字事件=%d",
-             ctx->FrameCount, reason, escapeDown, dropped);
+    if (escapeDown || dropped) {
+        GDIB_TRACE("INPUT", "resetPanel frame=%d reason=%s escDown=%d dropped=%d",
+                   ctx->FrameCount, reason, escapeDown ? 1 : 0, dropped);
+    }
 }
 
 void resetText() {

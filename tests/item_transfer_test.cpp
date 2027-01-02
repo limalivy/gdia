@@ -1,5 +1,6 @@
 // 真实的入库和取回流程，内存库存与模拟游戏结果。无需加载游戏、界面和钩子。
 #include <windows.h>
+#include <cstdarg>
 #include <cstdio>
 
 #include "memory_store.h"
@@ -25,6 +26,7 @@ struct FakeGame {
     bool writable = true, eligible = true, space = true, accept = true, knownMod = true;
     bool refreshing = false, failText = false, singlePlayer = true, verify = true;
     std::string mod, warning;
+    std::vector<std::string> logs;
 } sim;
 
 int passed = 0, failed = 0;
@@ -35,7 +37,14 @@ void check(bool ok, const char* label) {
 }  // namespace
 
 namespace gdia {
-void logf(const char*, ...) {}
+void logf(const char* fmt, ...) {
+    char buf[1024] = {};
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    sim.logs.emplace_back(buf);
+}
 namespace overlay {
 void showWarnToast(const char*, const char* detail, unsigned long long) { sim.warning = detail; }
 void showAlertToast(const char*, const char*, unsigned long long) {}
@@ -61,10 +70,14 @@ bool isTransferOpen(void*, bool*) { return true; }
 bool queryActiveModName(std::string& mod) { mod = normalizeModName(sim.mod); return sim.knownMod; }
 bool abiReadOnlyLock() { return !sim.writable; }
 bool canCreateManagedItem() { return sim.writable; }
-bool readArchivableItem(const void*, ItemRecord& r) {
+bool readArchivableItem(const void*, ItemRecord& r, ArchiveCheckDetail* detailOut) {
     ++sim.reads;
     r.baseRecord = "records/items/test.dbr";
     r.stackSize = 1;
+    if (detailOut) {
+        detailOut->reason = sim.eligible ? ArchiveRejectReason::None : ArchiveRejectReason::NotEquipmentClass;
+        detailOut->recordClass = sim.eligible ? "WeaponMelee_Sword" : "ItemPotion";
+    }
     return sim.eligible;
 }
 DisplayTextStatus fillDisplayText(void*, void*, ItemRecord&, bool, DisplayTextBuffer*) {
@@ -120,11 +133,21 @@ int main() {
     runtime::setHookAvailability(true, false);
     auto capture = [] { return tryCapture(&sim.intake, &sim.item); };
     check(!tryCapture(&sim.output, &sim.item) && !sim.reads, "只从收货页接收");
+    sim.logs.clear();
     sim.writable = false;
     check(!capture() && !sim.reads, "只读时不读取装备");
+    auto hasLog = [](const char* sub) {
+        for (const auto& s : sim.logs)
+            if (s.find(sub) != std::string::npos) return true;
+        return false;
+    };
+    check(hasLog("CAPTURE 共享仓库拦截"), "Release/Debug 共享仓库只读拦截均输出诊断日志");
     sim.writable = true;
+    sim.logs.clear();
     sim.eligible = false;
     check(!capture() && !sim.deposits, "拒收不合要求的装备");
+    check(hasLog("CAPTURE 共享仓库拒收") && hasLog("非装备类型") && hasLog("ItemPotion"),
+          "Release/Debug 共享仓库拒收均输出原因与装备类型明细");
     sim.eligible = true;
     sim.knownMod = false;
     check(!capture() && !sim.deposits, "Mod 未知时不入库");
@@ -132,8 +155,11 @@ int main() {
     sim.failText = true;
     sim.mod = "survivalmode";
     const int reads = sim.reads;
+    sim.logs.clear();
     check(capture() && sim.reads == reads + 1 && sim.recycled == 1 && lib::count() == 1,
           "F1: 展示文本异常仅局部降级，不阻塞 P0 存装备，入库只读取一次装备并在成功后回收");
+    check(hasLog("CAPTURE 共享仓库成功") && hasLog("WeaponMelee_Sword") && hasLog("records/items/test.dbr"),
+          "Release/Debug 共享仓库入库成功均输出完整装备明细日志");
     sim.failText = false;
     check(g_fakeStored.size() == 1 && g_fakeStored.front().mod.empty(), "试炼场按原版保存");
     lib::setMaxItemsForTest(1);

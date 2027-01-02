@@ -34,6 +34,7 @@ struct TransferState {
     uint32_t addRejectToastId = 0;         // AddItem 拒绝提示去重
     size_t fullToastPendingCount = 0;
     uint32_t fullToastFrontId = 0;
+    uint32_t waitLogFrontId = 0;
     uint64_t lastInsertFailLogMs = 0;
     uint64_t lastFullLogMs = 0;
 
@@ -45,6 +46,7 @@ struct TransferState {
         addRejectToastId = 0;
         fullToastPendingCount = 0;
         fullToastFrontId = 0;
+        waitLogFrontId = 0;
         lastInsertFailLogMs = 0;
         lastFullLogMs = 0;
     }
@@ -83,7 +85,9 @@ void notifyLibraryFull(const char* source) {
 }
 
 bool completeCaptureRecord(void* item, ItemRecord& r) {
+#if GDIB_DEBUG_TRACE
     const auto started = PerfClock::now();
+#endif
     r.timeMs = wallClockTimeMs();
     const int mode = currentMode();
     if (mode < 0) {
@@ -96,9 +100,13 @@ bool completeCaptureRecord(void* item, ItemRecord& r) {
         return false;
     }
 
+#if GDIB_DEBUG_TRACE
     const auto replicaRead = PerfClock::now();
+#endif
     r.bitmapName = world_resources::offlineBitmapName(r);
+#if GDIB_DEBUG_TRACE
     const auto bitmapRead = PerfClock::now();
+#endif
     const auto dtStatus = game::ports::fillDisplayText(runtime::gameEngine(), item, r);
     (void)dtStatus;
     if (game::ports::abiReadOnlyLock()) {
@@ -106,9 +114,11 @@ bool completeCaptureRecord(void* item, ItemRecord& r) {
         return false;
     }
     r.name = text::displayName(r);
-    logf("PERF CAPTURE 读取 itemId=%u mod=\"%s\" 行=%zu 副本=%.3fms 贴图名=%.3fms 文本=%.3fms",
-         r.itemId, r.mod.empty() ? "(原版)" : r.mod.c_str(), r.lines.size(),
-         perfMs(replicaRead - started), perfMs(bitmapRead - replicaRead), perfMs(PerfClock::now() - bitmapRead));
+#if GDIB_DEBUG_TRACE
+    GDIB_DBG_LOG("PERF CAPTURE 读取 itemId=%u mod=\"%s\" 行=%zu 副本=%.3fms 贴图名=%.3fms 文本=%.3fms",
+                 r.itemId, r.mod.empty() ? "(原版)" : r.mod.c_str(), r.lines.size(),
+                 perfMs(replicaRead - started), perfMs(bitmapRead - replicaRead), perfMs(PerfClock::now() - bitmapRead));
+#endif
     return true;
 }
 
@@ -117,17 +127,48 @@ bool saveCapturedRecord(ItemRecord& r, const char* source) {
     return vault::depositItem(runtime::gameEngine(), /*isRefreshBusy=*/false, r, source);
 }
 
-bool prepareCapture(void* item, ItemRecord& record, const char* source) {
+const char* archiveRejectReasonText(game::ports::ArchiveRejectReason reason) {
+    using R = game::ports::ArchiveRejectReason;
+    switch (reason) {
+        case R::None: return "无";
+        case R::MissingApiOrItem: return "物品或接口为空";
+        case R::AbiReadOnlyLock: return "ABI只读保护";
+        case R::ArzNotOpen: return "ARZ未就绪";
+        case R::RuntimeSoulbound: return "运行时灵魂绑定";
+        case R::ReplicaReadFailed: return "Replica读取失败";
+        case R::Stacked: return "堆叠物品";
+        case R::DbrSoulbound: return "DBR灵魂绑定";
+        case R::NotEquipmentClass: return "非装备类型";
+    }
+    return "未知原因";
+}
+
+bool prepareCapture(void* item, ItemRecord& record, const char* source, bool verboseStashLog,
+                    std::string* recordClassOut = nullptr) {
     if (!game::ports::canCreateManagedItem()) {
-        logf("DBG XFER prepareCapture(%s) 拒绝：canCreateManagedItem=0 abiReadOnly=%d",
-             source, game::ports::abiReadOnlyLock() ? 1 : 0);
+        if (verboseStashLog) {
+            logf("CAPTURE %s拒收：缺少对象托管能力或处于只读保护（abiReadOnly=%d）",
+                 source, game::ports::abiReadOnlyLock() ? 1 : 0);
+        } else {
+            GDIB_TRACE("XFER", "prepareCapture(%s) 拒绝：canCreateManagedItem=0 abiReadOnly=%d",
+                       source, game::ports::abiReadOnlyLock() ? 1 : 0);
+        }
         return false;
     }
-    if (!game::ports::readArchivableItem(item, record)) {
-        logf("DBG XFER prepareCapture(%s) 拒收：非可存装备/灵魂绑定/堆叠或 ARZ 未就绪 base=\"%s\" stack=%u",
-             source, record.baseRecord.c_str(), record.stackSize);
+    game::ports::ArchiveCheckDetail detail;
+    if (!game::ports::readArchivableItem(item, record, verboseStashLog ? &detail : nullptr)) {
+        if (verboseStashLog) {
+            logf("CAPTURE %s拒收：原因=%s class=\"%s\" itemId=%u stack=%u base=\"%s\" prefix=\"%s\" suffix=\"%s\" enchant=\"%s\"",
+                 source, archiveRejectReasonText(detail.reason), detail.recordClass.c_str(),
+                 record.itemId, record.stackSize, record.baseRecord.c_str(),
+                 record.prefixRecord.c_str(), record.suffixRecord.c_str(), record.enchantmentRecord.c_str());
+        } else {
+            GDIB_TRACE("XFER", "prepareCapture(%s) 拒收：非可存装备/灵魂绑定/堆叠或 ARZ 未就绪 base=\"%s\" stack=%u",
+                       source, record.baseRecord.c_str(), record.stackSize);
+        }
         return false;
     }
+    if (recordClassOut) *recordClassOut = std::move(detail.recordClass);
     if (lib::isFull()) {
         notifyLibraryFull(source);
         return false;
@@ -136,26 +177,35 @@ bool prepareCapture(void* item, ItemRecord& record, const char* source) {
 }
 
 bool captureItem(void* item) {
+#if GDIB_DEBUG_TRACE
     const auto started = PerfClock::now();
+#endif
     ItemRecord r;
-    if (!prepareCapture(item, r, "共享仓库")) return false;
+    std::string recordClass;
+    if (!prepareCapture(item, r, "共享仓库", /*verboseStashLog=*/true, &recordClass)) return false;
 
     if (!saveCapturedRecord(r, "共享仓库")) {
-        logf("CAPTURE 跳过：存储写入失败，物品留在仓库 [E501]");
+        logf("CAPTURE 共享仓库失败：存储写入失败，物品留在仓库 [E501] itemId=%u class=\"%s\" base=\"%s\"",
+             r.itemId, recordClass.c_str(), r.baseRecord.c_str());
         overlay::showAlertToast("装备存入盒子失败 [E501]",
                                 "本次装备已留在共享仓库中，请检查磁盘空间或 Steam 同步状态后重试", 4500);
         return false;
     }
     const bool recycled = game::ports::recycleObject(item);
-    logf("PERF CAPTURE 共享仓库 id=%u 贴图名=\"%s\" 回收对象=%d 总计=%.3fms", r.id,
-         r.bitmapName.empty() ? "(空)" : r.bitmapName.c_str(), recycled ? 1 : 0,
-         perfMs(PerfClock::now() - started));
+#if GDIB_DEBUG_TRACE
+    GDIB_DBG_LOG("PERF CAPTURE 共享仓库 id=%u 贴图名=\"%s\" 回收对象=%d 总计=%.3fms", r.id,
+                 r.bitmapName.empty() ? "(空)" : r.bitmapName.c_str(), recycled ? 1 : 0,
+                 perfMs(PerfClock::now() - started));
+#endif
     runtime::incrementCaptured();
-    logf("CAPTURE id=%u itemId=%u lv=%u mode=%s base=%s", r.id, r.itemId, r.level,
-         r.hardcore ? "专家" : "普通", r.baseRecord.c_str());
-    logf("       prefix=%s suffix=%s modifier=%s", r.prefixRecord.c_str(), r.suffixRecord.c_str(),
-         r.modifierRecord.c_str());
-    logf("       存储=%s", vault::activeStorePath().c_str());
+    // 共享仓库路径无论 Release 还是 Debug 均保留详细入库字段，便于定位用户无法存入或装备识别异常问题。
+    logf("CAPTURE 共享仓库成功 id=%u itemId=%u lv=%u mode=%s mod=\"%s\" class=\"%s\" lines=%zu recycled=%d "
+         "base=%s prefix=%s suffix=%s modifier=%s materia=%s enchant=%s transmute=%s asc1=%s asc2=%s seed=%u var1=%u",
+         r.id, r.itemId, r.level, r.hardcore ? "专家" : "普通",
+         r.mod.empty() ? "(原版)" : r.mod.c_str(), recordClass.c_str(), r.lines.size(), recycled ? 1 : 0,
+         r.baseRecord.c_str(), r.prefixRecord.c_str(), r.suffixRecord.c_str(), r.modifierRecord.c_str(),
+         r.materiaRecord.c_str(), r.enchantmentRecord.c_str(), r.transmuteRecord.c_str(),
+         r.ascendant1.c_str(), r.ascendant2.c_str(), r.seed, r.var1);
     return true;
 }
 
@@ -193,7 +243,7 @@ bool tryCaptureGroundPickup(void* player, void* item) {
     if (!player || !item || player != game::ports::mainPlayer(runtime::gameEngine())) return false;
 
     ItemRecord record;
-    if (!prepareCapture(item, record, "地面拾取")) return false;
+    if (!prepareCapture(item, record, "地面拾取", /*verboseStashLog=*/false)) return false;
     if (!saveCapturedRecord(record, "地面拾取")) {
         logf("CAPTURE 地面拾取：存储写入失败，装备退回角色背包 [E502]");
         overlay::showAlertToast("地面自动入库失败 [E502]",
@@ -209,13 +259,18 @@ bool tryCaptureGroundPickup(void* player, void* item) {
 
 bool tryCapture(void* sack, void* item) {
     using namespace item_transfer_detail;
-    if (g_xfer.inserting || !runtime::captureReady() || !item || !sack) return false;
+    if (g_xfer.inserting || !item || !sack) return false;
     const uint32_t mainTid = runtime::mainThreadId();
     if (mainTid != 0 && mainTid != GetCurrentThreadId()) return false;
     void* const engine = runtime::gameEngine();
     if (!runtime::worldAlive() || !game::ports::isTransferOpen(engine)) return false;
-    if (!vault::canDeposit(engine, /*isRefreshBusy=*/false)) return false;
     if (sack != intakeSack()) return false;
+    if (!runtime::captureReady() || !vault::canDeposit(engine, /*isRefreshBusy=*/false)) {
+        logf("CAPTURE 共享仓库拦截：前置条件未就绪（captureReady=%d abiReadOnly=%d pendingRemoval=%d canDeposit=%d）",
+             runtime::captureReady() ? 1 : 0, game::ports::abiReadOnlyLock() ? 1 : 0,
+             vault::hasPendingRemoval() ? 1 : 0, vault::canDeposit(engine, false) ? 1 : 0);
+        return false;
+    }
     return captureItem(item);
 }
 
@@ -234,13 +289,17 @@ void processInserts(bool isRefreshBusy, uint64_t now) {
         g_xfer.addRejectToastId = 0;
         uint32_t id = 0;
         if (lib::pendingFront(id)) {
-            if (now - g_xfer.lastInsertFailLogMs > 10000) {
-                g_xfer.lastInsertFailLogMs = now;
-                logf("INSERT 等待：共享仓库还没打开（id=%u，打开共享仓库后自动回填）", id);
+            if (id != g_xfer.waitLogFrontId) {
+                g_xfer.waitLogFrontId = id;
+                GDIB_TRACE("XFER", "INSERT 等待：共享仓库未打开（队首 id=%u 队列=%zu）",
+                           id, lib::pendingCount());
             }
+        } else {
+            g_xfer.waitLogFrontId = 0;
         }
         return;
     }
+    g_xfer.waitLogFrontId = 0;
     void* curPlayer = game::ports::mainPlayer(engine);
     if (!curPlayer || !runtime::worldAlive()) return;
     if (now < g_xfer.insertRetryAtMs) return;
@@ -327,11 +386,15 @@ void processInserts(bool isRefreshBusy, uint64_t now) {
             continue;
         }
 
+#if GDIB_DEBUG_TRACE
         const auto itemT0 = PerfClock::now();
-        logf("INSERT[1/4] 开始：id=%u base=%s stackSize=1", id, r.baseRecord.c_str());
+        GDIB_TRACE("XFER", "INSERT[1/4] 开始 id=%u base=%s stackSize=1", id, r.baseRecord.c_str());
+#endif
         game::ports::ManagedItem created = game::ports::createItemForWithdraw(r);
+#if GDIB_DEBUG_TRACE
         const auto itemT1 = PerfClock::now();
-        logf("INSERT[2/4] CreateItem -> %p (%.3fms)", created.get(), perfMs(itemT1 - itemT0));
+        GDIB_TRACE("XFER", "INSERT[2/4] CreateItem -> %p (%.3fms)", created.get(), perfMs(itemT1 - itemT0));
+#endif
         if (!created) {
             logf("INSERT 失败：CreateItem 返回空或 Replica 构造失败 [E503]");
             lib::pendingDrop(id);
@@ -348,17 +411,21 @@ void processInserts(bool isRefreshBusy, uint64_t now) {
             g_xfer.insertRetryAtMs = now + 1000;
             break;
         }
+#if GDIB_DEBUG_TRACE
         const auto itemT2 = PerfClock::now();
+#endif
         void* item = created.get();
 
         float pos[4] = {0, 0, 0, 0};
         size_t page = 0, pages = 0;
         void* sack = returnSack(item, pos, &page, &pages);
+#if GDIB_DEBUG_TRACE
         const auto itemT3 = PerfClock::now();
-        logf("INSERT[3/4] FindNextPosition -> %d  page=%zu/%zu pos=(%.2f,%.2f) (%.3fms)", sack ? 1 : 0, page, pages,
-             pos[0], pos[1], perfMs(itemT3 - itemT2));
+        GDIB_TRACE("XFER", "INSERT[3/4] FindNextPosition -> %d page=%zu/%zu pos=(%.2f,%.2f) (%.3fms)",
+                   sack ? 1 : 0, page, pages, pos[0], pos[1], perfMs(itemT3 - itemT2));
+#endif
         if (sack && pages == 1)
-            logf("INSERT 回填：共享仓库只有 1 页（没买额外页），直接放这一页");
+            GDIB_TRACE("XFER", "INSERT 回填：共享仓库只有 1 页，直接放该页");
         if (!sack) {
             if (now - g_xfer.lastInsertFailLogMs > 10000) {
                 g_xfer.lastInsertFailLogMs = now;
@@ -402,13 +469,18 @@ void processInserts(bool isRefreshBusy, uint64_t now) {
             continue;
         }
 
+#if GDIB_DEBUG_TRACE
         const auto itemT4 = PerfClock::now();
+#endif
         const bool skipSound = (now - g_xfer.lastInsertSoundMs) < 300;
         g_xfer.inserting = true;
         const bool added = game::ports::callOriginalAddItem(sack, pos, item, skipSound);
         g_xfer.inserting = false;
+#if GDIB_DEBUG_TRACE
         const auto itemT5 = PerfClock::now();
-        logf("INSERT[4/4] AddItem -> %d (skipSound=%d %.3fms)", added ? 1 : 0, skipSound ? 1 : 0, perfMs(itemT5 - itemT4));
+        GDIB_TRACE("XFER", "INSERT[4/4] AddItem -> %d (skipSound=%d %.3fms)", added ? 1 : 0,
+                   skipSound ? 1 : 0, perfMs(itemT5 - itemT4));
+#endif
         if (!added) {
             if (now - g_xfer.lastInsertFailLogMs > 10000) {
                 g_xfer.lastInsertFailLogMs = now;
@@ -430,12 +502,15 @@ void processInserts(bool isRefreshBusy, uint64_t now) {
         if (!vault::commitWithdraw(id, curVaultId, itemSig)) {
             break;
         }
-        const auto itemT6 = PerfClock::now();
         g_xfer.fullToastShown = false;
-        logf("DBG XFER INSERT ok id=%u base=%s total=%.3fms (create=%.2f verify=%.2f find=%.2f add=%.2f commit=%.2f)",
-             id, r.baseRecord.c_str(), perfMs(itemT6 - itemT0),
-             perfMs(itemT1 - itemT0), perfMs(itemT2 - itemT1), perfMs(itemT3 - itemT2),
-             perfMs(itemT5 - itemT4), perfMs(itemT6 - itemT5));
+        logf("INSERT 成功 id=%u page=%zu/%zu base=%s", id, page, pages, r.baseRecord.c_str());
+#if GDIB_DEBUG_TRACE
+        const auto itemT6 = PerfClock::now();
+        GDIB_DBG_LOG("XFER INSERT ok id=%u base=%s total=%.3fms (create=%.2f verify=%.2f find=%.2f add=%.2f commit=%.2f)",
+                     id, r.baseRecord.c_str(), perfMs(itemT6 - itemT0),
+                     perfMs(itemT1 - itemT0), perfMs(itemT2 - itemT1), perfMs(itemT3 - itemT2),
+                     perfMs(itemT5 - itemT4), perfMs(itemT6 - itemT5));
+#endif
         ++insertedThisFrame;
         ++processedThisFrame;
 
@@ -475,15 +550,15 @@ void processInserts(bool isRefreshBusy, uint64_t now) {
     }
 
     if (insertedThisFrame > 1) {
-        logf("PERF INSERT 本帧批量回填 %d 件，剩余队列 %zu 件，用时=%.3fms",
-             insertedThisFrame, lib::pendingCount(), perfMs(PerfClock::now() - frameStarted));
+        GDIB_DBG_LOG("PERF INSERT 本帧批量回填 %d 件，剩余队列 %zu 件，用时=%.3fms",
+                     insertedThisFrame, lib::pendingCount(), perfMs(PerfClock::now() - frameStarted));
     }
 }
 
 void requestInsert(uint32_t id) {
     if (vault::hasBlockingIssue() || vault::isDeletePendingFor(id)) return;
     if (!lib::enqueueInsert(id)) return;
-    logf("请求取回 id=%u（队列 %zu）", id, lib::pendingCount());
+    GDIB_TRACE("XFER", "请求取回 id=%u（队列 %zu）", id, lib::pendingCount());
 }
 
 void cancelPendingInserts() {

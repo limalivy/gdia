@@ -125,6 +125,16 @@ std::string buildRowLabel(const DescQueryRow& row, bool pinned, bool queued, boo
     return label;
 }
 
+size_t countQueuedInGroup(const PanelQueryStore& query, uint32_t repId, const std::vector<uint32_t>* members) {
+    if (!query.hasQueued()) return 0;
+    if (!members) return query.isQueued(repId) ? 1 : 0;
+    size_t queued = 0;
+    for (uint32_t mid : *members) {
+        if (query.isQueued(mid)) ++queued;
+    }
+    return queued;
+}
+
 void drawItemGrid(IPanelHost& host, PanelViewState& state, bool busy, bool hardcore, uint64_t nowMs) {
     constexpr float gap = 16.0f;
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(gap, gap));
@@ -151,8 +161,11 @@ void drawItemGrid(IPanelHost& host, PanelViewState& state, bool busy, bool hardc
                     ImGui::Dummy(ImVec2(width, tileH));
                 } else {
                     const auto group = state.query.appliedGrouped() ? membersMap.find(id) : membersMap.end();
-                    const size_t count = group == membersMap.end() ? 1 : group->second.size();
-                    if (drawGridTile(host, *item, *row, state.selected == id, ImVec2(width, tileH), count)) {
+                    const std::vector<uint32_t>* members = (group == membersMap.end()) ? nullptr : &group->second;
+                    const size_t count = members ? members->size() : 1;
+                    const size_t queuedCount = countQueuedInGroup(state.query, id, members);
+                    if (drawGridTile(host, *item, *row, state.selected == id, ImVec2(width, tileH), count,
+                                     queuedCount)) {
                         state.selected = id;
                         state.selectedInMatches = true;
                     }
@@ -351,9 +364,10 @@ void drawPanel(IPanelHost& host, PanelViewState& state) {
     beginSurface("detail", ImVec2(0, childH));
     paneHeader(compare ? "装备对比" : "装备详情");
     if (!compare && sel && group != membersMap.end()) {
+        const size_t groupQueuedCount = countQueuedInGroup(state.query, selId, &group->second);
         openComparison = drawGroupPane(host, snap, state.popups, detailBinding, selId, group->second,
                                        state.query.appliedSeq(), state.panelSession, returnBlocked,
-                                       deleteBlocked, busy);
+                                       deleteBlocked, busy, groupQueuedCount);
     } else {
         ImGui::BeginChild("detailBody", ImVec2(0, 0));
         if (!compare) {

@@ -5,8 +5,25 @@
 
 namespace gdia::game::ports {
 
+enum class ArchiveRejectReason : uint8_t {
+    None = 0,
+    MissingApiOrItem,
+    AbiReadOnlyLock,
+    ArzNotOpen,
+    RuntimeSoulbound,
+    ReplicaReadFailed,
+    Stacked,
+    DbrSoulbound,
+    NotEquipmentClass,
+};
+
+struct ArchiveCheckDetail {
+    ArchiveRejectReason reason = ArchiveRejectReason::None;
+    std::string recordClass;
+};
+
 // 装备入库准入：基于 ARZ Class 判定为装备/遗物、非堆叠且非灵魂绑定（零内部偏移）
-bool readArchivableItem(const void* item, ItemRecord& record);
+bool readArchivableItem(const void* item, ItemRecord& record, ArchiveCheckDetail* detailOut = nullptr);
 bool isItemSoulbound(const void* item);
 bool displayTextAvailable();
 

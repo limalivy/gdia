@@ -92,86 +92,87 @@ public:
     }
 
     void requestClosePanel() override {
-        logf("DBG UI 命令 requestClosePanel");
+        GDIB_TRACE("UI", "requestClosePanel");
         overlay::inputGate().requestClosePanel();
     }
 
     void requestInsert(uint32_t id) override {
-        logf("DBG UI 命令 requestInsert id=%u", id);
+        GDIB_TRACE("UI", "requestInsert id=%u", id);
         item_transfer::requestInsert(id);
     }
 
     void cancelPendingInserts() override {
-        logf("DBG UI 命令 cancelPendingInserts pending=%zu", lib::pendingCount());
+        GDIB_TRACE("UI", "cancelPendingInserts pending=%zu", lib::pendingCount());
         item_transfer::cancelPendingInserts();
     }
 
     void requestDelete(uint32_t id) override {
-        logf("DBG UI 命令 requestDelete id=%u", id);
+        GDIB_TRACE("UI", "requestDelete id=%u", id);
         vault::requestDelete(id);
     }
 
     void clearDeleteFailed() override {
+        GDIB_TRACE("UI", "clearDeleteFailed");
         vault::clearDeleteFailed();
     }
 
     void requestStoreRecovery(StoreRecoveryAction action) override {
-        logf("DBG UI 命令 requestStoreRecovery action=%d", static_cast<int>(action));
+        GDIB_TRACE("UI", "requestStoreRecovery action=%d", static_cast<int>(action));
         vault::requestStoreRecovery(action);
     }
 
     void dismissStoreNotice() override {
-        logf("DBG UI 命令 dismissStoreNotice");
+        GDIB_TRACE("UI", "dismissStoreNotice");
         vault::dismissStoreNotice();
     }
 
     void dismissStoreSwitchNotice() override {
-        logf("DBG UI 命令 dismissStoreSwitchNotice");
+        GDIB_TRACE("UI", "dismissStoreSwitchNotice");
         vault::dismissStoreSwitchNotice();
     }
 
     void requestRefresh() override {
-        logf("DBG UI 命令 requestRefresh canRefresh=%d busy=%d",
-             desc_refresh::canRefresh() ? 1 : 0, desc_refresh::maintenanceBusy() ? 1 : 0);
+        GDIB_TRACE("UI", "requestRefresh canRefresh=%d busy=%d",
+                   desc_refresh::canRefresh() ? 1 : 0, desc_refresh::maintenanceBusy() ? 1 : 0);
         desc_refresh::requestRefresh();
     }
 
     void clearRefreshFailed() override {
-        logf("DBG UI 命令 clearRefreshFailed");
+        GDIB_TRACE("UI", "clearRefreshFailed");
         desc_refresh::clearFailed();
     }
 
     void requestRepairDescIndex() override {
-        logf("DBG UI 命令 requestRepairDescIndex busy=%d", desc_refresh::maintenanceBusy() ? 1 : 0);
+        GDIB_TRACE("UI", "requestRepairDescIndex busy=%d", desc_refresh::maintenanceBusy() ? 1 : 0);
         desc_refresh::requestRepair();
     }
 
     void clearRepairFailed() override {
-        logf("DBG UI 命令 clearRepairFailed");
+        GDIB_TRACE("UI", "clearRepairFailed");
         desc_refresh::clearRepairFailed();
     }
 
     bool setInteraction(const InteractionPrefs& options) override {
         const bool ok = platform::user_prefs::setInteraction(options);
-        logf("DBG UI 命令 setInteraction pickup=%d imeSuppress=%d ok=%d",
-             options.groundPickup ? 1 : 0, options.exclusiveFsImeSuppress ? 1 : 0, ok ? 1 : 0);
+        GDIB_TRACE("UI", "setInteraction pickup=%d imeSuppress=%d ok=%d",
+                   options.groundPickup ? 1 : 0, options.exclusiveFsImeSuppress ? 1 : 0, ok ? 1 : 0);
         return ok;
     }
 
     bool setLootFilterConfig(const loot_filter::Config& cfg) override {
         const bool ok = loot_filter_service::setConfig(cfg);
-        logf("DBG UI 命令 setLootFilter enabled=%d max=%d mi=%d epic=%d leg=%d uniq=%d asc=%d ok=%d",
-             cfg.enabled ? 1 : 0, cfg.maxOwnedToShow, cfg.showMonsterInfrequent ? 1 : 0,
-             cfg.showEpic ? 1 : 0, cfg.showLegendary ? 1 : 0,
-             cfg.forceShowUniqueAffix ? 1 : 0, cfg.forceShowAscendant ? 1 : 0, ok ? 1 : 0);
+        GDIB_TRACE("UI", "setLootFilter enabled=%d max=%d mi=%d epic=%d leg=%d uniq=%d asc=%d ok=%d",
+                   cfg.enabled ? 1 : 0, cfg.maxOwnedToShow, cfg.showMonsterInfrequent ? 1 : 0,
+                   cfg.showEpic ? 1 : 0, cfg.showLegendary ? 1 : 0,
+                   cfg.forceShowUniqueAffix ? 1 : 0, cfg.forceShowAscendant ? 1 : 0, ok ? 1 : 0);
         return ok;
     }
 
     bool savePanelLayout(const PanelLayoutPrefs& prefs) override {
         const bool ok = platform::user_prefs::setPanelLayout(prefs);
-        logf("DBG UI 命令 savePanelLayout fs=%d grid=%d sort=%d split=%d rect=(%d,%d %dx%d) ok=%d",
-             prefs.fullscreen ? 1 : 0, prefs.grid ? 1 : 0, prefs.sort, prefs.split,
-             prefs.winX, prefs.winY, prefs.winW, prefs.winH, ok ? 1 : 0);
+        GDIB_TRACE("UI", "savePanelLayout fs=%d grid=%d sort=%d split=%d rect=(%d,%d %dx%d) ok=%d",
+                   prefs.fullscreen ? 1 : 0, prefs.grid ? 1 : 0, prefs.sort, prefs.split,
+                   prefs.winX, prefs.winY, prefs.winW, prefs.winH, ok ? 1 : 0);
         return ok;
     }
 
@@ -191,9 +192,9 @@ public:
 
     void logQueryPerf(uint64_t ver, uint64_t seq, size_t matchedRows, size_t modeCount,
                       double elapsedMs) const override {
-        logf("PERF UI SQLite查询 v=%llu seq=%llu 匹配=%zu/%zu 用时=%.3fms",
-             static_cast<unsigned long long>(ver), static_cast<unsigned long long>(seq),
-             matchedRows, modeCount, elapsedMs);
+        GDIB_DBG_LOG("PERF UI SQLite查询 v=%llu seq=%llu 匹配=%zu/%zu 用时=%.3fms",
+                     static_cast<unsigned long long>(ver), static_cast<unsigned long long>(seq),
+                     matchedRows, modeCount, elapsedMs);
     }
 };
 

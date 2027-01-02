@@ -10,7 +10,9 @@ bool writeSchemaV2TempAndReplace(const std::string& targetPath, size_t count, co
                                  uint64_t expectedVaultId,
                                  DescRebuildInfo* infoOut) {
     if (infoOut) *infoOut = {};
+#if GDIB_DEBUG_TRACE
     const auto started = PerfClock::now();
+#endif
     std::string tmp = targetPath + ".tmp";
     removeDiskFile(tmp);
     removeDescSidecarFiles(tmp);
@@ -37,7 +39,9 @@ bool writeSchemaV2TempAndReplace(const std::string& targetPath, size_t count, co
               createSchemaV2Tables(db) &&
               execSql(db, "BEGIN");
 
+#if GDIB_DEBUG_TRACE
     const auto prepared = PerfClock::now();
+#endif
     size_t written = 0;
     size_t totalLines = 0;
     size_t missingDetails = 0;
@@ -113,11 +117,15 @@ bool writeSchemaV2TempAndReplace(const std::string& targetPath, size_t count, co
     const bool allDetailsPresent = (written == 0 || missingDetails == 0);
     const std::string effectiveStamp =
         !stamp.empty() ? stamp : ((keepUnrefreshed && allDetailsPresent && !oldStamp.empty()) ? oldStamp : std::string());
+#if GDIB_DEBUG_TRACE
     const auto inserted = PerfClock::now();
+#endif
     if (ok) ok = execSql(db, "COMMIT");
     else execSql(db, "ROLLBACK");
 
+#if GDIB_DEBUG_TRACE
     const auto indexing = PerfClock::now();
+#endif
     if (ok) ok = createSchemaV2Indexes(db);
     if (ok) {
         sqlite3_stmt* sm = nullptr;
@@ -139,10 +147,12 @@ bool writeSchemaV2TempAndReplace(const std::string& targetPath, size_t count, co
         }
     }
     sqlite3_close(db);
+#if GDIB_DEBUG_TRACE
     const auto closed = PerfClock::now();
-    logf("PERF DESC v2重建写入 件数=%zu 行=%zu 缺详情=%zu 建库准备=%.3fms 写行=%.3fms 索引和关闭=%.3fms",
-         written, totalLines, missingDetails, perfMs(prepared - started), perfMs(inserted - prepared),
-         perfMs(closed - indexing));
+    GDIB_DBG_LOG("PERF DESC v2重建写入 件数=%zu 行=%zu 缺详情=%zu 建库准备=%.3fms 写行=%.3fms 索引和关闭=%.3fms",
+                 written, totalLines, missingDetails, perfMs(prepared - started), perfMs(inserted - prepared),
+                 perfMs(closed - indexing));
+#endif
 
     if (!ok) {
         removeDiskFile(tmp);
@@ -152,7 +162,9 @@ bool writeSchemaV2TempAndReplace(const std::string& targetPath, size_t count, co
         return false;
     }
 
+#if GDIB_DEBUG_TRACE
     const auto replacing = PerfClock::now();
+#endif
     bool moved = false;
     bool staleRejected = false;
     {
@@ -196,8 +208,10 @@ bool writeSchemaV2TempAndReplace(const std::string& targetPath, size_t count, co
         infoOut->allDetailsPresent = allDetailsPresent;
         infoOut->effectiveStamp = effectiveStamp;
     }
-    logf("PERF DESC v2重建替换完成 替换=%.3fms 总计=%.3fms",
-         perfMs(PerfClock::now() - replacing), perfMs(PerfClock::now() - started));
+#if GDIB_DEBUG_TRACE
+    GDIB_DBG_LOG("PERF DESC v2重建替换完成 替换=%.3fms 总计=%.3fms",
+                 perfMs(PerfClock::now() - replacing), perfMs(PerfClock::now() - started));
+#endif
     return true;
 }
 

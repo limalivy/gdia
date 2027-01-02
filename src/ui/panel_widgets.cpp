@@ -224,7 +224,7 @@ void drawReturnButton(IPanelHost& host, const PanelWorldView& world, const ItemR
 }
 
 bool drawGridTile(IPanelHost& host, const ItemRecord& item, const DescQueryRow& row, bool selected,
-                         ImVec2 size, size_t groupSize) {
+                         ImVec2 size, size_t groupSize, size_t queuedCount) {
     const ImVec2 origin = ImGui::GetCursorScreenPos();
     ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0, 0, 0, 0));
@@ -253,6 +253,15 @@ bool drawGridTile(IPanelHost& host, const ItemRecord& item, const DescQueryRow& 
         std::snprintf(level, sizeof(level), "Lv%u", row.level);
         draw->AddText(ImVec2(min.x + 8.0f, max.y - ImGui::GetTextLineHeight() - 8.0f),
                       ImGui::GetColorU32(ImGuiCol_Text), level);
+    }
+    if (queuedCount > 0) {
+        char queued[24];
+        if (groupSize > 1) std::snprintf(queued, sizeof(queued), "待%zu", queuedCount);
+        else std::snprintf(queued, sizeof(queued), "待");
+        const ImVec2 badgeSz = ImGui::CalcTextSize(queued);
+        draw->AddRectFilled(ImVec2(min.x + 4, min.y + 2), ImVec2(min.x + badgeSz.x + 12.0f, min.y + badgeSz.y + 6),
+                            ImGui::GetColorU32(panelStyle::card), 4.0f);
+        draw->AddText(ImVec2(min.x + 8.0f, min.y + 3.0f), ImGui::GetColorU32(panelStyle::goldHot), queued);
     }
     if (groupSize > 1) {
         char count[24];

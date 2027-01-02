@@ -145,7 +145,8 @@ static DWORD WINAPI worker(LPVOID) {
     if (!gdia::platform::isX64GameProcess() || !g_processInstanceGuard.owns()) return 0;
     gdia::game::ports::setAbiAlert(onAbiFailure);
     gdia::logInit();
-    gdia::logf("=== GDIB 载入 pid=%lu commit=%s ===", GetCurrentProcessId(), gdia::kBuildGitCommit);
+    gdia::logf("=== GDIB 载入 pid=%lu commit=%s mode=%s ===", GetCurrentProcessId(), gdia::kBuildGitCommit,
+               gdia::kBuildMode);
 
     // 同进程防混装保护：禁止 GDIB.dll 与旧版 GDIA.dll 在同一游戏进程内同时运行
     if (GetModuleHandleW(L"GDIA.dll") != nullptr) {
@@ -189,21 +190,25 @@ static DWORD WINAPI worker(LPVOID) {
     }
 
     // 预检：必需导出 / 地址属性不通过时立即停用并通知用户，游戏照常可玩。
+#if GDIB_DEBUG_TRACE
     const auto initStarted = gdia::PerfClock::now();
-    gdia::logPerfMem("worker.begin", 0.0);
-
+    GDIB_PERF_MEM("worker.begin", 0.0);
     const auto tPreflight = gdia::PerfClock::now();
+#endif
     if (!gdia::game::preflight()) {
         gdia::logf("预检未通过：GDIB 本次不启用 [E102]");
         notifyStartupIncompatible(L"装备盒子暂不支持当前游戏版本 [E102]",
                                   L"游戏可能已更新，盒子已安全停用（不影响正常游戏与已有装备），请更新盒子。");
         return 0;
     }
-    gdia::logPerfMem("worker.preflight", gdia::perfMs(gdia::PerfClock::now() - tPreflight));
-
+#if GDIB_DEBUG_TRACE
+    GDIB_PERF_MEM("worker.preflight", gdia::perfMs(gdia::PerfClock::now() - tPreflight));
     const auto tSymbols = gdia::PerfClock::now();
+#endif
     const bool symbolsOk = gdia::game::resolveSymbols();
-    gdia::logPerfMem("worker.resolveSymbols", gdia::perfMs(gdia::PerfClock::now() - tSymbols));
+#if GDIB_DEBUG_TRACE
+    GDIB_PERF_MEM("worker.resolveSymbols", gdia::perfMs(gdia::PerfClock::now() - tSymbols));
+#endif
     if (!symbolsOk) {
         gdia::logf("符号解析失败：停止初始化，不安装钩子与 overlay [E103]");
         notifyStartupIncompatible(L"装备盒子暂不支持当前游戏版本 [E103]",
@@ -212,10 +217,14 @@ static DWORD WINAPI worker(LPVOID) {
     }
     gdia::logf("符号解析完成");
 
+#if GDIB_DEBUG_TRACE
     const auto tHooks = gdia::PerfClock::now();
+#endif
     gdia::setGameFrameCallback(&gdia::app::onGameFrame);
     const bool hooksOk = gdia::installHooks();
-    gdia::logPerfMem("worker.installHooks", gdia::perfMs(gdia::PerfClock::now() - tHooks));
+#if GDIB_DEBUG_TRACE
+    GDIB_PERF_MEM("worker.installHooks", gdia::perfMs(gdia::PerfClock::now() - tHooks));
+#endif
     if (!hooksOk) {
         gdia::logf("钩子安装失败：已撤销本轮钩子，停止初始化且不挂载 overlay [E104]");
         notifyStartupIncompatible(L"装备盒子启动受阻 [E104]",
@@ -224,14 +233,18 @@ static DWORD WINAPI worker(LPVOID) {
     }
     gdia::logf("钩子安装完成");
 
+#if GDIB_DEBUG_TRACE
     const auto tOverlay = gdia::PerfClock::now();
+#endif
     const char* overlayFailCode = nullptr;
     const char* overlayFailReason = nullptr;
     gdia::overlay::setPanelHost(&gdia::app::livePanelHost());
     gdia::overlay::setIconPump(&gdia::world_resources::pumpIconsForDevice);
     const bool overlayOk = gdia::overlay::install(&overlayFailCode, &overlayFailReason);
-    gdia::logPerfMem("worker.overlayInstall", gdia::perfMs(gdia::PerfClock::now() - tOverlay));
-    gdia::logPerfMem("worker.total", gdia::perfMs(gdia::PerfClock::now() - initStarted));
+#if GDIB_DEBUG_TRACE
+    GDIB_PERF_MEM("worker.overlayInstall", gdia::perfMs(gdia::PerfClock::now() - tOverlay));
+    GDIB_PERF_MEM("worker.total", gdia::perfMs(gdia::PerfClock::now() - initStarted));
+#endif
     if (!overlayOk) {
         gdia::uninstallHooks();
         gdia::vault::shutdown();

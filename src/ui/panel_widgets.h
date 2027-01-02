@@ -37,7 +37,7 @@ void drawPaneSplitter(const char* id, float available, float height, int initial
 void drawReturnButton(IPanelHost& host, const PanelWorldView& world, const ItemRecord& item,
                              bool blocked, bool afterPin = false, bool refreshing = false);
 bool drawGridTile(IPanelHost& host, const ItemRecord& item, const DescQueryRow& row, bool selected,
-                         ImVec2 size, size_t groupSize = 1);
+                         ImVec2 size, size_t groupSize = 1, size_t queuedCount = 0);
 
 enum class ToolbarIcon { Sort, List, Grid, Settings, Close };
 bool toolbarIcon(ToolbarIcon icon, const char* id, const char* hint, bool active = false, ImU32 dot = 0);

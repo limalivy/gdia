@@ -135,6 +135,7 @@ public:
     }
     bool debouncePending() const { return debouncePending_; }
 
+    bool hasQueued() const { return !queuedIds_.empty(); }
     bool isQueued(uint32_t id) const { return queuedIds_.find(id) != queuedIds_.end(); }
     bool isReturned(uint32_t id) const { return !isQueued(id) && returnedIds_.find(id) != returnedIds_.end(); }
 

@@ -125,7 +125,7 @@ void drawGroupComparison(IPanelHost& host, const PanelHostSnapshot& snap, PanelP
 bool drawGroupPane(IPanelHost& host, const PanelHostSnapshot& snap, PanelPopupState& popups,
                    const DetailPaneBinding& binding, uint32_t id, const std::vector<uint32_t>& members,
                    uint64_t appliedSeq, uint64_t panelSession, bool returnBlocked, bool deleteBlocked,
-                   bool refreshing);
+                   bool refreshing, size_t queuedCount = 0);
 
 void handleDeleteShortcut(PanelPopupState& popups, const ItemRecord* sel, bool blocked,
                           bool inGridGroupedItem, uint64_t nowMs);

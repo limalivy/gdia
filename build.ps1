@@ -1,19 +1,23 @@
 ﻿# 编译 GDIB.dll 与 d3dcompiler_43.dll（x64，MinGW-w64）
-#   .\build.ps1
-#   .\build.ps1 -Test
+#   .\build.ps1                             # 默认 Release（无 debug trace，仅保留关键日志）
+#   .\build.ps1 -Test                       # Release 编译并运行全部离线测试
+#   .\build.ps1 -Configuration Debug        # Debug 构建（启用完整 DBG/TRACE/PERF 日志）
 #   .\build.ps1 -Test -Rebuild
 param(
     [string]$Compiler = 'C:\ProgramData\mingw64\mingw64\bin\g++.exe',
     [string]$Gcc      = 'C:\ProgramData\mingw64\mingw64\bin\gcc.exe',
+    [ValidateSet('Release', 'Debug')]
+    [string]$Configuration = 'Release',
     [switch]$Test,    # 额外编译并运行离线测试
     [switch]$Sandbox, # 额外编译脱离游戏宿主的独立 UI 沙盒（build/gdib_ui_sandbox.exe）
     [switch]$Rebuild  # 忽略增量编译缓存，强制全量重编
 )
 
 $ErrorActionPreference = 'Stop'
+$isDebug = ($Configuration -eq 'Debug')
 $root = $PSScriptRoot
 $build = Join-Path $root 'build'
-$objDir = Join-Path $root '.build\obj'
+$objDir = Join-Path $root (".build\obj\" + $Configuration.ToLowerInvariant())
 New-Item -ItemType Directory -Force -Path $build, $objDir | Out-Null
 
 $jobs = [Math]::Min(16, [Math]::Max(6, [Environment]::ProcessorCount))
@@ -94,10 +98,16 @@ try {
 }
 
 $commonFlags = @(
-    '-std=c++17', '-DNDEBUG', '-Wall', '-Wno-unused-parameter',
+    '-std=c++17', '-Wall', '-Wno-unused-parameter',
     "-DGDIB_GIT_COMMIT_RAW=$gitCommit",
+    "-DGDIB_DEBUG_TRACE=$(if ($isDebug) { 1 } else { 0 })",
     "-I$imgui", "-I$imguiBackends", "-I$root\.build\minhook-1.3.3\include", "-I$root\src", "-I$sqliteDir"
 )
+if ($isDebug) {
+    $commonFlags += '-g'
+} else {
+    $commonFlags += '-DNDEBUG'
+}
 $flags = $commonFlags + @('-O2')
 $testCompileFlags = @('-O1')
 
@@ -471,7 +481,7 @@ if ($Sandbox) {
     $compileTasks.Add(@{ File = $sandboxSrc; Flavor = 'sandbox'; ExtraFlags = @('-O2') })
 }
 
-Write-Host "== 编译目标文件 (commit=$gitCommit) =="
+Write-Host "== 编译目标文件 (config=$Configuration, commit=$gitCommit) =="
 Build-CompileBatch $compileTasks.ToArray()
 
 # ---------- 5) 并行链接全部产出的 DLL 与测试/沙盒可执行文件
@@ -597,7 +607,20 @@ if ($Sandbox) {
 Invoke-LinkBatch $linkTasks.ToArray()
 
 $dll = Get-Item $dllPath
-Write-Host ("GDIB.dll  {0:N0} bytes  {1}" -f $dll.Length, $dll.LastWriteTime)
+Write-Host ("GDIB.dll  {0:N0} bytes  {1}  [{2}]" -f $dll.Length, $dll.LastWriteTime, $Configuration)
+if (-not $isDebug) {
+    $dllAscii = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($dllPath))
+    foreach ($forbidden in @(
+        'DBG FRAME', 'DBG RENDER', 'DBG UI ', 'DBG SQL ', 'DBG ICON ',
+        'DBG FILTER ', 'DBG XFER ', 'DBG SELFTEST',
+        'TRACE [', 'PERF STARTUP [', 'PERF CAPTURE ', 'PERF STORE ',
+        'PERF DESC ', 'PERF REFRESH ', 'PERF UI ', 'PERF INSERT '
+    )) {
+        if ($dllAscii.Contains($forbidden)) {
+            throw "Release 产物 GDIB.dll 意外包含调试/跟踪日志标记：$forbidden"
+        }
+    }
+}
 $proxy = Get-Item $proxyPath
 Write-Host ("d3dcompiler_43.dll {0:N0} bytes  {1}" -f $proxy.Length, $proxy.LastWriteTime)
 if ($Sandbox) {

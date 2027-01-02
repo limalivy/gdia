@@ -75,6 +75,7 @@ struct OverlayRuntime {
     std::atomic<HWND> boundHwnd{nullptr};
     std::atomic<DWORD> boundWinTid{0};
 
+#if GDIB_DEBUG_TRACE
     struct RenderPerfWindow {
         uint32_t frames = 0;
         uint32_t visibleFrames = 0;
@@ -104,6 +105,7 @@ struct OverlayRuntime {
         }
     };
     RenderPerfWindow renderPerf;
+#endif
 
     void resetForTest() {
         o_present = nullptr;
@@ -137,8 +139,10 @@ struct OverlayRuntime {
         origWndProc = nullptr;
         boundHwnd.store(nullptr, std::memory_order_release);
         boundWinTid.store(0, std::memory_order_release);
+#if GDIB_DEBUG_TRACE
         renderPerf.reset();
         renderPerf.lastSpikeLogMs = 0;
+#endif
     }
 };
 
@@ -166,7 +170,7 @@ static void suspendPanel(const char* reason) {
     // 注意：绝不关闭 runtime::captureReady()，确保切屏/帧生成看门狗/D3D 重置不阻断 P0 存装备。
     ime::syncFullscreenSuppression(g_ov.hwnd, false);
     if (wasVisible || runtime::panelBlockMouse() || runtime::panelBlockKeyboard()) {
-        logf("FOCUS 暂停绘制并重置输入 原因=%s", reason);
+        GDIB_TRACE("RENDER", "suspendPanel reason=%s", reason);
         input::resetPanel(g_ov.hwnd, reason);
     }
     runtime::setPanelVisible(false);
@@ -368,8 +372,10 @@ static void initGraphics(IDXGISwapChain* sc) {
         }
         return;
     }
+#if GDIB_DEBUG_TRACE
     const auto started = PerfClock::now();
-    logPerfMem("overlay.initGraphics.begin", 0.0);
+    GDIB_PERF_MEM("overlay.initGraphics.begin", 0.0);
+#endif
     g_ov.nextInitTry = GetTickCount64() + 1000;
     if (FAILED(sc->GetDevice(IID_ID3D11Device, (void**)&g_ov.device)) || !g_ov.device) {
         logf("OVERLAY GetDevice 失败");
@@ -419,7 +425,9 @@ static void initGraphics(IDXGISwapChain* sc) {
 
     logf("OVERLAY ready（%s 字体）· 窗口线程=%lu 当前线程=%lu", g_ov.cjk ? "中文" : "ASCII",
          (unsigned long)winThread, (unsigned long)GetCurrentThreadId());
-    logPerfMem("overlay.initGraphics.done", perfMs(PerfClock::now() - started));
+#if GDIB_DEBUG_TRACE
+    GDIB_PERF_MEM("overlay.initGraphics.done", perfMs(PerfClock::now() - started));
+#endif
 }
 
 // ---------------------------------------------------------------- 每帧
@@ -458,7 +466,9 @@ static void renderOverlayDrawData(ImDrawData* data) {
 }
 
 static void drawFrame(IDXGISwapChain* sc) {
+#if GDIB_DEBUG_TRACE
     const auto frameStarted = PerfClock::now();
+#endif
     if (sc) {
         BOOL fs = FALSE;
         if (SUCCEEDED(sc->GetFullscreenState(&fs, nullptr)))
@@ -535,7 +545,7 @@ static void drawFrame(IDXGISwapChain* sc) {
                 toast::cancel();  // 仅在面板打开瞬间清掉已有悬浮提示，避免吞掉面板内随后触发的告警
             } else {
                 onPanelHidden();
-                logf("面板收起 → 已清理输入法状态");
+                GDIB_TRACE("RENDER", "panel hidden -> IME cleared");
             }
         }
     }
@@ -547,11 +557,15 @@ static void drawFrame(IDXGISwapChain* sc) {
         ime::shouldSuppressInExclusiveFullscreen(exclusiveFs, runtime::worldAlive(), visibleNow,
                                                  ime::exclusiveFsSuppressEnabled()));
 
+#if GDIB_DEBUG_TRACE
     const auto iconT0 = PerfClock::now();
+#endif
     if (runtime::storeInitialized() && g_ov.iconPump && SUCCEEDED(g_ov.device->GetDeviceRemovedReason())) {
         g_ov.iconPump(g_ov.device);
     }
+#if GDIB_DEBUG_TRACE
     const double iconMs = perfMs(PerfClock::now() - iconT0);
+#endif
 
     // 指针是否在面板上（含弹窗/下拉框）→ 决定是否屏蔽游戏鼠标
     if (g_ov.hwnd && visibleNow) {
@@ -562,7 +576,8 @@ static void drawFrame(IDXGISwapChain* sc) {
             const bool want = pointInPanel(pt.x, pt.y) || prevIo.WantCaptureMouse || popupOpen();
             if (want != runtime::panelBlockMouse()) {
                 runtime::setPanelBlockMouse(want);
-                logf("指针%s面板 → 游戏鼠标%s", want ? "在" : "离开", want ? "屏蔽" : "恢复");
+                GDIB_TRACE("RENDER", "pointer %s panel -> game mouse %s", want ? "in" : "left",
+                           want ? "blocked" : "restored");
             }
         }
     } else {
@@ -584,7 +599,9 @@ static void drawFrame(IDXGISwapChain* sc) {
         logf("FRAME 首帧已渲染（exclusive=%d 字体图集=%dx%d）", exclusiveFs ? 1 : 0,
              atlas ? atlas->TexWidth : 0, atlas ? atlas->TexHeight : 0);
     }
+#if GDIB_DEBUG_TRACE
     const auto panelT0 = PerfClock::now();
+#endif
     if (visibleNow) {
         const bool wasIme = ime::active() || inputGate().imeComposing();
         if (g_ov.panelHost) drawPanel(*g_ov.panelHost);
@@ -600,11 +617,14 @@ static void drawFrame(IDXGISwapChain* sc) {
         toast::drawIfDue(exclusiveFs ? 1L : 0L);
     }
     ImGui::Render();
+#if GDIB_DEBUG_TRACE
     const double panelMs = perfMs(PerfClock::now() - panelT0);
-
     const auto gpuT0 = PerfClock::now();
+#endif
     renderOverlayDrawData(ImGui::GetDrawData());
+#if GDIB_DEBUG_TRACE
     const double gpuMs = perfMs(PerfClock::now() - gpuT0);
+#endif
 
     const HRESULT dr = g_ov.device->GetDeviceRemovedReason();
     if (dr != S_OK) {
@@ -614,6 +634,7 @@ static void drawFrame(IDXGISwapChain* sc) {
     ++g_ov.frame;
     const uint64_t nowMs = GetTickCount64();
     g_ov.watchdog.onValidMainThreadPresent(nowMs);
+#if GDIB_DEBUG_TRACE
     const double totalMs = perfMs(PerfClock::now() - frameStarted);
     auto& rp = g_ov.renderPerf;
     ++rp.frames;
@@ -628,27 +649,28 @@ static void drawFrame(IDXGISwapChain* sc) {
 
     if (totalMs >= 4.0 && (nowMs - rp.lastSpikeLogMs) >= 500) {
         rp.lastSpikeLogMs = nowMs;
-        logf("DBG RENDER 慢帧 frame=%u total=%.3fms (icon=%.2f panel=%.2f gpu=%.2f) visible=%d res=%ux%u fs=%d",
-             g_ov.frame, totalMs, iconMs, panelMs, gpuMs, visibleNow ? 1 : 0,
-             bd.BufferDesc.Width, bd.BufferDesc.Height, exclusiveFs ? 1 : 0);
+        GDIB_DBG_LOG("RENDER 慢帧 frame=%u total=%.3fms (icon=%.2f panel=%.2f gpu=%.2f) visible=%d res=%ux%u fs=%d",
+                     g_ov.frame, totalMs, iconMs, panelMs, gpuMs, visibleNow ? 1 : 0,
+                     bd.BufferDesc.Width, bd.BufferDesc.Height, exclusiveFs ? 1 : 0);
     }
     if (g_ov.frame <= 3 || g_ov.frame == 60 || g_ov.frame == 300) {
         char extra[96] = {};
         snprintf(extra, sizeof(extra), "frame=%u storeInit=%d",
                  g_ov.frame, runtime::storeInitialized() ? 1 : 0);
-        logPerfMem("overlay.drawFrame", totalMs, extra);
+        GDIB_PERF_MEM("overlay.drawFrame", totalMs, extra);
     }
     if (g_ov.frame % 600 == 0) {
         const double avgMs = rp.frames ? (rp.sumMs / rp.frames) : 0.0;
         ProcessMemSample mem{};
         const bool hasMem = sampleProcessMemory(mem);
-        logf("DBG RENDER 汇总 frame=%u visFrames=%u avg=%.3fms max=%.3fms (icon=%.2f panel=%.2f gpu=%.2f) slow4=%u slow16=%u resize=%u fail=%u stalled=%d capReady=%d mem=%.1f/%.1fMiB",
-             g_ov.frame, rp.visibleFrames, avgMs, rp.maxMs, rp.maxIconMs, rp.maxPanelMs, rp.maxGpuMs,
-             rp.slow4, rp.slow16, rp.resizes, rp.presentFails, g_ov.watchdog.isStalled() ? 1 : 0,
-             runtime::captureReady() ? 1 : 0,
-             hasMem ? mem.privateMiB : -1.0, hasMem ? mem.workingSetMiB : -1.0);
+        GDIB_DBG_LOG("RENDER 汇总 frame=%u visFrames=%u avg=%.3fms max=%.3fms (icon=%.2f panel=%.2f gpu=%.2f) slow4=%u slow16=%u resize=%u fail=%u stalled=%d capReady=%d mem=%.1f/%.1fMiB",
+                     g_ov.frame, rp.visibleFrames, avgMs, rp.maxMs, rp.maxIconMs, rp.maxPanelMs, rp.maxGpuMs,
+                     rp.slow4, rp.slow16, rp.resizes, rp.presentFails, g_ov.watchdog.isStalled() ? 1 : 0,
+                     runtime::captureReady() ? 1 : 0,
+                     hasMem ? mem.privateMiB : -1.0, hasMem ? mem.workingSetMiB : -1.0);
         rp.reset();
     }
+#endif
 }
 
 // ---------------------------------------------------------------- 钩子
@@ -694,11 +716,15 @@ static void beforePresent(IDXGISwapChain* sc, bool& isBoundOut, bool& isBoundOff
 static void afterPresent(bool isBound, HRESULT hr, const char* what) {
     if (!isBound) return;
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+#if GDIB_DEBUG_TRACE
         ++g_ov.renderPerf.presentFails;
+#endif
         disableOverlay(what, hr);
     } else if (hr != S_OK) {
+#if GDIB_DEBUG_TRACE
         ++g_ov.renderPerf.presentFails;
-        logf("DBG RENDER afterPresent 非S_OK hr=0x%08lX what=%s", static_cast<unsigned long>(hr), what);
+        GDIB_DBG_LOG("RENDER afterPresent 非S_OK hr=0x%08lX what=%s", static_cast<unsigned long>(hr), what);
+#endif
         suspendPanel("呈现未成功");
     } else {
         g_ov.watchdog.onValidMainThreadPresent(GetTickCount64());
@@ -809,12 +835,16 @@ static HRESULT WINAPI hkResize(IDXGISwapChain* sc, UINT count, UINT w, UINT h, D
     }
     if (runtime::overlayReady()) ImGui_ImplDX11_InvalidateDeviceObjects();
     g_ov.dxObjectsReady = false;
+#if GDIB_DEBUG_TRACE
     ++g_ov.renderPerf.resizes;
     const auto resizeT0 = PerfClock::now();
+#endif
     const HRESULT hr = g_ov.o_resize(sc, count, w, h, fmt, flags);
-    logf("DBG RENDER hkResize %ux%u count=%u fmt=%u flags=0x%X hr=0x%08lX 用时=%.3fms",
-         w, h, count, static_cast<unsigned>(fmt), flags, static_cast<unsigned long>(hr),
-         perfMs(PerfClock::now() - resizeT0));
+#if GDIB_DEBUG_TRACE
+    GDIB_DBG_LOG("RENDER hkResize %ux%u count=%u fmt=%u flags=0x%X hr=0x%08lX 用时=%.3fms",
+                 w, h, count, static_cast<unsigned>(fmt), flags, static_cast<unsigned long>(hr),
+                 perfMs(PerfClock::now() - resizeT0));
+#endif
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
         disableOverlay("ResizeBuffers", hr);
     else if (FAILED(hr))

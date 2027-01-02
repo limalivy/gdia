@@ -20,6 +20,7 @@ namespace gdia {
 namespace loot_filter_service {
 namespace {
 
+#if GDIB_DEBUG_TRACE
 struct LootFilterPerf {
     uint64_t calls = 0;
     uint64_t cacheHits = 0;
@@ -39,6 +40,7 @@ struct LootFilterPerf {
         lastReportMs = nowMs;
     }
 };
+#endif
 
 struct LootFilterState {
     std::atomic<bool> active{false};
@@ -48,7 +50,9 @@ struct LootFilterState {
     loot_filter::Config cfg;
     loot_filter::VaultCountIndex counts;
     loot_filter::GroundFilterCache cache;
+#if GDIB_DEBUG_TRACE
     LootFilterPerf perf;
+#endif
 
     void reset() {
         std::lock_guard<std::mutex> lk(mu);
@@ -56,7 +60,9 @@ struct LootFilterState {
         counts.clear();
         cache.clearAll();
         observedResourceEpoch = 0;
+#if GDIB_DEBUG_TRACE
         perf.resetWindow(0);
+#endif
         configVersion.fetch_add(1, std::memory_order_release);
         active.store(false, std::memory_order_release);
     }
@@ -112,11 +118,14 @@ bool shouldForceShowGroundItem(const void* item) {
     if (!runtime::storeInitialized() || !runtime::worldAlive()) return false;
     if (game::ports::abiReadOnlyLock() || !world_resources::gameDataLoaded()) return false;
 
+#if GDIB_DEBUG_TRACE
     const auto callT0 = PerfClock::now();
+#endif
     const uint32_t oid = game::ports::objectIdOf(item);
     const uint64_t curEpoch = world_resources::resourceEpoch();
     std::lock_guard<std::mutex> lk(g_lf.mu);
     auto recordPerf = [&](bool hit, bool shown) {
+#if GDIB_DEBUG_TRACE
         const double us = perfMs(PerfClock::now() - callT0) * 1000.0;
         auto& pf = g_lf.perf;
         ++pf.calls;
@@ -128,13 +137,17 @@ bool shouldForceShowGroundItem(const void* item) {
         if (pf.lastReportMs == 0) pf.lastReportMs = nowMs;
         if (nowMs - pf.lastReportMs >= 30000 && pf.calls > 0) {
             const double hitPct = (100.0 * static_cast<double>(pf.cacheHits)) / static_cast<double>(pf.calls);
-            logf("DBG FILTER 30s汇总 calls=%llu hit=%.1f%% forceShow=%llu rebuilds=%llu avg=%.2fus max=%.2fus",
-                 static_cast<unsigned long long>(pf.calls), hitPct,
-                 static_cast<unsigned long long>(pf.forceShows),
-                 static_cast<unsigned long long>(pf.rebuilds),
-                 pf.sumUs / static_cast<double>(pf.calls), pf.maxUs);
+            GDIB_DBG_LOG("FILTER 30s汇总 calls=%llu hit=%.1f%% forceShow=%llu rebuilds=%llu avg=%.2fus max=%.2fus",
+                         static_cast<unsigned long long>(pf.calls), hitPct,
+                         static_cast<unsigned long long>(pf.forceShows),
+                         static_cast<unsigned long long>(pf.rebuilds),
+                         pf.sumUs / static_cast<double>(pf.calls), pf.maxUs);
             pf.resetWindow(nowMs);
         }
+#else
+        (void)hit;
+        (void)shown;
+#endif
     };
     if (g_lf.observedResourceEpoch != curEpoch) {
         g_lf.observedResourceEpoch = curEpoch;
@@ -193,14 +206,18 @@ bool shouldForceShowGroundItem(const void* item) {
         uint64_t snapVer = 0;
         const auto snap = lib::snapshot(&snapVer);
         if (snap) {
+#if GDIB_DEBUG_TRACE
             const auto tRb = PerfClock::now();
+#endif
             g_lf.counts.rebuild(*snap, snapVer, epoch.hardcore, epoch.mod,
                                 [](const std::string& path) { return world_resources::itemClassification(path); });
             epoch.libVersion = snapVer;
+#if GDIB_DEBUG_TRACE
             ++g_lf.perf.rebuilds;
-            logf("DBG FILTER 重建拥有计数表 items=%zu hc=%d mod=%s 用时=%.3fms",
-                 snap->size(), epoch.hardcore ? 1 : 0, epoch.mod.empty() ? "(原版)" : epoch.mod.c_str(),
-                 perfMs(PerfClock::now() - tRb));
+            GDIB_DBG_LOG("FILTER 重建拥有计数表 items=%zu hc=%d mod=%s 用时=%.3fms",
+                         snap->size(), epoch.hardcore ? 1 : 0, epoch.mod.empty() ? "(原版)" : epoch.mod.c_str(),
+                         perfMs(PerfClock::now() - tRb));
+#endif
         }
     }
 

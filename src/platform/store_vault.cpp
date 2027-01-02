@@ -874,10 +874,14 @@ uint32_t VaultEngine::append(ItemRecord& r) {
 
     const uint32_t assigned = nextId_;
     r.id = assigned;
+#if GDIB_DEBUG_TRACE
     const auto started = PerfClock::now();
+#endif
     std::vector<uint8_t> payload;
     if (!encodeCompactPayload(r, payload) || !fitsNextSnapshot(payload.size())) return 0;
+#if GDIB_DEBUG_TRACE
     const auto encoded = PerfClock::now();
+#endif
 
     // 路径 A：全新空库首次延迟提交——严格「先建空壳，最后写业务 WAL」，避免首件写入后占位失败导致复制装备
     if (!vaultCommitted_) {
@@ -920,8 +924,10 @@ uint32_t VaultEngine::append(ItemRecord& r) {
         walItems_[assigned] = std::move(payload);
         walRemoved_.erase(assigned);
         updateActiveDisplayPath();
-        logf("PERF STORE 首件建库入库 id=%u 模式=%s 编码=%.3fms 提交=%.3fms",
-             r.id, backend_->meta().logName, perfMs(encoded - started), perfMs(PerfClock::now() - encoded));
+#if GDIB_DEBUG_TRACE
+        GDIB_DBG_LOG("PERF STORE 首件建库入库 id=%u 模式=%s 编码=%.3fms 提交=%.3fms",
+                     r.id, backend_->meta().logName, perfMs(encoded - started), perfMs(PerfClock::now() - encoded));
+#endif
         return r.id;
     }
 
@@ -944,7 +950,9 @@ uint32_t VaultEngine::append(ItemRecord& r) {
              kWalKeys[activeSet_][nextSlot], assigned);
         return 0;
     }
+#if GDIB_DEBUG_TRACE
     const auto committed = PerfClock::now();
+#endif
 
     // 写入已确认落盘：翻槽并更新内存状态
     activeWalSlot_ = nextSlot;
@@ -961,9 +969,11 @@ uint32_t VaultEngine::append(ItemRecord& r) {
         checkpoint(true);
     }
 
-    logf("PERF STORE 入库 id=%u 模式=%s 槽=%s WAL条数=%zu 编码=%.3fms 提交=%.3fms",
-         r.id, backend_->meta().logName, kWalKeys[activeSet_][activeWalSlot_], walRecordCount_,
-         perfMs(encoded - started), perfMs(committed - encoded));
+#if GDIB_DEBUG_TRACE
+    GDIB_DBG_LOG("PERF STORE 入库 id=%u 模式=%s 槽=%s WAL条数=%zu 编码=%.3fms 提交=%.3fms",
+                 r.id, backend_->meta().logName, kWalKeys[activeSet_][activeWalSlot_], walRecordCount_,
+                 perfMs(encoded - started), perfMs(committed - encoded));
+#endif
     return r.id;
 }
 
@@ -971,7 +981,9 @@ bool VaultEngine::remove(uint32_t id) {
     if (!writable_ || !backend_ || !vaultCommitted_) return false;
     if (!liveContains(id)) return false;
 
+#if GDIB_DEBUG_TRACE
     const auto started = PerfClock::now();
+#endif
     if (walSeq_ == (std::numeric_limits<uint32_t>::max)()) {
         if (!checkpoint(true) || walSeq_ == (std::numeric_limits<uint32_t>::max)()) {
             logf("STORE WAL 序号已满且切代失败，拒绝移除 id=%u", id);
@@ -990,11 +1002,13 @@ bool VaultEngine::remove(uint32_t id) {
     candidate.insert(candidate.end(), frame.begin(), frame.end());
 
     if (!backend_->writeKey(kWalKeys[activeSet_][nextSlot], candidate)) {
-        logf("STORE Ping-Pong 移除写槽 %s 失败 id=%u（保持原槽不翻、不锁只读，用时=%.3fms）",
-             kWalKeys[activeSet_][nextSlot], id, perfMs(PerfClock::now() - started));
+        logf("STORE Ping-Pong 移除写槽 %s 失败 id=%u（保持原槽不翻、不锁只读）",
+             kWalKeys[activeSet_][nextSlot], id);
         return false;
     }
+#if GDIB_DEBUG_TRACE
     const auto committed = PerfClock::now();
+#endif
 
     activeWalSlot_ = nextSlot;
     walBytes_ = std::move(candidate);
@@ -1008,9 +1022,11 @@ bool VaultEngine::remove(uint32_t id) {
         walNeedsCheckpoint_ = true;
         checkpoint(true);   // 切代失败绝不改判已落盘的移除
     }
-    logf("PERF STORE 移除 id=%u 模式=%s 槽=%s WAL条数=%zu 提交=%.3fms 总计=%.3fms",
-         id, backend_->meta().logName, kWalKeys[activeSet_][activeWalSlot_], walRecordCount_,
-         perfMs(committed - started), perfMs(PerfClock::now() - started));
+#if GDIB_DEBUG_TRACE
+    GDIB_DBG_LOG("PERF STORE 移除 id=%u 模式=%s 槽=%s WAL条数=%zu 提交=%.3fms 总计=%.3fms",
+                 id, backend_->meta().logName, kWalKeys[activeSet_][activeWalSlot_], walRecordCount_,
+                 perfMs(committed - started), perfMs(PerfClock::now() - started));
+#endif
     return true;
 }
 
@@ -1020,7 +1036,9 @@ bool VaultEngine::checkpoint(bool /*force*/) {
     if (!writable_ || !backend_) return false;
     if (!vaultCommitted_) return true;
 
+#if GDIB_DEBUG_TRACE
     const auto started = PerfClock::now();
+#endif
     CompactPayloadTable nextPayloads = mergeTableWithWal(mainPayloads_, walRemoved_, walItems_);
     const int targetSet = 1 - activeSet_;
     const uint64_t targetGen = generation_ + 1;
@@ -1044,9 +1062,12 @@ bool VaultEngine::checkpoint(bool /*force*/) {
     commitCleanSnapshotState(targetSet, vaultId_, targetGen, targetSnap, targetHash, nextId_,
                              std::move(nextPayloads), /*markWritableAndClean=*/false);
 
-    logf("PERF STORE 单文件原子切代完成 %s（gen=%llu 件数=%u 体积=%zu 用时=%.3fms）",
+    logf("STORE 单文件原子切代完成 %s（gen=%llu 件数=%u 体积=%zu）",
          kGsvKeys[activeSet_], static_cast<unsigned long long>(generation_),
-         mainItemCount_, nextMainBytes.size(), perfMs(PerfClock::now() - started));
+         mainItemCount_, nextMainBytes.size());
+#if GDIB_DEBUG_TRACE
+    GDIB_DBG_LOG("PERF STORE 切代耗时 %s 用时=%.3fms", kGsvKeys[activeSet_], perfMs(PerfClock::now() - started));
+#endif
     return true;
 }
 

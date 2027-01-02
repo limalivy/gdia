@@ -17,7 +17,8 @@ struct GroupedRows {
     std::unordered_map<uint32_t, std::vector<uint32_t>> members;  // 仅存多件组，含代表件
 };
 
-// items 按编号升序。只合并已经通过筛选的记录，固定件始终独立显示。
+// items 按编号升序。只合并已经通过筛选的记录，固定件与已取回补删中的记录独立显示；
+// 待入仓（Queued）仍与同款可用装备保留在同组内，方便缩略图模式连续取回多件。
 GroupedRows groupMatches(const ItemList& items, const std::vector<uint32_t>& ids,
                          uint32_t pinnedId, bool sortByCount);
 

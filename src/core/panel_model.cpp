@@ -15,7 +15,7 @@ namespace {
 auto groupFields(const ItemRecord& r) {
     return std::tie(r.baseRecord, r.prefixRecord, r.suffixRecord, r.modifierRecord, r.materiaRecord,
                     r.relicBonus, r.enchantmentRecord, r.transmuteRecord, r.ascendant1, r.ascendant2,
-                    r.level, r.enchantmentLevel, r.var1, r.materiaCombines, r.hardcore, r.returnState);
+                    r.level, r.enchantmentLevel, r.var1, r.materiaCombines, r.hardcore);
 }
 
 struct GroupHash {
@@ -54,7 +54,7 @@ GroupedRows groupMatches(const ItemList& items, const std::vector<uint32_t>& ids
         if (found == items.end() || (*found)->id != id) continue;
         const ItemRecord& r = **found;
         const uint32_t units = std::max(1u, r.stackSize);
-        if (id == pinnedId || r.returnState != ReturnState::Available || r.baseRecord.empty()) {
+        if (id == pinnedId || r.returnState == ReturnState::Returned || r.baseRecord.empty()) {
             groups.push_back({id, 1, units});
             continue;
         }
