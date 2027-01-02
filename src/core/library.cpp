@@ -264,6 +264,34 @@ bool updateDisplay(uint32_t id, uint32_t level, std::string name, std::vector<Te
     return true;
 }
 
+size_t applyDisplayMetaBatch(const std::vector<DisplayMetaUpdate>& updates) {
+    if (updates.empty()) return 0;
+    std::lock_guard<std::mutex> lock(inventory.mutex);
+    size_t changed = 0;
+    size_t recIdx = 0;
+    const size_t recCount = inventory.records.size();
+    for (const auto& u : updates) {
+        if (recIdx < recCount && inventory.records[recIdx]->id <= u.id) {
+            while (recIdx < recCount && inventory.records[recIdx]->id < u.id) ++recIdx;
+        } else {
+            auto it = findRecordLocked(u.id);
+            if (it == inventory.records.end()) continue;
+            recIdx = static_cast<size_t>(it - inventory.records.begin());
+        }
+        if (recIdx >= recCount || inventory.records[recIdx]->id != u.id) continue;
+        const ItemPtr& cur = inventory.records[recIdx];
+        if (cur->level == u.level && cur->name == u.name && cur->bitmapName == u.bitmapName) continue;
+        auto updated = std::make_shared<ItemRecord>(copyWithoutLines(*cur));
+        updated->level = u.level;
+        updated->name = u.name;
+        updated->bitmapName = u.bitmapName;
+        inventory.records[recIdx] = std::move(updated);
+        ++changed;
+    }
+    if (changed > 0) inventory.published.reset();
+    return changed;
+}
+
 void clearAllLines() {
     std::lock_guard<std::mutex> lock(inventory.mutex);
     bool changed = false;

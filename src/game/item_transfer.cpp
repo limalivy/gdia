@@ -143,7 +143,7 @@ bool captureItem(void* item) {
     if (!saveCapturedRecord(r, "共享仓库")) {
         logf("CAPTURE 跳过：存储写入失败，物品留在仓库 [E501]");
         overlay::showAlertToast("装备存入盒子失败 [E501]",
-                                "本次装备已留在共享仓库中，请按 F8 查看盒子状态", 4500);
+                                "本次装备已留在共享仓库中，请检查磁盘空间或 Steam 同步状态后重试", 4500);
         return false;
     }
     const bool recycled = game::ports::recycleObject(item);
@@ -197,7 +197,7 @@ bool tryCaptureGroundPickup(void* player, void* item) {
     if (!saveCapturedRecord(record, "地面拾取")) {
         logf("CAPTURE 地面拾取：存储写入失败，装备退回角色背包 [E502]");
         overlay::showAlertToast("地面自动入库失败 [E502]",
-                                "本次装备已改回角色背包，请按 F8 查看盒子状态", 4500);
+                                "本次装备已改回角色背包，请检查磁盘空间或 Steam 同步状态后重试", 4500);
         return false;
     }
     runtime::incrementCaptured();

@@ -18,6 +18,7 @@
 #include "imgui_impl_dx11.h"
 #include "imgui_impl_win32.h"
 
+#include "platform/win_fonts.h"
 #include "platform/win_utf8.h"
 #include "ui/panel.h"
 #include "ui/panel_style.h"
@@ -235,9 +236,24 @@ int main(int argc, char** argv) {
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-    if (GetFileAttributesA("C:\\Windows\\Fonts\\msyh.ttc") != INVALID_FILE_ATTRIBUTES) {
-        io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\msyh.ttc", 22.0f, nullptr,
-                                     io.Fonts->GetGlyphRangesChineseFull());
+    {
+        auto allocFn = [](size_t sz) -> void* { return IM_ALLOC(sz); };
+        auto freeFn = [](void* ptr) { IM_FREE(ptr); };
+        const auto fontDirs = platform::systemFontDirs();
+        const auto cjkCandidates = platform::findFontCandidates(
+            fontDirs, platform::kCjkFontFileNames,
+            sizeof(platform::kCjkFontFileNames) / sizeof(platform::kCjkFontFileNames[0]));
+        for (const auto& fontPath : cjkCandidates) {
+            size_t fontBytes = 0;
+            void* fontBuf = platform::readFontFileBuffer(fontPath, fontBytes, allocFn, freeFn);
+            if (!fontBuf) continue;
+            ImFontConfig cfg;
+            cfg.FontDataOwnedByAtlas = true;
+            if (io.Fonts->AddFontFromMemoryTTF(fontBuf, static_cast<int>(fontBytes), 22.0f, &cfg,
+                                               io.Fonts->GetGlyphRangesChineseFull()) != nullptr) {
+                break;
+            }
+        }
     }
     panelStyle::apply();
     ImGui_ImplWin32_Init(hwnd);

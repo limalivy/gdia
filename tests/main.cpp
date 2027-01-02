@@ -724,7 +724,8 @@ static void testGroupedView() {
     const auto rows = gdia::compare::buildRows({&first, &second});
     CHECK(rows.size() == 3);
     if (rows.size() == 3) {
-        CHECK(rows[0].best == std::vector<uint8_t>({0, 1}));
+        using gdia::compare::ValueMark;
+        CHECK(rows[0].marks == std::vector<ValueMark>({ValueMark::Min, ValueMark::Max}));
         CHECK(gdia::compare::sortColumns(rows, 1, true) == std::vector<int>({1, 0}));
         CHECK(gdia::compare::sortColumns(rows, 2, true) == std::vector<int>({0, 1}));
     }
@@ -733,6 +734,7 @@ static void testGroupedView() {
 }
 
 static void testComparison() {
+    using gdia::compare::ValueMark;
     gdia::ItemRecord first, second;
     first.id = 11;
     second.id = 22;
@@ -759,10 +761,8 @@ static void testComparison() {
     const auto rows = gdia::compare::buildRows({&first, &second});
     const auto summary = gdia::compare::summarize(rows);
     CHECK(rows.size() == 8);
-    CHECK(summary.differences == 7 && summary.exclusive == 2 && summary.ranked == 3);
-    // 范围中值 22.5 > 20，施法速度 7 > 4，闪电抗性 -2 > -6（单调大优），故第二件占优
-    CHECK(summary.candidate == 1);
-    CHECK(gdia::compare::summarize(gdia::compare::buildRows({&second, &first})).candidate == 0);
+    // 火焰伤害 / 施法速度 / 闪电抗性 / 玩家等级 4 项存在数值差异；冰冷抗性同值不标；2 项单件独有；冰冻抗性一致
+    CHECK(summary.differences == 7 && summary.exclusive == 2 && summary.ranked == 4);
 
     const auto rowOf = [&](const char* label) {
         return std::find_if(rows.begin(), rows.end(), [&](const auto& row) { return row.label == label; });
@@ -770,12 +770,15 @@ static void testComparison() {
     const auto damage = rowOf("火焰伤害");
     const auto speed = rowOf("施法速度 (%)");
     const auto resistance = rowOf("闪电抗性 (%)");
+    const auto reqLevel = rowOf("需要玩家等级：");
     const auto tied = rowOf("冰冷抗性 (%)");
     const auto same = rowOf("冰冻抗性 (%)");
-    CHECK(damage != rows.end() && damage->best == std::vector<uint8_t>({0, 1}));
-    CHECK(speed != rows.end() && speed->best == std::vector<uint8_t>({0, 1}));
-    CHECK(resistance != rows.end() && resistance->best == std::vector<uint8_t>({0, 1}));
-    CHECK(tied != rows.end() && !tied->consistent && tied->best == std::vector<uint8_t>({0, 0}));
+    CHECK(damage != rows.end() && damage->marks == std::vector<ValueMark>({ValueMark::Min, ValueMark::Max}));
+    CHECK(speed != rows.end() && speed->marks == std::vector<ValueMark>({ValueMark::Min, ValueMark::Max}));
+    CHECK(resistance != rows.end() && resistance->marks == std::vector<ValueMark>({ValueMark::Min, ValueMark::Max}));
+    CHECK(reqLevel != rows.end() && reqLevel->marks == std::vector<ValueMark>({ValueMark::Min, ValueMark::Max}));
+    CHECK(tied != rows.end() && !tied->consistent &&
+          tied->marks == std::vector<ValueMark>({ValueMark::None, ValueMark::None}));
     CHECK(same != rows.end() && same->consistent);
     if (damage != rows.end() && speed != rows.end()) {
         const auto index = static_cast<size_t>(damage - rows.begin());
@@ -783,17 +786,23 @@ static void testComparison() {
         CHECK(gdia::compare::sortColumns(rows, index, false) == std::vector<int>({0, 1}));
     }
 
-    // 单调性回归：负值与正值混排时，追加更差负值绝不能翻转正值的优胜地位
-    gdia::ItemRecord rNeg1, rPos, rNeg2;
+    // 三件及并列极值回归：仅最大标 Max、仅最小标 Min、中间值不标；并列极值均标注
+    gdia::ItemRecord rNeg1, rPos, rNeg2, rPosTie;
     rNeg1.lines = {{19, "-6% 闪电抗性"}};
     rPos.lines = {{19, "+2% 闪电抗性"}};
     rNeg2.lines = {{19, "-10% 闪电抗性"}};
+    rPosTie.lines = {{19, "+2% 闪电抗性"}};
     const auto pairRows = gdia::compare::buildRows({&rNeg1, &rPos});
     const auto trioRows = gdia::compare::buildRows({&rNeg1, &rPos, &rNeg2});
-    CHECK(pairRows.size() == 1 && pairRows[0].best == std::vector<uint8_t>({0, 1}));
-    CHECK(trioRows.size() == 1 && trioRows[0].best == std::vector<uint8_t>({0, 1, 0}));
+    const auto tieRows = gdia::compare::buildRows({&rNeg1, &rPos, &rNeg2, &rPosTie});
+    CHECK(pairRows.size() == 1 && pairRows[0].marks == std::vector<ValueMark>({ValueMark::Min, ValueMark::Max}));
+    CHECK(trioRows.size() == 1 &&
+          trioRows[0].marks == std::vector<ValueMark>({ValueMark::None, ValueMark::Max, ValueMark::Min}));
+    CHECK(tieRows.size() == 1 &&
+          tieRows[0].marks ==
+              std::vector<ValueMark>({ValueMark::None, ValueMark::Max, ValueMark::Min, ValueMark::Max}));
 
-    // 百分比与平值不混行；千分位逗号、中置浮动区间、DoT 持续时间与排除行
+    // 百分比与平值不混行；千分位逗号、中置浮动区间与多语言纯数值提取（零语言关键词硬编码）
     CHECK(gdia::compare::alignKey("+10% 攻击能力") != gdia::compare::alignKey("+10 攻击能力"));
     double value = 0;
     CHECK(gdia::compare::alignKey("-8 ~ -3 伤害") == gdia::compare::alignKey("4-8 伤害"));
@@ -805,11 +814,17 @@ static void testComparison() {
     CHECK(gdia::compare::rankValue("+1,050 生命值", value) && almostEqual(value, 1050.0));
     CHECK(gdia::compare::rankValue("+15% [10-20] 火焰抗性", value) && almostEqual(value, 15.0));
     CHECK(gdia::compare::rankValue("300 火焰持续伤害（3 秒）", value) && almostEqual(value, 300.0));
-    CHECK(!gdia::compare::rankValue("Required Player Level: 70", value));
-    CHECK(!gdia::compare::rankValue("要求：体格 500", value));
-    CHECK(!gdia::compare::rankValue("保留 50 能量", value));
-    CHECK(!gdia::compare::rankValue("2.5 秒技能冷却", value));
+    CHECK(gdia::compare::rankValue("300 Burn Damage over 3 Seconds", value) && almostEqual(value, 300.0));
+    CHECK(gdia::compare::rankValue("300 Verbrennungsschaden über 3 Sekunden", value) && almostEqual(value, 300.0));
+    CHECK(gdia::compare::rankValue("300 ед. урона горением за 3 сек.", value) && almostEqual(value, 300.0));
+    CHECK(gdia::compare::rankValue("10 - 20 Burn Damage over 3 Seconds", value) && almostEqual(value, 15.0));
+    CHECK(gdia::compare::rankValue("Required Player Level: 70", value) && almostEqual(value, 70.0));
+    CHECK(gdia::compare::rankValue("要求：体格 500", value) && almostEqual(value, 500.0));
+    CHECK(gdia::compare::rankValue("保留 50 能量", value) && almostEqual(value, 50.0));
+    CHECK(gdia::compare::rankValue("2.5 秒技能冷却", value) && almostEqual(value, 2.5));
     CHECK(!gdia::compare::rankValue("每 2 秒造成 4 点伤害", value));
+    CHECK(!gdia::compare::rankValue("Every 2 seconds deal 4 damage", value));
+    CHECK(!gdia::compare::rankValue("每 2-3 秒造成 4 点伤害", value));
 
     // 小标题行识别（仅看差异时保留分组语义，36=ItemSkillHeading）
     gdia::ItemRecord h1, h2;
@@ -818,7 +833,7 @@ static void testComparison() {
     const auto hRows = gdia::compare::buildRows({&h1, &h2});
     CHECK(hRows.size() == 2 && hRows[0].isHeader && !hRows[1].isHeader);
 
-    // 冷却缩减方向回归：正数缩减越高越优、负数与实际时长越低越优、语义不明不标最优
+    // 跨语言纯数值极值标记与升降序排序（不猜测语义方向，大值标 Max、小值标 Min）
     {
         gdia::ItemRecord cd1, cd2;
         cd1.lines = {
@@ -826,8 +841,8 @@ static void testComparison() {
             {19, "10% Cooldown Reduction"},
             {19, "-10% 冷却时间"},
             {19, "2.0 秒盾牌恢复时间"},
-            {19, "10% 需求降低"},
-            {19, "-12% 目标元素抗性"},
+            {19, "10% 縮短冷卻時間"},
+            {19, "-12% Ziel-Elementarwiderstand"},
             {19, "10% 冷却"},
         };
         cd2.lines = {
@@ -835,21 +850,23 @@ static void testComparison() {
             {19, "20% Cooldown Reduction"},
             {19, "-20% 冷却时间"},
             {19, "1.5 秒盾牌恢复时间"},
-            {19, "20% 需求降低"},
-            {19, "-20% 目标元素抗性"},
+            {19, "20% 縮短冷卻時間"},
+            {19, "-20% Ziel-Elementarwiderstand"},
             {19, "20% 冷却"},
         };
         const auto cdRows = gdia::compare::buildRows({&cd1, &cd2});
         const auto cdSum = gdia::compare::summarize(cdRows);
         CHECK(cdRows.size() == 7);
-        CHECK(cdRows[0].best == std::vector<uint8_t>({0, 1}));  // 20% 冷却时间缩短 > 10%
-        CHECK(cdRows[1].best == std::vector<uint8_t>({0, 1}));  // 20% Cooldown Reduction > 10%
-        CHECK(cdRows[2].best == std::vector<uint8_t>({0, 1}));  // -20% 冷却时间 优于 -10%
-        CHECK(cdRows[3].best == std::vector<uint8_t>({0, 1}));  // 1.5 秒恢复时间 优于 2.0 秒
-        CHECK(cdRows[4].best == std::vector<uint8_t>({0, 1}));  // 20% 需求降低 > 10%
-        CHECK(cdRows[5].best == std::vector<uint8_t>({0, 1}));  // -20% 目标抗性 优于 -12%
-        CHECK(cdRows[6].best == std::vector<uint8_t>({0, 0}));  // 语义不明的「10% 冷却」不标最优
-        CHECK(cdSum.ranked == 6 && cdSum.candidate == 1);
+        CHECK(cdRows[0].marks == std::vector<ValueMark>({ValueMark::Min, ValueMark::Max}));  // 20 > 10
+        CHECK(cdRows[1].marks == std::vector<ValueMark>({ValueMark::Min, ValueMark::Max}));  // 20 > 10
+        CHECK(cdRows[2].marks == std::vector<ValueMark>({ValueMark::Max, ValueMark::Min}));  // -10 > -20
+        CHECK(cdRows[3].marks == std::vector<ValueMark>({ValueMark::Max, ValueMark::Min}));  // 2.0 > 1.5
+        CHECK(cdRows[4].marks == std::vector<ValueMark>({ValueMark::Min, ValueMark::Max}));  // 繁中 20 > 10
+        CHECK(cdRows[5].marks == std::vector<ValueMark>({ValueMark::Max, ValueMark::Min}));  // 德文 -12 > -20
+        CHECK(cdRows[6].marks == std::vector<ValueMark>({ValueMark::Min, ValueMark::Max}));  // 纯数值 20 > 10
+        CHECK(cdSum.ranked == 7);
+        CHECK(gdia::compare::sortColumns(cdRows, 3, false) == std::vector<int>({1, 0}));     // 升序：1.5s 在前
+        CHECK(gdia::compare::sortColumns(cdRows, 3, true) == std::vector<int>({0, 1}));      // 降序：2.0s 在前
     }
 }
 

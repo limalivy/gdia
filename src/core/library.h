@@ -43,6 +43,14 @@ bool remove(uint32_t id);
 // 游戏 AddItem 成功后确认已交付，禁止重复排队；随后 remove 成功则移除列表条目。
 bool markReturned(uint32_t id);
 bool updateDisplay(uint32_t id, uint32_t level, std::string name, std::vector<TextLine> lines, std::string bitmapName = {});
+// 批量同步刷新后的轻量展示元数据（不含 lines，避免内存常驻属性行与逐件刷新破坏只读快照缓存）
+struct DisplayMetaUpdate {
+    uint32_t id = 0;
+    uint32_t level = 0;
+    std::string name;
+    std::string bitmapName;
+};
+size_t applyDisplayMetaBatch(const std::vector<DisplayMetaUpdate>& updates);
 // 后台落盘完成后释放常驻内存里的属性行，详情改为按需从 SQLite 读取
 void clearAllLines();
 void bumpVersion();

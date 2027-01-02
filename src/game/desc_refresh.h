@@ -28,6 +28,7 @@ void requestRefresh();
 DescRepairStatus repairStatus();
 DescRebuildFailReason repairFailure();
 void requestRepair();
+void clearRepairFailed();
 
 void resetForTest();
 

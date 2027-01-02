@@ -6,9 +6,9 @@
 //      把各件对齐到参考件（行数最多那件），允许跳行插空槽 —— 某件多一条属性时只占一个新槽，
 //      不会把它后面每一行都串位。
 //   3. 标记完全相同的行，供界面切换差异视图。
-//   4. 差异行里，每件取该属性的"强度值"（范围取均值、词缀括号取实际 roll 值、单值取本身），
-//      按显式语义方向判定最优（默认越高越优，冷却/恢复时间/明确减益类越低越优，严格单调）。
-//   5. 只有一件拥有的属性 → 灰显 + "仅 #N"，不参与最优判定。
+//   4. 差异行里，每件纯按数值取代表值（范围取均值、词缀括号取实际 roll 值、单值取本身），
+//      不做语言关键词语义猜测，只标记该行的最大值（Max）与最小值（Min）供界面高亮与排序。
+//   5. 只有一件拥有的属性 → 灰显 + "仅 #N"，不参与极值标记。
 //
 #include <cstdint>
 #include <cstddef>
@@ -20,28 +20,33 @@
 namespace gdia {
 namespace compare {
 
+enum class ValueMark : uint8_t {
+    None = 0,
+    Max = 1,
+    Min = 2,
+};
+
 struct Row {
     std::string label;                // 左侧属性名（剥掉数值的骨架；取不到时用首格文本）
     std::vector<std::string> cells;   // 每件在该行上的文本，缺行 = 空串
     bool consistent = false;          // 每件都有且文字全同
     bool isHeader = false;            // 分段标题行（如技能名/镶嵌物/附魔/宠物加成，用于差异视图上下文保留）
     int onlyIdx = -1;                 // 只有一件拥有该属性 → 该件下标，否则 -1
-    std::vector<uint8_t> best;        // 每件是否该行最优（1/0），长度 = 件数
+    std::vector<ValueMark> marks;     // 每件在该行数值对比中的极值标记（None / Max / Min），长度 = 件数
 };
 
 struct Summary {
     size_t differences = 0;
     size_t exclusive = 0;
     size_t ranked = 0;
-    int candidate = -1;              // 最优项次数唯一领先的原列下标
 };
 
 // 行签名：去掉中括号范围、数值抹成 #、% 变 @、清掉标点。
 // （与 IAGrim 的 lineKey 同规则；不能直接用 query::lineKey，那个保留标点。）
 std::string alignKey(const std::string& text);
 
-// 一行属性的"强度代表值"：词缀 [lo-hi] 取括号外实际值；前置 a-b 范围取均值；单值取本身。
-// 返回 false = 取不到（纯文字 / 需求 / 要求 / 耗能 / 保留能量），该格不参与最优比较。
+// 一行属性的数值代表值：词缀 [lo-hi] 取括号外实际值；a-b 范围取均值；单值取本身；
+// 行首数值加单个尾随数值（如各语言的持续伤害）取首数值。返回 false = 无法提取单值。
 bool rankValue(const std::string& text, double& out);
 
 // 构建对比表。items 顺序即列顺序（#1..#N）。少于 2 件时返回空表。

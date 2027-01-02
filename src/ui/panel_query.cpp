@@ -495,41 +495,59 @@ const DescQueryRow* PanelQueryStore::listRow(const IPanelHost& host, size_t inde
     constexpr uint64_t kPointRetryBackoffMs = 250;
     const auto& ids = groups_.ids;
     if (index >= ids.size()) return nullptr;
-    const bool inRange = pageCache_.seq == appliedSeq_ && pageCache_.ver == appliedVer_ &&
-                         index >= pageCache_.startIdx && index < pageCache_.startIdx + pageCache_.rows.size();
+
+    int hitIdx = -1;
+    for (int i = 0; i < static_cast<int>(ListPageCache::kSlotCount); ++i) {
+        const auto& s = pageCache_.slots[i];
+        if (s.seq == appliedSeq_ && s.ver == appliedVer_ &&
+            index >= s.startIdx && index < s.startIdx + s.rows.size()) {
+            hitIdx = i;
+            break;
+        }
+    }
+
+    const bool inRange = (hitIdx >= 0);
+    int slotIdx = hitIdx;
+    if (!inRange) {
+        slotIdx = 0;
+        for (int i = 1; i < static_cast<int>(ListPageCache::kSlotCount); ++i) {
+            if (pageCache_.slots[i].lastUsed < pageCache_.slots[slotIdx].lastUsed) slotIdx = i;
+        }
+    }
+    auto& slot = pageCache_.slots[slotIdx];
     const bool needUpgradeFromFallback =
-        inRange && pageCache_.fromFallback && !usingMemoryFallback_ && allowDbFetch &&
-        (nowMs == 0 || pageCache_.retryAfterMs == 0 || nowMs >= pageCache_.retryAfterMs);
+        inRange && slot.fromFallback && !usingMemoryFallback_ && allowDbFetch &&
+        (nowMs == 0 || slot.retryAfterMs == 0 || nowMs >= slot.retryAfterMs);
     if (!inRange || needUpgradeFromFallback) {
         if (!inRange && !allowDbFetch) return nullptr;
-        if (!inRange && nowMs > 0 && pageCache_.retryAfterMs > 0 && nowMs < pageCache_.retryAfterMs) return nullptr;
+        if (!inRange && nowMs > 0 && slot.retryAfterMs > 0 && nowMs < slot.retryAfterMs) return nullptr;
         constexpr size_t kWindowSize = 256;
-        const size_t start = inRange ? pageCache_.startIdx : ((index > 64) ? (index - 64) : 0);
+        const size_t start = inRange ? slot.startIdx : ((index > 64) ? (index - 64) : 0);
         const size_t end = std::min(ids.size(), start + kWindowSize);
         std::vector<uint32_t> slice(ids.begin() + start, ids.begin() + end);
         std::vector<DescQueryRow> fetched;
         const bool fetchedFromDb = !usingMemoryFallback_ && host.reader().fetchRows(slice, fetched);
         if (fetchedFromDb) {
-            pageCache_.rows.assign(slice.size(), {});
+            slot.rows.assign(slice.size(), {});
             auto entry = fetched.begin();
             for (size_t i = 0; i < slice.size() && entry != fetched.end(); ++i) {
-                if (entry->id == slice[i]) pageCache_.rows[i] = std::move(*entry++);
+                if (entry->id == slice[i]) slot.rows[i] = std::move(*entry++);
             }
-            pageCache_.seq = appliedSeq_;
-            pageCache_.ver = appliedVer_;
-            pageCache_.startIdx = start;
-            pageCache_.fromFallback = false;
-            pageCache_.retryAfterMs = 0;
+            slot.seq = appliedSeq_;
+            slot.ver = appliedVer_;
+            slot.startIdx = start;
+            slot.fromFallback = false;
+            slot.retryAfterMs = 0;
         } else if (inRange) {
             // 已有内存应急行：仅推进重试退避，继续返回应急行不让列表闪空
-            pageCache_.retryAfterMs = nowMs > 0 ? (nowMs + kPointRetryBackoffMs) : 0;
+            slot.retryAfterMs = nowMs > 0 ? (nowMs + kPointRetryBackoffMs) : 0;
         } else {
             const auto snap = host.reader().readSnapshot();
             if (!snap) {
-                pageCache_.retryAfterMs = nowMs > 0 ? (nowMs + kPointRetryBackoffMs) : 0;
+                slot.retryAfterMs = nowMs > 0 ? (nowMs + kPointRetryBackoffMs) : 0;
                 return nullptr;
             }
-            pageCache_.rows.assign(slice.size(), {});
+            slot.rows.assign(slice.size(), {});
             for (size_t i = 0; i < slice.size(); ++i) {
                 if (const auto* item = findPanelItem(snap, slice[i])) {
                     DescQueryRow row;
@@ -537,19 +555,20 @@ const DescQueryRow* PanelQueryStore::listRow(const IPanelHost& host, size_t inde
                     row.level = item->level;
                     row.rarityClass = text::rarityOf(*item);
                     row.name = text::displayName(*item);
-                    pageCache_.rows[i] = std::move(row);
+                    slot.rows[i] = std::move(row);
                 }
             }
-            pageCache_.seq = appliedSeq_;
-            pageCache_.ver = appliedVer_;
-            pageCache_.startIdx = start;
-            pageCache_.fromFallback = true;
-            pageCache_.retryAfterMs = nowMs > 0 ? (nowMs + kPointRetryBackoffMs) : 0;
+            slot.seq = appliedSeq_;
+            slot.ver = appliedVer_;
+            slot.startIdx = start;
+            slot.fromFallback = true;
+            slot.retryAfterMs = nowMs > 0 ? (nowMs + kPointRetryBackoffMs) : 0;
         }
     }
-    const size_t offset = index - pageCache_.startIdx;
-    return (offset < pageCache_.rows.size() && pageCache_.rows[offset].id == ids[index])
-               ? &pageCache_.rows[offset]
+    slot.lastUsed = ++pageCache_.useSeq;
+    const size_t offset = index - slot.startIdx;
+    return (offset < slot.rows.size() && slot.rows[offset].id == ids[index])
+               ? &slot.rows[offset]
                : nullptr;
 }
 

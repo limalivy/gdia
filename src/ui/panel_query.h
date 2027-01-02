@@ -27,12 +27,13 @@ enum class QueryExecMode : uint8_t {
     SyncInline,           // 离线 UI 模拟测试：帧内同步直跑，零线程竞态、零 Sleep
 };
 
-struct ListPageCache {
+struct ListPageSlot {
     uint64_t seq = 0;
     uint64_t ver = 0;
     size_t startIdx = 0;
     uint64_t retryAfterMs = 0;
     bool fromFallback = false;
+    uint64_t lastUsed = 0;
     std::vector<DescQueryRow> rows;
 
     void invalidate() {
@@ -41,7 +42,19 @@ struct ListPageCache {
         startIdx = 0;
         retryAfterMs = 0;
         fromFallback = false;
+        lastUsed = 0;
         rows.clear();
+    }
+};
+
+struct ListPageCache {
+    static constexpr size_t kSlotCount = 2;
+    ListPageSlot slots[kSlotCount];
+    uint64_t useSeq = 0;
+
+    void invalidate() {
+        for (auto& s : slots) s.invalidate();
+        useSeq = 0;
     }
 };
 

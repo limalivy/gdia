@@ -375,10 +375,13 @@ bool descFetchRows(const std::vector<uint32_t>& ids, std::vector<DescQueryRow>& 
         return false;
     }
 
+    // 单只读事务包裹整批 256 行点查，避免 256 次独立 auto-commit 反复加解 Win32 文件锁（~12ms → <0.5ms）。
+    const bool inTxn = execSql(db, "BEGIN");
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db, "SELECT level_req,rarity_cls,name FROM item_desc WHERE id=?", -1, &st,
                            nullptr) != SQLITE_OK) {
         logf("DBG SQL fetchRows prepare失败：%s", sqlite3_errmsg(db));
+        if (inTxn && sqlite3_get_autocommit(db) == 0) execSql(db, "ROLLBACK");
         dropPointConnLocked();
         return false;
     }
@@ -398,12 +401,14 @@ bool descFetchRows(const std::vector<uint32_t>& ids, std::vector<DescQueryRow>& 
             logf("DBG SQL fetchRows step失败 id=%u rc=%d", id, rc);
             outRows.clear();
             sqlite3_finalize(st);
+            if (inTxn && sqlite3_get_autocommit(db) == 0) execSql(db, "ROLLBACK");
             dropPointConnLocked();
             return false;
         }
         sqlite3_reset(st);
     }
     sqlite3_finalize(st);
+    if (inTxn && sqlite3_get_autocommit(db) == 0) execSql(db, "COMMIT");
     const double ms = perfMs(PerfClock::now() - started);
     if (ms >= 2.0) logf("DBG SQL fetchRows 慢点查 count=%zu rows=%zu 用时=%.3fms", ids.size(), outRows.size(), ms);
     return true;

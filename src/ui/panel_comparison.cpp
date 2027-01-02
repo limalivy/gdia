@@ -108,10 +108,7 @@ void drawGroupComparison(IPanelHost& host, const PanelHostSnapshot& snap, PanelP
             if (!ImGui::TableNextColumn()) continue;
             const auto& column = comparison.columns[index];
             const size_t number = comparison.firstNumber + index;
-            if (summary.candidate == index)
-                ImGui::TextColored(panelStyle::color(panelStyle::goldHot), "#%zu 最优候选", number);
-            else
-                ImGui::Text("#%zu", number);
+            ImGui::Text("#%zu", number);
             drawGameText(column.name, colorForClass(host, column.rarityClass));
             ImGui::TextDisabled("Lv %u", column.level);
             const auto* current = findPanelItem(items, column.id);
@@ -164,17 +161,27 @@ void drawGroupComparison(IPanelHost& host, const PanelHostSnapshot& snap, PanelP
                     ImGui::TextDisabled("—");
                     continue;
                 }
-                const bool best = row.best[index] != 0;
-                if (best) ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg, IM_COL32(40, 100, 55, 165));
+                const compare::ValueMark mark =
+                    static_cast<size_t>(index) < row.marks.size() ? row.marks[index] : compare::ValueMark::None;
+                const bool isMax = (mark == compare::ValueMark::Max);
+                const bool isMin = (mark == compare::ValueMark::Min);
+                if (isMax) {
+                    ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg, IM_COL32(40, 100, 55, 165));
+                } else if (isMin) {
+                    ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg, IM_COL32(42, 74, 118, 165));
+                }
                 const float width = ImGui::GetContentRegionAvail().x;
                 if (dim) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
                 ImGui::TextWrapped("%s", cell.c_str());
                 if (dim) ImGui::PopStyleColor();
-                if (best) {
+                if (isMax || isMin) {
+                    const char* badge = isMax ? "最大值" : "最小值";
+                    const ImVec4 badgeColor = isMax ? ImVec4(0.58f, 0.88f, 0.64f, 1.0f)
+                                                    : ImVec4(0.60f, 0.80f, 0.98f, 1.0f);
                     const float gap = ImGui::GetStyle().ItemSpacing.x;
-                    if (ImGui::CalcTextSize(cell.c_str()).x + gap + ImGui::CalcTextSize("最优").x <= width)
+                    if (ImGui::CalcTextSize(cell.c_str()).x + gap + ImGui::CalcTextSize(badge).x <= width)
                         ImGui::SameLine();
-                    ImGui::TextColored(ImVec4(0.58f, 0.88f, 0.64f, 1.0f), "最优");
+                    ImGui::TextColored(badgeColor, "%s", badge);
                 }
             }
         }

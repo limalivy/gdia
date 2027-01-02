@@ -36,40 +36,18 @@ using query::readNumber;
 using query::readValue;
 using query::removeRollHint;
 
-bool isDurationTail(const std::string& t, size_t from) {
-    const std::string_view tail(t.data() + from, t.size() - from);
-    return text::containsCI(tail, "持续") || text::containsCI(tail, "秒") ||
-           text::containsCI(tail, "over ") || text::containsCI(tail, "second");
-}
-
-enum class RankDirection : uint8_t { Higher, Lower, Ambiguous };
-
-// 显式语义方向判定：区分正数缩减比例（越高越优）、实际时长/负值变化（越低越优）与语义不明文本（不标最优）
-RankDirection rankDirectionOf(std::string_view line) {
-    const bool neg = !line.empty() && line.front() == '-';
-    const bool hasReduceWord = text::containsCI(line, "缩短") || text::containsCI(line, "降低") ||
-                               text::containsCI(line, "减少") || text::containsCI(line, "reduction") ||
-                               text::containsCI(line, "reduced") || text::containsCI(line, "less ");
-    const bool isCooldownOrRecovery =
-        text::containsCI(line, "冷却") || text::containsCI(line, "恢复时间") ||
-        text::containsCI(line, "shield recovery") || text::containsCI(line, "recovery time") ||
-        text::containsCI(line, "cooldown") || text::containsCI(line, "recharge");
-    if (isCooldownOrRecovery) {
-        if (neg) return RankDirection::Lower;
-        if (hasReduceWord) return RankDirection::Higher;
-        if (text::containsCI(line, "秒") || text::containsCI(line, "second")) return RankDirection::Lower;
-        return RankDirection::Ambiguous;
-    }
-    if (neg) {
-        if (hasReduceWord || text::containsCI(line, "目标") || text::containsCI(line, "敌人") ||
-            text::containsCI(line, "target") || text::containsCI(line, "enemy") ||
-            text::containsCI(line, "需求") || text::containsCI(line, "要求") ||
-            text::containsCI(line, "requirement")) {
-            return RankDirection::Lower;
+size_t countNumbersFrom(const std::string& t, size_t from) {
+    size_t count = 0;
+    for (size_t i = from; i < t.size();) {
+        const size_t nlen = readNumber(t, i);
+        if (nlen) {
+            ++count;
+            i += nlen;
+        } else {
+            ++i;
         }
-        return RankDirection::Higher;
     }
-    return RankDirection::Higher;
+    return count;
 }
 
 bool isSectionHeaderClass(uint32_t cls) {
@@ -313,24 +291,10 @@ std::string alignKey(const std::string& textIn) {
 bool rankValue(const std::string& raw, double& out) {
     std::string t = cleanStat(raw);
     if (t.empty()) return false;
-    // 需求、要求、能量消耗、保留能量与技能固定冷却时间可以查看，但不计入最优。
-    constexpr std::string_view excludedContains[] = {
-        "需求", "要求", "需要", "能量消耗", "能量保留", "保留能量", "秒技能冷却",
-        "requires ", "required ", "requirement", "energy cost", "mana cost",
-        "energy reserved", "active energy cost", "seconds skill recharge",
-    };
-    const bool isReductionLine = (!t.empty() && t.front() == '-') ||
-                                 text::containsCI(t, "缩短") || text::containsCI(t, "降低") ||
-                                 text::containsCI(t, "减少") || text::containsCI(t, "reduction");
-    if (!isReductionLine) {
-        for (const auto kw : excludedContains) {
-            if (text::containsCI(t, kw)) return false;
-        }
-        if (text::containsCI(t.substr(0, std::min<size_t>(t.size(), 6)), "消耗")) return false;
-        if (text::containsCI(t, "保留") && text::containsCI(t, "能量")) return false;
-    }
 
-    // 先去掉浮动提示，再解析实际单值或区间（范围取均值，单值取本身）。
+    // 零语言硬编码：仅去掉 [lo-hi] 浮动提示并提取纯数值（单值或 a-b 区间均值）。
+    // 若首数值位于行首且后续仅有 1 个尾随数字（如各语言的持续伤害 "300 ... 3 ..."），按首数值比较；
+    // 其余多数值行退出数值比较，避免多维语义误判。
     removeRollHint(t);
     size_t first = 0;
     while (first < t.size() && !readNumber(t, first)) ++first;
@@ -338,27 +302,16 @@ bool rankValue(const std::string& raw, double& out) {
     if (!length) return false;
     const size_t second = rangeSecondStart(t, first + length);
     if (second != std::string::npos) {
+        const size_t secondLen = readNumber(t, second);
+        const size_t extraCount = countNumbersFrom(t, second + secondLen);
+        if (extraCount > 0 && !(first == 0 && extraCount == 1)) return false;
         double lo = 0.0, hi = 0.0;
-        if (!readValue(t, first, length, lo) || !readValue(t, second, readNumber(t, second), hi)) return false;
+        if (!readValue(t, first, length, lo) || !readValue(t, second, secondLen, hi)) return false;
         out = (lo + hi) * 0.5;
         return true;
     }
-    // 检查后续是否还出现额外数字：
-    // 若首数字位于行首且后续仅是 DoT 持续时间（如 "180 燃烧伤害，持续 3 秒"），仍按首数值比较；
-    // 其余多数值行（如 "每 2 秒造成 4 点伤害"）退出排序。
-    size_t extraCount = 0;
-    for (size_t i = first + length; i < t.size();) {
-        const size_t nlen = readNumber(t, i);
-        if (nlen) {
-            ++extraCount;
-            i += nlen;
-        } else {
-            ++i;
-        }
-    }
-    if (extraCount > 0) {
-        if (!(first == 0 && extraCount == 1 && isDurationTail(t, first + length))) return false;
-    }
+    const size_t extraCount = countNumbersFrom(t, first + length);
+    if (extraCount > 0 && !(first == 0 && extraCount == 1)) return false;
     return readValue(t, first, length, out);
 }
 
@@ -412,7 +365,7 @@ std::vector<Row> buildRows(const std::vector<const ItemRecord*>& items) {
                                             row.cells.begin())
                                      : -1;
 
-        row.best.assign((size_t)total, 0);
+        row.marks.assign((size_t)total, ValueMark::None);
         if (!row.consistent && present >= 2) {
             double lo = 0.0, hi = 0.0;
             bool allRanked = true;
@@ -433,29 +386,13 @@ std::vector<Row> buildRows(const std::vector<const ItemRecord*>& items) {
                 }
             }
             if (allRanked && ranked >= 2 && hi - lo >= kEps) {
-                RankDirection dir = RankDirection::Ambiguous;
-                bool dirSet = false;
-                bool dirConsistent = true;
+                const double tol = std::min(kEps, (hi - lo) * 0.25);
                 for (int i = 0; i < total; ++i) {
                     if (row.cells[(size_t)i].empty()) continue;
-                    const RankDirection d = rankDirectionOf(row.cells[(size_t)i]);
-                    if (d == RankDirection::Ambiguous) {
-                        dirConsistent = false;
-                        break;
-                    }
-                    if (!dirSet) {
-                        dir = d;
-                        dirSet = true;
-                    } else if (dir != d) {
-                        dirConsistent = false;
-                        break;
-                    }
-                }
-                if (dirConsistent && dirSet) {
-                    const double target = (dir == RankDirection::Lower) ? lo : hi;
-                    for (int i = 0; i < total; ++i)
-                        if (!row.cells[(size_t)i].empty() && std::fabs(vals[(size_t)i] - target) < 1e-9)
-                            row.best[(size_t)i] = 1;
+                    if (std::fabs(vals[(size_t)i] - hi) < tol)
+                        row.marks[(size_t)i] = ValueMark::Max;
+                    else if (std::fabs(vals[(size_t)i] - lo) < tol)
+                        row.marks[(size_t)i] = ValueMark::Min;
                 }
             }
         }
@@ -466,7 +403,6 @@ std::vector<Row> buildRows(const std::vector<const ItemRecord*>& items) {
 
 Summary summarize(const std::vector<Row>& rows) {
     Summary summary;
-    std::vector<size_t> wins;
     for (const auto& row : rows) {
         if (row.consistent) continue;
         ++summary.differences;
@@ -474,19 +410,9 @@ Summary summarize(const std::vector<Row>& rows) {
             ++summary.exclusive;
             continue;
         }
-        if (std::none_of(row.best.begin(), row.best.end(), [](uint8_t best) { return best != 0; })) continue;
-        ++summary.ranked;
-        if (wins.size() < row.best.size()) wins.resize(row.best.size());
-        for (size_t i = 0; i < row.best.size(); ++i)
-            if (row.best[i]) ++wins[i];
-    }
-    size_t highest = 0;
-    for (size_t i = 0; i < wins.size(); ++i) {
-        if (wins[i] > highest) {
-            highest = wins[i];
-            summary.candidate = static_cast<int>(i);
-        } else if (wins[i] == highest) {
-            summary.candidate = -1;
+        if (std::any_of(row.marks.begin(), row.marks.end(),
+                        [](ValueMark mark) { return mark != ValueMark::None; })) {
+            ++summary.ranked;
         }
     }
     return summary;

@@ -13,6 +13,7 @@
 #include <type_traits>
 
 #include "core/session.h"
+#include "platform/win_fonts.h"
 #include "platform/win_utf8.h"
 #include "ui/ime.h"
 #include "ui/input.h"
@@ -253,11 +254,12 @@ static void disableOverlay(const char* why, HRESULT hr) {
 
 
 
+static void* imguiFontAlloc(size_t sz) { return IM_ALLOC(sz); }
+static void imguiFontFree(void* ptr) { IM_FREE(ptr); }
+
 static void loadFont(ImGuiIO& io) {
     constexpr float kFontScale = 1.5f;
     constexpr float kFontSize = 20.0f * kFontScale;
-    const char* msyh = "C:\\Windows\\Fonts\\msyh.ttc";
-    const char* symbols = "C:\\Windows\\Fonts\\seguisym.ttf";
     // 游戏本地化直接使用 ☆ 等字符。中文范围之外补齐数学、箭头和图形符号。
     static const ImWchar symbolRanges[] = {0x2070, 0x2BFF, 0};
     static ImVector<ImWchar> glyphRanges;
@@ -271,18 +273,46 @@ static void loadFont(ImGuiIO& io) {
     fontCfg.OversampleH = 1;
     fontCfg.OversampleV = 1;
     fontCfg.PixelSnapH = true;
-    if (GetFileAttributesA(msyh) != INVALID_FILE_ATTRIBUTES) {
-        g_ov.cjk = io.Fonts->AddFontFromFileTTF(msyh, kFontSize, &fontCfg, glyphRanges.Data) != nullptr;
+
+    const auto fontDirs = platform::systemFontDirs();
+    const auto cjkCandidates = platform::findFontCandidates(
+        fontDirs, platform::kCjkFontFileNames,
+        sizeof(platform::kCjkFontFileNames) / sizeof(platform::kCjkFontFileNames[0]));
+    for (const auto& fontPath : cjkCandidates) {
+        size_t fontBytes = 0;
+        void* fontBuf = platform::readFontFileBuffer(fontPath, fontBytes, imguiFontAlloc, imguiFontFree);
+        if (!fontBuf) continue;
+        ImFontConfig cfg = fontCfg;
+        cfg.FontDataOwnedByAtlas = true;
+        if (io.Fonts->AddFontFromMemoryTTF(fontBuf, static_cast<int>(fontBytes), kFontSize, &cfg,
+                                           glyphRanges.Data) != nullptr) {
+            g_ov.cjk = true;
+            logf("FONT 已加载中文字体：%s", platform::win_utf8::toUtf8(fontPath).c_str());
+            break;
+        }
     }
     if (!g_ov.cjk) {
+        logf("WARN FONT 未找到可用中文字体（已扫描 %zu 个字体目录），回退默认 ASCII 字体", fontDirs.size());
         ImFontConfig defaultCfg;
         defaultCfg.SizePixels = 13.0f * kFontScale;
         io.Fonts->AddFontDefault(&defaultCfg);
     }
-    if (GetFileAttributesA(symbols) != INVALID_FILE_ATTRIBUTES) {
+
+    const auto symCandidates = platform::findFontCandidates(
+        fontDirs, platform::kSymbolFontFileNames,
+        sizeof(platform::kSymbolFontFileNames) / sizeof(platform::kSymbolFontFileNames[0]));
+    for (const auto& symPath : symCandidates) {
+        size_t symBytes = 0;
+        void* symBuf = platform::readFontFileBuffer(symPath, symBytes, imguiFontAlloc, imguiFontFree);
+        if (!symBuf) continue;
         ImFontConfig config = fontCfg;
         config.MergeMode = true;
-        io.Fonts->AddFontFromFileTTF(symbols, g_ov.cjk ? kFontSize : 13.0f * kFontScale, &config, symbolRanges);
+        config.FontDataOwnedByAtlas = true;
+        if (io.Fonts->AddFontFromMemoryTTF(symBuf, static_cast<int>(symBytes),
+                                           g_ov.cjk ? kFontSize : 13.0f * kFontScale, &config,
+                                           symbolRanges) != nullptr) {
+            break;
+        }
     }
 }
 

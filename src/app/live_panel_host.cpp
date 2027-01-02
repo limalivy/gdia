@@ -146,6 +146,11 @@ public:
         desc_refresh::requestRepair();
     }
 
+    void clearRepairFailed() override {
+        logf("DBG UI 命令 clearRepairFailed");
+        desc_refresh::clearRepairFailed();
+    }
+
     bool setInteraction(const InteractionPrefs& options) override {
         const bool ok = platform::user_prefs::setInteraction(options);
         logf("DBG UI 命令 setInteraction pickup=%d imeSuppress=%d ok=%d",

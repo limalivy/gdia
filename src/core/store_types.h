@@ -52,6 +52,7 @@ struct StoreRecoveryUiState {
     StoreStatusView status;
     std::string issueText;      // 非空 = 当前只读或阻断原因（实时优先反映运行期游戏接口不兼容保护）
     std::string importMessage;
+    bool importFailed = false;  // true = 导入未完成失败（[E601]..[E614] 标红）；false 且含 [E612] = 完成但清理告警（标黄）
     bool pending = false;
     bool failed = false;
     std::string failReason;

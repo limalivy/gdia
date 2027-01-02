@@ -127,8 +127,14 @@ void updateStoreViewLocked() {
     const auto state = storeStatus();
     auto& ui = g_vs.recoveryUiState;
     ui.status = messages::storeView(state);
+    if (g_vs.pause != Pause::None) {
+        // 云存档设置变更或不可读期间，不暴露必被拒绝的旧存档恢复按钮
+        ui.status.primaryAction = StoreRecoveryAction::None;
+        ui.status.secondaryAction = StoreRecoveryAction::None;
+    }
     ui.issueText = computeStoreIssueText(ui.status);
     ui.importMessage = messages::importText(state);
+    ui.importFailed = (!state.imported.completed && state.imported.issue != StoreIssue::None);
 }
 
 void refreshStoreRecoverySnapshot() {
@@ -627,7 +633,12 @@ StoreRecoveryUiState storeRecoveryUiState() {
         std::lock_guard<std::mutex> lk(vault_detail::g_vs.statusMu);
         out = vault_detail::g_vs.recoveryUiState;
     }
-    if (const auto* code = game::ports::abiLockCode()) out.issueText = messages::protectionText(code);
+    if (const auto* code = game::ports::abiLockCode()) {
+        out.issueText = messages::protectionText(code);
+        // ABI 只读保护下所有存档恢复动作都会被拒，隐藏无效按钮避免点完重复报错
+        out.status.primaryAction = StoreRecoveryAction::None;
+        out.status.secondaryAction = StoreRecoveryAction::None;
+    }
     return out;
 }
 

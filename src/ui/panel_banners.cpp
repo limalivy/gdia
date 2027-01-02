@@ -15,8 +15,9 @@ void drawImportNotice(const PanelVaultView& vault, PanelPopupState& popups) {
     const uint64_t gen = vault.generation;
     if (popups.dismissedImportGen == gen && popups.dismissedImportMessage == message) return;
 
-    const bool isFailure = message.rfind("导入失败", 0) == 0;
     const bool hasWarnCode = message.find("[E6") != std::string::npos;
+    const bool isFailure = vault.storeUi.importFailed ||
+                           (hasWarnCode && message.find("导入完成") == std::string::npos);
     const ImVec4 msgColor = isFailure ? panelStyle::color(panelStyle::danger)
                                       : hasWarnCode ? panelStyle::color(panelStyle::goldHot)
                                                     : ImVec4(0.42f, 0.82f, 0.56f, 1.0f);
@@ -155,7 +156,7 @@ void drawPanelBanners(IPanelHost& host, const PanelHostSnapshot& snap, PanelView
     if (snap.vault.storeInitialized && snap.world.worldAlive && !snap.world.gameDataLoaded) {
         ImGui::PushTextWrapPos();
         ImGui::TextColored(panelStyle::color(panelStyle::goldHot),
-                           "未能读取当前游戏或 Mod 的装备数据库，自动入库、地面过滤与刷新缓存暂不可用 [E225]");
+                           "未能读取当前游戏或 Mod 的装备数据库，自动入库、地面过滤与刷新缓存暂不可用（将自动重试，也可检查游戏文件完整性或在设置中点「强制重建索引」）[E225]");
         ImGui::PopTextWrapPos();
     }
     if (!snap.refresh.displayTextDegradeCode.empty()) {
@@ -207,7 +208,7 @@ void drawPanelBanners(IPanelHost& host, const PanelHostSnapshot& snap, PanelView
                 state.query.invalidateFilterCache();
                 host.requestRepairDescIndex();
             }
-            if (failed) {
+            if (failed && qErr != DescQueryError::IdentityBlocked) {
                 if (!busy) ImGui::SameLine();
                 if (ImGui::SmallButton("重试连接##sqlretry")) {
                     state.query.requestReconnect(host);
@@ -219,12 +220,13 @@ void drawPanelBanners(IPanelHost& host, const PanelHostSnapshot& snap, PanelView
                 if (ImGui::SmallButton(failed ? "重新生成属性##sqlrefresh" : "刷新缓存##idxretry"))
                     host.requestRefresh();
             }
-            if (repairSt == DescRepairStatus::Failed && !snap.refresh.repairFailMessage.empty()) {
-                ImGui::PushTextWrapPos();
-                ImGui::TextColored(panelStyle::color(panelStyle::danger), "%s", snap.refresh.repairFailMessage.c_str());
-                ImGui::PopTextWrapPos();
-            }
         }
+    }
+    if (repairSt == DescRepairStatus::Failed && !snap.refresh.repairFailMessage.empty()) {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(panelStyle::color(panelStyle::danger), "%s", snap.refresh.repairFailMessage.c_str());
+        ImGui::SameLine();
+        if (ImGui::SmallButton("知道了##repFail")) host.clearRepairFailed();
     }
     if (snap.deletion.status == DeleteStatus::Failed && !snap.deletion.failMessage.empty()) {
         ImGui::AlignTextToFramePadding();

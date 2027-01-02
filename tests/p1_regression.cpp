@@ -2503,13 +2503,15 @@ static void testUxPromptsAndStateRegressions(const char* workDir) {
                   uiAfterDt.issueText.empty(),
               "UX4/F1: E108 展示文本布局异常仅局部降级透传到面板，不锁全局只读");
 
-        // 核心结构异常 E106 仍锁存全局只读并透传到面板和恢复失败原因
+        // 核心结构异常 E106 仍锁存全局只读并透传到面板和恢复失败原因，且清空无效恢复按钮
         game::ports::latchAbiFailure(game::ports::AbiFailure::Replica, "E106");
         const auto uiAbi = storeRecoveryUiState();
         check(game::ports::abiReadOnlyLock() &&
                   std::string(game::ports::abiLockCode()) == "E106" &&
-                  uiAbi.issueText.find("[E106]") != std::string::npos,
-              "UX4: 核心 ABI 异常精确记录 E106 并实时透传到面板 UI 状态副本 issueText");
+                  uiAbi.issueText.find("[E106]") != std::string::npos &&
+                  uiAbi.status.primaryAction == StoreRecoveryAction::None &&
+                  uiAbi.status.secondaryAction == StoreRecoveryAction::None,
+              "UX4: 核心 ABI 异常精确记录 E106 并实时透传到面板 UI 状态副本且隐藏无效恢复按钮");
         requestStoreRecovery(StoreRecoveryAction::RetryReload);
         processStoreRecovery();
         check(storeRecoveryUiState().failReason.find("E106") != std::string::npos &&
@@ -3117,6 +3119,13 @@ static void testCacheMessages() {
           desc_refresh::repairFailure() == Reason::NotReady &&
           app::livePanelHost().snapshot().refresh.repairFailMessage.find("[E412]") != std::string::npos,
           "开库前修复失败，界面说明尚未完成初始化");
+    desc_refresh::clearRepairFailed();
+    check(desc_refresh::repairStatus() == DescRepairStatus::Idle &&
+          desc_refresh::repairFailure() == Reason::None &&
+          app::livePanelHost().snapshot().refresh.repairFailMessage.empty(),
+          "点击知道了可清除索引修复失败提示");
+    desc_refresh::requestRepair();
+    desc_refresh::processDescRepair();
     desc_refresh::onVaultChanged();
     check(desc_refresh::repairStatus() == DescRepairStatus::Idle &&
           app::livePanelHost().snapshot().refresh.repairFailMessage.empty(),
@@ -3427,18 +3436,25 @@ static void testPriorityIsolationAndCacheRebuild(const std::string& root) {
 
         // 角色在世界内：强制重建索引完成后应自动挂起联动刷新，直接 startRefresh() 且复用刚重载的资源（不再二次重载 ARZ）
         const uint64_t epochAfterRepair = world_resources::resourceEpoch();
+        const auto snapBeforeRefresh = lib::snapshot(nullptr);
         s_refreshCreateIdx = 0;
         desc_refresh::startRefresh();
         check(desc_refresh::busy() && world_resources::resourceEpoch() == epochAfterRepair,
               "F5: 强制重建索引在世界内自动联动刷新，且复用已重载资源不重复冻帧");
+        // 刷新进行中绝不重置 lib:: 只读快照（消除缩略图 COW），也不把临时属性行塞入 lib::
+        desc_refresh::stepRefresh();
+        ItemRecord midRec;
+        check(lib::snapshot(nullptr).get() == snapBeforeRefresh.get() || !desc_refresh::busy(),
+              "P1-1: 刷新期间使用私有暂存区，不逐件破坏 lib:: 只读快照缓存");
         for (int i = 0; i < 5000 && desc_refresh::busy(); ++i) {
             desc_refresh::stepRefresh();
             Sleep(1);
         }
         std::vector<TextLine> rebuiltLines;
         check(!desc_refresh::busy() && !vault::dataChanged() && !vault::cacheDetailsMissing() &&
+                  lib::read(it1.id, midRec, true) && midRec.lines.empty() && midRec.name == "Clean" &&
                   descLoadLines(it1.id, rebuiltLines) && !rebuiltLines.empty(),
-              "F5: 强制重建索引联动刷新完成后恢复属性详情并清除指纹提示");
+              "F5/P1-1: 联动刷新完成后同步轻量元数据（内存免常驻 lines），SQLite 恢复完整属性并清除指纹提示");
 
         // F2: 刷新运行中时，P1 删除装备请求通过 onGameFrame 自动取消刷新并完成删除
         desc_refresh::requestRefresh();
@@ -3455,6 +3471,66 @@ static void testPriorityIsolationAndCacheRebuild(const std::string& root) {
         storeShutdown();
         game::api() = savedApi;
     }
+}
+
+static void testSystemFontResolution(const std::string& root) {
+    // 1) 动态获取系统字体目录，包含当前 Windows 真实盘符下的 \Fonts（不硬编码 C:）
+    const auto sysDirs = platform::systemFontDirs();
+    check(!sysDirs.empty(), "FONT: 动态获取系统字体目录非空");
+    wchar_t winDir[MAX_PATH] = {};
+    const UINT wlen = GetWindowsDirectoryW(winDir, MAX_PATH);
+    if (wlen > 0 && wlen < MAX_PATH) {
+        std::wstring expected(winDir, wlen);
+        while (!expected.empty() && (expected.back() == L'\\' || expected.back() == L'/')) expected.pop_back();
+        expected += L"\\Fonts";
+        bool foundWinFonts = false;
+        for (const auto& d : sysDirs) {
+            if (_wcsicmp(d.c_str(), expected.c_str()) == 0) {
+                foundWinFonts = true;
+                break;
+            }
+        }
+        check(foundWinFonts, "FONT: 候选目录包含当前 GetWindowsDirectoryW()\\Fonts（适配非 C 盘系统）");
+    }
+
+    // 2) 中文路径目录 + 缺 msyh.ttc 回退 simhei.ttf + 坏魔数文件跳过 + 优先级排序
+    const std::wstring fontDir = platform::win_utf8::toWide(root) + L"\\非C盘字体目录测试";
+    CreateDirectoryW(fontDir.c_str(), nullptr);
+    auto writeRaw = [](const std::wstring& path, const std::vector<uint8_t>& bytes) {
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(h != INVALID_HANDLE_VALUE, "FONT: 写入合成测试字体文件");
+        DWORD put = 0;
+        check(WriteFile(h, bytes.data(), static_cast<DWORD>(bytes.size()), &put, nullptr) && put == bytes.size(),
+              "FONT: 写出完整测试字节");
+        CloseHandle(h);
+    };
+
+    // 构造坏 msyh.ttc（非合法字体头）和合法 simhei.ttf（00 01 00 00 TrueType 魔数 + >100 字节）
+    std::vector<uint8_t> badBytes(256, 'X');
+    std::vector<uint8_t> goodTtf(256, 0);
+    goodTtf[1] = 0x01;  // 00 01 00 00
+    writeRaw(fontDir + L"\\msyh.ttc", badBytes);
+    writeRaw(fontDir + L"\\simhei.ttf", goodTtf);
+
+    const std::vector<std::wstring> customDirs{fontDir};
+    const auto cands = platform::findFontCandidates(
+        customDirs, platform::kCjkFontFileNames,
+        sizeof(platform::kCjkFontFileNames) / sizeof(platform::kCjkFontFileNames[0]));
+    check(cands.size() == 2 &&
+              cands[0].find(L"msyh.ttc") != std::wstring::npos &&
+              cands[1].find(L"simhei.ttf") != std::wstring::npos,
+          "FONT: 字体候选按优先级排列（msyh.ttc 优先于 simhei.ttf）");
+
+    auto allocFn = [](size_t sz) -> void* { return std::malloc(sz); };
+    auto freeFn = [](void* p) { std::free(p); };
+    size_t sz0 = 0;
+    void* buf0 = platform::readFontFileBuffer(cands[0], sz0, allocFn, freeFn);
+    check(buf0 == nullptr && sz0 == 0, "FONT: 非法魔数坏字体文件被拒绝并自动跳过");
+
+    size_t sz1 = 0;
+    void* buf1 = platform::readFontFileBuffer(cands[1], sz1, allocFn, freeFn);
+    check(buf1 != nullptr && sz1 == 256, "FONT: 中文宽路径下的回退字体 simhei.ttf 成功读入内存");
+    std::free(buf1);
 }
 
 int main(int argc, char** argv) {
@@ -3488,6 +3564,7 @@ int main(int argc, char** argv) {
     testUxPromptsAndStateRegressions(argv[1]);
     testTransmuteIconFallbackAndFrameLoop(argv[1]);
     testPriorityIsolationAndCacheRebuild(argv[1]);
+    testSystemFontResolution(argv[1]);
     storeShutdown();
     puts("存档、取回、拾取恢复、ImGui 删除和 WARP 渲染回归通过");
     return 0;

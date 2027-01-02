@@ -20,6 +20,7 @@ public:
     void requestRefresh() override { inner_.requestRefresh(); }
     void clearRefreshFailed() override { inner_.clearRefreshFailed(); }
     void requestRepairDescIndex() override { inner_.requestRepairDescIndex(); }
+    void clearRepairFailed() override { inner_.clearRepairFailed(); }
     bool setInteraction(const InteractionPrefs& v) override { return inner_.setInteraction(v); }
     bool setLootFilterConfig(const loot_filter::Config& c) override { return inner_.setLootFilterConfig(c); }
     bool savePanelLayout(const PanelLayoutPrefs& p) override { return inner_.savePanelLayout(p); }

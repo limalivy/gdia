@@ -456,8 +456,18 @@ void testJourney3_PinCompareGridAndGroupComparison() {
     check(!state.popups.groupComparison.title.empty() && drv.openPopupCount() == 1,
           "J3: 点击属性对比打开同款对比弹窗");
     check(state.popups.groupComparison.columns.size() == 12 &&
-              state.popups.groupComparison.summary.differences > 0,
-          "J3: 同款对比表包含 12 列并识别出词条差异");
+              state.popups.groupComparison.summary.differences > 0 &&
+              state.popups.groupComparison.summary.ranked > 0,
+          "J3: 同款对比表包含 12 列并识别出可比较数值差异");
+    bool hasMaxMark = false;
+    bool hasMinMark = false;
+    for (const auto& row : state.popups.groupComparison.rows) {
+        for (const auto mark : row.marks) {
+            if (mark == gdia::compare::ValueMark::Max) hasMaxMark = true;
+            if (mark == gdia::compare::ValueMark::Min) hasMinMark = true;
+        }
+    }
+    check(hasMaxMark && hasMinMark, "J3: 同款对比表同时标出最大值与最小值极值");
 
     // 按 ESC 关闭对比弹窗
     drv.pressKey(ImGuiKey_Escape, host, state, 2);
@@ -694,20 +704,34 @@ void testJourney7_DescIndexErrorsAndRepair() {
         check(state.query.queryFailed() && state.query.queryError() == err &&
                   state.query.usingMemoryFallback() && !state.query.matchedIds().empty(),
               "J7/F4: 各类检索异常均正确反映到面板状态并保持内存应急列表可用");
+        if (err == DescQueryError::IdentityBlocked) {
+            check(!drv.hasWidget(mainWin, "重试连接##sqlretry"),
+                  "J7: E416 IdentityBlocked 时不渲染无效的「重试连接」死按钮");
+        }
         host.clearCommands();
         drv.activate(mainWin, "重新生成属性##sqlrefresh", host, state, 2);
         check(host.hasCommand(HostCommandKind::RequestRefresh), "J7: 非占用类检索异常允许触发重新生成属性");
     }
 
-    // 3) 恢复查询正常，退出应急模式，测试部分写入失败 [E405] 与修复失败 [E404]
+    // 3) 恢复查询正常，退出应急模式，测试部分写入失败 [E405] 与修复失败 [E404]（含正常无报错状态下独立展示与关闭）
     host.injectedQueryError = DescQueryError::None;
-    host.mutableSnapshot().vault.descIndexFailedCount = 3;
+    host.mutableSnapshot().vault.descIndexFailedCount = 0;
     host.mutableSnapshot().refresh.repairStatus = DescRepairStatus::Failed;
     host.mutableSnapshot().refresh.repairFailMessage = "修复检索索引失败 [E404]";
     host.bumpVersion();
     drv.stepFake(host, state, 2);
     check(!state.query.usingMemoryFallback() && !state.query.queryFailed(),
           "J7/F4: 缓存恢复正常后自动退出内存应急模式");
+    check(drv.hasWidget(mainWin, "知道了##repFail"),
+          "J7: 无 SQL 报错时从设置触发强制重建失败 [E404] 仍独立展示红字与关闭按钮");
+    host.clearCommands();
+    drv.activate(mainWin, "知道了##repFail", host, state, 2);
+    check(host.hasCommand(HostCommandKind::ClearRepairFailed),
+          "J7: 点击索引修复失败「知道了」发出 ClearRepairFailed");
+
+    host.mutableSnapshot().vault.descIndexFailedCount = 3;
+    host.bumpVersion();
+    drv.stepFake(host, state, 2);
     host.clearCommands();
     drv.activate(mainWin, "修复检索索引##idxrepair", host, state, 2);
     check(host.hasCommand(HostCommandKind::RequestRepairDescIndex), "J7: E405 横幅点击修复检索索引发出请求");
@@ -1615,6 +1639,40 @@ void testPragmaticRegressions() {
         PanelViewState state(QueryExecMode::SyncInline);
         drv.stepFake(host, state, 3);
         check(host.loadLinesCalls > 0, "P3: 开启懒加载后详情渲染真实触发 loadLines() 路径");
+    }
+
+    // 4) 列表与缩略图滚动超过 256 行后：固定行高 Clipper + 2 槽页缓存确保稳态零 fetchRows 抖动
+    {
+        UiTestDriver drv(1600.0f, 900.0f);
+        FakePanelHost host;
+        host.seedStandardDataset(600);
+        PanelViewState state(QueryExecMode::SyncInline);
+        drv.stepFake(host, state, 2);
+
+        ImGuiWindow* rowsWin = drv.findWindow("inventoryRows");
+        check(rowsWin != nullptr, "P0-1: 找到列表滚动子窗口");
+        // 将列表滚动到第 400 行附近（远超单页 256 行窗口）
+        rowsWin->Scroll.y = 400.0f * (ImGui::GetTextLineHeight() + 6.0f + ImGui::GetStyle().ItemSpacing.y);
+        drv.stepFake(host, state, 2);
+        const int callsAfterScroll = host.fetchRowsCalls;
+        // 连续渲染 10 帧：稳态下不得再触发任何 fetchRows（彻底消除 2 次/帧 26ms 颠簸）
+        drv.stepFake(host, state, 10);
+        check(host.fetchRowsCalls == callsAfterScroll,
+              "P0-1: 列表滚动超过 256 行后连续 10 帧稳态零 fetchRows 缓存颠簸");
+
+        // 直接交替访问第 0 行与第 400 行：2 槽 LRU 页缓存互相不驱逐
+        const int callsBeforeAlt = host.fetchRowsCalls;
+        check(state.query.listRow(host, 0, true, host.rawSnapshot().nowMs) != nullptr &&
+                  state.query.listRow(host, 400, true, host.rawSnapshot().nowMs) != nullptr,
+              "P0-1: 2 槽页缓存同时命中第 0 行与第 400 行");
+        const int callsAfterWarm = host.fetchRowsCalls;
+        for (int i = 0; i < 5; ++i) {
+            check(state.query.listRow(host, 0, true, host.rawSnapshot().nowMs) != nullptr &&
+                      state.query.listRow(host, 400, true, host.rawSnapshot().nowMs) != nullptr,
+                  "P0-1: 交替读取第 0 行与第 400 行保持命中");
+        }
+        check(host.fetchRowsCalls == callsAfterWarm && callsAfterWarm <= callsBeforeAlt + 1,
+              "P0-1: 交替读取第 0 行与第 400 行零互相驱逐");
     }
 }
 

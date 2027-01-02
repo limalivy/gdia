@@ -30,6 +30,7 @@ enum class HostCommandKind : uint8_t {
     RequestRefresh,
     ClearRefreshFailed,
     RequestRepairDescIndex,
+    ClearRepairFailed,
     SetInteraction,
     SetLootFilter,
     SavePanelLayout,
@@ -84,6 +85,7 @@ public:
     mutable int injectedInterruptRemaining = 0;
     bool lazyLoadLines = false;
     mutable int loadLinesCalls = 0;
+    mutable int fetchRowsCalls = 0;
     bool failInteractionSave = false;
     bool failLootFilterSave = false;
     bool failLayoutSave = false;
@@ -355,7 +357,16 @@ public:
             injectedQueryError = DescQueryError::None;
             snap_.vault.descIndexFailedCount = 0;
             snap_.refresh.repairStatus = DescRepairStatus::Succeeded;
+            snap_.refresh.repairFailMessage.clear();
             bumpVersion();
+        }
+    }
+
+    void clearRepairFailed() override {
+        commands.push_back({HostCommandKind::ClearRepairFailed});
+        if (applyMutationsInline) {
+            snap_.refresh.repairStatus = DescRepairStatus::Idle;
+            snap_.refresh.repairFailMessage.clear();
         }
     }
 
@@ -484,6 +495,7 @@ public:
     }
 
     bool fetchRows(const std::vector<uint32_t>& ids, std::vector<DescQueryRow>& outRows) const override {
+        ++fetchRowsCalls;
         outRows.clear();
         outRows.reserve(ids.size());
         for (uint32_t id : ids) {

@@ -255,13 +255,17 @@ bool descRebuildStartAsync(std::shared_ptr<const ItemList> items, const std::str
     }
 
     std::thread t([shared, items = std::move(items), frozenTypes = std::move(frozenTypes),
-                   targetPath = std::move(targetPath), stamp, keepUnrefreshed, startEpoch, startVaultId]() {
+                   targetPath = std::move(targetPath), stamp, keepUnrefreshed, startEpoch, startVaultId]() mutable {
         const auto started = PerfClock::now();
         DescRebuildInfo info;
         const bool ok = writeSchemaV2TempAndReplace(
             targetPath, items->size(), [&](size_t i) { return (*items)[i].get(); }, stamp, keepUnrefreshed,
             &frozenTypes, &startEpoch, startVaultId, &info);
         const double ms = perfMs(PerfClock::now() - started);
+        // 在标记 running=false 之前由后台线程完成大快照（含几十万行属性文本）析构，
+        // 确保主线程 descRebuildPoll()->join() 绝不因释放字符串而产生 ~120ms 冻帧。
+        items.reset();
+        frozenTypes.clear();
         std::lock_guard<std::mutex> lk(shared->mu);
         shared->ok = ok;
         shared->elapsedMs = ms;

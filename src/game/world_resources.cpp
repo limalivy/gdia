@@ -143,11 +143,11 @@ void syncActiveMod() {
     if (!arc::isOpen()) g_res.retryArc.store(true);
 }
 
-void forceReloadResources() {
+void forceReloadResources(bool reloadArz) {
     std::string mod;
     if (!refreshActiveMod(&mod)) mod = activeMod();
     const auto& root = platform::gameRoot();
-    if (!root.empty()) {
+    if (!root.empty() && (reloadArz || !arz::isOpen() || g_res.reloadDatabase)) {
         if (arz::openAll(root, mod)) {
             g_res.reloadDatabase = false;
             logf("RESOURCES 强制重载 ARZ 成功（%zu 条记录，mod=%s）", arz::recordCount(),
@@ -159,7 +159,8 @@ void forceReloadResources() {
     }
     bumpEpoch();
     g_res.retryArc.store(true);
-    logf("RESOURCES 已触发强制重载 ARC 与图标缓存（mod=%s）", mod.empty() ? "(原版)" : mod.c_str());
+    logf("RESOURCES 已触发强制重载 ARC 与图标缓存（reloadArz=%d mod=%s）",
+         reloadArz ? 1 : 0, mod.empty() ? "(原版)" : mod.c_str());
 }
 
 void pumpIconsForDevice(ID3D11Device* device) {

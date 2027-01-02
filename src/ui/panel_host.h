@@ -138,6 +138,7 @@ public:
     virtual void requestRefresh() = 0;
     virtual void clearRefreshFailed() = 0;
     virtual void requestRepairDescIndex() = 0;
+    virtual void clearRepairFailed() = 0;
 
     virtual bool setInteraction(const InteractionPrefs& options) = 0;
     virtual bool setLootFilterConfig(const loot_filter::Config& cfg) = 0;

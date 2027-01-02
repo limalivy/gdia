@@ -136,7 +136,7 @@ void drawItemGrid(IPanelHost& host, PanelViewState& state, bool busy, bool hardc
     const auto& membersMap = state.query.groups().members;
     const auto items = host.reader().readSnapshot();
     ImGuiListClipper clipper;
-    clipper.Begin(static_cast<int>((matchedIds.size() + columns - 1) / columns));
+    clipper.Begin(static_cast<int>((matchedIds.size() + columns - 1) / columns), tileH + gap);
     while (clipper.Step()) {
         for (int line = clipper.DisplayStart; line < clipper.DisplayEnd; ++line) {
             for (int column = 0; column < columns; ++column) {
@@ -300,8 +300,10 @@ void drawPanel(IPanelHost& host, PanelViewState& state) {
     } else if (state.grid) {
         drawItemGrid(host, state, false, hc, snap.nowMs);
     } else {
+        const float labelHeight = ImGui::GetTextLineHeight() + 6.0f;
+        const float rowStep = labelHeight + ImGui::GetStyle().ItemSpacing.y;
         ImGuiListClipper clipper;
-        clipper.Begin(static_cast<int>(matchedIds.size()));
+        clipper.Begin(static_cast<int>(matchedIds.size()), rowStep);
         while (clipper.Step()) {
             for (int rowIdx = clipper.DisplayStart; rowIdx < clipper.DisplayEnd; ++rowIdx) {
                 const uint32_t id = matchedIds[static_cast<size_t>(rowIdx)];
@@ -310,7 +312,6 @@ void drawPanel(IPanelHost& host, PanelViewState& state) {
                 const bool isPinned = state.pinned == id;
                 const ImVec2 lineStart = ImGui::GetCursorScreenPos();
                 const float lineEnd = lineStart.x + ImGui::GetContentRegionAvail().x;
-                const float labelHeight = ImGui::GetTextLineHeight() + 6.0f;
                 if (ImGui::Selectable("##equipment", state.selected == id, 0, ImVec2(0.0f, labelHeight))) {
                     // 点中的是固定件 → 忽略（不会取消固定、也不切换另一栏）
                     if (!isPinned) {

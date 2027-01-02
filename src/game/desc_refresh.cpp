@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core/library.h"
@@ -34,6 +36,56 @@ struct RefreshPerf {
     size_t skipped = 0;
 };
 
+struct RefreshedEntry {
+    uint32_t id = 0;
+    uint32_t level = 0;
+    std::string name;
+    std::string bitmapName;
+    std::vector<TextLine> lines;
+};
+
+void discardStagedAsync(std::vector<RefreshedEntry>& staged) {
+    if (staged.empty()) return;
+    if (staged.size() < 256) {
+        staged.clear();
+        staged.shrink_to_fit();
+        return;
+    }
+    auto victim = std::make_shared<std::vector<RefreshedEntry>>(std::move(staged));
+    staged.clear();
+    std::thread([v = std::move(victim)]() mutable { v.reset(); }).detach();
+}
+
+std::shared_ptr<const ItemList> buildRefreshWriteSnapshot(const std::shared_ptr<const ItemList>& baseItems,
+                                                          std::vector<RefreshedEntry>& staged,
+                                                          std::vector<lib::DisplayMetaUpdate>& pendingMeta) {
+    pendingMeta.clear();
+    if (!baseItems || staged.empty()) return baseItems;
+    pendingMeta.reserve(staged.size());
+    auto merged = std::make_shared<ItemList>();
+    merged->reserve(baseItems->size());
+    size_t si = 0;
+    for (const auto& cur : *baseItems) {
+        if (!cur) continue;
+        while (si < staged.size() && staged[si].id < cur->id) ++si;
+        if (si < staged.size() && staged[si].id == cur->id) {
+            auto& e = staged[si++];
+            pendingMeta.push_back({e.id, e.level, e.name, e.bitmapName});
+            auto copy = std::make_shared<ItemRecord>(*cur);
+            copy->level = e.level;
+            copy->name = std::move(e.name);
+            copy->bitmapName = std::move(e.bitmapName);
+            copy->lines = std::move(e.lines);
+            merged->push_back(std::move(copy));
+        } else {
+            merged->push_back(cur);
+        }
+    }
+    staged.clear();
+    staged.shrink_to_fit();
+    return merged;
+}
+
 struct RefreshState {
     std::atomic<bool> req{false};
     std::atomic<bool> skipNextResourceReload{false};
@@ -50,6 +102,8 @@ struct RefreshState {
 
     unsigned long long startMs = 0;
     std::vector<uint32_t> ids;
+    std::vector<RefreshedEntry> staged;
+    std::vector<lib::DisplayMetaUpdate> pendingMeta;
     size_t idx = 0;
     std::string mod;
     std::string sourceStamp;
@@ -72,6 +126,8 @@ struct RefreshState {
         failure.store(DescRebuildFailReason::None, std::memory_order_release);
         startMs = 0;
         ids.clear();
+        staged.clear();
+        pendingMeta.clear();
         idx = 0;
         mod.clear();
         sourceStamp.clear();
@@ -104,12 +160,13 @@ struct RebuildTask {
     double elapsed = 0;
     DescRebuildInfo info;
 
-    bool advance(const std::string& newStamp, size_t refreshed, bool forceFresh = false) {
+    bool advance(const std::string& newStamp, size_t refreshed, bool forceFresh = false,
+                 std::shared_ptr<const ItemList> customItems = nullptr) {
         if (!active) {
             // 若上一轮被高优先级操作取消的异步写入线程仍在收尾，延后一帧等待其结束，避免误落同步路径阻塞主线程
             if (descRebuildRunning()) return false;
             epoch = lib::mutationEpoch();
-            auto items = lib::snapshot(nullptr);
+            auto items = customItems ? std::move(customItems) : lib::snapshot(nullptr);
             count = items->size();
             stamp = newStamp;
             info = {};
@@ -159,7 +216,9 @@ void logRefreshProgress(const char* phase) {
 }
 
 void finishRefreshState(bool stampUpdated) {
-    lib::clearAllLines();
+    discardStagedAsync(g_ref.staged);
+    g_ref.pendingMeta.clear();
+    g_ref.pendingMeta.shrink_to_fit();
     if (stampUpdated) lib::clearDescIndexFailed();
     g_ref.activeForceFresh = false;
     g_ref.writing.store(false, std::memory_order_release);
@@ -220,7 +279,9 @@ bool refreshOne(uint32_t id) {
     }
     g_ref.perf.lines += record.lines.size();
     record.name = text::displayName(record);
-    lib::updateDisplay(id, record.level, std::move(record.name), std::move(record.lines), std::move(record.bitmapName));
+    // 写入模块私有暂存区，不触碰 lib:: 主库存：避免逐件重置只读快照引发缩略图视图 COW，也无需结束时主线程 clearAllLines。
+    g_ref.staged.push_back(
+        {id, record.level, std::move(record.name), std::move(record.bitmapName), std::move(record.lines)});
     g_ref.perf.update += PerfClock::now() - recycleDone;
     return true;
 }
@@ -299,6 +360,15 @@ void requestRepair() {
     g_rep.state.store(DescRepairStatus::Running);
 }
 
+void clearRepairFailed() {
+    using namespace desc_refresh_detail;
+    if (g_rep.state.load(std::memory_order_acquire) == DescRepairStatus::Running) return;
+    g_rep.failure.store(DescRebuildFailReason::None, std::memory_order_release);
+    if (g_rep.state.load(std::memory_order_acquire) == DescRepairStatus::Failed) {
+        g_rep.state.store(DescRepairStatus::Idle, std::memory_order_release);
+    }
+}
+
 void cancelIfRunning(const char* reason) {
     using namespace desc_refresh_detail;
     g_ref.req.store(false, std::memory_order_release);
@@ -327,10 +397,13 @@ void startRefresh() {
     const bool forceFresh = g_ref.pendingForceFresh.exchange(false, std::memory_order_acq_rel);
     if (!canRefresh() || !game::ports::mainPlayer(runtime::gameEngine())) return;
 
-    // 强制缓存更新同时刷新 ARZ/ARC 与图标缓存（清除旧负缓存）；
-    // 若由 processDescRepair 同帧联动而来，则复用其刚完成的资源重载，避免连续两次 130ms 冻帧。
+    // 强制缓存更新同时刷新图标与 ARC 缓存（清除旧负缓存）；
+    // 仅在 ARZ 未打开或游戏/Mod 原始数据真有变化时同步重载 ARZ，避免常规刷新首帧 110ms 无谓冻帧；
+    // 若由 processDescRepair 同帧联动而来，则复用其刚完成的资源重载。
     if (!skipReload) {
-        world_resources::forceReloadResources();
+        const bool needArzReload =
+            !world_resources::gameDataLoaded() || (vault::dataChanged() && !vault::cacheDetailsMissing());
+        world_resources::forceReloadResources(needArzReload);
     }
     if (!world_resources::gameDataLoaded()) return;
 
@@ -339,10 +412,13 @@ void startRefresh() {
     g_ref.sourceStamp = world_resources::computeCurrentDataStamp();
     if (g_ref.sourceStamp.empty()) return;
     g_ref.ids.clear();
+    discardStagedAsync(g_ref.staged);
+    g_ref.pendingMeta.clear();
     const auto all = lib::snapshot(nullptr);
     for (const auto& item : *all)
         if (item && sameModName(item->mod, g_ref.mod)) g_ref.ids.push_back(item->id);
     if (g_ref.ids.empty()) return;
+    g_ref.staged.reserve(g_ref.ids.size());
     const auto idsReady = PerfClock::now();
     g_ref.activeForceFresh = forceFresh;
     g_ref.idx = 0;
@@ -371,8 +447,14 @@ static void writeRefresh() {
     const bool forceFresh = g_ref.activeForceFresh ||
                             (g_ref.ids.size() == lib::count()) || (lib::descIndexFailedCount() > 0) ||
                             (failedCnt == totalCnt);
-    if (!rebuild.advance(writeStamp, g_ref.ids.size(), forceFresh)) return;
+    std::shared_ptr<const ItemList> mergedItems;
+    if (!rebuild.active) {
+        if (descRebuildRunning()) return;
+        mergedItems = buildRefreshWriteSnapshot(lib::snapshot(nullptr), g_ref.staged, g_ref.pendingMeta);
+    }
+    if (!rebuild.advance(writeStamp, g_ref.ids.size(), forceFresh, std::move(mergedItems))) return;
     if (rebuild.ok) {
+        lib::applyDisplayMetaBatch(g_ref.pendingMeta);
         vault::setDataStampsAfterDescRebuild(stamp, rebuild.stamp, true, failedCnt == totalCnt);
         logf("REFRESH 描述库重建完成（%zu 件，forceFresh=%d，%.3f ms）",
              rebuild.count, forceFresh ? 1 : 0, rebuild.elapsed);
@@ -398,7 +480,7 @@ void stepRefresh() {
     }
 
     const auto started = PerfClock::now();
-    constexpr auto kFrameBudget = std::chrono::milliseconds(42);
+    constexpr auto kFrameBudget = std::chrono::milliseconds(12);
     PerfClock::duration duration{};
     while (g_ref.idx < g_ref.ids.size()) {
         if (!refreshOne(g_ref.ids[g_ref.idx])) {

@@ -113,6 +113,7 @@ public:
             lib::bumpVersion();
         }
     }
+    void clearRepairFailed() override {}
 
     bool setInteraction(const InteractionPrefs& options) override {
         return platform::user_prefs::setInteraction(options);
