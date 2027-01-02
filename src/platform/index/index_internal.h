@@ -1,5 +1,6 @@
 #pragma once
 #include "platform/index/index_db.h"
+#include "platform/index/index_schema.h"
 #include "platform/item_codec.h"
 #include "platform/win_fs.h"
 #include <functional>
@@ -28,17 +29,25 @@
 #include "platform/log.h"
 
 namespace gdia::store_detail {
-inline constexpr const char* kDescSchemaVersion = "2";
-inline constexpr const char* kDescStatsVersion = "2";
 
-struct DescAsyncRebuildState {
+struct DescRebuildShared {
     std::mutex mu;
-    std::thread worker;
     bool active = false;
     bool running = false;
     bool ok = false;
     double elapsedMs = 0.0;
     DescRebuildInfo info;
+};
+
+struct DescAsyncRebuildState {
+    std::shared_ptr<DescRebuildShared> shared = std::make_shared<DescRebuildShared>();
+    std::thread worker;
+
+    ~DescAsyncRebuildState() {
+        // 进程直接退出（未调 descShutdown）时避免 ~thread() 触发 std::terminate，
+        // 且不在 DllMain/CRT 析构期 join 防止 Windows loader lock 死锁。
+        if (worker.joinable()) worker.detach();
+    }
 };
 
 // 锁序约定：indexDb.fileMu -> indexDb.queryExecMu -> indexDb.queryHandleMu（descInterruptQuery 只取 indexDb.queryHandleMu）
@@ -79,6 +88,7 @@ void closeReadersLocked();
 void closeQueryConnLocked();
 void dropQueryConnLocked();
 void dropPointConnLocked();
+void removeDescSidecarFiles(const std::string& dbPath);
 sqlite3* openDescDb(const std::string& path, int flags, int* rcOut = nullptr);
 DescQueryError classifyDescSqliteError(int rc, const std::string& path);
 std::string descToLowerAscii(std::string_view sv);

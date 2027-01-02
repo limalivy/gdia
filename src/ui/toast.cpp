@@ -9,7 +9,7 @@
 
 #include "imgui.h"
 
-#include "app/notify.h"
+#include "core/notify.h"
 #include "platform/log.h"
 
 namespace gdia {

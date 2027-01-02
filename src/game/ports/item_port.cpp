@@ -98,7 +98,7 @@ bool readItemReplica(const void* item, ItemRecord& r) {
 
 bool displayTextAvailable() {
     return game::hasCapability(abi::CapCoreVault | abi::CapDisplayText) && gameTextLineStrideProbed() &&
-           !abiReadOnlyLock();
+           !displayTextLayoutMismatch() && !abiReadOnlyLock();
 }
 
 bool isItemSoulbound(const void* item) {
@@ -187,7 +187,7 @@ DisplayTextStatus fillDisplayText(void* engine, void* item, ItemRecord& r, bool 
         // 向量跨度非法（疑似 GameTextLine 步长变化）：绝不调用 free，直接放弃释放并切只读保护
         *vec = {};
         if (latchAbiFailure(AbiFailure::DisplayText, "E108")) {
-            logf("FATAL 检测到 GameTextLine 布局异常（向量跨度非法，当前步长=%zu），仓库已自动切换为只读保护模式 [E108]", stride);
+            logf("WARN 检测到 GameTextLine 布局异常（向量跨度非法，当前步长=%zu），已降级停用属性文本生成，核心存取不受影响 [E108]", stride);
         }
         return DisplayTextStatus::LayoutMismatch;
     }
@@ -207,7 +207,7 @@ DisplayTextStatus fillDisplayText(void* engine, void* item, ItemRecord& r, bool 
             // 行内宽串布局损坏（疑似 GameTextLine 步长或字段偏移变化）：禁止 free，立刻切只读保护
             *vec = {};
             if (latchAbiFailure(AbiFailure::DisplayText, "E109")) {
-                logf("FATAL 检测到 GameTextLine 行 #%zu 宽串布局异常（步长=%zu），仓库已自动切换为只读保护模式 [E109]", i, stride);
+                logf("WARN 检测到 GameTextLine 行 #%zu 宽串布局异常（步长=%zu），已降级停用属性文本生成，核心存取不受影响 [E109]", i, stride);
             }
             return DisplayTextStatus::LayoutMismatch;
         }
@@ -219,7 +219,7 @@ DisplayTextStatus fillDisplayText(void* engine, void* item, ItemRecord& r, bool 
         if (!isValidMsvcWStringLayout(gameTextElementWString(elem))) {
             *vec = {};
             if (latchAbiFailure(AbiFailure::DisplayText, "E110")) {
-                logf("FATAL 检测到 GameTextLine 尾部行 #%zu 宽串布局异常（步长=%zu），仓库已自动切换为只读保护模式 [E110]", i, stride);
+                logf("WARN 检测到 GameTextLine 尾部行 #%zu 宽串布局异常（步长=%zu），已降级停用属性文本生成，核心存取不受影响 [E110]", i, stride);
             }
             return DisplayTextStatus::LayoutMismatch;
         }

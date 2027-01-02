@@ -117,11 +117,8 @@ StoreIssue VaultEngine::importIagdBytes(const std::vector<uint8_t>& bytes,
             }
         }
 
-        vaultCommitted_ = true;
-        activeSet_ = 0;
-        generation_ = 2;
-        snapshotId_ = snap2;
-        contentHash_ = nextHash;
+        commitCleanSnapshotState(0, vaultId_, 2, snap2, nextHash, nextNextId, std::move(nextPayloads),
+                                 /*markWritableAndClean=*/false);
     } else {
         // 已有库：单文件原子切代写对槽 GSV
         const int targetSet = 1 - activeSet_;
@@ -135,24 +132,9 @@ StoreIssue VaultEngine::importIagdBytes(const std::vector<uint8_t>& bytes,
         if (!backend_->writeKey(kGsvKeys[targetSet], nextMainBytes))
             return StoreIssue::ImportWrite;
 
-        activeSet_ = targetSet;
-        generation_ = targetGen;
-        snapshotId_ = targetSnap;
-        contentHash_ = nextHash;
+        commitCleanSnapshotState(targetSet, vaultId_, targetGen, targetSnap, nextHash, nextNextId,
+                                 std::move(nextPayloads), /*markWritableAndClean=*/false);
     }
-
-    mainPayloads_ = std::move(nextPayloads);
-    mainItemCount_ = static_cast<uint32_t>(mainPayloads_.size());
-    nextId_ = nextNextId;
-    mainBaseNextId_ = nextNextId;
-    walItems_.clear();
-    walRemoved_.clear();
-    walSeq_ = 0;
-    walRecordCount_ = 0;
-    walNeedsCheckpoint_ = false;
-    activeWalSlot_ = 1;
-    walBytes_ = makeEmptyWalV2Bytes(vaultId_, generation_, snapshotId_, contentHash_, mainItemCount_, mainBaseNextId_);
-    updateActiveDisplayPath();
 
     out.reserve(out.size() + count);
     for (auto& rec : adds) out.push_back(std::move(rec.item));

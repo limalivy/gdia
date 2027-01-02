@@ -31,6 +31,7 @@ bool descRebuild(const ItemList& items, const std::string& stamp, bool keepUnref
                  DescRebuildInfo* infoOut = nullptr);
 bool descRebuildStartAsync(std::shared_ptr<const ItemList> items, const std::string& stamp, bool keepUnrefreshed = false);
 bool descRebuildPoll(bool& running, bool& ok, double* elapsedMs = nullptr, DescRebuildInfo* infoOut = nullptr);
+bool descRebuildRunning();
 bool descUpsert(const ItemRecord& r, const std::string& stamp);      // 增量写一条（捕获时）
 bool descDelete(uint32_t id);                                        // 删一条（取回或删除时）
 std::string descPath();

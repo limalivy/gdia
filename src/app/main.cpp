@@ -3,14 +3,17 @@
 #include <windows.h>
 
 #include "gdia.h"
-#include "app/notify.h"
-#include "app/store_messages.h"
+#include "app/frame.h"
+#include "core/notify.h"
+#include "core/store_messages.h"
 #include "platform/log.h"
 #include "ui/present.h"
 #include "game/hooks.h"
 #include "game/ports/abi_guard.h"
 #include "app/live_panel_host.h"
 #include "game/symbols.h"
+#include "game/vault_session.h"
+#include "game/world_resources.h"
 #include "platform/game_executable.h"
 #include "platform/instance_guard.h"
 #include "platform/win_utf8.h"
@@ -170,7 +173,8 @@ static DWORD WINAPI worker(LPVOID) {
             ULARGE_INTEGER now = {};
             now.LowPart = nowFt.dwLowDateTime;
             now.HighPart = nowFt.dwHighDateTime;
-            const ULONGLONG upMs = (now.QuadPart - created.QuadPart) / 10000;
+            const ULONGLONG upMs =
+                (now.QuadPart >= created.QuadPart) ? ((now.QuadPart - created.QuadPart) / 10000) : 0;
             if (upMs < 15000) {
                 gdia::logf("早期注入：进程启动 %llu ms，等到 15 秒再初始化",
                            (unsigned long long)upMs);
@@ -209,6 +213,7 @@ static DWORD WINAPI worker(LPVOID) {
     gdia::logf("符号解析完成");
 
     const auto tHooks = gdia::PerfClock::now();
+    gdia::setGameFrameCallback(&gdia::app::onGameFrame);
     const bool hooksOk = gdia::installHooks();
     gdia::logPerfMem("worker.installHooks", gdia::perfMs(gdia::PerfClock::now() - tHooks));
     if (!hooksOk) {
@@ -223,11 +228,14 @@ static DWORD WINAPI worker(LPVOID) {
     const char* overlayFailCode = nullptr;
     const char* overlayFailReason = nullptr;
     gdia::overlay::setPanelHost(&gdia::app::livePanelHost());
+    gdia::overlay::setIconPump(&gdia::world_resources::pumpIconsForDevice);
     const bool overlayOk = gdia::overlay::install(&overlayFailCode, &overlayFailReason);
     gdia::logPerfMem("worker.overlayInstall", gdia::perfMs(gdia::PerfClock::now() - tOverlay));
     gdia::logPerfMem("worker.total", gdia::perfMs(gdia::PerfClock::now() - initStarted));
     if (!overlayOk) {
         gdia::uninstallHooks();
+        gdia::vault::shutdown();
+        gdia::world_resources::shutdown();
         const std::string titleUtf8 =
             std::string("装备盒子界面启动受阻 [") + (overlayFailCode ? overlayFailCode : "E114") + "]";
         const std::wstring titleW = gdia::platform::win_utf8::toWide(titleUtf8);

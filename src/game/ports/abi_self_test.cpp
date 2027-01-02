@@ -27,10 +27,20 @@ bool findSelfTestSamples(SelfTestSamples& out) {
             if (usable(path)) return path;
         return {};
     };
-    out.baseItem = select("records/items/gearaccessories/necklaces/a00_necklace.dbr",
-                          "records/items/gear", 256, [](const auto& path) {
+    auto isUsableBase = [](const std::string& path) {
         return arz::isEquipmentClass(arz::classOf(path)) && !arz::isSoulboundInDbr(path);
-    });
+    };
+    out.baseItem = select("records/items/gearaccessories/necklaces/a00_necklace.dbr",
+                          "records/items/gear", 256, isUsableBase);
+    if (out.baseItem.empty()) {
+        // 全改 Mod 可能更改装备目录前缀：兜底扫描全库找到首个可用非绑定装备即停
+        for (const auto& path : arz::recordPaths("records/", 4096)) {
+            if (isUsableBase(path)) {
+                out.baseItem = path;
+                break;
+            }
+        }
+    }
     if (out.baseItem.empty()) return false;
     out.prefixRecord = select("records/items/lootaffixes/prefix/aa002a_exp_01.dbr",
                               "records/items/lootaffixes/prefix/", 64, [](const std::string& path) {
@@ -67,13 +77,17 @@ SelfTestResult runStartupSelfTest(void* engine, const SelfTestSamples& samples) 
     };
 
     const int dtSlot = game::displayTextSlot();
-    if (!game::hasCapability(abi::CapDisplayText) || dtSlot < 0) {
-        return fail("E105", "ItemEquipment::GetUIDisplayText 主虚表槽位未定位");
-    }
+    bool testDisplayText = game::hasCapability(abi::CapDisplayText) && dtSlot >= 0;
+    auto degradeDisplayText = [&](const char* code, const char* reason) {
+        latchAbiFailure(AbiFailure::DisplayText, code, true);
+        logf("WARN SELFTEST 展示文本自检未通过（%s），已自动降级停用文本生成，核心存取不受影响 [%s]",
+             reason, code);
+        testDisplayText = false;
+    };
 
     auto callRawDisplayText = [&](void* item, MsvcGameTextVector& outVec) -> bool {
         outVec = {};
-        if (!item) return false;
+        if (!item || !testDisplayText) return false;
         void** vt = *static_cast<void***>(item);
         if (!vt || !isReadableMemoryRange(vt + dtSlot, sizeof(void*)) || !vt[dtSlot]) return false;
         reinterpret_cast<GetDisplayTextFn>(vt[dtSlot])(item, player, &outVec, true);
@@ -143,16 +157,18 @@ SelfTestResult runStartupSelfTest(void* engine, const SelfTestSamples& samples) 
         }
     }
 
-    // 步长自动探测专用探针向量（仅启动自检运行一次，按“宁漏不崩”原则不主动析构，约 3~6KB）
+    // 步长自动探测专用探针向量（仅启动自检运行一次，异常时按“宁漏不崩”放弃释放并局部降级，不锁存取）
     MsvcGameTextVector probeVecs[2] = {};
     size_t probeCount = 0;
-    if (!callRawDisplayText(itemA.get(), probeVecs[0])) {
-        return fail("E122", "GetUIDisplayText 基础探针主虚表调用失败");
+    if (testDisplayText) {
+        if (!callRawDisplayText(itemA.get(), probeVecs[0])) {
+            degradeDisplayText("E122", "GetUIDisplayText 基础探针主虚表调用失败");
+        } else if (probeGameTextLineStride(&probeVecs[0], 1) == 0) {
+            degradeDisplayText("E123", "GetUIDisplayText 或 GameTextLine 基础探针步长探测失败（布局异常或返回空）");
+        } else {
+            probeCount = 1;
+        }
     }
-    if (probeGameTextLineStride(&probeVecs[0], 1) == 0) {
-        return fail("E123", "GetUIDisplayText 或 GameTextLine 基础探针步长探测失败（布局异常或返回空）", AbiFailure::DisplayText);
-    }
-    probeCount = 1;
 
     // 探针 B：语义验证（同基础装备 + 前缀 / 适用项链附魔），破除 operator= 自己抄自己假阳性，
     // 同时提供第二组不同行数的 mem::vector<GameTextLine> 联合约束步长探测。
@@ -172,54 +188,65 @@ SelfTestResult runStartupSelfTest(void* engine, const SelfTestSamples& samples) 
         if (hasEnchant && !a.isSoulbound(itemB.get())) {
             return fail("E126", "附魔探针未触发 Item::IsSoulbound=true（疑似 enchantmentRecord 偏移或绑定接口变化）");
         }
-        if (!callRawDisplayText(itemB.get(), probeVecs[1])) {
-            return fail("E127", "GetUIDisplayText 词缀/附魔探针主虚表调用失败");
-        }
-        probeCount = 2;
-    }
-
-    const size_t probedStride = probeGameTextLineStride(probeVecs, probeCount);
-    if (probedStride == 0) {
-        return fail("E128", "GetUIDisplayText 或 GameTextLine 步长自动探测失败（布局异常或返回空）", AbiFailure::DisplayText);
-    }
-
-    if (!decodeProbeVec(probeVecs[0], probedStride, gotA.lines)) {
-        return fail("E129", "GetUIDisplayText 或 GameTextLine 基础探针输出异常", AbiFailure::DisplayText);
-    }
-    if (probeCount == 2) {
-        std::vector<TextLine> linesB;
-        if (!decodeProbeVec(probeVecs[1], probedStride, linesB)) {
-            return fail("E130", "GetUIDisplayText 词缀/附魔探针输出异常", AbiFailure::DisplayText);
-        }
-        if (sameTextLines(gotA.lines, linesB)) {
-            return fail("E131", "词缀/附魔探针未产生任何展示文本变化（疑似 ItemReplicaInfo 偏移漂移）");
+        if (testDisplayText) {
+            if (!callRawDisplayText(itemB.get(), probeVecs[1])) {
+                degradeDisplayText("E127", "GetUIDisplayText 词缀/附魔探针主虚表调用失败");
+            } else {
+                probeCount = 2;
+            }
         }
     }
 
-    // 全部探针布局与语义校验通过后，再正式发布探测步长并安全回收探针缓冲（避免反复切换 Mod 累积泄漏）；
-    // 任一失败路径均保留“放弃释放”原则，防止在未知布局上误 free。
-    setGameTextLineStride(probedStride);
-    if (probedStride != kDefaultGameTextLineStride) {
-        logf("WARN SELFTEST GameTextLine 步长已自适应调整：%zu → %zu 字节",
-             kDefaultGameTextLineStride, probedStride);
-    }
-    for (size_t i = 0; i < probeCount; ++i) {
-        freeGameTextVector(probeVecs[i], probedStride);
+    if (testDisplayText) {
+        const size_t probedStride = probeGameTextLineStride(probeVecs, probeCount);
+        if (probedStride == 0) {
+            degradeDisplayText("E128", "GetUIDisplayText 或 GameTextLine 步长自动探测失败（布局异常或返回空）");
+        } else if (!decodeProbeVec(probeVecs[0], probedStride, gotA.lines)) {
+            degradeDisplayText("E129", "GetUIDisplayText 或 GameTextLine 基础探针输出异常");
+        } else {
+            if (probeCount == 2) {
+                std::vector<TextLine> linesB;
+                if (!decodeProbeVec(probeVecs[1], probedStride, linesB)) {
+                    degradeDisplayText("E130", "GetUIDisplayText 词缀/附魔探针输出异常");
+                } else if (sameTextLines(gotA.lines, linesB)) {
+                    return fail("E131", "词缀/附魔探针未产生任何展示文本变化（疑似 ItemReplicaInfo 偏移漂移）");
+                }
+            }
+            if (testDisplayText) {
+                // 全部探针布局与语义校验通过后，再正式发布探测步长并安全回收探针缓冲
+                setGameTextLineStride(probedStride);
+                if (probedStride != kDefaultGameTextLineStride) {
+                    logf("WARN SELFTEST GameTextLine 步长已自适应调整：%zu → %zu 字节",
+                         kDefaultGameTextLineStride, probedStride);
+                }
+                for (size_t i = 0; i < probeCount; ++i) {
+                    freeGameTextVector(probeVecs[i], probedStride);
+                }
+                res.ok = true;
+                logf("SELFTEST 通过：base=%s prefix=%s enchant=%s linesA=%zu textStride=%zu",
+                     samples.baseItem.c_str(),
+                     hasPrefix ? samples.prefixRecord.c_str() : "(无)",
+                     hasEnchant ? samples.amuletEnchant.c_str() : "(无)",
+                     gotA.lines.size(),
+                     probedStride);
+                return res;
+            }
+        }
     }
 
     res.ok = true;
-    logf("SELFTEST 通过：base=%s prefix=%s enchant=%s linesA=%zu textStride=%zu",
+    logf("SELFTEST 通过（无描述降级模式，核心存取可用）：base=%s prefix=%s enchant=%s",
          samples.baseItem.c_str(),
          hasPrefix ? samples.prefixRecord.c_str() : "(无)",
-         hasEnchant ? samples.amuletEnchant.c_str() : "(无)",
-         gotA.lines.size(),
-         probedStride);
+         hasEnchant ? samples.amuletEnchant.c_str() : "(无)");
     return res;
 }
 
 SelfTestResult runStartupSelfTest(void* engine) {
     SelfTestResult res{};
-    if (!arz::isOpen()) {
+    const auto& a = game::api();
+    if (!engine || !mainPlayer(engine) || !canCreateManagedItem() || !a.getReplica || !a.isSoulbound ||
+        !arz::isOpen()) {
         res.skipped = true;
         return res;
     }

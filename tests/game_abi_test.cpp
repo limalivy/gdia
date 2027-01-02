@@ -878,16 +878,35 @@ void testStartupCanarySelfTest() {
         CHECK(env.notifyCount == 0);
     }
 
-    // 8.2 反例：GetUIDisplayText 主虚表槽位未定位 -> 立即切只读并告警
+    // 8.2 务实降级回归（取代旧过度防御 E105 用例）：
+    // 可选能力 CapDisplayText 缺失时，进世界自检仍完成 ItemReplicaInfo + IsSoulbound 核心验证并放行，绝不误锁只读
     resetEnv();
     setDisplayTextSlotForTest(-1);
     {
         const SelfTestResult r = runStartupSelfTest(&engineTok, samples);
-        CHECK(!r.ok && !r.skipped && abiReadOnlyLock() && selfTestFailed());
-        CHECK(env.notifyCount == 1 && abiLockCode() && std::string(abiLockCode()) == "E105");
-        const auto again = runStartupSelfTest(&engineTok, samples);
-        CHECK(!again.ok && again.skipped && env.notifyCount == 1 && env.created == 0 &&
-              abiLockCode() && std::string(abiLockCode()) == "E105");
+        CHECK(r.ok && !r.skipped && !abiReadOnlyLock() && !selfTestFailed());
+        CHECK(!displayTextAvailable());
+        CHECK(env.created == 2 && env.destroyed == 2);
+        CHECK(env.notifyCount == 0);
+    }
+
+    // 8.2b 缺失 CapDisplayText 时，核心结构 ItemReplicaInfo 哨兵越界仍必须触发只读保护
+    resetEnv();
+    setDisplayTextSlotForTest(-1);
+    env.overflowCanary = true;
+    {
+        const SelfTestResult r = runStartupSelfTest(&engineTok, samples);
+        CHECK(!r.ok && abiReadOnlyLock() && replicaLayoutMismatch());
+        CHECK(env.created == 1 && env.destroyed == 1);
+    }
+
+    // 8.2c 缺失 ObjectManager 时，无样本重载在扫 ARZ 前直接返回 skipped，不锁只读、零造物
+    resetEnv();
+    api().destroyObjectEx = nullptr;
+    {
+        const SelfTestResult r = runStartupSelfTest(&engineTok);
+        CHECK(r.skipped && !r.ok && !abiReadOnlyLock());
+        CHECK(env.created == 0 && env.destroyed == 0);
     }
 
     // 8.3 反例：CreateItem 失败 -> 只读并告警
@@ -927,7 +946,7 @@ void testStartupCanarySelfTest() {
         CHECK(env.created == 2 && env.destroyed == 2);
     }
 
-    // 8.7 反例：词缀/附魔未改变展示文本（破除 operator= 自己抄自己假阳性）-> 只读并告警
+    // 8.7 反例：词缀/附魔未改变展示文本（破除 operator= 自己抄自己假阳性，属 ItemReplicaInfo 核心漂移 E131）-> 只读并告警
     resetEnv();
     env.ignoreAffixText = true;
     {
@@ -936,26 +955,25 @@ void testStartupCanarySelfTest() {
         CHECK(env.created == 2 && env.destroyed == 2);
     }
 
-    // 8.8 反例：GameTextLine 向量步长非法 -> 只读并告警
+    // 8.8 F1 隔离：GameTextLine 向量步长非法 -> 仅局部降级 DisplayText（不锁全局只读）
     resetEnv();
     env.corruptTextVec = true;
     {
         const SelfTestResult r = runStartupSelfTest(&engineTok, samples);
-        CHECK(!r.ok && abiReadOnlyLock() && displayTextLayoutMismatch());
-        CHECK(env.created == 1 && env.destroyed == 1);
-        CHECK(env.notifyCount >= 1);
+        CHECK(r.ok && !abiReadOnlyLock() && displayTextLayoutMismatch() && displayTextDegradeCode() != nullptr);
+        CHECK(env.created == 2 && env.destroyed == 2);
     }
 
-    // 8.9 反例：GetUIDisplayText 返回 0 行 -> 只读并告警
+    // 8.9 F1 隔离：GetUIDisplayText 返回 0 行 -> 仅局部降级 DisplayText（不锁全局只读）
     resetEnv();
     env.emptyText = true;
     {
         const SelfTestResult r = runStartupSelfTest(&engineTok, samples);
-        CHECK(!r.ok && abiReadOnlyLock() && selfTestFailed());
-        CHECK(env.created == 1 && env.destroyed == 1);
+        CHECK(r.ok && !abiReadOnlyLock() && displayTextLayoutMismatch() && displayTextDegradeCode() != nullptr);
+        CHECK(env.created == 2 && env.destroyed == 2);
     }
 
-    // 8.10 R03 回归：超过 400 行且第 401 行宽串布局异常时锁存 LayoutMismatch 且放弃释放
+    // 8.10 F1+R03 回归：超过 400 行且第 401 行宽串布局异常时锁存 DisplayText 局部降级且放弃释放，不锁全局只读
     resetEnv();
     {
         static GameTextLineW tailBadLines[402];
@@ -983,12 +1001,13 @@ void testStartupCanarySelfTest() {
         ItemRecord rec{};
         DisplayTextBuffer scratch{};
         const auto st = fillDisplayText(&engineTok, &fakeObj, rec, true, &scratch);
-        CHECK(st == DisplayTextStatus::LayoutMismatch && displayTextLayoutMismatch() && abiReadOnlyLock());
+        CHECK(st == DisplayTextStatus::LayoutMismatch && displayTextLayoutMismatch() &&
+              displayTextDegradeCode() != nullptr && !abiReadOnlyLock());
         CHECK(!scratch.allocated());
-        CHECK(!canCreateManagedItem());  // R01：ABI 只读锁存后禁止继续造物
+        CHECK(canCreateManagedItem());  // F1：展示文本降级不影响核心对象存取
     }
 
-    // 8.11 R03 回归：GuardedReplica 布局校验失败时 disarm()，析构不按旧布局释放伪指针
+    // 8.11 R03 回归：GuardedReplica 布局校验失败时 disarm()，析构不按旧布局释放伪指针，且仍锁全局只读
     resetEnv();
     {
         api().getReplica = [](const void*, Replica* out) {
@@ -998,15 +1017,25 @@ void testStartupCanarySelfTest() {
         };
         ItemRecord outRec{};
         CHECK(!readItemReplica(&engineTok, outRec) && replicaLayoutMismatch() && abiReadOnlyLock());
+        CHECK(!canCreateManagedItem());
     }
 
+    // 8.12 F3 回归：ObjectManager 缺失时，recycleObject 仅局部返回 false 绝不锁死全库 [E133]，
+    // 且取回专用 createItemForWithdraw 仍可成功造物；而核心故障仍可正常锁存全局只读
     resetAbiGuardsForTest();
     env.notifyCount = 0;
     api().getObjectManager = nullptr;
-    CHECK(!recycleObject(&engineTok) && abiReadOnlyLock() && !canCreateManagedItem());
-    CHECK(std::string(abiLockCode()) == "E133" && env.notifyCount == 1);
-    CHECK(!recycleObject(&engineTok) && env.notifyCount == 1);
-    CHECK(!latchAbiFailure(AbiFailure::SelfTest, "E105") && std::string(abiLockCode()) == "E133");
+    CHECK(!recycleObject(&engineTok) && !abiReadOnlyLock() && !canCreateManagedItem());
+    {
+        ItemRecord wRec;
+        wRec.baseRecord = samples.baseItem;
+        ManagedItem wItem = createItemForWithdraw(wRec);
+        CHECK(static_cast<bool>(wItem));
+        delete static_cast<FakeItem*>(wItem.release());
+    }
+    CHECK(latchAbiFailure(AbiFailure::SelfTest, "E105") && abiReadOnlyLock() &&
+          std::string(abiLockCode()) == "E105" && env.notifyCount == 1);
+    CHECK(!latchAbiFailure(AbiFailure::SelfTest, "E133") && std::string(abiLockCode()) == "E105");
     setAbiAlert(nullptr);
     resetAbiGuardsForTest();
     setDisplayTextSlotForTest(savedSlot);
@@ -1372,12 +1401,12 @@ void testGameTextLineAutoStrideProbing() {
         CHECK(!scratch.allocated());
     }
 
-    // 10.5 端到端反例：text 偏移前插移位 → 自检自动探测失败并锁存只读保护
+    // 10.5 端到端反例：text 偏移前插移位 → 自检自动探测失败，仅局部降级展示文本而不锁全局只读
     dynEnv = {72, 0x10, 0};
     setupDynApi();
     {
         const SelfTestResult r = runStartupSelfTest(&engTok, samples);
-        CHECK(!r.ok && displayTextLayoutMismatch() && abiReadOnlyLock());
+        CHECK(r.ok && displayTextLayoutMismatch() && displayTextDegradeCode() != nullptr && !abiReadOnlyLock());
         CHECK(!gameTextLineStrideProbed());
     }
 

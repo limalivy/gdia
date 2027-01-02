@@ -15,13 +15,13 @@
 #include "game/ports/stash_port.h"
 #include "platform/log.h"
 #include "platform/user_prefs.h"
-#include "app/runtime_state.h"
-#include "app/notify.h"
+#include "core/runtime_state.h"
+#include "core/notify.h"
 
 namespace {
 struct FakeGame {
     int engine, player, intake, output, item;
-    int reads = 0, created = 0, delivered = 0, recycled = 0, deposits = 0;
+    int reads = 0, created = 0, delivered = 0, recycled = 0, deposits = 0, cancelledRefresh = 0;
     bool writable = true, eligible = true, space = true, accept = true, knownMod = true;
     bool refreshing = false, failText = false, singlePlayer = true, verify = true;
     std::string mod, warning;
@@ -40,7 +40,15 @@ namespace overlay {
 void showWarnToast(const char*, const char* detail, unsigned long long) { sim.warning = detail; }
 void showAlertToast(const char*, const char*, unsigned long long) {}
 }
-namespace desc_refresh { bool maintenanceBusy() { return sim.refreshing; } }
+namespace desc_refresh {
+bool maintenanceBusy() { return sim.refreshing; }
+void cancelIfRunning(const char*) {
+    if (sim.refreshing) {
+        ++sim.cancelledRefresh;
+        sim.refreshing = false;
+    }
+}
+}
 namespace world_resources { std::string offlineBitmapName(const ItemRecord&) { return {}; } }
 namespace platform::user_prefs {
 InteractionPrefs interaction() { return {true, true}; }
@@ -61,7 +69,7 @@ bool readArchivableItem(const void*, ItemRecord& r) {
 }
 DisplayTextStatus fillDisplayText(void*, void*, ItemRecord&, bool, DisplayTextBuffer*) {
     if (sim.failText) {
-        sim.writable = false;
+        // F1：展示文本异常仅局部降级，不得锁死全局只读
         return DisplayTextStatus::LayoutMismatch;
     }
     return DisplayTextStatus::Ok;
@@ -69,6 +77,7 @@ DisplayTextStatus fillDisplayText(void*, void*, ItemRecord&, bool, DisplayTextBu
 size_t transferSackCount(void*) { return 2; }
 void* intakeSack(void*) { return &sim.intake; }
 ManagedItem createTempItem(const ItemRecord&) { ++sim.created; return ManagedItem(&sim.item); }
+ManagedItem createItemForWithdraw(const ItemRecord&) { ++sim.created; return ManagedItem(&sim.item); }
 bool recycleObject(void*) { ++sim.recycled; return true; }
 bool verifyReconstructedItem(const void*, const ItemRecord&) { return sim.verify; }
 void* findReturnPosition(void*, void*, float*, size_t* page, size_t* pages) {
@@ -91,6 +100,7 @@ bool depositItem(void* engine, bool busy, ItemRecord& r, const char*) {
     return canDeposit(engine, busy) && lib::add(r, "test");
 }
 std::string activeStorePath() { return {}; }
+bool hasPendingRemoval() { return false; }
 bool retryPendingRemoval(void*, bool, uint64_t) { return false; }
 bool canProcessInserts(void*, bool busy) { return sim.writable && !busy; }
 uint64_t itemContentSignature(const ItemRecord& r) { return r.id; }
@@ -120,52 +130,56 @@ int main() {
     check(!capture() && !sim.deposits, "Mod 未知时不入库");
     sim.knownMod = true;
     sim.failText = true;
-    check(!capture() && !sim.deposits && !sim.recycled, "读取描述触发保护时不写库也不回收");
-    sim.writable = true;
-    sim.failText = false;
     sim.mod = "survivalmode";
     const int reads = sim.reads;
     check(capture() && sim.reads == reads + 1 && sim.recycled == 1 && lib::count() == 1,
-          "入库只读取一次装备，成功后回收");
+          "F1: 展示文本异常仅局部降级，不阻塞 P0 存装备，入库只读取一次装备并在成功后回收");
+    sim.failText = false;
     check(g_fakeStored.size() == 1 && g_fakeStored.front().mod.empty(), "试炼场按原版保存");
     lib::setMaxItemsForTest(1);
     check(!capture() && sim.recycled == 1 && sim.deposits == 1, "库存已满时留在游戏");
     lib::setMaxItemsForTest(0);
+    // F2：刷新忙期间，P0 入库与 P1 取回均自动取消刷新让路而非被阻塞
+    sim.refreshing = true;
+    check(capture() && !sim.refreshing && sim.cancelledRefresh == 1 && lib::count() == 2,
+          "F2: 刷新忙期间 P0 存入自动取消刷新并成功入库");
+    check(lib::remove(2) && lib::count() == 1, "清理第 2 件测试件");
     requestInsert(1);
     sim.writable = false;
     processInserts(false, 10000);
+    check(!sim.created && lib::pendingContains(1), "只读时保留队首且不造物");
     sim.writable = true;
-    processInserts(true, 10000);
-    check(!sim.created && lib::pendingContains(1), "只读或刷新中保留队首且不造物");
+    sim.refreshing = true;
     sim.space = false;
-    processInserts(false, 10000);
-    check(sim.created == 1 && !sim.delivered && sim.recycled == 2 && lib::pendingContains(1),
-          "满页时回收临时对象，保留队首");
+    processInserts(true, 10000);
+    check(!sim.refreshing && sim.cancelledRefresh == 2 && sim.created == 1 && !sim.delivered &&
+              sim.recycled == 3 && lib::pendingContains(1),
+          "F2: 刷新忙期间 P1 取回自动取消刷新让路；满页时回收临时对象并保留队首");
     sim.space = true;
     sim.accept = false;
     processInserts(false, 10199);
     check(sim.created == 1, "满页后 200 毫秒内不重试");
     processInserts(false, 10200);
-    check(sim.delivered == 1 && sim.recycled == 3 && lib::contains(1) && lib::pendingContains(1),
+    check(sim.delivered == 1 && sim.recycled == 4 && lib::contains(1) && lib::pendingContains(1),
           "游戏拒收时保留装备并回收副本");
     sim.accept = true;
     processInserts(false, 11199);
     check(sim.delivered == 1, "拒收后 1 秒内不重试");
     processInserts(false, 11200);
-    check(sim.delivered == 2 && sim.recycled == 3 && !lib::count() && !lib::pendingCount(),
+    check(sim.delivered == 2 && sim.recycled == 4 && !lib::count() && !lib::pendingCount(),
           "接收成功只删除一次，副本交给游戏");
     sim.singlePlayer = false;
     check(!tryCaptureGroundPickup(&sim.player, &sim.item), "多人不接收地面装备");
     sim.singlePlayer = true;
-    check(tryCaptureGroundPickup(&sim.player, &sim.item) && sim.recycled == 3,
+    check(tryCaptureGroundPickup(&sim.player, &sim.item) && sim.recycled == 4,
           "单人入库成功，原物品由拾取完成时回收");
-    requestInsert(2);
+    requestInsert(3);
     sim.verify = false;
     processInserts(false, 12000);
-    check(!lib::pendingCount() && lib::contains(2) && sim.delivered == 2 && sim.recycled == 4,
+    check(!lib::pendingCount() && lib::contains(3) && sim.delivered == 2 && sim.recycled == 5,
           "核对失败时保留记录，不交给游戏");
     sim.verify = true;
-    requestInsert(2);
+    requestInsert(3);
     sim.mod = "x";
     for (int i = 0; i < 80; ++i) sim.mod += "测";
     processInserts(false, 13000);

@@ -77,8 +77,8 @@ void beginPanelWindow(PanelViewState& state, ImVec2 screen) {
     const ImVec2 pos(
         std::clamp(state.windowPosX < 0 ? (screen.x - size.x) * 0.5f : state.windowPosX, 0.0f, screen.x - size.x),
         std::clamp(state.windowPosY < 0 ? (screen.y - size.y) * 0.5f : state.windowPosY, 0.0f, screen.y - size.y));
-    const auto condition =
-        (state.lastScreenX != screen.x || state.lastScreenY != screen.y) ? ImGuiCond_Always : ImGuiCond_Appearing;
+    const bool screenChanged = (state.lastScreenX != screen.x || state.lastScreenY != screen.y);
+    const auto condition = screenChanged ? ImGuiCond_Always : ImGuiCond_Appearing;
     state.lastScreenX = screen.x;
     state.lastScreenY = screen.y;
     ImGui::SetNextWindowSizeConstraints(minSize, screen);
@@ -87,10 +87,29 @@ void beginPanelWindow(PanelViewState& state, ImVec2 screen) {
     ImGui::Begin("恐怖黎明装备盒子###windowBox", nullptr, sharedFlags);
     const ImVec2 wp = ImGui::GetWindowPos();
     const ImVec2 ws = ImGui::GetWindowSize();
-    state.windowPosX = wp.x;
-    state.windowPosY = wp.y;
-    state.windowSizeX = ws.x;
-    state.windowSizeY = ws.y;
+    const bool clampedByScreen =
+        (state.windowSizeX > screen.x + 0.5f || state.windowSizeY > screen.y + 0.5f);
+    const bool movedOrResized =
+        std::fabs(wp.x - state.appliedWinPosX) > 0.5f || std::fabs(wp.y - state.appliedWinPosY) > 0.5f ||
+        std::fabs(ws.x - state.appliedWinSizeX) > 0.5f || std::fabs(ws.y - state.appliedWinSizeY) > 0.5f;
+    // 仅在非切屏夹紧帧、且用户实际拖动/缩放（或首次初始化未设置尺寸）时更新持久化几何，避免小分辨率临时压小反写配置。
+    if (!screenChanged && (movedOrResized || state.windowSizeX <= 0.0f || state.windowSizeY <= 0.0f)) {
+        if (!clampedByScreen || movedOrResized) {
+            state.windowPosX = wp.x;
+            state.windowPosY = wp.y;
+            state.windowSizeX = ws.x;
+            state.windowSizeY = ws.y;
+        }
+    } else if (state.windowSizeX <= 0.0f || state.windowSizeY <= 0.0f) {
+        state.windowPosX = wp.x;
+        state.windowPosY = wp.y;
+        state.windowSizeX = ws.x;
+        state.windowSizeY = ws.y;
+    }
+    state.appliedWinPosX = wp.x;
+    state.appliedWinPosY = wp.y;
+    state.appliedWinSizeX = ws.x;
+    state.appliedWinSizeY = ws.y;
 }
 
 std::string buildRowLabel(const DescQueryRow& row, bool pinned, bool queued, bool returned) {
@@ -225,26 +244,24 @@ void drawPanel(IPanelHost& host, PanelViewState& state) {
     // 筛选条件：任何一项或数据版本变化时交由 PanelQueryStore 派发
     const auto cur = panel_detail::currentFilters(state, modeKey, !storeUi.status.writable);
 
-    state.query.updateAndDispatch(host, cur, curVer, snap.nowMs, totalCount, busy, repairingIndex,
+    state.query.updateAndDispatch(host, cur, curVer, snap.nowMs, totalCount, false, repairingIndex,
                                   versionChanged, state.selected, state.selectedInMatches);
 
-    const bool querying = state.query.isQuerying(totalCount, busy, repairingIndex);
+    const bool querying = state.query.isQuerying(totalCount, false, repairingIndex);
 
-    // 结果列表 + 详情：重建期间同样锁定
-    if (busy) ImGui::BeginDisabled();
-
+    // P3 缓存刷新期间不锁定列表、搜索与取回操作（存取优先，自动中止刷新让路）
     const uint32_t selId = state.selectedInMatches ? state.selected : 0;
-    const ItemRecord* sel = state.query.loadDetailSlot(host, 0, selId, curVer, hc, busy, snap.nowMs);
+    const ItemRecord* sel = state.query.loadDetailSlot(host, 0, selId, curVer, hc, false, snap.nowMs);
     const ItemRecord* pinned = nullptr;
     if (state.pinned > 0) {
-        pinned = state.query.loadDetailSlot(host, 1, state.pinned, curVer, hc, busy, snap.nowMs);
-        if (!busy && !pinned) state.clearPinnedItem();
+        pinned = state.query.loadDetailSlot(host, 1, state.pinned, curVer, hc, false, snap.nowMs);
+        if (!pinned) state.clearPinnedItem();
     }
     if (pinned && state.pinnedSide < 0) state.pinnedSide = 0;
 
     const bool inGridGroupedItem =
         sel != nullptr && state.grid && (!state.query.appliedGrouped() || state.query.groups().members.count(sel->id) > 0);
-    handleDeleteShortcut(state.popups, sel, busy || deleteBlocked || querying, inGridGroupedItem, snap.nowMs);
+    handleDeleteShortcut(state.popups, sel, deleteBlocked || querying, inGridGroupedItem, snap.nowMs);
 
     // 左：结果列表（ImGuiListClipper 虚拟滚动 + 256 行页缓存）
     const ImVec2 panes = ImGui::GetContentRegionAvail();
@@ -281,14 +298,14 @@ void drawPanel(IPanelHost& host, PanelViewState& state) {
         ImGui::TextWrapped(modeDenominator == 0 ? "把装备放进共享仓库最后一页即可入库。" : "没有匹配的装备。");
         ImGui::PopStyleColor();
     } else if (state.grid) {
-        drawItemGrid(host, state, busy, hc, snap.nowMs);
+        drawItemGrid(host, state, false, hc, snap.nowMs);
     } else {
         ImGuiListClipper clipper;
         clipper.Begin(static_cast<int>(matchedIds.size()));
         while (clipper.Step()) {
             for (int rowIdx = clipper.DisplayStart; rowIdx < clipper.DisplayEnd; ++rowIdx) {
                 const uint32_t id = matchedIds[static_cast<size_t>(rowIdx)];
-                const DescQueryRow* row = state.query.listRow(host, static_cast<size_t>(rowIdx), !busy, snap.nowMs);
+                const DescQueryRow* row = state.query.listRow(host, static_cast<size_t>(rowIdx), true, snap.nowMs);
                 ImGui::PushID(static_cast<int>(id));
                 const bool isPinned = state.pinned == id;
                 const ImVec2 lineStart = ImGui::GetCursorScreenPos();
@@ -359,10 +376,9 @@ void drawPanel(IPanelHost& host, PanelViewState& state) {
         ImGui::EndChild();
     }
     ImGui::EndChild();
-    if (busy) ImGui::EndDisabled();
     if (openComparison) ImGui::OpenPopup(state.popups.groupComparison.title.c_str());
-    drawGroupComparison(host, snap, state.popups, state.panelSession, returnBlocked, busy);
-    drawDeleteConfirmation(host, state.popups, busy || deleteBlocked);
+    drawGroupComparison(host, snap, state.popups, state.panelSession, returnBlocked, false);
+    drawDeleteConfirmation(host, state.popups, deleteBlocked);
     if (ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup))
         host.setPanelRect(0, 0, static_cast<int32_t>(screen.x), static_cast<int32_t>(screen.y));
     drawImeBar(imeBarH, snap.ime, snap.buildCommit);

@@ -136,17 +136,22 @@ std::string resolveRawTexKey(const std::string& raw) {
 
 std::string resolvePrimaryKey(const ItemRecord& item) {
     if (!item.bitmapName.empty()) return resolveRawTexKey(item.bitmapName);
-    const std::string& rec = !item.transmuteRecord.empty() ? item.transmuteRecord : item.baseRecord;
-    if (rec.empty() || !arz::isOpen()) return {};
-    const auto it = g_baseKeyCache.find(rec);
-    if (it != g_baseKeyCache.end()) return it->second;
-    std::string resolved;
-    std::string bmp = arz::bitmapOf(rec);
-    if (bmp.empty() && !item.transmuteRecord.empty() && !item.baseRecord.empty())
-        bmp = arz::bitmapOf(item.baseRecord);
-    if (!bmp.empty()) resolved = resolveRawTexKey(bmp);
-    if (arc::isOpen()) g_baseKeyCache.emplace(rec, resolved);
-    return resolved;
+    if (!arz::isOpen()) return {};
+    auto lookupRecord = [](const std::string& rec) -> std::string {
+        if (rec.empty()) return {};
+        const auto it = g_baseKeyCache.find(rec);
+        if (it != g_baseKeyCache.end()) return it->second;
+        std::string resolved;
+        const std::string bmp = arz::bitmapOf(rec);
+        if (!bmp.empty()) resolved = resolveRawTexKey(bmp);
+        if (arc::isOpen()) g_baseKeyCache.emplace(rec, resolved);
+        return resolved;
+    };
+    if (!item.transmuteRecord.empty()) {
+        std::string resolved = lookupRecord(item.transmuteRecord);
+        if (!resolved.empty()) return resolved;
+    }
+    return lookupRecord(item.baseRecord);
 }
 
 std::string resolveOverlayKey(const ItemRecord& item) {
@@ -224,6 +229,10 @@ ID3D11ShaderResourceView* srvOverlayOf(const ItemRecord& item, uint32_t* w, uint
     if (h) *h = 0;
     const std::string key = resolveOverlayKey(item);
     return getOrLoadTex(key, w, h);
+}
+
+std::string resolvePrimaryKeyForTest(const ItemRecord& item) {
+    return resolvePrimaryKey(item);
 }
 
 }  // namespace icons

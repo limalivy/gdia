@@ -1,6 +1,6 @@
 #pragma once
 // ui 层内部共享接口：Present/输入/输入法之间只通过访问器交换，禁止裸 extern 全局变量。
-// 面板可见态与初始化就绪态已统一收敛至 app/runtime_state.h（单一事实源）。
+// 面板可见态与初始化就绪态已统一收敛至 core/runtime_state.h（单一事实源）。
 #include <windows.h>
 
 namespace gdia {

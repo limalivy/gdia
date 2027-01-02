@@ -14,7 +14,7 @@
 #include "core/library.h"
 #include "core/store_port.h"
 #include "platform/store_control.h"
-#include "app/store_messages.h"
+#include "core/store_messages.h"
 #include "platform/user_prefs.h"
 #include "ui/panel_host.h"
 

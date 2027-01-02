@@ -659,12 +659,20 @@ void testJourney7_DescIndexErrorsAndRepair() {
     host.mutableSnapshot().refresh.canRefreshCache = true;
     PanelViewState state(QueryExecMode::SyncInline);
 
-    // 1) BusyOrLocked ([E401])：允许修复与重试连接，但「重新生成属性##sqlrefresh」隐藏（不得存在且不得触发）
+    // 1) BusyOrLocked ([E401])：允许修复与重试连接，同时自动切换内存应急列表且允许取回装备（F4）
     host.injectedQueryError = DescQueryError::BusyOrLocked;
     drv.stepFake(host, state, 2);
     check(state.query.queryFailed() && state.query.queryError() == DescQueryError::BusyOrLocked,
           "J7: 注入 BusyOrLocked 精确进入 E401 查询失败分支");
+    check(state.query.usingMemoryFallback() && !state.query.matchedIds().empty(),
+          "J7/F4: SQLite 查询失败时自动切换内存应急列表，仍展示普通模式装备");
     auto* mainWin = drv.mainWindow();
+    auto* itemCard = drv.findWindow("itemCard");
+    check(itemCard != nullptr, "J7/F4: 内存应急模式下详情卡片正常渲染");
+    host.clearCommands();
+    drv.activate(itemCard, "取回", host, state, 2);
+    check(host.hasCommand(HostCommandKind::RequestInsert),
+          "J7/F4: 内存应急模式下点击取回仍可正常发出 RequestInsert（P1 不被 SQLite 故障阻塞）");
     check(!drv.hasWidget(mainWin, "重新生成属性##sqlrefresh"), "J7: E401 被占用时不渲染重新生成属性按钮");
     host.clearCommands();
     drv.activate(mainWin, "重新生成属性##sqlrefresh", host, state, 2);
@@ -677,25 +685,29 @@ void testJourney7_DescIndexErrorsAndRepair() {
     drv.activate(mainWin, "重试连接##sqlretry", host, state, 2);
     check(host.hasCommand(HostCommandKind::CloseQueryConn), "J7: 点击重试连接触发查询连接重连");
 
-    // 2) CorruptOrBad ([E403]) / Missing ([E402]) / IdentityBlocked ([E416]) / IoOrOther ([E418])：允许重新生成属性
+    // 2) CorruptOrBad ([E403]) / Missing ([E402]) / IdentityBlocked ([E416]) / IoOrOther ([E418])：允许重新生成属性 + 内存应急列表
     for (DescQueryError err : {DescQueryError::Missing, DescQueryError::CorruptOrBad,
                                DescQueryError::IdentityBlocked, DescQueryError::IoOrOther}) {
         host.injectedQueryError = err;
         host.bumpVersion();
         drv.stepFake(host, state, 2);
-        check(state.query.queryFailed() && state.query.queryError() == err, "J7: 各类检索异常均正确反映到面板状态");
+        check(state.query.queryFailed() && state.query.queryError() == err &&
+                  state.query.usingMemoryFallback() && !state.query.matchedIds().empty(),
+              "J7/F4: 各类检索异常均正确反映到面板状态并保持内存应急列表可用");
         host.clearCommands();
         drv.activate(mainWin, "重新生成属性##sqlrefresh", host, state, 2);
         check(host.hasCommand(HostCommandKind::RequestRefresh), "J7: 非占用类检索异常允许触发重新生成属性");
     }
 
-    // 3) 恢复查询正常，测试部分写入失败 [E405] 与修复失败 [E404]
+    // 3) 恢复查询正常，退出应急模式，测试部分写入失败 [E405] 与修复失败 [E404]
     host.injectedQueryError = DescQueryError::None;
     host.mutableSnapshot().vault.descIndexFailedCount = 3;
     host.mutableSnapshot().refresh.repairStatus = DescRepairStatus::Failed;
     host.mutableSnapshot().refresh.repairFailMessage = "修复检索索引失败 [E404]";
     host.bumpVersion();
     drv.stepFake(host, state, 2);
+    check(!state.query.usingMemoryFallback() && !state.query.queryFailed(),
+          "J7/F4: 缓存恢复正常后自动退出内存应急模式");
     host.clearCommands();
     drv.activate(mainWin, "修复检索索引##idxrepair", host, state, 2);
     check(host.hasCommand(HostCommandKind::RequestRepairDescIndex), "J7: E405 横幅点击修复检索索引发出请求");
@@ -717,17 +729,27 @@ void testJourney8_RefreshProgressAndErrors() {
     drv.activate(mainWin, "刷新缓存", host, state, 2);
     check(host.hasCommand(HostCommandKind::RequestRefresh), "J8: W109 横幅点击刷新缓存发出请求");
 
-    // 2) 刷新中 busy=true（进度条 + 写库阶段）：关闭按钮与列表交互均被禁用
+    // 2) F2：刷新中 busy=true（进度条 + 写库阶段）：关闭按钮、列表浏览与取回按钮均保持可用（P1 优先于 P3）
     host.mutableSnapshot().refresh.busy = true;
     host.mutableSnapshot().refresh.done = 4;
     host.mutableSnapshot().refresh.total = 10;
     drv.stepFake(host, state, 2);
     auto* toolbar = drv.findWindow("/toolbar_");
-    check(drv.hasWidget(toolbar, "##close") && drv.isDisabled(toolbar, "##close"),
-          "J8: 刷新缓存期间右上角关闭按钮存在且禁用");
+    check(drv.hasWidget(toolbar, "##close") && !drv.isDisabled(toolbar, "##close"),
+          "J8/F2: 刷新缓存期间右上角关闭按钮保持可用");
     host.clearCommands();
     drv.activate(toolbar, "##close", host, state, 2);
-    check(!host.hasCommand(HostCommandKind::RequestClosePanel), "J8: 刷新缓存期间右上角关闭按钮不可点击");
+    check(host.hasCommand(HostCommandKind::RequestClosePanel), "J8/F2: 刷新缓存期间允许点击关闭面板");
+    // F1：展示文本降级告警为非阻塞提示，不禁用取回
+    host.mutableSnapshot().refresh.displayTextDegradeCode = "E127";
+    drv.stepFake(host, state, 2);
+    auto* itemCard = drv.findWindow("itemCard");
+    check(itemCard != nullptr && drv.hasWidget(itemCard, "取回") && !drv.isDisabled(itemCard, "取回"),
+          "J8/F1: 展示文本降级告警为非阻塞提示，不禁用取回按钮");
+    host.clearCommands();
+    drv.activate(itemCard, "取回", host, state, 2);
+    check(host.hasCommand(HostCommandKind::RequestInsert), "J8/F2: 刷新缓存期间允许点击取回装备");
+    host.mutableSnapshot().refresh.displayTextDegradeCode.clear();
 
     host.mutableSnapshot().refresh.writing = true;
     drv.stepFake(host, state, 2);
@@ -809,6 +831,16 @@ void testJourney9_SettingsPopupAndLootFilter() {
     drv.activate(settings, "启用地面装备过滤", host, state, 2);
     check(!host.hasCommand(HostCommandKind::SetInteraction) && !host.hasCommand(HostCommandKind::SetLootFilter),
           "J9: 接口不可用时点击禁用开关不发出配置修改");
+
+    // 6) F5：设置弹窗常驻「强制重建索引」入口，即使 canRefreshCache=false 且无报错横幅也可随时触发
+    host.mutableSnapshot().refresh.canRefreshCache = false;
+    drv.step(host, state, 1);
+    check(drv.hasWidget(settings, "强制重建索引") && !drv.isDisabled(settings, "强制重建索引"),
+          "J9/F5: 设置弹窗常驻「强制重建索引」按钮且无需依赖 canRefreshCache");
+    host.clearCommands();
+    drv.activate(settings, "强制重建索引", host, state, 2);
+    check(host.hasCommand(HostCommandKind::RequestRepairDescIndex),
+          "J9/F5: 点击「强制重建索引」立即发出 RequestRepairDescIndex");
 }
 
 // ---------------------------------------------------------------- 旅程 10：关闭按钮、多分辨率布局、IME 候选栏与三档 Toast 虚拟时钟
@@ -1340,7 +1372,9 @@ void testAuditUiRegressions(const std::string& workRoot) {
             const uint64_t tLock = host.snapshot().nowMs;
             check(state.query.matchedIds().size() == 1 && state.selected != 0,
                   "A05: 同步分组结果后选中代表件");
-            check(state.query.listRow(host, 0, true, tLock) == nullptr, "A05: 锁库期间列表行返回空");
+            const DescQueryRow* fallbackRow = state.query.listRow(host, 0, true, tLock);
+            check(fallbackRow != nullptr && fallbackRow->id == state.selected && !fallbackRow->name.empty(),
+                  "A05/F4: 锁库期间列表行自动回退内存应急展示，不出现空白列表");
             const ItemRecord* lockedDetail = state.query.loadDetailSlot(host, 0, state.selected, ver0, false, false, tLock);
             check(lockedDetail != nullptr && lockedDetail->lines.empty(), "A05: 锁库期间详情暂空");
             check(state.popups.groupPane.records.size() == 2 && state.popups.groupPane.linesIncomplete,
@@ -1355,8 +1389,9 @@ void testAuditUiRegressions(const std::string& workRoot) {
 
             drv.step(host, state, 1);
             const DescQueryRow* recoveredRow = state.query.listRow(host, 0, true, tUnlocked);
-            check(recoveredRow != nullptr && recoveredRow->id == state.selected && !recoveredRow->name.empty(),
-                  "A05: 解锁后无需改筛选或重开库，列表行自动恢复");
+            check(recoveredRow != nullptr && recoveredRow->id == state.selected && !recoveredRow->name.empty() &&
+                      recoveredRow->rarityClass == 7,
+                  "A05/F4: 解锁后无需改筛选或重开库，列表行自动从内存应急行升级回完整 SQLite 品质行");
             const ItemRecord* recoveredDetail = state.query.loadDetailSlot(host, 0, state.selected, ver0, false, false, tUnlocked);
             check(recoveredDetail != nullptr && recoveredDetail->lines.size() == 2,
                   "A05: 解锁后无需重新选中，详情槽自动恢复 2 条属性");
@@ -1498,6 +1533,83 @@ void testWarpPanelVisualSmoke() {
     DestroyWindow(hwnd);
 }
 
+void testPragmaticRegressions() {
+    // 1) 查询线程被打断后应退避等待（不空转打满 CPU），解除打断后立即成功返回
+    {
+        FakePanelHost host;
+        host.seedStandardDataset(12);
+        host.injectedInterruptRemaining = 3;
+        PanelQueryStore qs(QueryExecMode::AsyncWorkerJoinable);
+        DescQueryParams p;
+        p.hardcore = false;
+        const auto t0 = std::chrono::steady_clock::now();
+        const uint64_t seq = qs.submitForTest(host, p, host.snapshot().vault.dataVersion, false);
+        bool ok = false;
+        size_t matched = 0;
+        check(qs.waitForSeqForTest(seq, 1000, &ok, &matched) && ok && matched > 0,
+              "P1: 查询线程被打断 3 次后退避重试并最终成功");
+        const auto elapsedMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        check(elapsedMs >= 40 && host.queryCalls == 4,
+              "P1: 3 次打断经过退避（>=40ms）且仅精确重试 4 次，无忙等自旋");
+    }
+
+    // 2) 小分辨率临时夹紧窗口尺寸不反写 panel.ini，切回大分辨率自动恢复原窗口大小
+    {
+        UiTestDriver drv(1920.0f, 1080.0f);
+        FakePanelHost host;
+        host.seedStandardDataset(10);
+        auto& layout = host.mutableSnapshot().settings.panelLayout;
+        layout.fullscreen = false;
+        layout.winX = 120;
+        layout.winY = 60;
+        layout.winW = 1600;
+        layout.winH = 900;
+        PanelViewState state(QueryExecMode::SyncInline);
+        drv.stepFake(host, state, 3);
+        host.clearCommands();
+
+        // 切换到 1024x600 小分辨率：窗口会被夹紧到 1024x600，但绝不能覆写持久化尺寸 1600x900
+        drv.setDisplaySize(1024.0f, 600.0f);
+        drv.stepFake(host, state, 4);
+        check(state.windowSizeX == 1600.0f && state.windowSizeY == 900.0f &&
+                  !host.hasCommand(HostCommandKind::SavePanelLayout),
+              "P2: 切小分辨率临时夹紧窗口时不反写 panel.ini，原尺寸 1600x900 完好保留");
+
+        // 切回 1920x1080 大分辨率：窗口恢复 1600x900
+        drv.setDisplaySize(1920.0f, 1080.0f);
+        drv.stepFake(host, state, 3);
+        check(state.appliedWinSizeX == 1600.0f && state.appliedWinSizeY == 900.0f,
+              "P2: 切回大分辨率后窗口尺寸自动恢复为 1600x900");
+    }
+
+    // 3) FakePanelHost 乱序插入保持 ID 升序（支持 findPanelItem 二分）+ 懒加载 loadLines() 闭环
+    {
+        UiTestDriver drv(1280.0f, 720.0f);
+        FakePanelHost host;
+        host.lazyLoadLines = true;
+        auto makeItem = [](uint32_t id, const char* name) {
+            ItemRecord r;
+            r.id = id;
+            r.baseRecord = "records/items/gearhead/d001_helm.dbr";
+            r.name = name;
+            r.level = 94;
+            r.lines = {{7, name}, {19, "+50% 火焰伤害"}};
+            return r;
+        };
+        host.addItem(makeItem(30, "乱序头盔30"));
+        host.addItem(makeItem(10, "乱序头盔10"));
+        host.addItem(makeItem(20, "乱序头盔20"));
+        const auto snap = host.reader().readSnapshot();
+        check(findPanelItem(snap, 10) && findPanelItem(snap, 20) && findPanelItem(snap, 30),
+              "P3: FakePanelHost 乱序 addItem 自动保持 ID 升序，二分查找全部命中");
+
+        PanelViewState state(QueryExecMode::SyncInline);
+        drv.stepFake(host, state, 3);
+        check(host.loadLinesCalls > 0, "P3: 开启懒加载后详情渲染真实触发 loadLines() 路径");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1519,6 +1631,7 @@ int main(int argc, char** argv) {
     testVaultSwitchTypeListFreshness();
     testSaveCopyGuardAndRealStoreE2E(workRoot);
     testAuditUiRegressions(workRoot);
+    testPragmaticRegressions();
     testWarpPanelVisualSmoke();
 
     std::printf("UI 宿主解耦模拟测试（10 条用户旅程 + 安全存档副本闭环 + WARP 渲染）全部通过（%d 项断言）\n",

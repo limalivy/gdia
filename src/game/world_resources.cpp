@@ -8,11 +8,8 @@
 #include <cstdio>
 #include <mutex>
 
-#include "app/runtime_state.h"
 #include "core/query.h"
 #include "core/store_port.h"
-#include "game/ports/abi_guard.h"
-#include "game/ports/abi_self_test.h"
 #include "game/ports/world_port.h"
 #include "platform/arc.h"
 #include "platform/arz.h"
@@ -32,8 +29,6 @@ struct WorldResourcesState {
     bool reloadDatabase = true;  // 游戏线程
     uint64_t iconsEpoch = 0;     // 渲染线程
     std::atomic<bool> retryArc{false};
-    bool selfTestPassedOnce = false;
-    std::string selfTestPassedMod;
 
     void reset() {
         {
@@ -45,8 +40,6 @@ struct WorldResourcesState {
         reloadDatabase = true;
         iconsEpoch = 0;
         retryArc.store(false);
-        selfTestPassedOnce = false;
-        selfTestPassedMod.clear();
     }
 };
 
@@ -150,6 +143,25 @@ void syncActiveMod() {
     if (!arc::isOpen()) g_res.retryArc.store(true);
 }
 
+void forceReloadResources() {
+    std::string mod;
+    if (!refreshActiveMod(&mod)) mod = activeMod();
+    const auto& root = platform::gameRoot();
+    if (!root.empty()) {
+        if (arz::openAll(root, mod)) {
+            g_res.reloadDatabase = false;
+            logf("RESOURCES 强制重载 ARZ 成功（%zu 条记录，mod=%s）", arz::recordCount(),
+                 mod.empty() ? "(原版)" : mod.c_str());
+        } else if (arz::isOpen()) {
+            logf("WARN RESOURCES 强制重载 ARZ 未找到或读取失败，继续沿用已加载数据库（mod=%s）",
+                 mod.empty() ? "(原版)" : mod.c_str());
+        }
+    }
+    bumpEpoch();
+    g_res.retryArc.store(true);
+    logf("RESOURCES 已触发强制重载 ARC 与图标缓存（mod=%s）", mod.empty() ? "(原版)" : mod.c_str());
+}
+
 void pumpIconsForDevice(ID3D11Device* device) {
     if (!device) return;
     const auto epoch = resourceEpoch();
@@ -167,19 +179,9 @@ void pumpIconsForDevice(ID3D11Device* device) {
     icons::pump(device);
 }
 
-void runStartupSelfTestIfNeeded() {
-    void* const engine = runtime::gameEngine();
-    if (!engine || !runtime::worldAlive()) return;
-    if (game::ports::abiReadOnlyLock()) return;
-    if (!arz::isOpen()) return;
-    const std::string curMod = activeMod();
-    if (g_res.selfTestPassedOnce && g_res.selfTestPassedMod == curMod) return;
-
-    const auto res = game::ports::runStartupSelfTest(engine);
-    if (res.ok) {
-        g_res.selfTestPassedOnce = true;
-        g_res.selfTestPassedMod = curMod;
-    }
+void shutdown() {
+    arz::close();
+    g_res.reset();
 }
 
 std::string computeCurrentDataStamp() {
@@ -193,11 +195,3 @@ void resetForTest() {
 }
 
 }  // namespace gdia::world_resources
-
-namespace gdia {
-
-void pumpGameIcons(ID3D11Device* device) {
-    world_resources::pumpIconsForDevice(device);
-}
-
-}  // namespace gdia

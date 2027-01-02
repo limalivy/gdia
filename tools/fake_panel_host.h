@@ -79,8 +79,11 @@ public:
     void advanceMs(uint64_t deltaMs) { snap_.nowMs += deltaMs; }
     void setNowMs(uint64_t ms) { snap_.nowMs = ms; }
 
-    // 注入查询异常 / 偏好保存失败
+    // 注入查询异常 / 偏好保存失败 / 懒加载与打断模拟
     DescQueryError injectedQueryError = DescQueryError::None;
+    mutable int injectedInterruptRemaining = 0;
+    bool lazyLoadLines = false;
+    mutable int loadLinesCalls = 0;
     bool failInteractionSave = false;
     bool failLootFilterSave = false;
     bool failLayoutSave = false;
@@ -108,7 +111,10 @@ public:
         if (item.name.empty()) item.name = text::displayName(item);
         const uint32_t assignedId = item.id;
         auto next = std::make_shared<ItemList>(*items_);
-        next->push_back(std::make_shared<const ItemRecord>(std::move(item)));
+        auto ptr = std::make_shared<const ItemRecord>(std::move(item));
+        auto pos = std::lower_bound(next->begin(), next->end(), assignedId,
+                                    [](const ItemPtr& p, uint32_t key) { return p && p->id < key; });
+        next->insert(pos, std::move(ptr));
         items_ = std::move(next);
         bumpVersion();
         return assignedId;
@@ -412,7 +418,7 @@ public:
         for (const auto& it : *items_) {
             if (it && it->id == id) {
                 out = *it;
-                if (!withLines) out.lines.clear();
+                if (!withLines || lazyLoadLines) out.lines.clear();
                 return true;
             }
         }
@@ -441,6 +447,12 @@ public:
     bool queryIds(const DescQueryParams& params, DescQueryIdsResult& out) const override {
         ++queryCalls;
         out = {};
+        if (injectedInterruptRemaining > 0) {
+            --injectedInterruptRemaining;
+            out.ok = false;
+            out.interrupted = true;
+            return false;
+        }
         if (injectedQueryError != DescQueryError::None) {
             out.ok = false;
             out.error = injectedQueryError;
@@ -491,6 +503,7 @@ public:
     }
 
     bool loadLines(uint32_t id, std::vector<TextLine>& outLines) const override {
+        ++loadLinesCalls;
         outLines.clear();
         for (const auto& it : *items_) {
             if (it && it->id == id) {

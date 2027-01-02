@@ -7,5 +7,8 @@ namespace app {
 // 顺序是正确性的一部分，别在别处插入游戏调用。
 void onGameFrame(void* engine);
 
+// 仅供离线测试重置帧循环状态（进出世界计数、自检去重状态等）
+void resetFrameLoopForTest();
+
 }  // namespace app
 }  // namespace gdia

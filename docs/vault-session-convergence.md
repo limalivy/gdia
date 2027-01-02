@@ -1,6 +1,6 @@
 # GDIB 存档业务入口梳理与收敛方案
 
-> 本文档面向维护者，基于 2 GSV + 4 WAL 双槽存储（见 [极简双槽存储架构设计方案](store-v3-design.md)）落地后的源码现状，梳理全仓所有操作存档的业务链路与调用方式，评估进一步收敛的必要性，并定稿一套轻量、低风险的收敛方案。本文档不改变底层存档文件格式。
+> **状态**：已实施完成（历史收敛方案记录）。本方案及后续架构重构均已落地：已新增 `src/core/store_types.h` 与 `src/game/vault_session.{h,cpp}`，原 `src/game/bridge.cpp` 已彻底拆分为 5 个业务模块，原 `src/platform/store_desc.cpp` 已拆分为 `src/platform/index/`，面板层已通过 `IPanelHost` 解耦。现行结构以 [DESIGN.md](../DESIGN.md) 与 [AGENTS.md](../AGENTS.md) 为准；下文保留方案制定时的分析与设计快照。
 
 ## 1. 背景与原则
 
@@ -54,14 +54,14 @@ flowchart TD
 
 | 编号 | 业务场景 | 当前入口 | 所在线程 | 当前直接调用的存储/库存接口 | 同步维护的状态 |
 |---|---|---|---|---|---|
-| B1 | 启动开库 | [initStore](../src/game/bridge.cpp#L252) | 游戏线程 | `storeOpen` → `descSetTypeResolver` → `lib::init`（内调 `storeInit` + `storeLoadAll` + `descFill`）→ `storePath` | 云模式状态、数据指纹、界面恢复状态、初始化完成标记 |
-| B2 | 主菜单云模式热切换 | [processCloudModeSync](../src/game/bridge.cpp#L449) | 游戏线程 | `storeWritable`、`storeNeedsCheckpoint`、`storeCheckpointIfNeeded`、`storeShutdown` → 再调 `initStore` | 清空待取回队列、放弃旧库未完成补删、切换提示 |
-| B3 | 面板一键恢复 / 关闭提示 | [processStoreRecovery](../src/game/bridge.cpp#L779) | 游戏线程 | `storeDismissNotice`、`storeRunRecovery` → `lib::replaceAll`（内调 `descFill`） | 放弃未完成补删、数据指纹、界面恢复状态、恢复提示 |
-| B4 | 共享仓库 / 地面拾取入库 | [tryCapture](../src/game/bridge.cpp#L1774)、[tryCaptureGroundPickup](../src/game/bridge.cpp#L727)、[saveCapturedRecord](../src/game/bridge.cpp#L671) | 游戏线程 | `storeWritable`、`lib::isFull`、`lib::add`（内调 `storeAppend` + `descUpsert`）、`storePath` | 空库首件对齐数据指纹、已入库计数 |
-| B5 | 共享仓库取回回填与补删 | [processInserts](../src/game/bridge.cpp#L923) | 游戏线程 | `storeWritable`、`storeVaultId`、`storeCanRemove`、`lib::markReturned`、`lib::remove`（内调 `storeRemove` + `descDelete`） | 内存短时补删待办 `[E505]`、已取回计数 |
-| B6 | 面板直接删除 | [processDelete](../src/game/bridge.cpp#L750) | 游戏线程 | `storeWritable`、`lib::read`、`lib::remove`（内调 `storeRemove` + `descDelete`） | 删除代次与内容签名核对、删除失败状态 |
-| B7 | 空闲定期切代 | [processStoreCheckpoint](../src/game/bridge.cpp#L850) | 游戏线程 | `storeNeedsCheckpoint`、`storeWritable`、`storeCheckpointIfNeeded` | 5 秒重试退避、刷新界面状态 |
-| B8 | 刷新缓存与一键修复索引 | [startRefresh](../src/game/bridge.cpp#L1390)、[stepRefresh](../src/game/bridge.cpp#L1437)、[processDescRepair](../src/game/bridge.cpp#L1702) | 游戏线程 + 后台写盘线程 | `lib::snapshot`、`descRebuildStartAsync`、`descRebuildPoll`、`descRebuild`、`lib::clearAllLines`、`lib::clearDescIndexFailed` | 数据指纹、修复状态与失败计数 |
+| B1 | 启动开库 | 原 `src/game/bridge.cpp` `initStore` | 游戏线程 | `storeOpen` → `descSetTypeResolver` → `lib::init`（内调 `storeInit` + `storeLoadAll` + `descFill`）→ `storePath` | 云模式状态、数据指纹、界面恢复状态、初始化完成标记 |
+| B2 | 主菜单云模式热切换 | 原 `src/game/bridge.cpp` `processCloudModeSync` | 游戏线程 | `storeWritable`、`storeNeedsCheckpoint`、`storeCheckpointIfNeeded`、`storeShutdown` → 再调 `initStore` | 清空待取回队列、放弃旧库未完成补删、切换提示 |
+| B3 | 面板一键恢复 / 关闭提示 | 原 `src/game/bridge.cpp` `processStoreRecovery` | 游戏线程 | `storeDismissNotice`、`storeRunRecovery` → `lib::replaceAll`（内调 `descFill`） | 放弃未完成补删、数据指纹、界面恢复状态、恢复提示 |
+| B4 | 共享仓库 / 地面拾取入库 | 原 `src/game/bridge.cpp` `tryCapture` / `tryCaptureGroundPickup` / `saveCapturedRecord` | 游戏线程 | `storeWritable`、`lib::isFull`、`lib::add`（内调 `storeAppend` + `descUpsert`）、`storePath` | 空库首件对齐数据指纹、已入库计数 |
+| B5 | 共享仓库取回回填与补删 | 原 `src/game/bridge.cpp` `processInserts` | 游戏线程 | `storeWritable`、`storeVaultId`、`storeCanRemove`、`lib::markReturned`、`lib::remove`（内调 `storeRemove` + `descDelete`） | 内存短时补删待办 `[E505]`、已取回计数 |
+| B6 | 面板直接删除 | 原 `src/game/bridge.cpp` `processDelete` | 游戏线程 | `storeWritable`、`lib::read`、`lib::remove`（内调 `storeRemove` + `descDelete`） | 删除代次与内容签名核对、删除失败状态 |
+| B7 | 空闲定期切代 | 原 `src/game/bridge.cpp` `processStoreCheckpoint` | 游戏线程 | `storeNeedsCheckpoint`、`storeWritable`、`storeCheckpointIfNeeded` | 5 秒重试退避、刷新界面状态 |
+| B8 | 刷新缓存与一键修复索引 | 原 `src/game/bridge.cpp` `startRefresh` / `stepRefresh` / `processDescRepair` | 游戏线程 + 后台写盘线程 | `lib::snapshot`、`descRebuildStartAsync`、`descRebuildPoll`、`descRebuild`、`lib::clearAllLines`、`lib::clearDescIndexFailed` | 数据指纹、修复状态与失败计数 |
 | Q1 | 列表筛选、分页、详情读取 | [panel.cpp](../src/ui/panel.cpp#L663-L1146) | 查询线程 / 渲染线程 | `descListTypes`、`descQueryIds`、`descInterruptQuery`、`descFetchRows`、`descLoadLines`、`lib::snapshot`、`lib::read` | 面板本地过滤与分页缓存 |
 | Q2 | 查询失败后点击「重试连接」 | [panel.cpp](../src/ui/panel.cpp#L2033-L2037) | 渲染线程 | 直接调用 `descCloseQueryConn()` | 清除查询失败标志 |
 
@@ -83,7 +83,7 @@ flowchart TD
    - `bridge.cpp` 目前有 1,830 行，既管游戏仓库页、地面拾取、装备过滤、临时装备重建，又管所有存档开关、恢复、补删、切代和提示文案。6 处改动存档的代码各自重复核对是否已初始化、云开关是否变动、是否可写、是否正在等补删、是否处于版本保护只读等条件，一改规则就要满文件找。
 
 4. **切库与恢复没有等后台索引修复收尾，存在新旧库状态串写风险**
-   - 每帧顺序是先轮询索引修复，再检查切库和恢复（[frame.cpp](../src/app/frame.cpp#L84-L88)）。当前 [processCloudModeSync](../src/game/bridge.cpp#L483) 和 [processStoreRecovery](../src/game/bridge.cpp#L780) 只等了属性刷新（`refreshBusy()`），没有等独立的本地索引修复（`descRepairStatus() == Running`）。
+   - 每帧顺序是先轮询索引修复，再检查切库和恢复（`src/app/frame.cpp`）。重构前 `bridge.cpp` 的 `processCloudModeSync` 和 `processStoreRecovery` 只等了属性刷新（`refreshBusy()`），没有等独立的本地索引修复（`descRepairStatus() == Running`）。
    - 如果旧库 A 的索引修复刚好在切库前一瞬间写盘成功，同帧切到库 B 后，下一帧收到 A 的成功结果，就会把 A 的缓存指纹写进 B 的会话状态，还会把 B 的索引失败计数误清掉（不会写坏 B 的装备文件，但会让内存状态错乱）。
 
 5. **两处界面线程的小隐患**
@@ -153,7 +153,7 @@ flowchart TD
 
 #### 1) 尽量做减法：复用现有公开函数，明确开库分工
 
-- **复用现有公开入口**：面板和每帧调度已经有的公开函数（[gdia.h](../src/gdia.h#L31) 的 `storeInitialized`、`storeRecoveryUiState`、`requestStoreRecovery`、`dismissStoreNotice`、`storeModeLabel`、`storeSwitchNotice`、`dismissStoreSwitchNotice`、`dataChanged`，以及 [bridge.h](../src/game/bridge.h#L20) 的 `processCloudModeSync`、`processStoreRecovery`、`processStoreCheckpoint`、`pollDataStamp`）**直接由 `vault_session.cpp` 实现**，不再额外包一层同名转发函数。
+- **复用现有公开入口**：面板和每帧调度已经有的公开函数（原 `gdia.h` 的 `storeInitialized`、`storeRecoveryUiState`、`requestStoreRecovery`、`dismissStoreNotice`、`storeModeLabel`、`storeSwitchNotice`、`dismissStoreSwitchNotice`、`dataChanged`，以及原 `bridge.h` 的 `processCloudModeSync`、`processStoreRecovery`、`processStoreCheckpoint`、`pollDataStamp`）**直接由 `vault_session.cpp` 实现**，不再额外包一层同名转发函数。
 - **明确 `initStore` 与 `openVault` 的分工**：保留 [gdia.h](../src/gdia.h#L31) 的 `initStore(cloudState)` 作为启动和主菜单热切换复用的唯一总入口（仍在 `bridge.cpp` 中负责准备 ARZ/图标资源、注册类型解析器 `descSetTypeResolver`、读取拾取和过滤偏好，随后调用 `vault::openVault(...)` 完成开库与快照发布），避免启动和热切两处各写一遍资源准备。
 - **保留一个刷新资格判断**：面板在渲染线程调用现有的 `canRefreshCache()`（[panel.cpp](../src/ui/panel.cpp#L1979)），直接复用它即可，不再另起一个仅游戏线程的重复函数。
 - **不做 `g_pendingItem` 反向回调**：当前生产代码取回满仓时已经靠 `ManagedItem` 当帧自动回收对象，`g_pendingItem` 在生产路径中永远为空（只在旧 R02 测试里手工赋过值），留给 `bridge.cpp` 自行整理即可，无需反向调用。

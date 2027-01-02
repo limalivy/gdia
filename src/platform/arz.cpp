@@ -19,6 +19,7 @@
 #include "core/item.h"
 #include "core/text.h"
 #include "platform/arc.h"
+#include "platform/log.h"
 #include "platform/paths.h"
 #include "platform/win_fs.h"
 #include <mutex>
@@ -195,7 +196,7 @@ bool loadDb(const std::string& path, std::vector<std::unique_ptr<Db>>& dbs,
 }
 
 template <typename Load>
-bool loadDirectory(const std::string& dir, Load load, bool requireAny = false) {
+bool loadDirectory(const std::string& dir, Load load, bool requireAny = false, bool tolerateCorruptFiles = false) {
     std::vector<std::string> files;
     const std::wstring wpat = platform::pathToWide(dir + "\\*.arz");
     const DWORD err = platform::scanDirectory(wpat, [&](const WIN32_FIND_DATAW& fd) {
@@ -207,7 +208,14 @@ bool loadDirectory(const std::string& dir, Load load, bool requireAny = false) {
     if (files.empty()) return !requireAny;
     std::sort(files.begin(), files.end());
     for (const auto& name : files) {
-        if (!load(dir + "\\" + name)) return false;
+        const std::string full = dir + "\\" + name;
+        if (!load(full)) {
+            if (tolerateCorruptFiles) {
+                logf("WARN ARZ 跳过损坏的次级数据库文件（保留本体与其他正常数据库）：%s", full.c_str());
+                continue;
+            }
+            return false;
+        }
     }
     return true;
 }
@@ -243,7 +251,7 @@ bool openAll(const std::string& gameDir, const std::string& modName) {
     for (const auto& dir : roots) {
         if (dir == gameDir) {
             if (!load(dir + "\\database\\database.arz")) return false;
-        } else if (!loadDirectory(dir + "\\database", load, !normMod.empty() && dir == roots.back())) {
+        } else if (!loadDirectory(dir + "\\database", load, false, /*tolerateCorruptFiles=*/true)) {
             return false;
         }
     }

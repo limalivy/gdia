@@ -6,11 +6,13 @@
 
 #include <string>
 
-#include "app/runtime_state.h"
 #include "core/library.h"
+#include "core/runtime_state.h"
 #include "game/desc_refresh.h"
 #include "game/item_transfer.h"
 #include "game/loot_filter_service.h"
+#include "game/ports/abi_guard.h"
+#include "game/ports/abi_self_test.h"
 #include "game/ports/world_port.h"
 #include "game/vault_session.h"
 #include "game/world_resources.h"
@@ -28,9 +30,38 @@ struct FrameLoopState {
     int aliveFrames = 0;
     int deadFrames = 0;
     int frame = 0;
+    bool selfTestAttemptedOnce = false;
+    std::string selfTestAttemptedMod;
+
+    void reset() {
+        updateLogged = false;
+        aliveFrames = 0;
+        deadFrames = 0;
+        frame = 0;
+        selfTestAttemptedOnce = false;
+        selfTestAttemptedMod.clear();
+    }
 };
 
 FrameLoopState g_frameLoop;
+
+void runStartupSelfTestIfNeeded(void* engine) {
+    if (!engine || !runtime::worldAlive()) return;
+    if (game::ports::abiReadOnlyLock()) return;
+    if (!world_resources::gameDataLoaded() || !game::ports::mainPlayer(engine)) return;
+    const std::string curMod = world_resources::activeMod();
+    if (g_frameLoop.selfTestAttemptedOnce && g_frameLoop.selfTestAttemptedMod == curMod) return;
+
+    const auto res = game::ports::runStartupSelfTest(engine);
+    if (res.ok || res.skipped) {
+        g_frameLoop.selfTestAttemptedOnce = true;
+        g_frameLoop.selfTestAttemptedMod = curMod;
+        if (res.skipped) {
+            logf("WARN SELFTEST 当前世界/Mod 缺少对象托管能力或自检样本，已跳过本轮自检（mod=%s）",
+                 curMod.empty() ? "(原版)" : curMod.c_str());
+        }
+    }
+}
 
 void initStartupServices(GameCloudState gameCloudState) {
     const auto totalStarted = PerfClock::now();
@@ -47,6 +78,7 @@ void initStartupServices(GameCloudState gameCloudState) {
     const std::string activeMod = world_resources::initForStartup();
     vault::setVaultChangedHandler(desc_refresh::onVaultChanged);
     vault::openVault(rootDir, gameCloudState, activeMod);
+    runtime::setCaptureReady(runtime::storeInitialized());
 
     platform::user_prefs::init(rootDir);
     loot_filter_service::initFromPrefs();
@@ -117,19 +149,27 @@ void onGameFrame(void* engine) {
         logf("tick frame=%d sacks=%zu captured=%ld pending=%zu", g_frameLoop.frame, item_transfer::sackCount(),
              runtime::capturedCount(), lib::pendingCount());
 
-    if (storeInitialized()) {
-        world_resources::runStartupSelfTestIfNeeded();
+    if (runtime::storeInitialized()) {
+        runStartupSelfTestIfNeeded(engine);
     }
-    vault::pollDataStamp(desc_refresh::maintenanceBusy(), GetTickCount64());
+    // P0/P1 高优先级操作（取回、删除、云切换、恢复）不再被 P3 缓存刷新/索引修复阻塞；
+    // 只有低优先级的指纹轮询与空闲切代主动避让维护任务。
+    const bool busy = desc_refresh::maintenanceBusy();
+    vault::pollDataStamp(busy, GetTickCount64());
+    if (vault::storeRecoveryUiState().pending) desc_refresh::cancelIfRunning("存档恢复操作");
+    if (vault::deleteStatus() == DeleteStatus::Pending) desc_refresh::cancelIfRunning("删除装备");
+    vault::processCloudModeSync(false);
+    vault::processStoreRecovery(false);
+    vault::processDelete(false);
+    item_transfer::processInserts(false, GetTickCount64());
     desc_refresh::startRefresh();
     desc_refresh::stepRefresh();
     desc_refresh::processDescRepair();
-    const bool busy = desc_refresh::maintenanceBusy();
-    vault::processCloudModeSync(busy);
-    vault::processStoreRecovery(busy);
-    vault::processDelete(busy);
-    item_transfer::processInserts(busy, GetTickCount64());
-    vault::processStoreCheckpoint(busy);
+    vault::processStoreCheckpoint(desc_refresh::maintenanceBusy());
+}
+
+void resetFrameLoopForTest() {
+    g_frameLoop.reset();
 }
 
 }  // namespace app

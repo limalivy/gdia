@@ -325,6 +325,10 @@ private:
     enum class LegacyUpgradeOutcome { NoLegacy, Upgraded, Blocked };
 
     void clearVaultMemory();
+    // 统一收口干净主档快照的内存状态提交（供切代、旧档升级、IAGD 导入、以旧档继续、重置空库复用）
+    void commitCleanSnapshotState(int activeSet, uint64_t vaultId, uint64_t generation, uint64_t snapshotId,
+                                  uint64_t contentHash, uint32_t nextId, CompactPayloadTable payloads,
+                                  bool markWritableAndClean);
     void updateActiveDisplayPath();
     void setBlocked(StoreIssue issue, StoreRecoveryAction primary = StoreRecoveryAction::None,
                     StoreRecoveryAction secondary = StoreRecoveryAction::None);

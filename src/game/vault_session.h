@@ -71,6 +71,7 @@ const char* deleteFailMessage();
 void requestDelete(uint32_t id);
 void clearDeleteFailed();
 
+void shutdown();
 void resetForTest();
 
 }  // namespace gdia::vault

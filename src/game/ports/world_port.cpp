@@ -4,6 +4,7 @@
 #include "game/abi/msvc_abi.h"
 #include "game/api.h"
 #include "game/symbols.h"
+#include "platform/log.h"
 
 namespace gdia::game::ports {
 
@@ -50,7 +51,16 @@ uint32_t objectIdOf(const void* object) {
 bool queryActiveModName(std::string& outMod) {
     outMod.clear();
     const auto& a = game::api();
-    if (!a.engineInstance || !*a.engineInstance || !a.getGameInfo || !a.getModName) return false;
+    if (!a.engineInstance || !a.getGameInfo || !a.getModName) {
+        // 可选 Engine.dll Mod 查询符号缺失时按原版（空 Mod）安全降级，避免静默瘫痪核心存取
+        static bool s_warnedModSymMissing = false;
+        if (!s_warnedModSymMissing) {
+            s_warnedModSymMissing = true;
+            logf("WARN WORLD 缺少可选 GetModName 符号，已按原版降级以保持装备存取可用");
+        }
+        return true;
+    }
+    if (!*a.engineInstance) return false;
     const void* info = a.getGameInfo(*a.engineInstance);
     if (!info) return false;
     const void* raw = a.getModName(info);

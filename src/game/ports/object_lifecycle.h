@@ -53,7 +53,10 @@ private:
     void* item_ = nullptr;
 };
 
-// 从 ItemRecord 构建托管临时物品（退出作用域自动交还 ObjectManager::DestroyObjectEx）。
+// 从 ItemRecord 构建托管临时物品（用于刷新缓存/自检等需要托管回收的场景）。
 ManagedItem createTempItem(const ItemRecord& record);
+
+// P1 取回专用：只要核心 CreateItem 可用即构建待交付游戏的物品，不因可选 ObjectManager 缺失锁死取回。
+ManagedItem createItemForWithdraw(const ItemRecord& record);
 
 }  // namespace gdia::game::ports

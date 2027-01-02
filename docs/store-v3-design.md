@@ -1,6 +1,6 @@
 # GDIB 极简双槽存储架构设计方案（2 GSV + 4 WAL）
 
-> **状态**：已实施（阶段 0 Steam 关同步实机探针已验证通过，采用 `[W113]` 非阻塞提示方案；待阶段 3 玩家实机回归）  
+> **状态**：已实施（阶段 0 Steam 关同步实机探针已验证通过，采用 `[W113]` 非阻塞提示方案；后续架构重构已将原 `bridge.cpp` 拆为 5 个业务模块、将原 `store_desc.cpp` 拆为 `src/platform/index/`，现行存储格式与分层结构以 [store-format.md](store-format.md) 与 [DESIGN.md](../DESIGN.md) 为准）  
 > **目标**：以“单一真相源 + 双槽主档 + 双写 WAL”彻底重构存档子系统，消灭盒子内部的 Steam 冲突裁决、本机云镜像与历史归档复杂度，让多机冲突完全交由 Steam 启动弹窗无感处理。
 
 ---
@@ -198,8 +198,8 @@ flowchart LR
 
 ### 4.3 二进制编码：100% 复用既有 GSV2 / WAL v2
 
-- **`vault_*.gsv`**：沿用 [store-format.md](store-format.md#1-itemsgsvgsv2) 定义的 GSV2（`formatVer = 2`）：64 B Header + 自同步紧凑装备帧流 + 64 B Footer，27 项字段 + 未知 TLV 100% 无损。
-- **`vault_*.wal`**：沿用 [store-format.md](store-format.md#6-itemswal预写日志-v2) 定义的 WAL v2（`GDIAWH02` / `GDIAWR02`，`version = 2`），64 B 头自带 `(baseVaultId, baseGeneration, baseSnapshotId, baseContentHash, baseItemCount, baseNextId)`。
+- **`vault_*.gsv`**：沿用 [store-format.md](store-format.md#1-vault_gsvgsv2) 定义的 GSV2（`formatVer = 2`）：64 B Header + 自同步紧凑装备帧流 + 64 B Footer，27 项字段 + 未知 TLV 100% 无损。
+- **`vault_*.wal`**：沿用 [store-format.md](store-format.md#6-vault_wal预写日志-v2) 定义的 WAL v2（`GDIAWH02` / `GDIAWR02`，`version = 2`），64 B 头自带 `(baseVaultId, baseGeneration, baseSnapshotId, baseContentHash, baseItemCount, baseNextId)`。
   - **简化**：新引擎**只写 `OP_ADD(1)` 与 `OP_REMOVE(2)`**，彻底废弃 `OP_CHECKPOINT(3)`。
   - **零破坏**：`CompactPayloadTable`、编码解码器与 Helper 的 `iagd.wal`（`IAGDIMP1`）完全兼容，无需改动。
 - **空占位约定**：首次建库时向闲置槽位写入合法的最小占位文件（128 B `generation = 0` 空 GSV2、64 B `baseGeneration = 0` 空 WAL v2），使 Steam `remotecache.vdf` 从第一天起完整追踪全部 6 个键，杜绝跨机冲突选“下载云端”时残留本机孤儿槽位文件。
@@ -418,10 +418,10 @@ IAGD 导入包格式（`%LOCALAPPDATA%\GDIB\import\iagd.wal`，`IAGDIMP1`）保�
 
 | 文件 | 移除内容 | 保留/改造内容 | 预计净减行数 |
 |---|---|---|---|
-| [src/platform/store_codec.cpp](../src/platform/store_codec.cpp)、[store_backend.cpp](../src/platform/store_backend.cpp)、[store_vault.cpp](../src/platform/store_vault.cpp)、[store_desc.cpp](../src/platform/store_desc.cpp)、[store_internal.h](../src/platform/store_internal.h)（取代原 `store.cpp`） | 本机云镜像双写、冲突抢救（883 行）、v1 解码与升级（470 行）、GDIA 迁移与墓碑重锁（914 行）、旧 `openSteamStore` / `loadStoreRecords` / `storeResolveConflict` / `history` 以及遍布全文件的 `if (g_steamMode)` 分叉（~2,200 行） | 保留 GSV2 载荷与帧编解码（`store_codec.cpp`）、SQLite schema v2 描述缓存（`store_desc.cpp`）；新增极薄后端适配与工厂（`store_backend.cpp`）+ 100% 后端无关的 2 GSV/4 WAL 引擎、升级器与 IAGD 导入（`store_vault.cpp`） | **净减约 3,600 行**（8,961 → 5,348 行，拆为 5 个职责正交文件） |
+| [src/platform/store_codec.cpp](../src/platform/store_codec.cpp)、[store_backend.cpp](../src/platform/store_backend.cpp)、[store_vault.cpp](../src/platform/store_vault.cpp)、`store_desc.cpp`（现已拆至 `src/platform/index/`）、[store_internal.h](../src/platform/store_internal.h)（取代原 `store.cpp`） | 本机云镜像双写、冲突抢救（883 行）、v1 解码与升级（470 行）、GDIA 迁移与墓碑重锁（914 行）、旧 `openSteamStore` / `loadStoreRecords` / `storeResolveConflict` / `history` 以及遍布全文件的 `if (g_steamMode)` 分叉（~2,200 行） | 保留 GSV2 载荷与帧编解码（`store_codec.cpp`）、SQLite schema v2 描述缓存（现已拆至 `src/platform/index/`）；新增极薄后端适配与工厂（`store_backend.cpp`）+ 100% 后端无关的 2 GSV/4 WAL 引擎、升级器与 IAGD 导入（`store_vault.cpp`） | **净减约 3,600 行**（8,961 → 5,348 行，拆为 5 个职责正交文件） |
 | [src/platform/store_control.h](../src/platform/store_control.h) | `StoreConflict*`、`StoreHistoryEntry`、`StoreResolveMeta`、`LegacyGuard*`、`storeUsesSteam()`、`storeBlockReason()`、`storeUnsupportedVersion()`、`storeCanRemove` 的 `steamCloudDisabledOut` 参数 | 精简至 ~35 行后端无关门面（`storeOpen`、`storeStatus`、`storeRunRecovery`、`storeCanRemove(id)`、`storeCheckpoint*` 等） | **约 -125 行** |
 | [src/gdia.h](../src/gdia.h) | `StoreUnifiedConflictUiState`、`StoreLegacyGuardView` 及 4 个请求函数 | 仅保留 `initStore`、`storeStatusSnapshot`、`requestStoreRecovery` 等后端无关接口 | **约 -45 行** |
-| [src/game/bridge.cpp](../src/game/bridge.cpp) & [src/app/frame.cpp](../src/app/frame.cpp) | `processStoreConflictResolution`、冲突/历史/墓碑同步、所有 `storeUsesSteam()` 分支与 `[W110]` 取回门禁 | 仅在启动和主菜单开关变更时把 `GameCloudState` 传给 `storeOpen()`；其余全通过 `StoreStatus` 与 `storeRunRecovery` 统一驱动 | **约 -280 行** |
+| 原 `src/game/bridge.cpp`（现已拆为 `world_resources` / `vault_session` / `item_transfer` / `desc_refresh` / `loot_filter_service`） & [src/app/frame.cpp](../src/app/frame.cpp) | `processStoreConflictResolution`、冲突/历史/墓碑同步、所有 `storeUsesSteam()` 分支与 `[W110]` 取回门禁 | 仅在启动和主菜单开关变更时把 `GameCloudState` 传给 `storeOpen()`；其余全通过 `StoreStatus` 与 `storeRunRecovery` 统一驱动 | **约 -280 行** |
 | [src/ui/panel.cpp](../src/ui/panel.cpp) | `drawUnifiedStoreConflict`、历史对比弹窗、`drawStoreLegacyGuard` 及全部 Steam/冲突专用文案 | 仅按 `StoreStatus` 渲染模式标签、非阻塞提示条、只读横幅与 0~2 个通用恢复按钮，对底层零感知 | **约 -370 行** |
 | [src/platform/steam_cloud.cpp](../src/platform/steam_cloud.cpp) | 移除 `gdia/` 墓碑键常量与 `writeFile` 中的 `enabled()` 写阻断（视前置实验结果） | 保留版本化工厂查找、读写（0 字节返回 `Ok(空)`）、批写、可选新增 `getQuota`，仅供 `SteamRemoteBackend` 调用 | 持平 |
 | [tests/steam_store.cpp](../tests/steam_store.cpp)、[build.ps1](../build.ps1) | 删除旧冲突/镜像/v1 交叉回归与已移除的 `tools/test_v1_interop.ps1` | 新增内存后端 `MemoryBackend` 跑全量状态机与故障注入，并用同一套用例验证 `LocalFsBackend` 与 mock `SteamRemoteBackend` 100% 等价 | **净减约 4,000+ 行测试债** |

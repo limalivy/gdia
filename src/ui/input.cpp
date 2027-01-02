@@ -12,7 +12,7 @@
 #include "imgui_internal.h"
 
 #include "platform/log.h"
-#include "app/runtime_state.h"
+#include "core/runtime_state.h"
 #include "ui/ime.h"
 #include "ui/input_gate.h"
 #include "ui/internal.h"

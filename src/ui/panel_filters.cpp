@@ -184,7 +184,6 @@ void drawToolbar(IPanelHost& host, const PanelHostSnapshot& snap, PanelViewState
         ImGui::EndChild();
         return;
     }
-    const bool busy = snap.refresh.busy;
     const char* mode = snap.world.hardcore ? "专家" : "普通";
     const float start = ImGui::GetCursorPosX();
     const float width = ImGui::GetContentRegionAvail().x;
@@ -229,7 +228,6 @@ void drawToolbar(IPanelHost& host, const PanelHostSnapshot& snap, PanelViewState
     const float searchWidth = width - modeWidth - rightWidth - (inlineFilters ? advancedWidth : compactWidth) -
                               (showLevels ? levelWidth + gap : 0.0f) - 3.0f * gap;
 
-    ImGui::BeginDisabled(busy);
     ImGui::SameLine(0, 14.0f + gap);
     ImGui::SetNextItemWidth(std::max(80.0f, searchWidth));
     ImGui::InputTextWithHint("##search", "关键词 / 拼音", state.search, sizeof(state.search));
@@ -278,7 +276,6 @@ void drawToolbar(IPanelHost& host, const PanelHostSnapshot& snap, PanelViewState
     if (toolbarIcon(state.grid ? ToolbarIcon::Grid : ToolbarIcon::List, "##view",
                     state.grid ? "切换为列表" : "切换为缩略图"))
         state.setGridView(!state.grid);
-    ImGui::EndDisabled();
     ImGui::SameLine();
     const ImU32 settingsDot =
         (snap.settings.interaction.groundPickup || snap.settings.lootFilterConfig.enabled)
@@ -288,11 +285,9 @@ void drawToolbar(IPanelHost& host, const PanelHostSnapshot& snap, PanelViewState
         ImGui::OpenPopup("设置##toolbar");
     drawSettingsPopup(host, snap, state.popups, storeBlocked, state.fullscreen);
     ImGui::SameLine();
-    ImGui::BeginDisabled(busy);
     if (toolbarIcon(ToolbarIcon::Close, "##close", "关闭（ESC / F8）")) {
         host.requestClosePanel();
     }
-    ImGui::EndDisabled();
     ImGui::EndChild();
 }
 

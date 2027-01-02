@@ -28,5 +28,8 @@ ID3D11ShaderResourceView* srvOf(const ItemRecord& item, uint32_t* w, uint32_t* h
 // 渲染线程：按需获取镶嵌物小图（复用同一 LRU 纹理池；画在物品图标右下角）。
 ID3D11ShaderResourceView* srvOverlayOf(const ItemRecord& item, uint32_t* w, uint32_t* h);
 
+// 仅供离线测试验证主图标键解析与缓存隔离（不触碰 GPU）。
+std::string resolvePrimaryKeyForTest(const ItemRecord& item);
+
 }  // namespace icons
 }  // namespace gdia

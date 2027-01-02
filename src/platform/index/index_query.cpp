@@ -106,7 +106,7 @@ sqlite3* ensureQueryConnLocked(DescQueryError* errOut = nullptr) {
         return nullptr;
     }
     int schemaRc = SQLITE_OK;
-    if (readDescSchemaVersion(db, &schemaRc) != 2) {
+    if (readDescSchemaVersion(db, &schemaRc) != kDescSchemaVersionInt) {
         sqlite3_close(db);
         if (errOut) {
             const int primary = schemaRc & 0xFF;

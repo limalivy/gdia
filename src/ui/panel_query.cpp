@@ -2,6 +2,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <string_view>
+
+#include "core/pinyin.h"
+#include "core/query.h"
+#include "core/text.h"
 
 namespace gdia {
 namespace overlay {
@@ -11,6 +16,77 @@ using SteadyClock = std::chrono::steady_clock;
 
 double elapsedMs(SteadyClock::duration d) {
     return std::chrono::duration<double, std::milli>(d).count();
+}
+
+// SQLite 检索缓存异常时（E401-E403/E416/E418），直接从只读内存快照提供应急浏览、基础筛选与排序，
+// 保证玩家始终能找到并取回装备（P1/P2 不被 P3 缓存文件故障阻塞）。
+void queryFromSnapshotFallback(const ItemList& items, const DescQueryParams& params, DescQueryIdsResult& out) {
+    out = {};
+    std::vector<std::string_view> tokens;
+    const std::string_view sv(params.search);
+    size_t pos = 0;
+    while (pos < sv.size()) {
+        while (pos < sv.size() && (sv[pos] == ' ' || sv[pos] == '\t' || sv[pos] == '\r' || sv[pos] == '\n')) ++pos;
+        const size_t start = pos;
+        while (pos < sv.size() && sv[pos] != ' ' && sv[pos] != '\t' && sv[pos] != '\r' && sv[pos] != '\n') ++pos;
+        if (pos > start) tokens.push_back(sv.substr(start, pos - start));
+    }
+
+    struct Entry {
+        uint32_t id = 0;
+        uint32_t level = 0;
+        std::string name;
+    };
+    std::vector<Entry> matched;
+    matched.reserve(items.size());
+    for (const auto& ptr : items) {
+        if (!ptr) continue;
+        const ItemRecord& it = *ptr;
+        if (it.hardcore != params.hardcore) continue;
+        ++out.modeCount;
+        const int lv = static_cast<int>(it.level);
+        if (lv < params.levelMin || lv > params.levelMax) continue;
+        const int rarIdx = query::rarityIndex(it);
+        if (rarIdx >= 0 && rarIdx < 5 && !params.rar[rarIdx]) continue;
+        if (params.socketedOnly && it.materiaRecord.empty()) continue;
+        if (params.ascendedOnly && it.ascendant1.empty() && it.ascendant2.empty()) continue;
+        if (!params.typeLabel.empty() && query::typeLabelOf(it) != params.typeLabel) continue;
+
+        std::string dispName = text::displayName(it);
+        bool allMatch = true;
+        for (std::string_view tok : tokens) {
+            if (!text::containsCI(dispName, tok) &&
+                !text::containsCI(it.baseRecord, tok) &&
+                !text::containsCI(it.prefixRecord, tok) &&
+                !text::containsCI(it.suffixRecord, tok) &&
+                !text::containsCI(it.modifierRecord, tok) &&
+                !text::containsCI(it.materiaRecord, tok) &&
+                !text::containsCI(it.enchantmentRecord, tok) &&
+                !py::matches(dispName, tok)) {
+                allMatch = false;
+                break;
+            }
+        }
+        if (!allMatch) continue;
+        matched.push_back({it.id, it.level, std::move(dispName)});
+    }
+
+    std::sort(matched.begin(), matched.end(), [&](const Entry& a, const Entry& b) {
+        switch (params.sort) {
+        case 1:
+            return a.level != b.level ? a.level < b.level : a.id < b.id;
+        case 2:
+            return a.name != b.name ? a.name < b.name : a.id < b.id;
+        case 3:
+            return a.id > b.id;
+        default:
+            return a.level != b.level ? a.level > b.level : a.id > b.id;
+        }
+    });
+
+    out.ids.reserve(matched.size());
+    for (const auto& e : matched) out.ids.push_back(e.id);
+    out.ok = true;
 }
 
 }  // namespace
@@ -90,6 +166,7 @@ void PanelQueryStore::resetForIdentityChange() {
     typesVer_ = 0;
     typesLoaded_ = false;
     queryFailed_ = false;
+    usingMemoryFallback_ = false;
     queryError_ = DescQueryError::None;
     hasLastFilter_ = false;
     debouncePending_ = false;
@@ -117,6 +194,7 @@ void PanelQueryStore::resetAll() {
     lastFilter_ = {};
     hasLastFilter_ = false;
     queryFailed_ = false;
+    usingMemoryFallback_ = false;
     queryError_ = DescQueryError::None;
     debouncePending_ = false;
     debounceDueMs_ = 0;
@@ -158,16 +236,23 @@ void PanelQueryStore::pollCompleted(const IPanelHost& host, int modeKey, uint64_
 
     appliedSeq_ = worker_->doneSeq;
     appliedVer_ = worker_->doneVer;
+    const bool wasFallback = usingMemoryFallback_;
     if (!worker_->doneOk) {
-        // C05：查询失败时不以空分组覆盖上一次同模式有效列表，明确标示查询异常供重试
         queryFailed_ = true;
         queryError_ = worker_->doneError;
-        worker_->hasDone = false;
-        return;
+        if (!worker_->doneHasFallback) {
+            // 无快照应急结果时保留上一次同模式有效列表，明确标示查询异常供重试
+            worker_->hasDone = false;
+            return;
+        }
+        usingMemoryFallback_ = true;
+    } else {
+        queryFailed_ = false;
+        usingMemoryFallback_ = false;
+        queryError_ = DescQueryError::None;
+        if (wasFallback) invalidateDetailSlots();
     }
 
-    queryFailed_ = false;
-    queryError_ = DescQueryError::None;
     appliedGrouped_ = worker_->doneGrouped;
     if (worker_->doneHasTypes) {
         types_ = std::move(worker_->doneTypes);
@@ -212,6 +297,7 @@ void PanelQueryStore::resetForEmptyVault(int modeKey, uint64_t curVer, uint32_t&
                                          bool& selectedInMatches) {
     // 空库（含全新用户首次安装启动）直接显示干净空列表，绝不向用户弹出「缓存损坏」告警。
     queryFailed_ = false;
+    usingMemoryFallback_ = false;
     queryError_ = DescQueryError::None;
     groups_ = {};
     matchedCount_ = 0;
@@ -268,9 +354,14 @@ void PanelQueryStore::ensureWorkerStarted(const IPanelHost& host) {
             if (seq == 0 || (seq == lastRunSeq && !resetConn)) continue;
             lastRunSeq = seq;
             if (!executeQuery(*st, *runHost, seq, ver, needTypes, params)) {
-                // 切库或写入打断了查询。仅在没有新请求时重试。
-                std::lock_guard<std::mutex> lk(st->mu);
-                if (seq == st->reqSeq) lastRunSeq = 0;
+                // 切库或写入打断了查询：短暂退避避免写入期间空转打满 CPU，同时有新请求或停止信号时立刻唤醒。
+                std::unique_lock<std::mutex> ul(st->mu);
+                if (seq == st->reqSeq) {
+                    lastRunSeq = 0;
+                    st->cv.wait_for(ul, std::chrono::milliseconds(20), [&]() {
+                        return st->stopRequested || st->reqSeq != seq || st->reqResetConn;
+                    });
+                }
             }
         }
     };
@@ -294,7 +385,20 @@ bool PanelQueryStore::executeQuery(WorkerState& state, const IPanelHost& host, u
 
     size_t matchedCount = 0;
     panel::GroupedRows groups;
-    if (ok && !collectMatches(host, res, params, ver, groups, matchedCount)) return true;
+    bool hasFallback = false;
+    if (ok) {
+        if (!collectMatches(host, res, params, ver, groups, matchedCount)) return true;
+    } else {
+        uint64_t snapVer = 0;
+        const auto snap = host.reader().readSnapshot(&snapVer);
+        if (snap && snapVer == ver) {
+            DescQueryIdsResult fbRes;
+            queryFromSnapshotFallback(*snap, params, fbRes);
+            if (collectMatches(host, fbRes, params, ver, groups, matchedCount)) {
+                hasFallback = true;
+            }
+        }
+    }
 
     const double ms = elapsedMs(SteadyClock::now() - started);
     std::lock_guard<std::mutex> lk(state.mu);
@@ -303,13 +407,14 @@ bool PanelQueryStore::executeQuery(WorkerState& state, const IPanelHost& host, u
     state.doneVer = ver;
     state.hasDone = true;
     state.doneOk = ok;
+    state.doneHasFallback = hasFallback;
     state.doneError = ok ? DescQueryError::None : res.error;
     state.doneHasTypes = gotTypes;
     state.doneGrouped = params.grouped;
     state.doneMode = params.hardcore ? 1 : 0;
     state.doneMs = ms;
     if (gotTypes) state.doneTypes = std::move(types);
-    if (ok) {
+    if (ok || hasFallback) {
         state.doneMatchedCount = matchedCount;
         state.doneGroups = std::move(groups);
     }
@@ -390,28 +495,57 @@ const DescQueryRow* PanelQueryStore::listRow(const IPanelHost& host, size_t inde
     constexpr uint64_t kPointRetryBackoffMs = 250;
     const auto& ids = groups_.ids;
     if (index >= ids.size()) return nullptr;
-    if (pageCache_.seq != appliedSeq_ || pageCache_.ver != appliedVer_ ||
-        index < pageCache_.startIdx || index >= pageCache_.startIdx + pageCache_.rows.size()) {
-        if (!allowDbFetch) return nullptr;
-        if (nowMs > 0 && pageCache_.retryAfterMs > 0 && nowMs < pageCache_.retryAfterMs) return nullptr;
+    const bool inRange = pageCache_.seq == appliedSeq_ && pageCache_.ver == appliedVer_ &&
+                         index >= pageCache_.startIdx && index < pageCache_.startIdx + pageCache_.rows.size();
+    const bool needUpgradeFromFallback =
+        inRange && pageCache_.fromFallback && !usingMemoryFallback_ && allowDbFetch &&
+        (nowMs == 0 || pageCache_.retryAfterMs == 0 || nowMs >= pageCache_.retryAfterMs);
+    if (!inRange || needUpgradeFromFallback) {
+        if (!inRange && !allowDbFetch) return nullptr;
+        if (!inRange && nowMs > 0 && pageCache_.retryAfterMs > 0 && nowMs < pageCache_.retryAfterMs) return nullptr;
         constexpr size_t kWindowSize = 256;
-        const size_t start = (index > 64) ? (index - 64) : 0;
+        const size_t start = inRange ? pageCache_.startIdx : ((index > 64) ? (index - 64) : 0);
         const size_t end = std::min(ids.size(), start + kWindowSize);
         std::vector<uint32_t> slice(ids.begin() + start, ids.begin() + end);
         std::vector<DescQueryRow> fetched;
-        if (!host.reader().fetchRows(slice, fetched)) {
+        const bool fetchedFromDb = !usingMemoryFallback_ && host.reader().fetchRows(slice, fetched);
+        if (fetchedFromDb) {
+            pageCache_.rows.assign(slice.size(), {});
+            auto entry = fetched.begin();
+            for (size_t i = 0; i < slice.size() && entry != fetched.end(); ++i) {
+                if (entry->id == slice[i]) pageCache_.rows[i] = std::move(*entry++);
+            }
+            pageCache_.seq = appliedSeq_;
+            pageCache_.ver = appliedVer_;
+            pageCache_.startIdx = start;
+            pageCache_.fromFallback = false;
+            pageCache_.retryAfterMs = 0;
+        } else if (inRange) {
+            // 已有内存应急行：仅推进重试退避，继续返回应急行不让列表闪空
             pageCache_.retryAfterMs = nowMs > 0 ? (nowMs + kPointRetryBackoffMs) : 0;
-            return nullptr;
+        } else {
+            const auto snap = host.reader().readSnapshot();
+            if (!snap) {
+                pageCache_.retryAfterMs = nowMs > 0 ? (nowMs + kPointRetryBackoffMs) : 0;
+                return nullptr;
+            }
+            pageCache_.rows.assign(slice.size(), {});
+            for (size_t i = 0; i < slice.size(); ++i) {
+                if (const auto* item = findPanelItem(snap, slice[i])) {
+                    DescQueryRow row;
+                    row.id = item->id;
+                    row.level = item->level;
+                    row.rarityClass = text::rarityOf(*item);
+                    row.name = text::displayName(*item);
+                    pageCache_.rows[i] = std::move(row);
+                }
+            }
+            pageCache_.seq = appliedSeq_;
+            pageCache_.ver = appliedVer_;
+            pageCache_.startIdx = start;
+            pageCache_.fromFallback = true;
+            pageCache_.retryAfterMs = nowMs > 0 ? (nowMs + kPointRetryBackoffMs) : 0;
         }
-        pageCache_.rows.assign(slice.size(), {});
-        auto entry = fetched.begin();
-        for (size_t i = 0; i < slice.size() && entry != fetched.end(); ++i) {
-            if (entry->id == slice[i]) pageCache_.rows[i] = std::move(*entry++);
-        }
-        pageCache_.seq = appliedSeq_;
-        pageCache_.ver = appliedVer_;
-        pageCache_.startIdx = start;
-        pageCache_.retryAfterMs = 0;
     }
     const size_t offset = index - pageCache_.startIdx;
     return (offset < pageCache_.rows.size() && pageCache_.rows[offset].id == ids[index])
@@ -437,7 +571,8 @@ const ItemRecord* PanelQueryStore::loadDetailSlot(const IPanelHost& host, int sl
     }
     if (slot.valid && slot.id == id && slot.ver == ver) {
         if (slot.record.hardcore != hardcore) return nullptr;
-        if (!slot.linesLoaded && (nowMs == 0 || slot.retryAfterMs == 0 || nowMs >= slot.retryAfterMs)) {
+        if (!usingMemoryFallback_ && !slot.linesLoaded &&
+            (nowMs == 0 || slot.retryAfterMs == 0 || nowMs >= slot.retryAfterMs)) {
             if (host.reader().loadLines(id, slot.record.lines)) {
                 slot.linesLoaded = true;
                 slot.retryAfterMs = 0;
@@ -454,7 +589,7 @@ const ItemRecord* PanelQueryStore::loadDetailSlot(const IPanelHost& host, int sl
         slot.retryAfterMs = 0;
         return nullptr;
     }
-    const bool linesOk = !rec.lines.empty() || host.reader().loadLines(id, rec.lines);
+    const bool linesOk = !rec.lines.empty() || (!usingMemoryFallback_ && host.reader().loadLines(id, rec.lines));
     if (!linesOk && slot.valid && slot.id == id && slot.linesLoaded && slot.record.hardcore == hardcore) {
         // 已有同件有效详情时保留旧展示，退避后重拉新版本，避免瞬态锁库导致详情闪空
         slot.retryAfterMs = nowMs > 0 ? (nowMs + kPointRetryBackoffMs) : 0;

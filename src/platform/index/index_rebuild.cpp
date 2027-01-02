@@ -13,12 +13,14 @@ bool writeSchemaV2TempAndReplace(const std::string& targetPath, size_t count, co
     const auto started = PerfClock::now();
     std::string tmp = targetPath + ".tmp";
     removeDiskFile(tmp);
+    removeDescSidecarFiles(tmp);
 
     sqlite3* db = openDescDb(tmp, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
     if (!db) {
         tmp = targetPath + "." + std::to_string(GetCurrentProcessId()) + "." +
               std::to_string(GetTickCount64()) + ".tmp";
         removeDiskFile(tmp);
+        removeDescSidecarFiles(tmp);
         db = openDescDb(tmp, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
     }
     if (!db) {
@@ -75,7 +77,7 @@ bool writeSchemaV2TempAndReplace(const std::string& targetPath, size_t count, co
                 if (!bindDescIdentity(prior, 2, r)) { ok = false; break; }
                 const int rc = sqlite3_step(prior);
                 if (rc == SQLITE_ROW) {
-                    if (sqlite3_column_bytes(prior, 12) <= 1) ++missingDetails;
+                    if (sqlite3_column_bytes(prior, PriorDescCol::kLinesBlob) <= 1) ++missingDetails;
                     ok = writer.copyCached(r, prior);
                     sqlite3_reset(prior);
                     ++written;
@@ -144,6 +146,7 @@ bool writeSchemaV2TempAndReplace(const std::string& targetPath, size_t count, co
 
     if (!ok) {
         removeDiskFile(tmp);
+        removeDescSidecarFiles(tmp);
         if (infoOut) infoOut->failReason = DescRebuildFailReason::WriteFailed;
         logf("DESC v2 重建失败，保留旧缓存");
         return false;
@@ -163,10 +166,13 @@ bool writeSchemaV2TempAndReplace(const std::string& targetPath, size_t count, co
             std::scoped_lock execLock(indexDb.queryExecMu, indexDb.pointExecMu);
             writerGuard.doneWaiting();
             closeReadersLocked();
+            // 替换主库前清理所有 SQLite 伴生文件（-wal/-shm/-journal），防止旧损坏日志在下次打开时重放污染新库
+            removeDescSidecarFiles(targetPath);
             const std::wstring wtmp = toWidePath(tmp);
             const std::wstring wdst = toWidePath(targetPath);
             if (!wtmp.empty() && !wdst.empty()) moved = replaceDiskFile(wtmp, wdst);
             if (moved) {
+                removeDescSidecarFiles(targetPath);
                 ++indexDb.epoch;
                 indexDb.identityBlocked.store(false);
             }
@@ -174,12 +180,14 @@ bool writeSchemaV2TempAndReplace(const std::string& targetPath, size_t count, co
     }
     if (staleRejected) {
         removeDiskFile(tmp);
+        removeDescSidecarFiles(tmp);
         if (infoOut) infoOut->failReason = DescRebuildFailReason::StaleRejected;
         logf("DESC 异步重建期间装备库发生变更，已放弃覆盖新缓存");
         return false;
     }
     if (!moved) {
         removeDiskFile(tmp);
+        removeDescSidecarFiles(tmp);
         if (infoOut) infoOut->failReason = DescRebuildFailReason::ReplaceFailed;
         logf("DESC v2 原子替换失败 err=%lu，保留旧缓存", GetLastError());
         return false;
@@ -207,16 +215,17 @@ bool descRebuild(const ItemList& items, const std::string& stamp, bool keepUnref
 bool descRebuildStartAsync(std::shared_ptr<const ItemList> items, const std::string& stamp, bool keepUnrefreshed) {
     using namespace store_detail;
     if (indexDb.scope.path.empty() || !items) return false;
+    std::shared_ptr<DescRebuildShared> shared = indexDb.rebuild.shared;
     std::thread oldWorker;
     {
-        std::lock_guard<std::mutex> lk(indexDb.rebuild.mu);
-        if (indexDb.rebuild.running) return false;
+        std::lock_guard<std::mutex> lk(shared->mu);
+        if (shared->running) return false;
         if (indexDb.rebuild.worker.joinable()) oldWorker = std::move(indexDb.rebuild.worker);
-        indexDb.rebuild.active = true;
-        indexDb.rebuild.running = true;
-        indexDb.rebuild.ok = false;
-        indexDb.rebuild.elapsedMs = 0.0;
-        indexDb.rebuild.info = {};
+        shared->active = true;
+        shared->running = true;
+        shared->ok = false;
+        shared->elapsedMs = 0.0;
+        shared->info = {};
     }
     if (oldWorker.joinable()) oldWorker.join();
 
@@ -238,23 +247,29 @@ bool descRebuildStartAsync(std::shared_ptr<const ItemList> items, const std::str
         startEpoch = indexDb.epoch;
         startVaultId = indexDb.scope.vaultId;
     }
+    if (targetPath.empty()) {
+        std::lock_guard<std::mutex> lk(shared->mu);
+        shared->active = false;
+        shared->running = false;
+        return false;
+    }
 
-    std::thread t([items = std::move(items), frozenTypes = std::move(frozenTypes), targetPath = std::move(targetPath),
-                   stamp, keepUnrefreshed, startEpoch, startVaultId]() {
+    std::thread t([shared, items = std::move(items), frozenTypes = std::move(frozenTypes),
+                   targetPath = std::move(targetPath), stamp, keepUnrefreshed, startEpoch, startVaultId]() {
         const auto started = PerfClock::now();
         DescRebuildInfo info;
         const bool ok = writeSchemaV2TempAndReplace(
             targetPath, items->size(), [&](size_t i) { return (*items)[i].get(); }, stamp, keepUnrefreshed,
             &frozenTypes, &startEpoch, startVaultId, &info);
         const double ms = perfMs(PerfClock::now() - started);
-        std::lock_guard<std::mutex> lk(indexDb.rebuild.mu);
-        indexDb.rebuild.ok = ok;
-        indexDb.rebuild.elapsedMs = ms;
-        indexDb.rebuild.info = std::move(info);
-        indexDb.rebuild.running = false;
+        std::lock_guard<std::mutex> lk(shared->mu);
+        shared->ok = ok;
+        shared->elapsedMs = ms;
+        shared->info = std::move(info);
+        shared->running = false;
     });
     {
-        std::lock_guard<std::mutex> lk(indexDb.rebuild.mu);
+        std::lock_guard<std::mutex> lk(shared->mu);
         indexDb.rebuild.worker = std::move(t);
     }
     return true;
@@ -262,31 +277,39 @@ bool descRebuildStartAsync(std::shared_ptr<const ItemList> items, const std::str
 
 bool descRebuildPoll(bool& running, bool& ok, double* elapsedMs, DescRebuildInfo* infoOut) {
     using namespace store_detail;
+    std::shared_ptr<DescRebuildShared> shared = indexDb.rebuild.shared;
     std::thread toJoin;
     bool finished = false;
     {
-        std::lock_guard<std::mutex> lk(indexDb.rebuild.mu);
-        if (!indexDb.rebuild.active) {
+        std::lock_guard<std::mutex> lk(shared->mu);
+        if (!shared->active) {
             running = false;
             ok = false;
             if (infoOut) *infoOut = {};
             return false;
         }
-        if (indexDb.rebuild.running) {
+        if (shared->running) {
             running = true;
             ok = false;
             return true;
         }
         running = false;
-        ok = indexDb.rebuild.ok;
-        if (elapsedMs) *elapsedMs = indexDb.rebuild.elapsedMs;
-        if (infoOut) *infoOut = std::move(indexDb.rebuild.info);
-        indexDb.rebuild.active = false;
+        ok = shared->ok;
+        if (elapsedMs) *elapsedMs = shared->elapsedMs;
+        if (infoOut) *infoOut = std::move(shared->info);
+        shared->active = false;
         if (indexDb.rebuild.worker.joinable()) toJoin = std::move(indexDb.rebuild.worker);
         finished = true;
     }
     if (finished && toJoin.joinable()) toJoin.join();
     return true;
+}
+
+bool descRebuildRunning() {
+    using namespace store_detail;
+    std::shared_ptr<DescRebuildShared> shared = indexDb.rebuild.shared;
+    std::lock_guard<std::mutex> lk(shared->mu);
+    return shared->running;
 }
 
 }  // namespace gdia

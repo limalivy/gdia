@@ -204,7 +204,8 @@ void drawReturnButton(IPanelHost& host, const PanelWorldView& world, const ItemR
         const float availRight = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
         if (ImGui::GetItemRectMax().x + 12.0f + width <= availRight) ImGui::SameLine(0.0f, 12.0f);
     }
-    ImGui::BeginDisabled(blocked || refreshing || requested || stacked || crossMod);
+    (void)refreshing;
+    ImGui::BeginDisabled(blocked || requested || stacked || crossMod);
     if (primaryButton(label)) host.requestInsert(item.id);
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
@@ -217,8 +218,6 @@ void drawReturnButton(IPanelHost& host, const PanelWorldView& world, const ItemR
         else if (crossMod)
             ImGui::SetTooltip("该装备来自「%s」，当前世界为「%s」，请切换回对应世界后再取回。",
                               modDisplayLabel(item.mod).c_str(), modDisplayLabel(world.activeMod).c_str());
-        else if (refreshing)
-            ImGui::SetTooltip("正在刷新装备属性缓存，请等待完成后再取回。");
         else if (blocked)
             ImGui::SetTooltip("存档当前处于只读保护状态，请先查看顶部提示处理后再取回。");
     }

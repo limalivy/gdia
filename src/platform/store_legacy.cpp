@@ -148,27 +148,8 @@ VaultEngine::LegacyUpgradeOutcome VaultEngine::tryUpgradeLegacySingleGsv(std::ve
     }
 
     // 切换内存态至新 6 槽（gen=2, activeSet=0）
-    vaultCommitted_ = true;
-    activeSet_ = 0;
-    activeWalSlot_ = 1;
-    vaultId_ = vaultId;
-    generation_ = 2;
-    snapshotId_ = snap2;
-    contentHash_ = mergedHash;
-    mainItemCount_ = static_cast<uint32_t>(mergedPayloads.size());
-    nextId_ = mergedNextId;
-    mainBaseNextId_ = mergedNextId;
-    mainPayloads_ = std::move(mergedPayloads);
-    walItems_.clear();
-    walRemoved_.clear();
-    walSeq_ = 0;
-    walRecordCount_ = 0;
-    walNeedsCheckpoint_ = false;
-    walBytes_ = makeEmptyWalV2Bytes(vaultId_, generation_, snapshotId_, contentHash_, mainItemCount_, mainBaseNextId_);
-    writable_ = true;
-    loadedCleanly_ = true;
-    hasDisplaySnapshot_ = true;
-    updateActiveDisplayPath();
+    commitCleanSnapshotState(0, vaultId, 2, snap2, mergedHash, mergedNextId, std::move(mergedPayloads),
+                             /*markWritableAndClean=*/true);
 
     decodeAllFromTable(mainPayloads_, out);
     logf("UPGRADE 已无感完成旧版单槽存档升级（%s，共 %zu 件，含旧日志 %zu 条，vaultId=%llu）",

@@ -10,6 +10,8 @@ namespace gdia::desc_refresh {
 void startRefresh();
 void stepRefresh();
 void processDescRepair();
+// P0/P1 高优先级操作（存装备、取装备、删除、切库）前调用：立即中止正在进行的缓存刷新/修复让路。
+void cancelIfRunning(const char* reason);
 
 bool canRefresh();
 bool busy();

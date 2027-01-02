@@ -1,5 +1,5 @@
-// 跨模块共享运行态与通知回调唯一存储实现：零裸 extern 全局变量、零 volatile long。
-#include "app/runtime_state.h"
+// 跨模块共享运行态唯一存储实现：零裸 extern 全局变量、零 volatile long、零平台头依赖。
+#include "core/runtime_state.h"
 
 #include <atomic>
 #include <mutex>
@@ -13,6 +13,8 @@ struct RuntimeStateStore {
     std::atomic<bool> worldAlive{false};
     std::atomic<bool> hardcore{false};
     std::atomic<bool> stashOpen{false};
+    std::atomic<bool> storeInitialized{false};
+    std::atomic<bool> refreshBusy{false};
     std::atomic<long> captured{0};
     std::atomic<long> returned{0};
 
@@ -57,6 +59,12 @@ void setHardcore(bool hc) { g_rt.hardcore.store(hc, std::memory_order_release); 
 
 bool stashOpen() { return g_rt.stashOpen.load(std::memory_order_acquire); }
 void setStashOpen(bool open) { g_rt.stashOpen.store(open, std::memory_order_release); }
+
+bool storeInitialized() { return g_rt.storeInitialized.load(std::memory_order_acquire); }
+void setStoreInitialized(bool initialized) { g_rt.storeInitialized.store(initialized, std::memory_order_release); }
+
+bool refreshBusy() { return g_rt.refreshBusy.load(std::memory_order_acquire); }
+void setRefreshBusy(bool busy) { g_rt.refreshBusy.store(busy, std::memory_order_release); }
 
 long capturedCount() { return g_rt.captured.load(std::memory_order_acquire); }
 void incrementCaptured() { g_rt.captured.fetch_add(1, std::memory_order_acq_rel); }
@@ -103,6 +111,8 @@ void resetForTest() {
     g_rt.worldAlive.store(false, std::memory_order_release);
     g_rt.hardcore.store(false, std::memory_order_release);
     g_rt.stashOpen.store(false, std::memory_order_release);
+    g_rt.storeInitialized.store(false, std::memory_order_release);
+    g_rt.refreshBusy.store(false, std::memory_order_release);
     g_rt.captured.store(0, std::memory_order_release);
     g_rt.returned.store(0, std::memory_order_release);
     setCaptureReady(false);

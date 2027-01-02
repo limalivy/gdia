@@ -12,11 +12,11 @@
 
 | 位置 | 职责 |
 | --- | --- |
-| `src/app/` | 初始化、运行态总线（`runtime_state.h` / `state.cpp`）、通知通道（`notify.h`）、实机面板宿主（`live_panel_host`）、实机与沙盒副本共用的读取（`panel_reader`）、存档和缓存提示（`store_messages`）、异步托盘告警与游戏线程每帧调度（`frame.cpp`） |
+| `src/app/` | 初始化（`main.cpp`）、实机面板宿主（`live_panel_host`）、实机与沙盒副本共用的读取（`panel_reader`）与游戏线程每帧调度（`frame.cpp`） |
 | `src/game/` | 游戏 ABI 单一事实源（`abi/version_spec.h`、`abi/msvc_abi.h`）、游戏接口（`ports/{object_lifecycle,world_port,stash_port,item_port,abi_guard,abi_self_test}`）、25 项符号解析、6 个游戏钩子，以及按职责拆分的业务模块（`world_resources`、`vault_session`、`item_transfer`、`desc_refresh`、`loot_filter_service`） |
-| `src/core/` | 库存、不可变只读快照、拼音与属性筛选、属性对比、会话状态、地面过滤纯判定、纯存储状态类型（`store_types.h`）、纯本机偏好结构（`user_prefs.h`）、提示编号（`error_codes.h`）、只读查询（`query_types.h` / `query_port.h`）和写入接口（`store_port.h`） |
-| `src/platform/` | 2 GSV + 4 WAL 极简双槽存储（`store_codec` / `store_backend` / `store_vault`）、单件编码（`item_codec`）、旧档升级与导入（`store_legacy` / `store_import`）、SQLite schema v2（`index/`）、统一本机偏好（`user_prefs.{h,cpp}`）、Steam Cloud（版本化接口自动扫描）、日志、游戏资源（ARZ/ARC）和按需 LRU 图标 |
-| `src/ui/` | D3D11 交换链渲染（`present.cpp`）、宿主解耦面板层（`panel_host.h` / `panel_query` / `panel_filters` / `panel_banners` / `panel_widgets.cpp` / `panel_popups` / `panel`）、Win32/DirectInput 8 输入（`input.cpp` / `dinput_hook.cpp` / `input_gate.h`）、IMM32 底部候选栏与悬浮提示 |
+| `src/core/` | 库存、不可变只读快照、跨模块共享运行态（`runtime_state.{h,cpp}`）、通知声明（`notify.h`）、存档和缓存提示文案（`store_messages.{h,cpp}`）、拼音与属性筛选、属性对比、会话状态、地面过滤纯判定、纯存储状态类型（`store_types.h`）、纯本机偏好结构（`user_prefs.h`）、提示编号（`error_codes.h`）、只读查询（`query_types.h` / `query_port.h`）和写入接口（`store_port.h`） |
+| `src/platform/` | 2 GSV + 4 WAL 极简双槽存储（`store_codec` / `store_backend` / `store_vault`）、单件编码（`item_codec`）、旧档升级与导入（`store_legacy` / `store_import`）、SQLite schema v2（`index/`，含 `index_schema.h`）、统一本机偏好（`user_prefs.{h,cpp}`）、Steam Cloud（版本化接口自动扫描）、日志、游戏资源（ARZ/ARC）和按需 LRU 图标 |
+| `src/ui/` | D3D11 交换链渲染（`present.cpp`）、宿主解耦面板层（`panel_host.h` / `panel_view_state.h` / `panel_query` / `panel_filters` / `panel_banners` / `panel_widgets` / `panel_popups` / `panel_comparison` / `panel`）、Win32/DirectInput 8 输入（`input.cpp` / `dinput_hook.cpp` / `input_gate.h`）、IMM32 底部候选栏与悬浮提示 |
 | `src/proxy/` | x64 `d3dcompiler_43.dll` 代理及 17 项导出尾跳转发 |
 | `tests/`、`tools/` | 离线测试、安装、ABI 校验、冒烟与迁移工具 |
 | `research/` | 历史导出表、逆向资料和早期渲染示例 |
@@ -56,6 +56,10 @@
 
 - 使用 C++17，避免对异常和 C++ RTTI 的依赖。注释、日志、提交信息用中文。产品日志统一走 `gdia::logf`。
 - 优先使用已有的小函数和类型，保持改动范围与任务一致。发现无关死代码时在结果中说明，留待单独处理。
+- **防过度防御与务实容错原则**：
+  - **正常玩家场景优先**：绝大部分正常场景下必须行为稳定、流畅、无卡顿；禁止为非人类操作（如刚进世界前十几/几十帧开仓存装、半秒内切完世界）、极微概率理论竞态或同线程内本不存在的并发空窗堆砌复杂防御代码、加锁或膨胀状态机。
+  - **不丢装备底线，优先交回游戏而非锁死盒子**：极小概率遇到无法确认或无法入库的异常时，底线是不损失用户装备——入库失败或前置条件未就绪时直接返回 `false` 交回游戏原流程（装备照常留在共享仓库或进入角色背包），避免动辄锁死全库只读；非核心辅助能力（如装备描述文本、图标、地面过滤）缺失或异常时仅做局部降级，不得牵连核心存取。
+  - **克制架构洁癖与过早抽象**：代码结构调整与代码审查只针对真实维护痛点与易出 Bug 处，不为不存在的未来需求提前拆空壳接口或重型框架；评审并发/时序问题前须先核实真实线程模型（《恐怖黎明》窗口、`GameEngine::Update` 与 DXGI `Present` 同在主线程）与触发概率，明确区分真问题与过度防御。
 - `core/` 只依赖可移植类型和存储端口，禁止平台及 UI 头文件。公共 ABI 常量与能力位集中在 `src/game/abi/version_spec.h`（零内部成员偏移），跨 ABI 结构集中在 `src/game/abi/msvc_abi.h`，游戏 API 集中在 `game::api()`，符号在 `kSymbols` 登记，外部交互封装在 `src/game/ports/`，业务由 `src/game/{world_resources,vault_session,item_transfer,desc_refresh,loot_filter_service}.cpp` 与 `app/frame.cpp` 分工编排（严禁绕过 `ports/` 直接访问 `game::api()` 或硬编码偏移）。面板层 `src/ui/panel*.{h,cpp}` 只通过 `IPanelHost` 访问宿主能力，严禁引入 Win32/D3D11/`gdia.h`/`game/*`/`platform/*`/`app/*`。
 - 优先使用导出修饰名，禁止任何非零硬编码回退 RVA（`kSymbols` 的 `rva` 必须为 `0`）。无导出名且可选的功能须按 `required=false` 降级。新增或修改游戏接口/Hook 前须核对 MSVC x64 ABI：按值返回非平凡类/结构时 `RDX` 为隐式 `sret` 输出指针、显式参数从 `R8` 起；MSVC `std::basic_string` SSO 必须按 `cap < 16` / `cap < 8` 判定而非 `size`；多继承 `Item` 主虚表为 `??_7<Cls>@GAME@@6BObject@1@@`；重建副本须对照 `ItemEquipment::InitializeItem` 与 `WriteProperties`。适配新版本前完整阅读 [符号维护手册](docs/symbols.md)。
 - 每次适配新游戏大版本，先运行 `.\tools\verify-game-abi.ps1 -RequireGame` 一键扫描失效符号（含候选替代）、全部 `Item` 族主虚表槽位与 `ItemReplicaInfo`/`GameTextLine`/地面拾取 2 钩子链路；需要更新参考基线时同步更新 `game-version.json` 和 `README.md` 的已验证版本号，并运行 `.\tools\check-game-version.ps1` 与 `.\tools\verify-game-abi.ps1 -RequireGame` 双重核对。游戏原始 DLL 只在本机读取，禁止提交或上传到仓库、CI 和发布包。
@@ -68,7 +72,7 @@
 
 - 保持普通用户权限。禁止引入服务、驱动或系统级注入，禁止修改 Steam 配置、清单、overlay DLL。
 - 游戏进程启动满 **15 秒**再初始化 overlay。x64 `d3dcompiler_43.dll` 必须完整转发 **17** 个导出（使用 x64 尾跳桩完整保留含 11 参 `D3DCompile` 在内的全部栈参数；注意勿换用 `psapi.dll`/`dxgi.dll` 等位于内核 `\KnownDlls` 的 DLL）。
-- 预检、符号解析或必需钩子安装失败时立即回滚停用并通过 Windows 托盘气泡提醒用户（不抢焦点、不切全屏）。运行期采用三层自保护：启动 `preflight()` 校验必需导出与节区属性 → `GuardedReplica`（128 B 尾部哨兵）与 `GameTextLineW` 严格内存范围校验 → 进世界一次性活体自检（出生盐袋 + 前缀 + 附魔）；任一层检测到不兼容立即锁存统一只读保护（`abiReadOnlyLock()`）并弹出游戏内红色提示与托盘气泡。安装渲染钩子时另查交换链槽位归属。
+- 预检、符号解析或必需钩子安装失败时立即回滚停用并通过 Windows 托盘气泡提醒用户（不抢焦点、不切全屏）。运行期采用三层自保护：启动 `preflight()` 校验必需导出与节区属性 → `GuardedReplica`（128 B 尾部哨兵）与 `GameTextLineW` 严格内存范围校验 → 进世界一次性活体自检（出生盐袋 + 前缀 + 附魔）；当核心结构（`ItemReplicaInfo`、核心语义漂移 `E131` 等）检测到不兼容时锁存统一只读保护（`abiReadOnlyLock()`）并弹出游戏内红色提示与托盘气泡，而展示文本异常（`DisplayText` 布局/步长异常 `E108`–`E110`/`E122`/`E123`/`E127`–`E130`）与可选辅助能力缺失仅做局部降级、绝不阻塞核心存/取装备。核心操作严格遵循 **存装备（P0）> 取装备（P1）> 找装备（P2）> 其他辅助功能（P3）** 的优先级隔离：P3 刷新/修复遇 P0/P1 操作自动让路中止，SQLite 检索缓存异常时面板自动切换只读内存快照应急浏览与取回，且设置面板提供常驻「强制重建索引」（零复用重建 + 清理 `-wal`/`-shm`/`-journal` 伴生文件 + 触发 ARZ/ARC/图标缓存重载）。安装渲染钩子时另查交换链槽位归属。
 - 保留后缓冲身份检查、`ResizeBuffers` 清理和设备丢失后停用逻辑。切分辨率和全屏切换的边界见 [D3D11 渲染安全](DESIGN.md#d3d11-渲染安全)。
 - 中文输入只走 **IMM32 + 面板底部自绘候选与状态栏**（全屏与窗口模式一致，支持翻页）。禁止移动或隐藏系统输入法窗口，禁止重新采用已失败的 TSF 路线。使用游戏自己的光标，禁止 ImGui 软光标和 `SetCursor`。
 - 游戏对象生命周期遵循**谁托管、谁回收**：`Item::CreateItem` 创建的临时物品由 `Engine.dll` 的 `ObjectManager` 托管，仅允许对未交付给游戏世界/仓库的临时物品调用导出的 `ObjectManager::DestroyObjectEx` 交还引擎延迟销毁队列，严禁通过内部虚表直接调用析构或手工释放对象内存。详见 [游戏对象生命周期](DESIGN.md#游戏对象生命周期)。

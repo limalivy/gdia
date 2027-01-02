@@ -660,13 +660,13 @@ void testSession() {
     s = step(s, inWorld, false, false);
     CHECK(s.visible);
 
-    // 重建期间：ESC 与 F8 都无效
+    // 重建期间（P3）：ESC 与 F8 均不受阻塞，允许玩家随时开关面板存取装备
     World busy = inWorld;
     busy.refreshBusy = true;
     s = step(State{true, true}, busy, false, true);
-    CHECK(s.wanted);
+    CHECK(!s.wanted && !s.visible);
     s = step(State{}, busy, true, false);
-    CHECK(!s.wanted);
+    CHECK(s.wanted && s.visible);
 
     // 正常 ESC 收起
     s = step(State{true, true}, inWorld, false, true);

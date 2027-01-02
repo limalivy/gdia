@@ -6,6 +6,7 @@
 #include "core/query_port.h"
 #include "core/store_port.h"
 #include "core/text.h"
+#include "platform/index/index_db.h"
 #include "platform/log.h"
 #include "platform/steam_cloud.h"
 #include "platform/store_control.h"
@@ -688,6 +689,142 @@ void testStressScale(const std::string& workDir, size_t count) {
     printf("  PASS: %zu 件压测与零漏查验证全部通过\n", count);
 }
 
+void testDeleteNoSyncVacuumAndResetStopsRebuild(const std::string& work) {
+    printf("[4] 测试单件删除不触发主线程同步 VACUUM 及 descOpen(reset) 停后台重建...\n");
+    const std::string dir = work + "\\delete-vacuum-reset";
+    makeDir(dir);
+    const std::string descPath = dir + "\\items.desc.db";
+    DeleteFileA(descPath.c_str());
+
+    gdia::store_detail::descOpen({descPath, 4242, true});
+    std::vector<gdia::ItemRecord> items;
+    items.reserve(240);
+    for (uint32_t i = 1; i <= 240; ++i) {
+        gdia::ItemRecord r;
+        r.id = i;
+        r.hardcore = false;
+        r.level = 94;
+        r.baseRecord = "records/items/gearhead/d001_helm.dbr";
+        r.name = "长属性测试头盔 #" + std::to_string(i);
+        for (int k = 0; k < 25; ++k) {
+            r.lines.push_back({19, "+120% 火焰伤害 / 额外填充文本用于产生足够多的数据页 " + std::to_string(k)});
+        }
+        items.push_back(std::move(r));
+    }
+
+    auto snap = std::make_shared<gdia::ItemList>();
+    snap->reserve(items.size());
+    for (const auto& r : items) snap->push_back(std::make_shared<const gdia::ItemRecord>(r));
+    require(gdia::descRebuild(*snap, "stamp-v4", false), "初始建库成功");
+
+    // 删除 200 件（使 freelist_count >= 16 且占比过半），单件 descDelete 不应在主线程同步执行 VACUUM
+    for (uint32_t i = 1; i <= 200; ++i) {
+        require(gdia::descDelete(i), "单件删除成功");
+    }
+    auto queryFreelist = [&]() -> int64_t {
+        sqlite3* db = nullptr;
+        require(sqlite3_open_v2(descPath.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK, "只读打开检查页");
+        sqlite3_stmt* st = nullptr;
+        int64_t freePages = -1;
+        if (sqlite3_prepare_v2(db, "PRAGMA freelist_count", -1, &st, nullptr) == SQLITE_OK &&
+            sqlite3_step(st) == SQLITE_ROW) {
+            freePages = sqlite3_column_int64(st, 0);
+        }
+        sqlite3_finalize(st);
+        sqlite3_close(db);
+        return freePages;
+    };
+    const int64_t freeAfterDelete = queryFreelist();
+    require(freeAfterDelete >= 16, "单件 descDelete 后不应同步 VACUUM（空闲页应留待启动整理）");
+
+    // 启动加载 descFill 应对完整库执行空闲页回收
+    std::vector<gdia::ItemRecord> remaining(items.begin() + 200, items.end());
+    std::string stampOut;
+    require(gdia::descFill(remaining, stampOut), "descFill 启动加载成功");
+    const int64_t freeAfterFill = queryFreelist();
+    require(freeAfterFill == 0, "descFill 启动加载应整理并回收全部空闲页");
+
+    // 后台异步重建进行中调用 descOpen(..., reset=true) 必须先等待线程结束并干净删除旧文件与全部伴生文件
+    require(gdia::descRebuildStartAsync(snap, "stamp-reset", false), "启动后台异步重建");
+    auto writeGarbage = [](const std::string& p) {
+        FILE* f = fopen(p.c_str(), "wb");
+        require(f != nullptr, "写入伴生测试文件");
+        fwrite("GARBAGE_SIDECAR", 1, 15, f);
+        fclose(f);
+    };
+    writeGarbage(descPath + "-wal");
+    writeGarbage(descPath + "-shm");
+    writeGarbage(descPath + "-journal");
+    gdia::store_detail::descOpen({descPath, 9999, true}, /*reset=*/true);
+    require(GetFileAttributesA(descPath.c_str()) == INVALID_FILE_ATTRIBUTES &&
+                GetFileAttributesA((descPath + "-wal").c_str()) == INVALID_FILE_ATTRIBUTES &&
+                GetFileAttributesA((descPath + "-shm").c_str()) == INVALID_FILE_ATTRIBUTES &&
+                GetFileAttributesA((descPath + "-journal").c_str()) == INVALID_FILE_ATTRIBUTES,
+            "descOpen(reset=true) 应等待后台重建退出并彻底删除旧缓存与全部 -wal/-shm/-journal 伴生文件");
+    gdia::store_detail::descShutdown();
+    printf("  PASS: 单件删除无同步 VACUUM（删除后空闲页=%lld → 启动整理后=%lld）与 reset 停重建全部通过\n",
+           static_cast<long long>(freeAfterDelete), static_cast<long long>(freeAfterFill));
+}
+
+void testForcedRebuildSidecarAndDirtyLogicalCleanup(const std::string& work) {
+    printf("[5] 测试 F5 强制重建清理 SQLite 伴生文件与逻辑脏数据...\n");
+    const std::string dir = work + "\\force-rebuild-f5";
+    makeDir(dir);
+    const std::string dbPath = dir + "\\items.desc.db";
+    DeleteFileA(dbPath.c_str());
+
+    gdia::store_detail::descOpen({dbPath, 5151, true});
+    gdia::ItemRecord item = makeItem(1, false, 94, "records/items/gearhead/f5_helm.dbr", "", "", "", "", "",
+                                     {{7, "干净测试头盔"}, {19, "+50% 火焰伤害"}});
+    auto snapWithLines = std::make_shared<gdia::ItemList>();
+    snapWithLines->push_back(std::make_shared<const gdia::ItemRecord>(item));
+    require(gdia::descRebuild(*snapWithLines, "f5-stamp", false), "初始写入正常缓存库");
+    gdia::descCloseQueryConn();
+
+    // 1) 在有效 SQLite 库中注入逻辑脏数据（合法数据库但名称与属性行已被错乱污染）
+    {
+        sqlite3* db = nullptr;
+        require(sqlite3_open_v2(dbPath.c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK, "打开注入逻辑脏数据");
+        require(sqlite3_exec(db, "UPDATE item_desc SET name='DIRTY_GARBAGE', search_text='dirty_garbage' WHERE id=1",
+                             nullptr, nullptr, nullptr) == SQLITE_OK,
+                "写入逻辑脏名称");
+        sqlite3_close(db);
+    }
+    // 2) 同时植入损坏的 -wal / -shm / -journal 伴生文件
+    for (const char* suf : {"-wal", "-shm", "-journal"}) {
+        FILE* f = fopen((dbPath + suf).c_str(), "wb");
+        require(f != nullptr, "植入损坏伴生文件");
+        fwrite("CORRUPT_SIDECAR_DATA_1234567890", 1, 31, f);
+        fclose(f);
+    }
+
+    // 3) 以内存无 lines 骨架执行 keepUnrefreshed=false 强制重建（模拟「强制重建索引」）
+    gdia::ItemRecord bare = item;
+    bare.name.clear();
+    bare.lines.clear();
+    auto snapBare = std::make_shared<gdia::ItemList>();
+    snapBare->push_back(std::make_shared<const gdia::ItemRecord>(bare));
+    require(gdia::descRebuild(*snapBare, "", /*keepUnrefreshed=*/false), "强制零复用重建成功");
+
+    // 4) 验证伴生文件已 100% 清除、逻辑脏数据彻底消失、装备可正常查出
+    for (const char* suf : {"-wal", "-shm", "-journal"}) {
+        require(GetFileAttributesA((dbPath + suf).c_str()) == INVALID_FILE_ATTRIBUTES,
+                "强制重建替换后不得残留任何 SQLite 伴生文件");
+    }
+    gdia::DescQueryParams pDirty;
+    pDirty.search = "dirty_garbage";
+    gdia::DescQueryIdsResult rDirty;
+    require(gdia::descQueryIds(pDirty, rDirty) && rDirty.ok && rDirty.ids.empty(),
+            "强制重建后旧库逻辑脏数据被彻底清除");
+    gdia::DescQueryParams pAll;
+    gdia::DescQueryIdsResult rAll;
+    require(gdia::descQueryIds(pAll, rAll) && rAll.ok && rAll.ids == std::vector<uint32_t>{1},
+            "强制重建后新库打开无错误且全部装备可正常查出");
+
+    gdia::store_detail::descShutdown();
+    printf("  PASS: F5 伴生文件清理与逻辑脏数据零复用清除全部通过\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -702,6 +839,8 @@ int main(int argc, char** argv) {
     testEquivalenceSuite(work);
     testLegacyMigrationAndAsyncConcurrency(work);
     testStressScale(work, fullStress ? 500000 : 10000);
+    testDeleteNoSyncVacuumAndResetStopsRebuild(work);
+    testForcedRebuildSidecarAndDirtyLogicalCleanup(work);
 
     printf("SQLite 全量查询等价性、异步落盘与压测全部通过\n");
     return 0;

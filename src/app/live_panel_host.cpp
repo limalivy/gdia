@@ -3,13 +3,14 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
-#include "app/runtime_state.h"
-#include "app/store_messages.h"
+#include "core/runtime_state.h"
+#include "core/store_messages.h"
 #include "core/library.h"
 #include "app/panel_reader.h"
 #include "game/desc_refresh.h"
 #include "game/item_transfer.h"
 #include "game/loot_filter_service.h"
+#include "game/ports/abi_guard.h"
 #include "game/vault_session.h"
 #include "game/world_resources.h"
 #include "gdia.h"
@@ -41,7 +42,7 @@ public:
 
         size_t nNorm = 0, nHard = 0;
         lib::countByMode(nNorm, nHard);
-        s.vault.storeInitialized = storeInitialized();
+        s.vault.storeInitialized = runtime::storeInitialized();
         s.vault.dataVersion = lib::version();
         s.vault.generation = lib::generation();
         s.vault.totalCount = lib::count();
@@ -63,6 +64,8 @@ public:
         s.refresh.repairStatus = desc_refresh::repairStatus();
         if (s.refresh.repairStatus == DescRepairStatus::Failed)
             s.refresh.repairFailMessage = messages::repairText(desc_refresh::repairFailure());
+        if (const char* dtCode = game::ports::displayTextDegradeCode())
+            s.refresh.displayTextDegradeCode = dtCode;
 
         s.deletion.status = vault::deleteStatus();
         if (const char* delFail = vault::deleteFailMessage()) {

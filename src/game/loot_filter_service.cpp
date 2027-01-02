@@ -4,8 +4,8 @@
 #include <atomic>
 #include <mutex>
 
-#include "app/runtime_state.h"
 #include "core/library.h"
+#include "core/runtime_state.h"
 #include "game/ports/abi_guard.h"
 #include "game/ports/item_port.h"
 #include "game/ports/world_port.h"
@@ -84,7 +84,7 @@ void onWorldAliveChanged(bool /*alive*/) {
 
 bool shouldForceShowGroundItem(const void* item) {
     if (!item || !g_lf.active.load(std::memory_order_acquire)) return false;
-    if (!storeInitialized() || !runtime::worldAlive()) return false;
+    if (!runtime::storeInitialized() || !runtime::worldAlive()) return false;
     if (game::ports::abiReadOnlyLock() || !world_resources::gameDataLoaded()) return false;
 
     const uint32_t oid = game::ports::objectIdOf(item);

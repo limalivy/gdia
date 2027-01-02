@@ -134,16 +134,17 @@ IndexWriter::~IndexWriter() {
 }
 
 bool IndexWriter::copyCached(const ItemRecord& r, sqlite3_stmt* prior) {
-    if (!bindDescIdentity(sDesc, 12, r)) return false;
+    if (!bindDescIdentity(sDesc, InsertDescBind::kContentKey, r)) return false;
     bool ok = true;
-    for (int j = 0; j < 11; ++j) sqlite3_bind_value(sDesc, j + 1, sqlite3_column_value(prior, j));
+    for (int j = 0; j < PriorDescCol::kItemDescCopyCount; ++j)
+        sqlite3_bind_value(sDesc, j + 1, sqlite3_column_value(prior, j));
     sqlite3_bind_int64(sStat, 1, r.id);
-    if (sqlite3_column_type(prior, 11) == SQLITE_BLOB) {
-        sqlite3_bind_value(sStat, 2, sqlite3_column_value(prior, 11));
+    if (sqlite3_column_type(prior, PriorDescCol::kStatsBlob) == SQLITE_BLOB) {
+        sqlite3_bind_value(sStat, 2, sqlite3_column_value(prior, PriorDescCol::kStatsBlob));
     } else {
         std::vector<TextLine> decoded;
-        const auto* blobPtr = static_cast<const uint8_t*>(sqlite3_column_blob(prior, 12));
-        const int blobLen = sqlite3_column_bytes(prior, 12);
+        const auto* blobPtr = static_cast<const uint8_t*>(sqlite3_column_blob(prior, PriorDescCol::kLinesBlob));
+        const int blobLen = sqlite3_column_bytes(prior, PriorDescCol::kLinesBlob);
         if (blobPtr && blobLen > 0)
             descDecodeLinesBlob(blobPtr, static_cast<size_t>(blobLen), decoded);
         descEncodeStatsBlob(decoded, statsBlob);
@@ -151,7 +152,7 @@ bool IndexWriter::copyCached(const ItemRecord& r, sqlite3_stmt* prior) {
                           SQLITE_TRANSIENT);
     }
     sqlite3_bind_int64(sDet, 1, r.id);
-    sqlite3_bind_value(sDet, 2, sqlite3_column_value(prior, 12));
+    sqlite3_bind_value(sDet, 2, sqlite3_column_value(prior, PriorDescCol::kLinesBlob));
     for (auto* st : {sDesc, sStat, sDet}) {
         if (sqlite3_step(st) != SQLITE_DONE) ok = false;
         sqlite3_reset(st);
@@ -160,7 +161,7 @@ bool IndexWriter::copyCached(const ItemRecord& r, sqlite3_stmt* prior) {
 }
 
 bool IndexWriter::write(const ItemRecord& r, std::string_view typeSv) {
-    if (!bindDescIdentity(sDesc, 12, r)) return false;
+    if (!bindDescIdentity(sDesc, InsertDescBind::kContentKey, r)) return false;
     bool ok = true;
     const std::string dispName = text::displayName(r);
     const uint32_t rarCls = text::rarityOf(r);
@@ -170,17 +171,17 @@ bool IndexWriter::write(const ItemRecord& r, std::string_view typeSv) {
     descBuildSearchText(r, dispName, searchText);
     descEncodeStatsBlob(r.lines, statsBlob);
     descEncodeLinesBlob(r.lines, linesBlob);
-    sqlite3_bind_int64(sDesc, 1, r.id);
-    sqlite3_bind_int(sDesc, 2, r.hardcore ? 1 : 0);
-    sqlite3_bind_int64(sDesc, 3, r.level);
-    sqlite3_bind_int(sDesc, 4, rarIdx);
-    sqlite3_bind_int64(sDesc, 5, rarCls);
-    sqlite3_bind_text(sDesc, 6, typeSv.data(), static_cast<int>(typeSv.size()), SQLITE_TRANSIENT);
-    sqlite3_bind_int64(sDesc, 7, flags);
-    sqlite3_bind_text(sDesc, 8, dispName.data(), static_cast<int>(dispName.size()), SQLITE_TRANSIENT);
-    sqlite3_bind_int64(sDesc, 9, nameLines);
-    sqlite3_bind_text(sDesc, 10, r.bitmapName.data(), static_cast<int>(r.bitmapName.size()), SQLITE_TRANSIENT);
-    sqlite3_bind_text(sDesc, 11, searchText.data(), static_cast<int>(searchText.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_int64(sDesc, InsertDescBind::kId, r.id);
+    sqlite3_bind_int(sDesc, InsertDescBind::kHardcore, r.hardcore ? 1 : 0);
+    sqlite3_bind_int64(sDesc, InsertDescBind::kLevelReq, r.level);
+    sqlite3_bind_int(sDesc, InsertDescBind::kRarityIdx, rarIdx);
+    sqlite3_bind_int64(sDesc, InsertDescBind::kRarityCls, rarCls);
+    sqlite3_bind_text(sDesc, InsertDescBind::kTypeLabel, typeSv.data(), static_cast<int>(typeSv.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_int64(sDesc, InsertDescBind::kFlags, flags);
+    sqlite3_bind_text(sDesc, InsertDescBind::kName, dispName.data(), static_cast<int>(dispName.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_int64(sDesc, InsertDescBind::kNameLines, nameLines);
+    sqlite3_bind_text(sDesc, InsertDescBind::kBitmap, r.bitmapName.data(), static_cast<int>(r.bitmapName.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_text(sDesc, InsertDescBind::kSearchText, searchText.data(), static_cast<int>(searchText.size()), SQLITE_TRANSIENT);
     if (sqlite3_step(sDesc) != SQLITE_DONE) ok = false;
     sqlite3_reset(sDesc);
 
@@ -210,7 +211,7 @@ bool execId(sqlite3* db, const char* sql, uint32_t id) {
 template <class Contains>
 bool pruneDescriptions(sqlite3* db, Contains contains) {
     const int schema = readDescSchemaVersion(db);
-    if (schema != 2) return true;
+    if (schema != kDescSchemaVersionInt) return true;
 
     std::unordered_set<uint32_t> orphanSet;
     auto scanOrphans = [&](const char* sql) -> bool {
@@ -323,7 +324,7 @@ bool descFill(std::vector<ItemRecord>& items, std::string& stamp) {
         bool ready = false;
         if (!indexDb.scope.path.empty()) {
             if (sqlite3* existing = openDescDb(indexDb.scope.path, SQLITE_OPEN_READONLY)) {
-                ready = (readDescSchemaVersion(existing) == 2);
+                ready = (readDescSchemaVersion(existing) == kDescSchemaVersionInt);
                 sqlite3_close(existing);
             }
             if (!ready) {
@@ -339,7 +340,7 @@ bool descFill(std::vector<ItemRecord>& items, std::string& stamp) {
     sqlite3* db = openDescDb(indexDb.scope.path, SQLITE_OPEN_READONLY);
     int schemaVer = db ? readDescSchemaVersion(db) : 0;
 
-    if (db && schemaVer == 2) {
+    if (db && schemaVer == kDescSchemaVersionInt) {
         std::string statsVer;
         bool ok = readIndexMeta(db, curVaultId, stamp, &statsVer);
         std::vector<uint8_t> seen(items.size(), 0);
@@ -684,15 +685,15 @@ bool descUpsert(const ItemRecord& r, const std::string& stamp) {
                 ok = false;
             }
         }
-        schema = 2;
+        schema = kDescSchemaVersionInt;
     }
 
-    if (ok && schema == 2 &&
+    if (ok && schema == kDescSchemaVersionInt &&
         sqlite3_table_column_metadata(db, nullptr, "item_desc", "content_key", nullptr, nullptr, nullptr,
                                       nullptr, nullptr) != SQLITE_OK)
         ok = execSql(db, "ALTER TABLE item_desc ADD COLUMN content_key BLOB");
     const auto schemaReady = PerfClock::now();
-    if (ok && schema != 2) ok = false;
+    if (ok && schema != kDescSchemaVersionInt) ok = false;
     if (ok) ok = execSql(db, "BEGIN");
 
     if (ok) {
@@ -757,7 +758,7 @@ bool descDelete(uint32_t id) {
         return false;
     }
     const int schema = readDescSchemaVersion(db);
-    bool ok = schema == 2 && execSql(db, "BEGIN");
+    bool ok = schema == kDescSchemaVersionInt && execSql(db, "BEGIN");
     if (ok) ok = execId(db, "DELETE FROM item_desc WHERE id=?", id);
     if (ok) {
         ok = execId(db, "DELETE FROM item_stats WHERE id=?", id) &&
@@ -765,23 +766,6 @@ bool descDelete(uint32_t id) {
     }
     if (sqlite3_get_autocommit(db) == 0) ok = execSql(db, ok ? "COMMIT" : "ROLLBACK") && ok;
     ++indexDb.epoch;
-    if (ok) {
-        sqlite3_stmt* chk = nullptr;
-        bool needVacuum = false;
-        if (sqlite3_prepare_v2(db, "SELECT page_count, freelist_count FROM pragma_page_count(), pragma_freelist_count()",
-                               -1, &chk, nullptr) == SQLITE_OK) {
-            if (sqlite3_step(chk) == SQLITE_ROW) {
-                const auto pages = sqlite3_column_int64(chk, 0);
-                const auto free = sqlite3_column_int64(chk, 1);
-                needVacuum = free >= 16 && free >= pages - free;
-            }
-            sqlite3_finalize(chk);
-        }
-        if (needVacuum) {
-            closeReadersLocked();
-            compactDescriptions(db);
-        }
-    }
     sqlite3_close(db);
     if (!ok) {
         logf("DESC 删除失败 id=%u，下次打开缓存时补清", id);

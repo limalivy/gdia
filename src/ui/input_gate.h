@@ -8,7 +8,7 @@
 #include <atomic>
 #include <cstdint>
 
-#include "app/runtime_state.h"
+#include "core/runtime_state.h"
 
 namespace gdia::overlay {
 

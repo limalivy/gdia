@@ -1,6 +1,6 @@
 # 多版本兼容与功能验证方案
 
-状态：设计稿与演进参考（产品已由 GDIA 升级为 GDIB，下节正文保留起草时的原名）。其中大部分核心边界已在现行 Vault-Only 架构中落地：已**移除 PE 文件大小/时间戳强阻断**，收敛为 **24 项导出符号 / 6 个游戏与消息 MinHook / 零游戏内部成员偏移 / 零硬编码 RVA**；并已落地**单一事实源（`src/game/abi/version_spec.h` & `msvc_abi.h`）、`Capability` 细粒度能力位降级、`src/game/ports/` 边界门面、`ItemEquipment` 主虚表初始化唯一求槽、`GuardedReplica` 128 B 尾部哨兵 + `VirtualQuery` 字符串/文本行守卫、进世界一次性活体自检（Canary Self-Test）、统一只读熔断与游戏内/托盘告警、以及 `tools/verify-game-abi.py` 离线/实机反汇编校验器**。现行实现以 [DESIGN.md](../DESIGN.md) 与 [symbols.md](symbols.md) 为准。
+状态：设计稿与演进参考（产品已由 GDIA 升级为 GDIB，下节正文保留起草时的原名）。其中大部分核心边界已在现行 Vault-Only 架构中落地：已**移除 PE 文件大小/时间戳强阻断**，收敛为 **25 项导出符号 / 6 个游戏 MinHook（另含 1 个可选窗口消息钩子 `PeekMessageA` 与 DirectInput COM 钩子）/ 零游戏内部成员偏移 / 零硬编码 RVA**；并已落地**单一事实源（`src/game/abi/version_spec.h` & `msvc_abi.h`）、`Capability` 细粒度能力位降级、`src/game/ports/` 边界门面、`ItemEquipment` 主虚表初始化唯一求槽、`GuardedReplica` 128 B 尾部哨兵 + `VirtualQuery` 字符串/文本行守卫、进世界一次性活体自检（Canary Self-Test）、统一只读熔断与游戏内/托盘告警、以及 `tools/verify-game-abi.py` 离线/实机反汇编校验器**。现行实现以 [DESIGN.md](../DESIGN.md) 与 [symbols.md](symbols.md) 为准。
 
 目标：让使用同一接口和内存布局的多个 x64 游戏构建复用 GDIA；接口发生局部变化时，保留已经验证的功能；对无法确认的物品读写保持关闭。
 

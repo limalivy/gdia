@@ -1,17 +1,8 @@
 #pragma once
-// 跨模块共享运行态唯一事实源（零 Windows 头文件依赖，全量原子/锁保护，无裸 extern 全局变量）。
-// - 世界侧状态（engine / mainThreadId / worldAlive / hardcore / stashOpen / captured / returned）由 app/frame 与业务模块写入；
+// 跨模块共享运行态唯一事实源（零 Windows/D3D11/游戏/UI 头文件依赖，全量原子/锁保护，无裸 extern 全局变量）。
+// - 世界侧状态（engine / mainThreadId / worldAlive / hardcore / stashOpen / captured / returned / storeInitialized / refreshBusy）由 app/frame 与业务模块写入；
 // - 覆盖层门控状态（overlayReady / panelVisible / panelBlockMouse / panelBlockKeyboard / panelRect）由 ui/ 写入。
 #include <cstdint>
-
-struct ID3D11Device;
-
-namespace gdia {
-// 渲染线程只读取会话状态，图标纹理由持有设备的线程更新。
-bool storeInitialized();
-bool refreshBusy();       // 正在重建缓存（Present 帧状态机期间禁止收起面板）
-void pumpGameIcons(ID3D11Device* device);
-}  // namespace gdia
 
 namespace gdia::runtime {
 
@@ -42,13 +33,19 @@ void setHardcore(bool hc);
 bool stashOpen();
 void setStashOpen(bool open);
 
+bool storeInitialized();
+void setStoreInitialized(bool initialized);
+
+bool refreshBusy();
+void setRefreshBusy(bool busy);
+
 long capturedCount();
 void incrementCaptured();
 
 long returnedCount();
 void incrementReturned();
 
-// ---- 覆盖层渲染与输入门控状态（单一事实源：合并原 g_panelVisible 与 overlay::g_visible）
+// ---- 覆盖层渲染与输入门控状态（单一事实源）
 bool groundPickupAvailable();
 bool lootFilterAvailable();
 void setHookAvailability(bool ground, bool filter);

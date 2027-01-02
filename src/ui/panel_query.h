@@ -32,6 +32,7 @@ struct ListPageCache {
     uint64_t ver = 0;
     size_t startIdx = 0;
     uint64_t retryAfterMs = 0;
+    bool fromFallback = false;
     std::vector<DescQueryRow> rows;
 
     void invalidate() {
@@ -39,6 +40,7 @@ struct ListPageCache {
         ver = 0;
         startIdx = 0;
         retryAfterMs = 0;
+        fromFallback = false;
         rows.clear();
     }
 };
@@ -112,6 +114,7 @@ public:
     uint64_t appliedVer() const { return appliedVer_; }
 
     bool queryFailed() const { return queryFailed_; }
+    bool usingMemoryFallback() const { return usingMemoryFallback_; }
     DescQueryError queryError() const { return queryError_; }
     bool isQuerying(size_t totalCount, bool busy, bool repairingIndex) const {
         return totalCount > 0 && !busy && !repairingIndex &&
@@ -145,6 +148,7 @@ private:
         uint64_t doneResetCount = 0;
         bool hasDone = false;
         bool doneOk = true;
+        bool doneHasFallback = false;
         DescQueryError doneError = DescQueryError::None;
         bool doneHasTypes = false;
         bool doneGrouped = false;
@@ -178,6 +182,7 @@ private:
     DescQueryParams lastFilter_{};
     bool hasLastFilter_ = false;
     bool queryFailed_ = false;
+    bool usingMemoryFallback_ = false;
     DescQueryError queryError_ = DescQueryError::None;
     bool debouncePending_ = false;
     uint64_t debounceDueMs_ = 0;

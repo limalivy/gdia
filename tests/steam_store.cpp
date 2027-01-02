@@ -9,7 +9,7 @@
 #include "platform/steam_cloud.h"
 #include "platform/store_control.h"
 #include "platform/store_internal.h"
-#include "app/store_messages.h"
+#include "core/store_messages.h"
 #include "platform/win_fs.h"
 #include "platform/index/index_db.h"
 

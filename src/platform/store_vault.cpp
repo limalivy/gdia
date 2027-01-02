@@ -142,6 +142,40 @@ void VaultEngine::clearVaultMemory() {
     destructiveGuard_ = {};
 }
 
+void VaultEngine::commitCleanSnapshotState(int activeSet, uint64_t vaultId, uint64_t generation,
+                                           uint64_t snapshotId, uint64_t contentHash, uint32_t nextId,
+                                           CompactPayloadTable payloads, bool markWritableAndClean) {
+    vaultCommitted_ = true;
+    activeSet_ = activeSet;
+    activeWalSlot_ = 1;
+    vaultId_ = vaultId;
+    generation_ = generation;
+    snapshotId_ = snapshotId;
+    contentHash_ = contentHash;
+    mainPayloads_ = std::move(payloads);
+    mainItemCount_ = static_cast<uint32_t>(mainPayloads_.size());
+    nextId_ = nextId;
+    mainBaseNextId_ = nextId;
+    walItems_.clear();
+    walRemoved_.clear();
+    walSeq_ = 0;
+    walRecordCount_ = 0;
+    walNeedsCheckpoint_ = false;
+    walBytes_ = makeEmptyWalV2Bytes(vaultId_, generation_, snapshotId_, contentHash_, mainItemCount_, mainBaseNextId_);
+    if (markWritableAndClean) {
+        hasE301ContinueState_ = false;
+        destructiveGuard_ = {};
+        issue_ = StoreIssue::None;
+        primaryAction_ = StoreRecoveryAction::None;
+        secondaryAction_ = StoreRecoveryAction::None;
+        writable_ = true;
+        loadedCleanly_ = true;
+        hasDisplaySnapshot_ = true;
+        noticeDismissed_ = false;
+    }
+    updateActiveDisplayPath();
+}
+
 void VaultEngine::reset() {
     clearVaultMemory();
     backend_.reset();
@@ -1002,22 +1036,8 @@ bool VaultEngine::checkpoint(bool /*force*/) {
     }
 
     // 先接管新主表与元数据，再清空内存 WAL 增量
-    mainPayloads_ = std::move(nextPayloads);
-    mainItemCount_ = static_cast<uint32_t>(mainPayloads_.size());
-    mainBaseNextId_ = nextId_;
-    activeSet_ = targetSet;
-    generation_ = targetGen;
-    snapshotId_ = targetSnap;
-    contentHash_ = targetHash;
-
-    walItems_.clear();
-    walRemoved_.clear();
-    walSeq_ = 0;
-    walRecordCount_ = 0;
-    walNeedsCheckpoint_ = false;
-    activeWalSlot_ = 1;
-    walBytes_ = makeEmptyWalV2Bytes(vaultId_, generation_, snapshotId_, contentHash_, mainItemCount_, mainBaseNextId_);
-    updateActiveDisplayPath();
+    commitCleanSnapshotState(targetSet, vaultId_, targetGen, targetSnap, targetHash, nextId_,
+                             std::move(nextPayloads), /*markWritableAndClean=*/false);
 
     logf("PERF STORE 单文件原子切代完成 %s（gen=%llu 件数=%u 体积=%zu 用时=%.3fms）",
          kGsvKeys[activeSet_], static_cast<unsigned long long>(generation_),
@@ -1049,34 +1069,8 @@ StoreRecoveryResult VaultEngine::doForceContinueOldBase(std::vector<ItemRecord>&
         return StoreRecoveryResult::Failed;
     }
 
-    vaultCommitted_ = true;
-    activeSet_ = e301TargetSet_;
-    activeWalSlot_ = 1;
-    vaultId_ = e301VaultId_;
-    generation_ = e301TargetGen_;
-    snapshotId_ = targetSnap;
-    contentHash_ = targetHash;
-    mainItemCount_ = static_cast<uint32_t>(e301BasePayloads_.size());
-    nextId_ = e301NextId_;
-    mainBaseNextId_ = e301NextId_;
-    mainPayloads_ = std::move(e301BasePayloads_);
-    walItems_.clear();
-    walRemoved_.clear();
-    walSeq_ = 0;
-    walRecordCount_ = 0;
-    walNeedsCheckpoint_ = false;
-    walBytes_ = makeEmptyWalV2Bytes(vaultId_, generation_, snapshotId_, contentHash_, mainItemCount_, mainBaseNextId_);
-
-    hasE301ContinueState_ = false;
-    destructiveGuard_ = {};
-    issue_ = StoreIssue::None;
-    primaryAction_ = StoreRecoveryAction::None;
-    secondaryAction_ = StoreRecoveryAction::None;
-    writable_ = true;
-    loadedCleanly_ = true;
-    hasDisplaySnapshot_ = true;
-    noticeDismissed_ = false;
-    updateActiveDisplayPath();
+    commitCleanSnapshotState(e301TargetSet_, e301VaultId_, e301TargetGen_, targetSnap, targetHash, e301NextId_,
+                             std::move(e301BasePayloads_), /*markWritableAndClean=*/true);
 
     decodeAllFromTable(mainPayloads_, out);
     publishIndexScope();
@@ -1127,21 +1121,8 @@ StoreRecoveryResult VaultEngine::doResetEmptyVault(std::vector<ItemRecord>& out,
     }
 
     clearVaultMemory();
-    vaultCommitted_ = true;
-    activeSet_ = 0;
-    activeWalSlot_ = 1;
-    vaultId_ = newVaultId;
-    generation_ = 1;
-    snapshotId_ = newSnap;
-    contentHash_ = emptyHash;
-    mainItemCount_ = 0;
-    nextId_ = 1;
-    mainBaseNextId_ = 1;
-    walBytes_ = makeEmptyWalV2Bytes(vaultId_, generation_, snapshotId_, contentHash_, 0, 1);
-    writable_ = true;
-    loadedCleanly_ = true;
-    hasDisplaySnapshot_ = true;
-    updateActiveDisplayPath();
+    commitCleanSnapshotState(0, newVaultId, 1, newSnap, emptyHash, 1, CompactPayloadTable{},
+                             /*markWritableAndClean=*/true);
 
     out.clear();
     publishIndexScope(true);

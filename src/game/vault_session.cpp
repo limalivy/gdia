@@ -1,7 +1,7 @@
 // 存档业务会话实现：全仓业务层唯一持有 platform/store_control.h 与调用 lib::add/remove/markReturned/replaceAll 的文件。
 // 遵循 2 GSV + 4 WAL 后端无关原则，严禁感知本地/Steam 具体实现，游戏操作经 ports 完成，严禁反向依赖其他业务模块。
 #include "game/vault_session.h"
-#include "app/store_messages.h"
+#include "core/store_messages.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -13,8 +13,8 @@
 #include <string>
 #include <vector>
 
-#include "app/notify.h"
-#include "app/runtime_state.h"
+#include "core/notify.h"
+#include "core/runtime_state.h"
 #include "core/library.h"
 #include "game/ports/abi_guard.h"
 #include "game/ports/world_port.h"
@@ -74,6 +74,7 @@ struct VaultSessionState {
     void reset() {
         storeDir.clear();
         storeInitialized.store(false, std::memory_order_release);
+        runtime::setStoreInitialized(false);
         {
             std::lock_guard<std::mutex> lk(statusMu);
             recoveryUiState = {};
@@ -298,6 +299,7 @@ void openVault(const std::string& root, GameCloudState cloudState, const std::st
     logf("store: %s，已载入 %zu 件（本体 %s / 描述 %s）", g_vs.storeDir.c_str(),
          loadedCount, storePath().c_str(), descStamp.empty() ? "缺失" : "就绪");
     g_vs.storeInitialized.store(true, std::memory_order_release);
+    runtime::setStoreInitialized(true);
 }
 
 bool hasBlockingIssue() {
@@ -441,7 +443,7 @@ void processDelete(bool isRefreshBusy) {
 
 void pollDataStamp(bool isRefreshBusy, uint64_t now) {
     using namespace vault_detail;
-    if (!storeInitialized() || platform::gameRoot().empty() || isRefreshBusy) return;
+    if (!runtime::storeInitialized() || platform::gameRoot().empty() || isRefreshBusy) return;
     if (now < g_vs.stampNextMs) return;
     g_vs.stampNextMs = now + 2000;
     std::string mod;
@@ -463,7 +465,7 @@ void pollDataStamp(bool isRefreshBusy, uint64_t now) {
 void processCloudModeSync(bool isRefreshBusy) {
     using namespace vault_detail;
     void* const engine = runtime::gameEngine();
-    if (!storeInitialized() || !engine) return;
+    if (!runtime::storeInitialized() || !engine) return;
     if (g_vs.activeCloudMode == GameCloudState::Unknown) return;
 
     if (runtime::worldAlive() && !g_vs.readonlyToastShown) {
@@ -497,6 +499,7 @@ void processCloudModeSync(bool isRefreshBusy) {
     const std::string rootDir = g_vs.storeDir;
     storeShutdown();
     g_vs.storeInitialized.store(false, std::memory_order_release);
+    runtime::setStoreInitialized(false);
     openVault(rootDir, cur, world_resources::activeMod());
 
     const std::string modeText = storeModeLabel();
@@ -512,7 +515,7 @@ void processCloudModeSync(bool isRefreshBusy) {
 
 void processStoreRecovery(bool isRefreshBusy) {
     using namespace vault_detail;
-    if (!storeInitialized() || isRefreshBusy) return;
+    if (!runtime::storeInitialized() || isRefreshBusy) return;
 
     bool dismissNotice = false;
     bool runAction = false;
@@ -575,7 +578,7 @@ void processStoreRecovery(bool isRefreshBusy) {
 
 void processStoreCheckpoint(bool isRefreshBusy) {
     using namespace vault_detail;
-    if (!storeInitialized() || runtime::stashOpen() || isRefreshBusy) return;
+    if (!runtime::storeInitialized() || runtime::stashOpen() || isRefreshBusy) return;
     if (!storeModeUnchangedInternal(runtime::gameEngine()) || !storeNeedsCheckpoint()) return;
     const uint64_t now = GetTickCount64();
     if (now < g_vs.checkpointNextRetryMs) return;
@@ -633,7 +636,7 @@ void dismissStoreNotice() {
 }
 
 std::string storeModeLabel() {
-    if (!storeInitialized()) return "初始化中";
+    if (!runtime::storeInitialized()) return "初始化中";
     const StoreRecoveryUiState ui = storeRecoveryUiState();
     const std::string base = ui.status.modeLabel.empty() ? "未知模式" : ui.status.modeLabel;
     if (!ui.status.writable || game::ports::abiReadOnlyLock()) return base + "（只读）";
@@ -673,13 +676,15 @@ void clearDeleteFailed() {
     vault_detail::g_vs.deleteIssue.store(StoreIssue::None);
 }
 
+void shutdown() {
+    storeShutdown();
+    vault_detail::g_vs.reset();
+}
+
 void resetForTest() {
     vault_detail::g_vs.reset();
 }
 
 }  // namespace vault
-
-
-bool storeInitialized() { return vault_detail::g_vs.storeInitialized.load(std::memory_order_acquire); }
 
 }  // namespace gdia

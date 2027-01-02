@@ -7,8 +7,8 @@
 #include <cstdio>
 #include <string>
 
-#include "app/notify.h"
-#include "app/runtime_state.h"
+#include "core/notify.h"
+#include "core/runtime_state.h"
 #include "core/library.h"
 #include "core/text.h"
 #include "core/characters.h"
@@ -100,8 +100,9 @@ bool completeCaptureRecord(void* item, ItemRecord& r) {
     r.bitmapName = world_resources::offlineBitmapName(r);
     const auto bitmapRead = PerfClock::now();
     const auto dtStatus = game::ports::fillDisplayText(runtime::gameEngine(), item, r);
-    if (dtStatus == game::ports::DisplayTextStatus::LayoutMismatch || game::ports::abiReadOnlyLock()) {
-        logf("CAPTURE 中止：操作中途触发 ABI 只读保护，装备留在游戏不提交也不回收");
+    (void)dtStatus;
+    if (game::ports::abiReadOnlyLock()) {
+        logf("CAPTURE 中止：操作中途触发核心 ABI 只读保护，装备留在游戏不提交也不回收");
         return false;
     }
     r.name = text::displayName(r);
@@ -112,7 +113,8 @@ bool completeCaptureRecord(void* item, ItemRecord& r) {
 }
 
 bool saveCapturedRecord(ItemRecord& r, const char* source) {
-    return vault::depositItem(runtime::gameEngine(), desc_refresh::maintenanceBusy(), r, source);
+    desc_refresh::cancelIfRunning("存装备优先让路");
+    return vault::depositItem(runtime::gameEngine(), /*isRefreshBusy=*/false, r, source);
 }
 
 bool prepareCapture(void* item, ItemRecord& record, const char* source) {
@@ -173,7 +175,7 @@ bool canObserveGroundPickup() {
     return runtime::captureReady() && runtime::groundPickupAvailable() &&
            platform::user_prefs::interaction().groundPickup &&
            engine && runtime::worldAlive() && game::ports::isSinglePlayer() &&
-           vault::canDeposit(engine, desc_refresh::maintenanceBusy());
+           vault::canDeposit(engine, /*isRefreshBusy=*/false);
 }
 
 bool tryCaptureGroundPickup(void* player, void* item) {
@@ -203,7 +205,7 @@ bool tryCapture(void* sack, void* item) {
     if (mainTid != 0 && mainTid != GetCurrentThreadId()) return false;
     void* const engine = runtime::gameEngine();
     if (!runtime::worldAlive() || !game::ports::isTransferOpen(engine)) return false;
-    if (!vault::canDeposit(engine, desc_refresh::maintenanceBusy())) return false;
+    if (!vault::canDeposit(engine, /*isRefreshBusy=*/false)) return false;
     if (sack != intakeSack()) return false;
     return captureItem(item);
 }
@@ -214,8 +216,9 @@ void processInserts(bool isRefreshBusy, uint64_t now) {
     using namespace item_transfer_detail;
     void* const engine = runtime::gameEngine();
     if (!engine) return;
-    if (vault::retryPendingRemoval(engine, isRefreshBusy, now)) return;
-    if (!vault::canProcessInserts(engine, isRefreshBusy)) return;
+    if (vault::hasPendingRemoval()) desc_refresh::cancelIfRunning("取回补删优先让路");
+    if (vault::retryPendingRemoval(engine, /*isRefreshBusy=*/false, now)) return;
+    if (!vault::canProcessInserts(engine, /*isRefreshBusy=*/false)) return;
     if (!runtime::stashOpen()) {
         g_xfer.insertRetryAtMs = 0;
         g_xfer.fullToastShown = false;
@@ -245,13 +248,14 @@ void processInserts(bool isRefreshBusy, uint64_t now) {
     std::string firstRejectedCurMod;
 
     while (processedThisFrame < kMaxItemsPerFrame) {
-        if (!runtime::stashOpen() || !vault::canProcessInserts(engine, isRefreshBusy)) break;
+        if (!runtime::stashOpen() || !vault::canProcessInserts(engine, /*isRefreshBusy=*/false)) break;
 
         uint32_t id = 0;
         if (!lib::pendingFront(id)) {
             g_xfer.fullToastShown = false;
             break;
         }
+        desc_refresh::cancelIfRunning("取装备优先让路");
 
         ItemRecord r;
         if (!lib::read(id, r) || r.returnState == ReturnState::Returned) {
@@ -315,7 +319,7 @@ void processInserts(bool isRefreshBusy, uint64_t now) {
         }
 
         logf("INSERT[1/4] 开始：id=%u base=%s stackSize=1", id, r.baseRecord.c_str());
-        game::ports::ManagedItem created = game::ports::createTempItem(r);
+        game::ports::ManagedItem created = game::ports::createItemForWithdraw(r);
         logf("INSERT[2/4] CreateItem -> %p", created.get());
         if (!created) {
             logf("INSERT 失败：CreateItem 返回空或 Replica 构造失败 [E503]");
@@ -464,7 +468,7 @@ void requestInsert(uint32_t id) {
 }
 
 void cancelPendingInserts() {
-    if (item_transfer_detail::g_xfer.inserting || desc_refresh::maintenanceBusy()) return;
+    if (item_transfer_detail::g_xfer.inserting) return;
     lib::cancelAllQueued();
     logf("已清空待入仓取回队列");
 }

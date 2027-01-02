@@ -35,15 +35,16 @@ std::string initForStartup();
 // 游戏主线程定期同步活跃 Mod 对应的 ARZ 与通知图标重载 ARC
 void syncActiveMod();
 
+// 强制重新加载当前活跃 Mod 的 ARZ 数据库，并触发下一渲染帧重建 ARC 与图标纹理缓存（清空负缓存）
+void forceReloadResources();
+
 // 渲染首帧加载 ARC/图标资源并按需推进每帧图标回收与 Mod 重载（UI 层不再直调 arc/arz）
 void pumpIconsForDevice(ID3D11Device* device);
-
-// 进世界一次性活体自检（按当前 Mod 去重）
-void runStartupSelfTestIfNeeded();
 
 // 计算当前游戏数据指纹（含当前 Mod 名与语言/ARZ/ARC/DLL 时间戳）
 std::string computeCurrentDataStamp();
 
+void shutdown();
 void resetForTest();
 
 }  // namespace gdia::world_resources

@@ -1,6 +1,6 @@
 // dxgi Present 钩子 + ImGui 面板（渲染线程）。复用 overlay/ 里已验证过的做法。
 #include "platform/log.h"
-#include "app/runtime_state.h"
+#include "core/runtime_state.h"
 #include "ui/present.h"
 
 #include <d3d11.h>
@@ -55,6 +55,7 @@ struct OverlayRuntime {
     ULONGLONG nextInitTry = 0;
     bool dxObjectsReady = false;
     IPanelHost* panelHost = nullptr;
+    IconPumpFn iconPump = nullptr;
 
     bool disabled = false;          // 设备丢失后永久停手，绝不再碰 D3D
     std::atomic<HRESULT> pendingDeviceLossHr{S_OK};        // 异线程主链回报的设备丢失错误，由主线程安全消费停用
@@ -114,9 +115,9 @@ HWND boundHwnd() { return g_ov.boundHwnd.load(std::memory_order_acquire); }
 WNDPROC origWndProc() { return g_ov.origWndProc; }
 
 void setPanelHost(IPanelHost* host) { g_ov.panelHost = host; }
+void setIconPump(IconPumpFn fn) { g_ov.iconPump = fn; }
 
 static void releaseTargetLocked() {
-    runtime::setCaptureReady(false);
     if (g_ov.rtv) { g_ov.rtv->Release(); g_ov.rtv = nullptr; }
     if (g_ov.bb) { g_ov.bb->Release(); g_ov.bb = nullptr; }
 }
@@ -128,8 +129,8 @@ static void releaseTarget() {
 
 static void suspendPanel(const char* reason) {
     const bool wasVisible = runtime::panelVisible();
-    runtime::setCaptureReady(false);
     // I03：非永久渲染失败或呈现停摆暂停绘制时同步解除独占全屏 IME 暂挂，恢复正常帧后再按当前状态重新决策
+    // 注意：绝不关闭 runtime::captureReady()，确保切屏/帧生成看门狗/D3D 重置不阻断 P0 存装备。
     ime::syncFullscreenSuppression(g_ov.hwnd, false);
     if (wasVisible || runtime::panelBlockMouse() || runtime::panelBlockKeyboard()) {
         logf("FOCUS 暂停绘制并重置输入 原因=%s", reason);
@@ -182,7 +183,7 @@ void tickPresentWatchdog() {
     const bool fgActive = (hw != nullptr) && (GetForegroundWindow() == hw) && !IsIconic(hw);
     const bool hasActiveGuard = runtime::panelVisible() || runtime::panelBlockMouse() ||
                                 runtime::panelBlockKeyboard() ||
-                                ime::isFullscreenSuppressed() || runtime::captureReady();
+                                ime::isFullscreenSuppressed();
     const auto action = g_ov.watchdog.onGameUpdate(GetTickCount64(), true, fgActive, hasActiveGuard);
     if (action == PresentWatchdog::Action::ReleaseOffThread) {
         logf("OVERLAY 主交换链 Present 已切换至非主线程，静默释放输入拦截");
@@ -435,13 +436,13 @@ static void drawFrame(IDXGISwapChain* sc) {
         session::World w;
         w.playerAlive = runtime::worldAlive();
         w.stashOpen = runtime::stashOpen();
-        w.refreshBusy = refreshBusy();
+        w.refreshBusy = runtime::refreshBusy();
 
-        // F8：只有进了世界、且共享仓库没打开才允许切换
+        // F8：只要进了世界且共享仓库没开即允许切换（缓存刷新不阻塞面板开关）
         bool toggle = false;
         {
             const bool down = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
-            if (f8Pressed(g_ov.f8Held, down, GetForegroundWindow() == g_ov.hwnd) && w.playerAlive && !w.refreshBusy) {
+            if (f8Pressed(g_ov.f8Held, down, GetForegroundWindow() == g_ov.hwnd) && w.playerAlive) {
                 if (w.stashOpen) {
                     logf("F8 被忽略：共享仓库打开中（面板保持关闭）");
                 } else {
@@ -449,14 +450,14 @@ static void drawFrame(IDXGISwapChain* sc) {
                 }
             }
         }
-        // ESC / 关闭按钮：收起面板（游戏菜单不弹出）。重建期间不收，进度要一直看得见
+        // ESC / 关闭按钮：随时收起面板（游戏菜单不弹出）
         ClosePanelReason closeReason = ClosePanelReason::None;
         const bool close = inputGate().consumeClosePanel(&closeReason);
 
         const bool wasWanted = g_ov.sessionState.wanted;
         g_ov.sessionState = session::step(g_ov.sessionState, w, toggle, close);
         if (toggle) logf("F8 → 面板意图=%s", g_ov.sessionState.wanted ? "开" : "关");
-        if (close && !w.refreshBusy && wasWanted) {
+        if (close && wasWanted) {
             if (closeReason == ClosePanelReason::Escape) logf("ESC → 收起面板");
             else logf("关闭按钮 → 收起面板");
         }
@@ -484,8 +485,8 @@ static void drawFrame(IDXGISwapChain* sc) {
         ime::shouldSuppressInExclusiveFullscreen(exclusiveFs, runtime::worldAlive(), visibleNow,
                                                  ime::exclusiveFsSuppressEnabled()));
 
-    if (storeInitialized() && SUCCEEDED(g_ov.device->GetDeviceRemovedReason())) {
-        pumpGameIcons(g_ov.device);
+    if (runtime::storeInitialized() && g_ov.iconPump && SUCCEEDED(g_ov.device->GetDeviceRemovedReason())) {
+        g_ov.iconPump(g_ov.device);
     }
 
     // 指针是否在面板上（含弹窗/下拉框）→ 决定是否屏蔽游戏鼠标
@@ -547,7 +548,7 @@ static void drawFrame(IDXGISwapChain* sc) {
     if (g_ov.frame <= 3 || g_ov.frame == 60 || g_ov.frame == 300) {
         char extra[96] = {};
         snprintf(extra, sizeof(extra), "frame=%u storeInit=%d",
-                 g_ov.frame, storeInitialized() ? 1 : 0);
+                 g_ov.frame, runtime::storeInitialized() ? 1 : 0);
         logPerfMem("overlay.drawFrame", perfMs(PerfClock::now() - frameStarted), extra);
     }
     if (g_ov.frame % 600 == 0) {
@@ -609,9 +610,6 @@ static void afterPresent(bool isBound, HRESULT hr, const char* what) {
         suspendPanel("呈现未成功");
     } else {
         g_ov.watchdog.onValidMainThreadPresent(GetTickCount64());
-        std::lock_guard<std::mutex> lk(g_ov.targetMu);
-        runtime::setCaptureReady(runtime::overlayReady() && g_ov.origWndProc && g_ov.dxObjectsReady &&
-                                 g_ov.resizeInFlight == 0 && g_ov.bb && g_ov.rtv);
     }
 }
 

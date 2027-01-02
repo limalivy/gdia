@@ -37,6 +37,13 @@ void dropPointConnLocked() {
     }
 }
 
+void removeDescSidecarFiles(const std::string& dbPath) {
+    if (dbPath.empty()) return;
+    removeDiskFile(dbPath + "-wal");
+    removeDiskFile(dbPath + "-shm");
+    removeDiskFile(dbPath + "-journal");
+}
+
 sqlite3* openDescDb(const std::string& path, int flags, int* rcOut) {
     const std::string utf8 = toUtf8Path(path);
     sqlite3* db = nullptr;
@@ -141,7 +148,26 @@ bool readIndexMeta(sqlite3* db, uint64_t vaultId, std::string& stamp, std::strin
     return rc == SQLITE_DONE && (!stored || !vaultId || stored == vaultId);
 }
 
+void joinRebuildWorker() {
+    auto& task = indexDb.rebuild;
+    std::thread worker;
+    {
+        std::lock_guard lock(task.shared->mu);
+        worker = std::move(task.worker);
+        task.shared->active = false;
+    }
+    if (worker.joinable()) worker.join();
+}
+
 void descOpen(IndexScope scope, bool reset) {
+    if (reset) {
+        // 重置删除旧文件前先等后台重建退出，避免 Windows 文件占用导致删盘静默失败。
+        {
+            std::lock_guard fileLock(indexDb.fileMu);
+            ++indexDb.epoch;
+        }
+        joinRebuildWorker();
+    }
     std::lock_guard fileLock(indexDb.fileMu);
     WriterWaitGuard writerGuard;
     std::scoped_lock execLock(indexDb.queryExecMu, indexDb.pointExecMu);
@@ -150,20 +176,16 @@ void descOpen(IndexScope scope, bool reset) {
     ++indexDb.epoch;
     indexDb.scope = std::move(scope);
     indexDb.identityBlocked.store(false);
-    if (reset && !indexDb.scope.path.empty()) removeDiskFile(indexDb.scope.path);
+    if (reset && !indexDb.scope.path.empty()) {
+        removeDiskFile(indexDb.scope.path);
+        removeDescSidecarFiles(indexDb.scope.path);
+    }
 }
 
 void descShutdown() {
     // 先让旧快照失效，再等后台线程退出。等待期间不能持有文件锁或任务锁。
     descOpen({});
-    auto& task = indexDb.rebuild;
-    std::thread worker;
-    {
-        std::lock_guard lock(task.mu);
-        worker = std::move(task.worker);
-        task.active = false;
-    }
-    if (worker.joinable()) worker.join();
+    joinRebuildWorker();
 }
 
 }  // namespace store_detail

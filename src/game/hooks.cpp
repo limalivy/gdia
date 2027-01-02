@@ -2,10 +2,11 @@
 // 钩子接收原始事件，物品处理交给 item_transfer 和 loot_filter_service，每帧调度交给 app。
 #include <windows.h>
 
+#include <atomic>
 #include <iterator>
 
 #include "MinHook.h"
-#include "app/frame.h"
+#include "core/runtime_state.h"
 #include "game/api.h"
 #include "game/hook_plan.h"
 #include "game/hooks.h"
@@ -14,11 +15,15 @@
 #include "game/ports/object_lifecycle.h"
 #include "game/ports/world_port.h"
 #include "game/symbols.h"
-#include "app/runtime_state.h"
 #include "platform/log.h"
 #include "game/ports/stash_port.h"
 
 namespace gdia {
+static std::atomic<GameFrameCallback> g_onGameFrame{nullptr};
+
+void setGameFrameCallback(GameFrameCallback cb) {
+    g_onGameFrame.store(cb, std::memory_order_release);
+}
 // 跳板：MinHook 填，钩子里调原函数
 static AddItemFn o_addItem = nullptr;
 static AddItemDropFn o_addItemDrop = nullptr;
@@ -78,7 +83,7 @@ static bool hkAddItemDrop(void* sack, void* item, bool findPosition, bool skipSo
 }
 
 static void hkUpdate(void* engine, int unk) {
-    app::onGameFrame(engine);
+    if (auto cb = g_onGameFrame.load(std::memory_order_acquire)) cb(engine);
     o_update(engine, unk);
 }
 

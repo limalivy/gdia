@@ -60,6 +60,7 @@ struct PanelRefreshView {
     std::string failMessage;
     DescRepairStatus repairStatus = DescRepairStatus::Idle;
     std::string repairFailMessage;
+    std::string displayTextDegradeCode;
 };
 
 struct PanelDeleteView {

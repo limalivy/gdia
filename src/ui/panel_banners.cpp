@@ -1,4 +1,6 @@
 #include "ui/panel_banners.h"
+#include "imgui.h"
+#include "ui/panel_style.h"
 #include "ui/panel_widgets.h"
 #include <cfloat>
 
@@ -156,7 +158,14 @@ void drawPanelBanners(IPanelHost& host, const PanelHostSnapshot& snap, PanelView
                            "未能读取当前游戏或 Mod 的装备数据库，自动入库、地面过滤与刷新缓存暂不可用 [E225]");
         ImGui::PopTextWrapPos();
     }
-    drawStoreRecoveryBanner(host, state.popups, busy, storeUi);
+    if (!snap.refresh.displayTextDegradeCode.empty()) {
+        ImGui::PushTextWrapPos();
+        ImGui::TextColored(panelStyle::color(panelStyle::goldHot),
+                           "装备属性文本读取已自动降级 [%s]，不影响存入、取出与搜索已有装备",
+                           snap.refresh.displayTextDegradeCode.c_str());
+        ImGui::PopTextWrapPos();
+    }
+    drawStoreRecoveryBanner(host, state.popups, false, storeUi);
     if (!snap.vault.storeSwitchNotice.empty()) {
         ImGui::AlignTextToFramePadding();
         ImGui::TextColored(ImVec4(0.42f, 0.82f, 0.56f, 1.0f), "%s", snap.vault.storeSwitchNotice.c_str());
@@ -180,7 +189,8 @@ void drawPanelBanners(IPanelHost& host, const PanelHostSnapshot& snap, PanelView
                             : (qErr == DescQueryError::IoOrOther)
                                   ? "本地检索缓存读写异常（装备本体完好，未丢失），请检查文件权限或磁盘状态后点击「修复检索索引」[E418]"
                                   : "本地检索缓存已损坏或版本不兼容（装备本体完好，未丢失），点击「修复检索索引」即可恢复列表 [E403]";
-        ImGui::TextColored(panelStyle::color(panelStyle::danger), "%s", reasonText);
+        ImGui::TextColored(panelStyle::color(panelStyle::danger), "%s%s", reasonText,
+                           state.query.usingMemoryFallback() ? "（已自动切换为内存应急列表，仍可浏览并取回装备）" : "");
         ImGui::PopTextWrapPos();
     } else if (failedIdx) {
         ImGui::PushTextWrapPos();
