@@ -388,7 +388,7 @@ void drawImeBar(float height, const ImeBarView& view, const char* buildCommit) {
                            "输入法：%s", st == 3 ? "中文" : st == 2 ? "英文（按 Shift 切中文）" : "关闭");
         ImGui::SameLine(0.0f, 24.0f);
     }
-    ImGui::TextDisabled("点列表选择 · 搜索支持名称/拼音(仅名称)/词缀/属性/路径 · F8 / ESC 关闭");
+    ImGui::TextDisabled("搜狗等第三方输入法可能会出现退出游戏后 Steam 仍显示正在运行，可在 Steam 点击停止");
     dl->PopClipRect();
     if (contentRightX - leftStartX >= commitW) {
         ImGui::SetCursorPos(ImVec2(commitX, padY));

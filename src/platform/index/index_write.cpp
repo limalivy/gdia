@@ -744,6 +744,7 @@ bool descUpsert(const ItemRecord& r, const std::string& stamp) {
 
 bool descDelete(uint32_t id) {
     using namespace store_detail;
+    const auto started = PerfClock::now();
     std::lock_guard<std::mutex> fileLock(indexDb.fileMu);
     if (indexDb.scope.path.empty()) return true;
     WriterWaitGuard writerGuard;
@@ -755,6 +756,7 @@ bool descDelete(uint32_t id) {
         const DWORD attrs = wdesc.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(wdesc.c_str());
         if (attrs == INVALID_FILE_ATTRIBUTES && isMissingWinError(GetLastError())) return true;
         ++indexDb.epoch;
+        logf("DESC 删除打不开 id=%u 用时=%.3fms", id, perfMs(PerfClock::now() - started));
         return false;
     }
     const int schema = readDescSchemaVersion(db);
@@ -767,6 +769,7 @@ bool descDelete(uint32_t id) {
     if (sqlite3_get_autocommit(db) == 0) ok = execSql(db, ok ? "COMMIT" : "ROLLBACK") && ok;
     ++indexDb.epoch;
     sqlite3_close(db);
+    logf("PERF DESC 删除 id=%u 成功=%d 用时=%.3fms", id, ok ? 1 : 0, perfMs(PerfClock::now() - started));
     if (!ok) {
         logf("DESC 删除失败 id=%u，下次打开缓存时补清", id);
     }

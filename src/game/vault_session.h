@@ -60,6 +60,7 @@ std::string activeStorePath();
 
 // ---- 面板侧只读状态与意图入口（由 app/LivePanelHost 与内部会话共用）
 bool dataChanged();
+bool cacheDetailsMissing();
 StoreRecoveryUiState storeRecoveryUiState();
 void requestStoreRecovery(StoreRecoveryAction action);
 void dismissStoreNotice();

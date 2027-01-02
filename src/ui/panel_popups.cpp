@@ -396,7 +396,7 @@ void drawSettingsPopup(IPanelHost& host, const PanelHostSnapshot& snap, PanelPop
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
         if (!snap.vault.storeInitialized) ImGui::SetTooltip("装备库尚未初始化完成。");
         else if (snap.refresh.busy || repairing) ImGui::SetTooltip("当前正在更新缓存或重建索引，请稍候。");
-        else ImGui::SetTooltip("从装备本体彻底重写本地检索缓存（清除损坏索引、旧伴生文件与图标缓存），不修改装备本体存档。");
+        else ImGui::SetTooltip("从装备本体彻底重写本地检索缓存并重载资源/图标（角色在世界内会自动重新生成装备属性），不修改装备本体存档。");
     }
     if (ImGui::Button(fullscreen ? "窗口模式" : "全屏模式")) {
         fullscreen = !fullscreen;

@@ -48,6 +48,27 @@ std::vector<ID3D11ShaderResourceView*> g_release;
 
 ID3D11Device* g_dev = nullptr;
 
+struct IconPerfStats {
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    uint64_t fails = 0;
+    uint64_t evictions = 0;
+    double sumLoadMs = 0.0;
+    double maxLoadMs = 0.0;
+    uint64_t lastReportMs = 0;
+
+    void reset(uint64_t nowMs = 0) {
+        hits = 0;
+        misses = 0;
+        fails = 0;
+        evictions = 0;
+        sumLoadMs = 0.0;
+        maxLoadMs = 0.0;
+        lastReportMs = nowMs;
+    }
+};
+IconPerfStats g_iconPerf;
+
 std::string toLowerSlash(std::string s) {
     for (char& c : s) {
         if (c == '\\') c = '/';
@@ -98,6 +119,7 @@ void putLru(const std::string& key, const IconTex& tex) {
         if (last->tex.srv) queueReleaseSrv(last->tex.srv);
         g_lruMap.erase(last->key);
         g_lruList.erase(last);
+        ++g_iconPerf.evictions;
     }
 }
 
@@ -170,6 +192,7 @@ ID3D11ShaderResourceView* getOrLoadTex(const std::string& key, uint32_t* w, uint
 
     auto it = g_lruMap.find(key);
     if (it != g_lruMap.end()) {
+        ++g_iconPerf.hits;
         g_lruList.splice(g_lruList.begin(), g_lruList, it->second);
         if (w) *w = it->second->tex.w;
         if (h) *h = it->second->tex.h;
@@ -178,6 +201,8 @@ ID3D11ShaderResourceView* getOrLoadTex(const std::string& key, uint32_t* w, uint
     if (!arc::isOpen()) return nullptr;
     if (g_failedTexKeys.count(key)) return nullptr;
 
+    ++g_iconPerf.misses;
+    const auto tLoad = PerfClock::now();
     IconTex loaded{};
     bool ok = false;
     arc::TexImage img;
@@ -188,9 +213,19 @@ ID3D11ShaderResourceView* getOrLoadTex(const std::string& key, uint32_t* w, uint
             ok = true;
         }
     }
+    const double loadMs = perfMs(PerfClock::now() - tLoad);
+    g_iconPerf.sumLoadMs += loadMs;
+    if (loadMs > g_iconPerf.maxLoadMs) g_iconPerf.maxLoadMs = loadMs;
     if (!ok) {
+        ++g_iconPerf.fails;
         g_failedTexKeys.insert(key);
+        if (g_failedTexKeys.size() <= 20) {
+            logf("DBG ICON 加载失败（已记入负缓存）key=\"%s\" 用时=%.3fms", key.c_str(), loadMs);
+        }
         return nullptr;
+    }
+    if (loadMs >= 2.0) {
+        logf("DBG ICON 慢加载 key=\"%s\" size=%ux%u 用时=%.3fms", key.c_str(), loaded.w, loaded.h, loadMs);
     }
     putLru(key, loaded);
     if (w) *w = loaded.w;
@@ -209,10 +244,24 @@ void pump(ID3D11Device* dev) {
     resetGpuCacheOnDeviceChange(dev);
     for (auto* srv : g_release) srv->Release();
     g_release.clear();
+    const uint64_t nowMs = GetTickCount64();
+    if (g_iconPerf.lastReportMs == 0) g_iconPerf.lastReportMs = nowMs;
+    if (nowMs - g_iconPerf.lastReportMs >= 30000 && (g_iconPerf.hits + g_iconPerf.misses) > 0) {
+        const double avgLoad = g_iconPerf.misses ? (g_iconPerf.sumLoadMs / static_cast<double>(g_iconPerf.misses)) : 0.0;
+        logf("DBG ICON 30s汇总 lru=%zu/%zu failedKeys=%zu hits=%llu misses=%llu fails=%llu evict=%llu avgLoad=%.3fms maxLoad=%.3fms",
+             g_lruList.size(), kMaxCachedTextures, g_failedTexKeys.size(),
+             static_cast<unsigned long long>(g_iconPerf.hits),
+             static_cast<unsigned long long>(g_iconPerf.misses),
+             static_cast<unsigned long long>(g_iconPerf.fails),
+             static_cast<unsigned long long>(g_iconPerf.evictions),
+             avgLoad, g_iconPerf.maxLoadMs);
+        g_iconPerf.reset(nowMs);
+    }
 }
 
 void shutdown() {
     clearRenderCaches();
+    g_iconPerf.reset();
     g_dev = nullptr;
     pump(nullptr);
 }

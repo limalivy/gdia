@@ -36,6 +36,9 @@ struct RefreshPerf {
 
 struct RefreshState {
     std::atomic<bool> req{false};
+    std::atomic<bool> skipNextResourceReload{false};
+    std::atomic<bool> pendingForceFresh{false};
+    bool activeForceFresh = false;
     std::atomic<bool> busy{false};
     std::atomic<bool> writing{false};
     std::atomic<long> done{0};
@@ -55,6 +58,9 @@ struct RefreshState {
 
     void reset() {
         req.store(false, std::memory_order_release);
+        skipNextResourceReload.store(false, std::memory_order_release);
+        pendingForceFresh.store(false, std::memory_order_release);
+        activeForceFresh = false;
         busy.store(false, std::memory_order_release);
         runtime::setRefreshBusy(false);
         writing.store(false, std::memory_order_release);
@@ -155,6 +161,7 @@ void logRefreshProgress(const char* phase) {
 void finishRefreshState(bool stampUpdated) {
     lib::clearAllLines();
     if (stampUpdated) lib::clearDescIndexFailed();
+    g_ref.activeForceFresh = false;
     g_ref.writing.store(false, std::memory_order_release);
     g_ref.busy.store(false, std::memory_order_release);
     runtime::setRefreshBusy(false);
@@ -229,6 +236,12 @@ void applyDescRepairSuccess(const DescRebuildInfo& info) {
     g_rep.retries = 0;
     g_rep.failure.store(DescRebuildFailReason::None, std::memory_order_release);
     g_rep.state.store(DescRepairStatus::Succeeded);
+    if ((!info.allDetailsPresent || savedStamp.empty()) && desc_refresh::canRefresh()) {
+        g_ref.skipNextResourceReload.store(true, std::memory_order_release);
+        g_ref.pendingForceFresh.store(true, std::memory_order_release);
+        g_ref.req.store(true, std::memory_order_release);
+        logf("DESC 检索索引重建完成，当前处于角色世界，自动联动刷新装备属性缓存");
+    }
 }
 
 }  // namespace desc_refresh_detail
@@ -289,6 +302,8 @@ void requestRepair() {
 void cancelIfRunning(const char* reason) {
     using namespace desc_refresh_detail;
     g_ref.req.store(false, std::memory_order_release);
+    g_ref.skipNextResourceReload.store(false, std::memory_order_release);
+    g_ref.pendingForceFresh.store(false, std::memory_order_release);
     if (g_ref.busy.load(std::memory_order_acquire)) {
         g_ref.textVec.reset();
         rebuild.active = false;
@@ -308,10 +323,15 @@ void startRefresh() {
         repairStatus() == DescRepairStatus::Running)
         return;
     g_ref.req.store(false, std::memory_order_release);
+    const bool skipReload = g_ref.skipNextResourceReload.exchange(false, std::memory_order_acq_rel);
+    const bool forceFresh = g_ref.pendingForceFresh.exchange(false, std::memory_order_acq_rel);
     if (!canRefresh() || !game::ports::mainPlayer(runtime::gameEngine())) return;
 
-    // 强制缓存更新同时刷新 ARZ/ARC 与图标缓存（清除旧负缓存）
-    world_resources::forceReloadResources();
+    // 强制缓存更新同时刷新 ARZ/ARC 与图标缓存（清除旧负缓存）；
+    // 若由 processDescRepair 同帧联动而来，则复用其刚完成的资源重载，避免连续两次 130ms 冻帧。
+    if (!skipReload) {
+        world_resources::forceReloadResources();
+    }
     if (!world_resources::gameDataLoaded()) return;
 
     const auto started = PerfClock::now();
@@ -324,6 +344,7 @@ void startRefresh() {
         if (item && sameModName(item->mod, g_ref.mod)) g_ref.ids.push_back(item->id);
     if (g_ref.ids.empty()) return;
     const auto idsReady = PerfClock::now();
+    g_ref.activeForceFresh = forceFresh;
     g_ref.idx = 0;
     g_ref.done.store(0, std::memory_order_release);
     g_ref.failed.store(0, std::memory_order_release);
@@ -347,7 +368,8 @@ static void writeRefresh() {
     // 只要至少 1 件成功生成文本，就落盘最新数据指纹（避免单件失效旧装备导致 [W109] 死循环）；
     // 全量单 Mod 刷新或历史存在索引同步失败时强制从零重写，绝不从旧损坏库复用脏行。
     const std::string writeStamp = (failedCnt < totalCnt) ? stamp : std::string{};
-    const bool forceFresh = (g_ref.ids.size() == lib::count()) || (lib::descIndexFailedCount() > 0) ||
+    const bool forceFresh = g_ref.activeForceFresh ||
+                            (g_ref.ids.size() == lib::count()) || (lib::descIndexFailedCount() > 0) ||
                             (failedCnt == totalCnt);
     if (!rebuild.advance(writeStamp, g_ref.ids.size(), forceFresh)) return;
     if (rebuild.ok) {

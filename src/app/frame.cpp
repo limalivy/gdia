@@ -25,6 +25,35 @@ namespace gdia {
 namespace app {
 namespace {
 
+struct FramePerfWindow {
+    uint32_t frames = 0;
+    uint32_t slow4 = 0;
+    uint32_t slow16 = 0;
+    double sumMs = 0.0;
+    double maxMs = 0.0;
+    double maxPortsMs = 0.0;
+    double maxModMs = 0.0;
+    double maxVaultMs = 0.0;
+    double maxInsertsMs = 0.0;
+    double maxRefreshMs = 0.0;
+    double maxCkptMs = 0.0;
+    uint64_t lastSpikeLogMs = 0;
+
+    void reset() {
+        frames = 0;
+        slow4 = 0;
+        slow16 = 0;
+        sumMs = 0.0;
+        maxMs = 0.0;
+        maxPortsMs = 0.0;
+        maxModMs = 0.0;
+        maxVaultMs = 0.0;
+        maxInsertsMs = 0.0;
+        maxRefreshMs = 0.0;
+        maxCkptMs = 0.0;
+    }
+};
+
 struct FrameLoopState {
     bool updateLogged = false;
     int aliveFrames = 0;
@@ -32,6 +61,7 @@ struct FrameLoopState {
     int frame = 0;
     bool selfTestAttemptedOnce = false;
     std::string selfTestAttemptedMod;
+    FramePerfWindow perf;
 
     void reset() {
         updateLogged = false;
@@ -40,6 +70,8 @@ struct FrameLoopState {
         frame = 0;
         selfTestAttemptedOnce = false;
         selfTestAttemptedMod.clear();
+        perf.reset();
+        perf.lastSpikeLogMs = 0;
     }
 };
 
@@ -52,7 +84,14 @@ void runStartupSelfTestIfNeeded(void* engine) {
     const std::string curMod = world_resources::activeMod();
     if (g_frameLoop.selfTestAttemptedOnce && g_frameLoop.selfTestAttemptedMod == curMod) return;
 
+    const auto tSelf = PerfClock::now();
     const auto res = game::ports::runStartupSelfTest(engine);
+    const double selfMs = perfMs(PerfClock::now() - tSelf);
+    const char* lockCode = game::ports::abiLockCode();
+    const char* dtCode = game::ports::displayTextDegradeCode();
+    logf("DBG SELFTEST 完成 mod=%s ok=%d skipped=%d abiLock=%s dtDegrade=%s 用时=%.3fms",
+         curMod.empty() ? "(原版)" : curMod.c_str(), res.ok ? 1 : 0, res.skipped ? 1 : 0,
+         lockCode ? lockCode : "none", dtCode ? dtCode : "none", selfMs);
     if (res.ok || res.skipped) {
         g_frameLoop.selfTestAttemptedOnce = true;
         g_frameLoop.selfTestAttemptedMod = curMod;
@@ -88,6 +127,7 @@ void initStartupServices(GameCloudState gameCloudState) {
 }  // namespace
 
 void onGameFrame(void* engine) {
+    const auto frameT0 = PerfClock::now();
     if (!runtime::gameEngine()) {
         if (!engine) return;
         const DWORD tid = GetCurrentThreadId();
@@ -140,32 +180,87 @@ void onGameFrame(void* engine) {
         logf("世界%s → 面板%s", alive ? "已加载" : "已退出", alive ? "可用" : "不可用（自动收起）");
     }
     overlay::tickPresentWatchdog();
+    const auto frameT1 = PerfClock::now();
 
     ++g_frameLoop.frame;
     if (worldJustEntered || (g_frameLoop.frame % 120) == 0) {
         world_resources::syncActiveMod();
     }
-    if ((g_frameLoop.frame % 1800) == 0)
-        logf("tick frame=%d sacks=%zu captured=%ld pending=%zu", g_frameLoop.frame, item_transfer::sackCount(),
-             runtime::capturedCount(), lib::pendingCount());
+    const auto frameT2 = PerfClock::now();
 
     if (runtime::storeInitialized()) {
         runStartupSelfTestIfNeeded(engine);
     }
+    const auto frameT3 = PerfClock::now();
+
     // P0/P1 高优先级操作（取回、删除、云切换、恢复）不再被 P3 缓存刷新/索引修复阻塞；
     // 只有低优先级的指纹轮询与空闲切代主动避让维护任务。
+    const uint64_t nowMs = GetTickCount64();
     const bool busy = desc_refresh::maintenanceBusy();
-    vault::pollDataStamp(busy, GetTickCount64());
+    vault::pollDataStamp(busy, nowMs);
     if (vault::storeRecoveryUiState().pending) desc_refresh::cancelIfRunning("存档恢复操作");
     if (vault::deleteStatus() == DeleteStatus::Pending) desc_refresh::cancelIfRunning("删除装备");
     vault::processCloudModeSync(false);
     vault::processStoreRecovery(false);
     vault::processDelete(false);
-    item_transfer::processInserts(false, GetTickCount64());
+    const auto frameT4 = PerfClock::now();
+
+    item_transfer::processInserts(false, nowMs);
+    const auto frameT5 = PerfClock::now();
+
+    desc_refresh::processDescRepair();
     desc_refresh::startRefresh();
     desc_refresh::stepRefresh();
-    desc_refresh::processDescRepair();
+    const auto frameT6 = PerfClock::now();
+
     vault::processStoreCheckpoint(desc_refresh::maintenanceBusy());
+    const auto frameT7 = PerfClock::now();
+
+    const double portsMs = perfMs(frameT1 - frameT0);
+    const double modMs = perfMs(frameT2 - frameT1);
+    const double selfMs = perfMs(frameT3 - frameT2);
+    const double vaultMs = perfMs(frameT4 - frameT3);
+    const double insertsMs = perfMs(frameT5 - frameT4);
+    const double refreshMs = perfMs(frameT6 - frameT5);
+    const double ckptMs = perfMs(frameT7 - frameT6);
+    const double totalMs = perfMs(frameT7 - frameT0);
+
+    auto& p = g_frameLoop.perf;
+    ++p.frames;
+    p.sumMs += totalMs;
+    if (totalMs > p.maxMs) p.maxMs = totalMs;
+    if (totalMs >= 4.0) ++p.slow4;
+    if (totalMs >= 16.0) ++p.slow16;
+    if (portsMs > p.maxPortsMs) p.maxPortsMs = portsMs;
+    if (modMs > p.maxModMs) p.maxModMs = modMs;
+    if (vaultMs > p.maxVaultMs) p.maxVaultMs = vaultMs;
+    if (insertsMs > p.maxInsertsMs) p.maxInsertsMs = insertsMs;
+    if (refreshMs > p.maxRefreshMs) p.maxRefreshMs = refreshMs;
+    if (ckptMs > p.maxCkptMs) p.maxCkptMs = ckptMs;
+
+    if (totalMs >= 4.0 && (nowMs - p.lastSpikeLogMs) >= 500) {
+        p.lastSpikeLogMs = nowMs;
+        logf("DBG FRAME 慢帧 frame=%d total=%.3fms (ports=%.2f mod=%.2f self=%.2f vault=%.2f ins=%.2f ref=%.2f ckpt=%.2f) world=%d stash=%d busy=%d",
+             g_frameLoop.frame, totalMs, portsMs, modMs, selfMs, vaultMs, insertsMs, refreshMs, ckptMs,
+             runtime::worldAlive() ? 1 : 0, runtime::stashOpen() ? 1 : 0, desc_refresh::maintenanceBusy() ? 1 : 0);
+    }
+
+    if ((g_frameLoop.frame % 1800) == 0) {
+        const double avgMs = p.frames ? (p.sumMs / p.frames) : 0.0;
+        ProcessMemSample mem{};
+        const bool hasMem = sampleProcessMemory(mem);
+        const char* lockCode = game::ports::abiLockCode();
+        const char* dtCode = game::ports::displayTextDegradeCode();
+        logf("DBG FRAME 汇总 frame=%d sacks=%zu items=%zu captured=%ld returned=%ld pending=%zu avg=%.3fms max=%.3fms slow4=%u slow16=%u "
+             "(maxP=%.2f maxM=%.2f maxV=%.2f maxI=%.2f maxR=%.2f maxC=%.2f) world=%d stash=%d panel=%d capReady=%d lock=%s dt=%s mem=%.1f/%.1fMiB",
+             g_frameLoop.frame, item_transfer::sackCount(), lib::count(), runtime::capturedCount(),
+             runtime::returnedCount(), lib::pendingCount(), avgMs, p.maxMs, p.slow4, p.slow16,
+             p.maxPortsMs, p.maxModMs, p.maxVaultMs, p.maxInsertsMs, p.maxRefreshMs, p.maxCkptMs,
+             runtime::worldAlive() ? 1 : 0, runtime::stashOpen() ? 1 : 0, runtime::panelVisible() ? 1 : 0,
+             runtime::captureReady() ? 1 : 0, lockCode ? lockCode : "none", dtCode ? dtCode : "none",
+             hasMem ? mem.privateMiB : -1.0, hasMem ? mem.workingSetMiB : -1.0);
+        p.reset();
+    }
 }
 
 void resetFrameLoopForTest() {

@@ -1948,13 +1948,12 @@ static void testCrucibleModCompatibility(const char* workDir) {
     prepareRefresh(dir);
     requestRepairDescIndex();
     desc_refresh::requestRefresh();
-    check(desc_refresh::maintenanceBusy(), "修复排队即忙");
+    desc_refresh::startRefresh();
+    check(desc_refresh::maintenanceBusy() && !desc_refresh::busy(), "修复排队期间不接受并发刷新请求");
     finishRepair();
+    // 角色在世界内：修复完成后自动联动刷新，无需用户二次手动点击「刷新缓存」
     desc_refresh::startRefresh();
-    check(!desc_refresh::busy(), "排队期间不接受第二个刷新请求");
-    desc_refresh::requestRefresh();
-    desc_refresh::startRefresh();
-    check(desc_refresh::total() == 1 && desc_refresh::busy(), "原版刷新缓存只选择同来源装备");
+    check(desc_refresh::total() == 1 && desc_refresh::busy(), "原版修复后自动联动刷新且只选择同来源装备");
     for (int wait = 0; wait < 5000 && desc_refresh::busy(); ++wait) {
         stepRefresh();
         Sleep(1);
@@ -3378,7 +3377,8 @@ static void testPriorityIsolationAndCacheRebuild(const std::string& root) {
         it2.seed = 22;
         check(lib::add(it1, "old_stamp") && lib::add(it2, "old_stamp"), "F5: 写入 2 件装备");
         vault::setDataStampsAfterDescRebuild(world_resources::computeCurrentDataStamp(), "old_stamp", true, true);
-        check(vault::dataChanged(), "F5: 刷新前处于 [W109] 数据过期状态");
+        check(vault::dataChanged() && !vault::cacheDetailsMissing(),
+              "F5: 刷新前处于真实 [W109] 数据过期状态（非空指纹不匹配，而非缺详情）");
 
         desc_refresh::requestRefresh();
         desc_refresh::startRefresh();
@@ -3422,6 +3422,23 @@ static void testPriorityIsolationAndCacheRebuild(const std::string& root) {
         DescQueryIdsResult rDirty;
         check(descQueryIds(qDirty, rDirty) && rDirty.ok && rDirty.ids.empty(),
               "F5: 强制重建索引零复用彻底清除旧库逻辑脏数据");
+        check(vault::dataChanged() && vault::cacheDetailsMissing(),
+              "F5: 索引骨架重建后标记为缺详情而非误报游戏数据变化");
+
+        // 角色在世界内：强制重建索引完成后应自动挂起联动刷新，直接 startRefresh() 且复用刚重载的资源（不再二次重载 ARZ）
+        const uint64_t epochAfterRepair = world_resources::resourceEpoch();
+        s_refreshCreateIdx = 0;
+        desc_refresh::startRefresh();
+        check(desc_refresh::busy() && world_resources::resourceEpoch() == epochAfterRepair,
+              "F5: 强制重建索引在世界内自动联动刷新，且复用已重载资源不重复冻帧");
+        for (int i = 0; i < 5000 && desc_refresh::busy(); ++i) {
+            desc_refresh::stepRefresh();
+            Sleep(1);
+        }
+        std::vector<TextLine> rebuiltLines;
+        check(!desc_refresh::busy() && !vault::dataChanged() && !vault::cacheDetailsMissing() &&
+                  descLoadLines(it1.id, rebuiltLines) && !rebuiltLines.empty(),
+              "F5: 强制重建索引联动刷新完成后恢复属性详情并清除指纹提示");
 
         // F2: 刷新运行中时，P1 删除装备请求通过 onGameFrame 自动取消刷新并完成删除
         desc_refresh::requestRefresh();

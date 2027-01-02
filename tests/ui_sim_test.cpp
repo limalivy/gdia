@@ -720,14 +720,22 @@ void testJourney8_RefreshProgressAndErrors() {
     host.seedStandardDataset(10);
     PanelViewState state(QueryExecMode::SyncInline);
 
-    // 1) [W109] 过期提示与刷新按钮
+    // 1) [W109] 过期提示与缺详情提示分别展示，点击刷新按钮均发出 RequestRefresh
     host.mutableSnapshot().refresh.dataChanged = true;
+    host.mutableSnapshot().refresh.cacheDetailsMissing = false;
     host.mutableSnapshot().refresh.canRefreshCache = true;
     drv.stepFake(host, state, 2);
     auto* mainWin = drv.mainWindow();
     host.clearCommands();
     drv.activate(mainWin, "刷新缓存", host, state, 2);
     check(host.hasCommand(HostCommandKind::RequestRefresh), "J8: W109 横幅点击刷新缓存发出请求");
+
+    host.mutableSnapshot().refresh.cacheDetailsMissing = true;
+    drv.stepFake(host, state, 2);
+    host.clearCommands();
+    drv.activate(mainWin, "刷新缓存", host, state, 2);
+    check(host.hasCommand(HostCommandKind::RequestRefresh), "J8: 缺详情提示横幅点击刷新缓存发出请求");
+    host.mutableSnapshot().refresh.cacheDetailsMissing = false;
 
     // 2) F2：刷新中 busy=true（进度条 + 写库阶段）：关闭按钮、列表浏览与取回按钮均保持可用（P1 优先于 P3）
     host.mutableSnapshot().refresh.busy = true;

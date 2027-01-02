@@ -63,6 +63,7 @@ struct VaultSessionState {
     std::string dataStampSaved;
     std::string dataStampCurrent;
     std::atomic<bool> dataChanged{false};
+    std::atomic<bool> dataStampMissing{false};
     unsigned long long stampNextMs = 0;
     uint64_t checkpointNextRetryMs = 0;
 
@@ -94,6 +95,7 @@ struct VaultSessionState {
         dataStampSaved.clear();
         dataStampCurrent.clear();
         dataChanged.store(false, std::memory_order_release);
+        dataStampMissing.store(false, std::memory_order_release);
         stampNextMs = 0;
         checkpointNextRetryMs = 0;
         deleteRequest.store(0, std::memory_order_release);
@@ -188,6 +190,7 @@ void publishVaultSnapshot(std::vector<ItemRecord> items, const std::string& acti
         if (logStampStatus) logf("WARN 取不到游戏根目录，跳过数据指纹");
         g_vs.dataStampSaved = descStamp;
         g_vs.dataChanged.store(false, std::memory_order_release);
+        g_vs.dataStampMissing.store(false, std::memory_order_release);
     } else {
         const std::string cur =
             g_vs.dataStampCurrent.empty() ? world_resources::computeCurrentDataStamp() : g_vs.dataStampCurrent;
@@ -196,12 +199,15 @@ void publishVaultSnapshot(std::vector<ItemRecord> items, const std::string& acti
         const bool hasCurMod = lib::count() > 0 && lib::hasItemsInMod(activeMod);
         if (!hasCurMod) {
             g_vs.dataChanged.store(false, std::memory_order_release);
+            g_vs.dataStampMissing.store(false, std::memory_order_release);
         } else if (descStamp.empty()) {
             g_vs.dataChanged.store(true, std::memory_order_release);
+            g_vs.dataStampMissing.store(true, std::memory_order_release);
             if (logStampStatus) logf("数据指纹：描述缓存缺失，面板会提示「刷新缓存」");
         } else {
             const bool changed = (!g_vs.dataStampCurrent.empty() && descStamp != g_vs.dataStampCurrent);
             g_vs.dataChanged.store(changed, std::memory_order_release);
+            g_vs.dataStampMissing.store(false, std::memory_order_release);
             if (logStampStatus) {
                 if (changed) {
                     logf("数据指纹与描述缓存不一致：游戏数据更新过，面板会提示「刷新缓存」");
@@ -329,6 +335,7 @@ bool depositItem(void* engine, bool isRefreshBusy, ItemRecord& r,
     if (ok && wasEmpty && !stamp.empty() && lib::descIndexFailedCount() == 0) {
         g_vs.dataStampSaved = stamp;
         g_vs.dataChanged.store(false, std::memory_order_release);
+        g_vs.dataStampMissing.store(false, std::memory_order_release);
     }
     logf("PERF CAPTURE 写入结束 来源=%s itemId=%u id=%u 成功=%d 库存写入=%.3fms",
          source, r.itemId, r.id, ok ? 1 : 0, perfMs(PerfClock::now() - writing));
@@ -452,8 +459,11 @@ void pollDataStamp(bool isRefreshBusy, uint64_t now) {
     g_vs.dataStampCurrent = cur;
     if (lib::count() == 0 || !lib::hasItemsInMod(mod)) {
         g_vs.dataChanged.store(false, std::memory_order_release);
+        g_vs.dataStampMissing.store(false, std::memory_order_release);
         return;
     }
+    const bool stampMissing = g_vs.dataStampSaved.empty();
+    g_vs.dataStampMissing.store(stampMissing, std::memory_order_release);
     const bool changed = (cur != g_vs.dataStampSaved);
     if (changed != g_vs.dataChanged.load(std::memory_order_acquire)) {
         g_vs.dataChanged.store(changed, std::memory_order_release);
@@ -597,16 +607,19 @@ void setDataStampsAfterDescRebuild(const std::string& currentStamp, const std::s
     g_vs.dataStampSaved = savedStamp;
     if (savedStamp.empty()) {
         g_vs.dataChanged.store(markChangedWhenSavedEmpty, std::memory_order_release);
+        g_vs.dataStampMissing.store(markChangedWhenSavedEmpty, std::memory_order_release);
     } else {
         const bool changed =
             hasCurrentModItems && !g_vs.dataStampCurrent.empty() && g_vs.dataStampSaved != g_vs.dataStampCurrent;
         g_vs.dataChanged.store(changed, std::memory_order_release);
+        g_vs.dataStampMissing.store(false, std::memory_order_release);
     }
 }
 
 std::string activeStorePath() { return storePath(); }
 
 bool dataChanged() { return vault_detail::g_vs.dataChanged.load(std::memory_order_acquire); }
+bool cacheDetailsMissing() { return vault_detail::g_vs.dataStampMissing.load(std::memory_order_acquire); }
 
 StoreRecoveryUiState storeRecoveryUiState() {
     StoreRecoveryUiState out;

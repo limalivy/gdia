@@ -288,7 +288,7 @@ void PanelQueryStore::pollCompleted(const IPanelHost& host, int modeKey, uint64_
         selectedId = groups_.ids.front();
         selectedInMatches = true;
     }
-    if (worker_->doneMs >= 8.0 || versionChanged) {
+    if (worker_->doneMs >= 2.0 || versionChanged || usingMemoryFallback_ || !worker_->doneOk) {
         host.logQueryPerf(appliedVer_, appliedSeq_, groups_.ids.size(), modeCount_, worker_->doneMs);
     }
 }

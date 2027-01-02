@@ -193,6 +193,7 @@ bool descListTypes(bool hardcore, std::vector<std::string>& outTypes, size_t* mo
 
 bool descQueryIds(const DescQueryParams& params, DescQueryIdsResult& out) {
     using namespace store_detail;
+    const auto qStart = PerfClock::now();
     out = {};
     if (indexDb.writersWaiting.load(std::memory_order_acquire) > 0) {
         std::this_thread::yield();
@@ -344,28 +345,40 @@ bool descQueryIds(const DescQueryParams& params, DescQueryIdsResult& out) {
     if (rc == SQLITE_INTERRUPT) {
         out.ids.clear();
         out.interrupted = true;
+        logf("DBG SQL queryIds 被打断 hc=%d 用时=%.3fms", params.hardcore ? 1 : 0, perfMs(PerfClock::now() - qStart));
         return false;
     }
     if (rc != SQLITE_DONE) {
         return failQuery(rc, "执行");
     }
     out.ok = true;
+    const double qMs = perfMs(PerfClock::now() - qStart);
+    if (qMs >= 2.0 || hasTextScan) {
+        logf("DBG SQL queryIds hc=%d hits=%zu/%zu search=%d stat=%d type=\"%s\" sort=%d 用时=%.3fms",
+             params.hardcore ? 1 : 0, out.ids.size(), out.modeCount,
+             !tokens.empty() ? 1 : 0, hasStat ? 1 : 0, params.typeLabel.c_str(), params.sort, qMs);
+    }
     return true;
 }
 
 bool descFetchRows(const std::vector<uint32_t>& ids, std::vector<DescQueryRow>& outRows) {
     using namespace store_detail;
+    const auto started = PerfClock::now();
     outRows.clear();
     if (ids.empty()) return true;
     std::lock_guard<std::mutex> execLock(indexDb.pointExecMu);
     if (indexDb.identityBlocked.load()) return false;
     if (!indexDb.pointDb && !indexDb.scope.path.empty()) indexDb.pointDb = openDescDb(indexDb.scope.path, SQLITE_OPEN_READONLY);
     sqlite3* db = indexDb.pointDb;
-    if (!db) return false;
+    if (!db) {
+        logf("DBG SQL fetchRows 失败：无法打开 pointDb count=%zu", ids.size());
+        return false;
+    }
 
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db, "SELECT level_req,rarity_cls,name FROM item_desc WHERE id=?", -1, &st,
                            nullptr) != SQLITE_OK) {
+        logf("DBG SQL fetchRows prepare失败：%s", sqlite3_errmsg(db));
         dropPointConnLocked();
         return false;
     }
@@ -382,6 +395,7 @@ bool descFetchRows(const std::vector<uint32_t>& ids, std::vector<DescQueryRow>& 
                 row.name = reinterpret_cast<const char*>(nm);
             outRows.push_back(std::move(row));
         } else if (rc != SQLITE_DONE) {
+            logf("DBG SQL fetchRows step失败 id=%u rc=%d", id, rc);
             outRows.clear();
             sqlite3_finalize(st);
             dropPointConnLocked();
@@ -390,21 +404,28 @@ bool descFetchRows(const std::vector<uint32_t>& ids, std::vector<DescQueryRow>& 
         sqlite3_reset(st);
     }
     sqlite3_finalize(st);
+    const double ms = perfMs(PerfClock::now() - started);
+    if (ms >= 2.0) logf("DBG SQL fetchRows 慢点查 count=%zu rows=%zu 用时=%.3fms", ids.size(), outRows.size(), ms);
     return true;
 }
 
 bool descLoadLines(uint32_t id, std::vector<TextLine>& outLines) {
     using namespace store_detail;
+    const auto started = PerfClock::now();
     outLines.clear();
     if (id == 0) return false;
     std::lock_guard<std::mutex> execLock(indexDb.pointExecMu);
     if (indexDb.identityBlocked.load()) return false;
     if (!indexDb.pointDb && !indexDb.scope.path.empty()) indexDb.pointDb = openDescDb(indexDb.scope.path, SQLITE_OPEN_READONLY);
     sqlite3* db = indexDb.pointDb;
-    if (!db) return false;
+    if (!db) {
+        logf("DBG SQL loadLines 失败：无法打开 pointDb id=%u", id);
+        return false;
+    }
 
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db, "SELECT lines_blob FROM item_detail WHERE id=?", -1, &st, nullptr) != SQLITE_OK) {
+        logf("DBG SQL loadLines prepare失败 id=%u：%s", id, sqlite3_errmsg(db));
         dropPointConnLocked();
         return false;
     }
@@ -418,9 +439,13 @@ bool descLoadLines(uint32_t id, std::vector<TextLine>& outLines) {
     } else if (rc == SQLITE_DONE) {
         // 查询成功但该记录暂无详情行（与忙锁/损坏等查询失败区分）
         ok = true;
+    } else {
+        logf("DBG SQL loadLines step失败 id=%u rc=%d", id, rc);
     }
     sqlite3_finalize(st);
     if (!ok) dropPointConnLocked();
+    const double ms = perfMs(PerfClock::now() - started);
+    if (ms >= 2.0) logf("DBG SQL loadLines 慢点查 id=%u lines=%zu ok=%d 用时=%.3fms", id, outLines.size(), ok ? 1 : 0, ms);
     return ok;
 }
 

@@ -55,6 +55,7 @@ public:
         s.vault.storeUi = vault::storeRecoveryUiState();
 
         s.refresh.dataChanged = vault::dataChanged();
+        s.refresh.cacheDetailsMissing = vault::cacheDetailsMissing();
         s.refresh.canRefreshCache = desc_refresh::canRefresh();
         s.refresh.busy = desc_refresh::busy();
         s.refresh.writing = desc_refresh::writing();
@@ -91,18 +92,22 @@ public:
     }
 
     void requestClosePanel() override {
+        logf("DBG UI 命令 requestClosePanel");
         overlay::inputGate().requestClosePanel();
     }
 
     void requestInsert(uint32_t id) override {
+        logf("DBG UI 命令 requestInsert id=%u", id);
         item_transfer::requestInsert(id);
     }
 
     void cancelPendingInserts() override {
+        logf("DBG UI 命令 cancelPendingInserts pending=%zu", lib::pendingCount());
         item_transfer::cancelPendingInserts();
     }
 
     void requestDelete(uint32_t id) override {
+        logf("DBG UI 命令 requestDelete id=%u", id);
         vault::requestDelete(id);
     }
 
@@ -111,39 +116,58 @@ public:
     }
 
     void requestStoreRecovery(StoreRecoveryAction action) override {
+        logf("DBG UI 命令 requestStoreRecovery action=%d", static_cast<int>(action));
         vault::requestStoreRecovery(action);
     }
 
     void dismissStoreNotice() override {
+        logf("DBG UI 命令 dismissStoreNotice");
         vault::dismissStoreNotice();
     }
 
     void dismissStoreSwitchNotice() override {
+        logf("DBG UI 命令 dismissStoreSwitchNotice");
         vault::dismissStoreSwitchNotice();
     }
 
     void requestRefresh() override {
+        logf("DBG UI 命令 requestRefresh canRefresh=%d busy=%d",
+             desc_refresh::canRefresh() ? 1 : 0, desc_refresh::maintenanceBusy() ? 1 : 0);
         desc_refresh::requestRefresh();
     }
 
     void clearRefreshFailed() override {
+        logf("DBG UI 命令 clearRefreshFailed");
         desc_refresh::clearFailed();
     }
 
     void requestRepairDescIndex() override {
+        logf("DBG UI 命令 requestRepairDescIndex busy=%d", desc_refresh::maintenanceBusy() ? 1 : 0);
         desc_refresh::requestRepair();
     }
 
     bool setInteraction(const InteractionPrefs& options) override {
-        return platform::user_prefs::setInteraction(options);
+        const bool ok = platform::user_prefs::setInteraction(options);
+        logf("DBG UI 命令 setInteraction pickup=%d imeSuppress=%d ok=%d",
+             options.groundPickup ? 1 : 0, options.exclusiveFsImeSuppress ? 1 : 0, ok ? 1 : 0);
+        return ok;
     }
 
     bool setLootFilterConfig(const loot_filter::Config& cfg) override {
-        return loot_filter_service::setConfig(cfg);
+        const bool ok = loot_filter_service::setConfig(cfg);
+        logf("DBG UI 命令 setLootFilter enabled=%d max=%d mi=%d epic=%d leg=%d uniq=%d asc=%d ok=%d",
+             cfg.enabled ? 1 : 0, cfg.maxOwnedToShow, cfg.showMonsterInfrequent ? 1 : 0,
+             cfg.showEpic ? 1 : 0, cfg.showLegendary ? 1 : 0,
+             cfg.forceShowUniqueAffix ? 1 : 0, cfg.forceShowAscendant ? 1 : 0, ok ? 1 : 0);
+        return ok;
     }
 
     bool savePanelLayout(const PanelLayoutPrefs& prefs) override {
-        return platform::user_prefs::setPanelLayout(prefs);
+        const bool ok = platform::user_prefs::setPanelLayout(prefs);
+        logf("DBG UI 命令 savePanelLayout fs=%d grid=%d sort=%d split=%d rect=(%d,%d %dx%d) ok=%d",
+             prefs.fullscreen ? 1 : 0, prefs.grid ? 1 : 0, prefs.sort, prefs.split,
+             prefs.winX, prefs.winY, prefs.winW, prefs.winH, ok ? 1 : 0);
+        return ok;
     }
 
     std::optional<text::Color> textStyleColor(uint32_t cls) const override {

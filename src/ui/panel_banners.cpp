@@ -240,8 +240,11 @@ void drawPanelBanners(IPanelHost& host, const PanelHostSnapshot& snap, PanelView
     }
     if (!busy && !state.query.queryFailed() && snap.refresh.dataChanged && refreshAllowed) {
         ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(panelStyle::color(panelStyle::goldHot),
-                           "游戏数据或 Mod 已变化，装备描述缓存需要更新 [W109]");
+        ImGui::TextColored(
+            panelStyle::color(panelStyle::goldHot), "%s",
+            snap.refresh.cacheDetailsMissing
+                ? "装备属性缓存待补全，点击「刷新缓存」即可生成完整属性与筛选"
+                : "游戏数据或 Mod 已变化，装备描述缓存需要更新 [W109]");
         ImGui::SameLine();
         if (ImGui::Button("刷新缓存")) host.requestRefresh();
     }

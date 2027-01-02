@@ -52,6 +52,7 @@ struct PanelVaultView {
 
 struct PanelRefreshView {
     bool dataChanged = false;
+    bool cacheDetailsMissing = false;
     bool canRefreshCache = false;
     bool busy = false;
     bool writing = false;

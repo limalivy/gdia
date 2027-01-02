@@ -118,7 +118,16 @@ bool saveCapturedRecord(ItemRecord& r, const char* source) {
 }
 
 bool prepareCapture(void* item, ItemRecord& record, const char* source) {
-    if (!game::ports::canCreateManagedItem() || !game::ports::readArchivableItem(item, record)) return false;
+    if (!game::ports::canCreateManagedItem()) {
+        logf("DBG XFER prepareCapture(%s) 拒绝：canCreateManagedItem=0 abiReadOnly=%d",
+             source, game::ports::abiReadOnlyLock() ? 1 : 0);
+        return false;
+    }
+    if (!game::ports::readArchivableItem(item, record)) {
+        logf("DBG XFER prepareCapture(%s) 拒收：非可存装备/灵魂绑定/堆叠或 ARZ 未就绪 base=\"%s\" stack=%u",
+             source, record.baseRecord.c_str(), record.stackSize);
+        return false;
+    }
     if (lib::isFull()) {
         notifyLibraryFull(source);
         return false;
@@ -318,9 +327,11 @@ void processInserts(bool isRefreshBusy, uint64_t now) {
             continue;
         }
 
+        const auto itemT0 = PerfClock::now();
         logf("INSERT[1/4] 开始：id=%u base=%s stackSize=1", id, r.baseRecord.c_str());
         game::ports::ManagedItem created = game::ports::createItemForWithdraw(r);
-        logf("INSERT[2/4] CreateItem -> %p", created.get());
+        const auto itemT1 = PerfClock::now();
+        logf("INSERT[2/4] CreateItem -> %p (%.3fms)", created.get(), perfMs(itemT1 - itemT0));
         if (!created) {
             logf("INSERT 失败：CreateItem 返回空或 Replica 构造失败 [E503]");
             lib::pendingDrop(id);
@@ -337,13 +348,15 @@ void processInserts(bool isRefreshBusy, uint64_t now) {
             g_xfer.insertRetryAtMs = now + 1000;
             break;
         }
+        const auto itemT2 = PerfClock::now();
         void* item = created.get();
 
         float pos[4] = {0, 0, 0, 0};
         size_t page = 0, pages = 0;
         void* sack = returnSack(item, pos, &page, &pages);
-        logf("INSERT[3/4] FindNextPosition -> %d  page=%zu/%zu pos=(%.2f,%.2f)", sack ? 1 : 0, page, pages,
-             pos[0], pos[1]);
+        const auto itemT3 = PerfClock::now();
+        logf("INSERT[3/4] FindNextPosition -> %d  page=%zu/%zu pos=(%.2f,%.2f) (%.3fms)", sack ? 1 : 0, page, pages,
+             pos[0], pos[1], perfMs(itemT3 - itemT2));
         if (sack && pages == 1)
             logf("INSERT 回填：共享仓库只有 1 页（没买额外页），直接放这一页");
         if (!sack) {
@@ -389,11 +402,13 @@ void processInserts(bool isRefreshBusy, uint64_t now) {
             continue;
         }
 
+        const auto itemT4 = PerfClock::now();
         const bool skipSound = (now - g_xfer.lastInsertSoundMs) < 300;
         g_xfer.inserting = true;
         const bool added = game::ports::callOriginalAddItem(sack, pos, item, skipSound);
         g_xfer.inserting = false;
-        logf("INSERT[4/4] AddItem -> %d (skipSound=%d)", added ? 1 : 0, skipSound ? 1 : 0);
+        const auto itemT5 = PerfClock::now();
+        logf("INSERT[4/4] AddItem -> %d (skipSound=%d %.3fms)", added ? 1 : 0, skipSound ? 1 : 0, perfMs(itemT5 - itemT4));
         if (!added) {
             if (now - g_xfer.lastInsertFailLogMs > 10000) {
                 g_xfer.lastInsertFailLogMs = now;
@@ -415,8 +430,12 @@ void processInserts(bool isRefreshBusy, uint64_t now) {
         if (!vault::commitWithdraw(id, curVaultId, itemSig)) {
             break;
         }
+        const auto itemT6 = PerfClock::now();
         g_xfer.fullToastShown = false;
-        logf("INSERT ok id=%u base=%s item=%p sack=%p", id, r.baseRecord.c_str(), item, sack);
+        logf("DBG XFER INSERT ok id=%u base=%s total=%.3fms (create=%.2f verify=%.2f find=%.2f add=%.2f commit=%.2f)",
+             id, r.baseRecord.c_str(), perfMs(itemT6 - itemT0),
+             perfMs(itemT1 - itemT0), perfMs(itemT2 - itemT1), perfMs(itemT3 - itemT2),
+             perfMs(itemT5 - itemT4), perfMs(itemT6 - itemT5));
         ++insertedThisFrame;
         ++processedThisFrame;
 

@@ -1,6 +1,9 @@
 // 地面装备过滤宿主实现：按 resourceEpoch 自动感知 ARZ/Mod 切换。
 #include "game/loot_filter_service.h"
 
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
 #include <atomic>
 #include <mutex>
 
@@ -17,6 +20,26 @@ namespace gdia {
 namespace loot_filter_service {
 namespace {
 
+struct LootFilterPerf {
+    uint64_t calls = 0;
+    uint64_t cacheHits = 0;
+    uint64_t forceShows = 0;
+    uint64_t rebuilds = 0;
+    double sumUs = 0.0;
+    double maxUs = 0.0;
+    uint64_t lastReportMs = 0;
+
+    void resetWindow(uint64_t nowMs) {
+        calls = 0;
+        cacheHits = 0;
+        forceShows = 0;
+        rebuilds = 0;
+        sumUs = 0.0;
+        maxUs = 0.0;
+        lastReportMs = nowMs;
+    }
+};
+
 struct LootFilterState {
     std::atomic<bool> active{false};
     std::atomic<uint64_t> configVersion{1};
@@ -25,6 +48,7 @@ struct LootFilterState {
     loot_filter::Config cfg;
     loot_filter::VaultCountIndex counts;
     loot_filter::GroundFilterCache cache;
+    LootFilterPerf perf;
 
     void reset() {
         std::lock_guard<std::mutex> lk(mu);
@@ -32,6 +56,7 @@ struct LootFilterState {
         counts.clear();
         cache.clearAll();
         observedResourceEpoch = 0;
+        perf.resetWindow(0);
         configVersion.fetch_add(1, std::memory_order_release);
         active.store(false, std::memory_order_release);
     }
@@ -87,9 +112,30 @@ bool shouldForceShowGroundItem(const void* item) {
     if (!runtime::storeInitialized() || !runtime::worldAlive()) return false;
     if (game::ports::abiReadOnlyLock() || !world_resources::gameDataLoaded()) return false;
 
+    const auto callT0 = PerfClock::now();
     const uint32_t oid = game::ports::objectIdOf(item);
     const uint64_t curEpoch = world_resources::resourceEpoch();
     std::lock_guard<std::mutex> lk(g_lf.mu);
+    auto recordPerf = [&](bool hit, bool shown) {
+        const double us = perfMs(PerfClock::now() - callT0) * 1000.0;
+        auto& pf = g_lf.perf;
+        ++pf.calls;
+        if (hit) ++pf.cacheHits;
+        if (shown) ++pf.forceShows;
+        pf.sumUs += us;
+        if (us > pf.maxUs) pf.maxUs = us;
+        const uint64_t nowMs = GetTickCount64();
+        if (pf.lastReportMs == 0) pf.lastReportMs = nowMs;
+        if (nowMs - pf.lastReportMs >= 30000 && pf.calls > 0) {
+            const double hitPct = (100.0 * static_cast<double>(pf.cacheHits)) / static_cast<double>(pf.calls);
+            logf("DBG FILTER 30s汇总 calls=%llu hit=%.1f%% forceShow=%llu rebuilds=%llu avg=%.2fus max=%.2fus",
+                 static_cast<unsigned long long>(pf.calls), hitPct,
+                 static_cast<unsigned long long>(pf.forceShows),
+                 static_cast<unsigned long long>(pf.rebuilds),
+                 pf.sumUs / static_cast<double>(pf.calls), pf.maxUs);
+            pf.resetWindow(nowMs);
+        }
+    };
     if (g_lf.observedResourceEpoch != curEpoch) {
         g_lf.observedResourceEpoch = curEpoch;
         g_lf.cache.clearAll();
@@ -105,7 +151,10 @@ bool shouldForceShowGroundItem(const void* item) {
     epoch.mod = world_resources::activeMod();
 
     bool cachedShow = false;
-    if (g_lf.cache.tryGetDecision(oid, epoch, cachedShow)) return cachedShow;
+    if (g_lf.cache.tryGetDecision(oid, epoch, cachedShow)) {
+        recordPerf(true, cachedShow);
+        return cachedShow;
+    }
 
     loot_filter::GroundItemMeta localMeta;
     const loot_filter::GroundItemMeta* meta = g_lf.cache.findMeta(oid);
@@ -135,6 +184,7 @@ bool shouldForceShowGroundItem(const void* item) {
 
     if (!meta->eligible) {
         g_lf.cache.putDecision(oid, epoch, false);
+        recordPerf(false, false);
         return false;
     }
 
@@ -143,14 +193,20 @@ bool shouldForceShowGroundItem(const void* item) {
         uint64_t snapVer = 0;
         const auto snap = lib::snapshot(&snapVer);
         if (snap) {
+            const auto tRb = PerfClock::now();
             g_lf.counts.rebuild(*snap, snapVer, epoch.hardcore, epoch.mod,
                                 [](const std::string& path) { return world_resources::itemClassification(path); });
             epoch.libVersion = snapVer;
+            ++g_lf.perf.rebuilds;
+            logf("DBG FILTER 重建拥有计数表 items=%zu hc=%d mod=%s 用时=%.3fms",
+                 snap->size(), epoch.hardcore ? 1 : 0, epoch.mod.empty() ? "(原版)" : epoch.mod.c_str(),
+                 perfMs(PerfClock::now() - tRb));
         }
     }
 
     const bool show = loot_filter::shouldForceShow(*meta, cfg, g_lf.counts);
     g_lf.cache.putDecision(oid, epoch, show);
+    recordPerf(false, show);
     return show;
 }
 

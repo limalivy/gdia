@@ -971,6 +971,7 @@ bool VaultEngine::remove(uint32_t id) {
     if (!writable_ || !backend_ || !vaultCommitted_) return false;
     if (!liveContains(id)) return false;
 
+    const auto started = PerfClock::now();
     if (walSeq_ == (std::numeric_limits<uint32_t>::max)()) {
         if (!checkpoint(true) || walSeq_ == (std::numeric_limits<uint32_t>::max)()) {
             logf("STORE WAL 序号已满且切代失败，拒绝移除 id=%u", id);
@@ -989,10 +990,11 @@ bool VaultEngine::remove(uint32_t id) {
     candidate.insert(candidate.end(), frame.begin(), frame.end());
 
     if (!backend_->writeKey(kWalKeys[activeSet_][nextSlot], candidate)) {
-        logf("STORE Ping-Pong 移除写槽 %s 失败 id=%u（保持原槽不翻、不锁只读）",
-             kWalKeys[activeSet_][nextSlot], id);
+        logf("STORE Ping-Pong 移除写槽 %s 失败 id=%u（保持原槽不翻、不锁只读，用时=%.3fms）",
+             kWalKeys[activeSet_][nextSlot], id, perfMs(PerfClock::now() - started));
         return false;
     }
+    const auto committed = PerfClock::now();
 
     activeWalSlot_ = nextSlot;
     walBytes_ = std::move(candidate);
@@ -1006,6 +1008,9 @@ bool VaultEngine::remove(uint32_t id) {
         walNeedsCheckpoint_ = true;
         checkpoint(true);   // 切代失败绝不改判已落盘的移除
     }
+    logf("PERF STORE 移除 id=%u 模式=%s 槽=%s WAL条数=%zu 提交=%.3fms 总计=%.3fms",
+         id, backend_->meta().logName, kWalKeys[activeSet_][activeWalSlot_], walRecordCount_,
+         perfMs(committed - started), perfMs(PerfClock::now() - started));
     return true;
 }
 
